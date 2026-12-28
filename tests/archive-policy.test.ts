@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { archiveKeysBackend } from "../src/blood/api-archive-keys"
+import { wasm } from "../src/blood/runtime"
 import { encryptionRequired, plaintextArchivesAllowed } from "../src/archive-policy"
 
 describe("archive encryption policy", () => {
@@ -25,4 +27,16 @@ describe("archive encryption policy", () => {
     expect(plaintextArchivesAllowed({ ALLOW_PLAINTEXT_ARCHIVES: "true" })).toBe(false)
     expect(encryptionRequired({ ALLOW_PLAINTEXT_ARCHIVES: "true" })).toBe(true)
   })
+})
+
+test("archive master keys stay out of the shared Wasm memory", () => {
+  const master = ` active,${crypto.randomUUID()} `
+  const retained = crypto.randomUUID()
+  const input = { master, previous: `\uFEFF${retained} , ,${retained},0,1` }
+  const masters = [master, retained, "0", "1"]
+  expect(archiveKeysBackend.archiveConfiguredMasters(input)).toEqual(masters)
+  expect(archiveKeysBackend.archiveKeyRingPlan(input)).toEqual({ ok: true, error: "", masters })
+  const memory = Buffer.from(wasm.memory.buffer)
+  expect(memory.includes(master)).toBe(false)
+  expect(memory.includes(retained)).toBe(false)
 })

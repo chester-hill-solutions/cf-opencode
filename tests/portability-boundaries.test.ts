@@ -180,3 +180,18 @@ test("only the storage Worker can reference the two verified staged assets", () 
   expect(errors[0]).toContain("./assets/other.js")
   expect(scan(root, "worker", ["main.js"]).errors).toHaveLength(2)
 })
+
+test("only the Blood runtime may import its checked-in binary leaf", () => {
+  const file = "src/blood/runtime.ts"
+  const asset = "blood/backend/aboiteau_backend.wasm"
+  const source = "import wasm from '../../" + asset + "'"
+  const root = fixture({ [file]: source, "src/blood/other.ts": source })
+  expect(scan(root, "portable", [file]).errors).toHaveLength(1)
+  mkdirSync(dirname(join(root, asset)), { recursive: true })
+  symlinkSync(join(root, file), join(root, asset))
+  expect(scan(root, "portable", [file]).errors).toHaveLength(1)
+  rmSync(join(root, asset))
+  writeFileSync(join(root, asset), "")
+  expect(scan(root, "portable", [file]).errors).toEqual([])
+  expect(scan(root, "portable", ["src/blood/other.ts"]).errors).toHaveLength(1)
+})

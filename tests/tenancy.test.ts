@@ -1,13 +1,18 @@
 import { describe, expect, test } from "bun:test"
+import { callJson, wasm } from "../src/blood/runtime"
 import {
   accountStateKey,
   agentKeyPrefix,
+  changedRows,
   conversationKey,
   enumerateAgents,
   parseConversationKey,
+  requireTenantRole,
   resolveAgentForChannel,
   resolveChannelAgent,
+  selectAgents,
   validAgentRef,
+  validTenantID,
   type TenancyDatabase,
 } from "../src/tenancy"
 
@@ -34,6 +39,103 @@ function fakeDatabase(row: unknown, failure?: Error) {
   }
   return { db, calls }
 }
+
+describe("tenancy host inputs", () => {
+  function unexpected(): never {
+    throw new Error("read an unrelated property")
+  }
+
+  class HostRecord {
+    extra = 1n
+    self = this
+    toJSON = unexpected
+    get unrelated() { return unexpected() }
+  }
+
+  test("matches the Blood changed_rows ABI for JSON row counts and malformed inputs", () => {
+    for (const result of [
+      null, false, 5, "x", [], {}, { meta: null }, { meta: {} },
+      ...[0, 3, -2, 1.5, "3", true, null, [], {}].map(changes => ({ meta: { changes } })),
+    ]) {
+      expect(changedRows(result)).toBe(callJson<{ changes: number }>(result, wasm.changed_rows).changes)
+    }
+  })
+
+  test("reads meta once and re-reads changes only after a numeric type check", () => {
+    for (const first of [1, 1n]) {
+      let metaReads = 0
+      let changesReads = 0
+      const result = {
+        get meta() {
+          metaReads++
+          return { get changes() { return ++changesReads === 1 ? first : 2 } }
+        },
+      }
+      expect(changedRows(result)).toBe(first === 1 ? 2 : 0)
+      expect(metaReads).toBe(1)
+      expect(changesReads).toBe(first === 1 ? 2 : 1)
+    }
+  })
+
+  test("reads only meta.changes and preserves JavaScript numbers", () => {
+    for (const result of [undefined, 1n, Symbol(), { meta: 1n }]) {
+      expect(changedRows(result)).toBe(0)
+    }
+    for (const changes of [0, -0, -1, 2.125, Number.MIN_VALUE, Number.MAX_VALUE, Infinity, -Infinity, NaN]) {
+      const meta = new class extends HostRecord {
+        get changes() { return changes }
+      }()
+      const result = new class extends HostRecord {
+        get meta() { return meta }
+      }()
+      expect(changedRows(result)).toBe(changes)
+    }
+    for (const changes of [1n, "1", new HostRecord(), null, undefined]) {
+      expect(changedRows({ meta: { changes } })).toBe(0)
+    }
+  })
+
+  test("uses inherited IDs without serializing the agent", () => {
+    const agent = new class extends HostRecord {
+      get tenantID() { return AGENT.tenantID }
+      get agentID() { return AGENT.agentID }
+    }()
+    expect(validAgentRef(agent)).toBe(true)
+    expect(agentKeyPrefix(agent)).toBe("tenant:tenant-1:agent:agent-1:")
+    expect(conversationKey(agent, "C1")).toBe("tenant:tenant-1:agent:agent-1:C1")
+    expect(accountStateKey(agent)).toBe("tenants/tenant-1/agents/agent-1/account/state.tar.gz")
+    expect(selectAgents([agent, AGENT])).toEqual({ agents: [AGENT], rejected: 0 })
+  })
+
+  test("rejects invalid tenant IDs before reading agentID or calling serialization hooks", () => {
+    const invalid = { tenantID: "bad/", get agentID() { return unexpected() }, toJSON: () => AGENT }
+    expect(validAgentRef(invalid)).toBe(false)
+    expect(() => conversationKey(invalid, "C1")).toThrow(/invalid tenant/)
+    expect(selectAgents([invalid])).toEqual({ agents: [], rejected: 1 })
+    // @ts-expect-error Runtime callers may pass a non-string with a serialization hook.
+    expect(validTenantID({ toJSON: unexpected })).toBe(false)
+  })
+
+  test("formats raw prefixes and retains lone UTF-16 surrogates in keys", () => {
+    expect(agentKeyPrefix({ tenantID: "bad/", agentID: "\ud800" })).toBe("tenant:bad/:agent:\ud800:")
+    expect(conversationKey(AGENT, "\udfff")).toBe("tenant:tenant-1:agent:agent-1:\udfff")
+  })
+
+  test("projects only the D1 fields used for channel and role decisions", async () => {
+    const row = new class extends HostRecord {
+      get agent_id() { return AGENT.agentID }
+      get tenant_id() { return AGENT.tenantID }
+      get owner_user_id() { return "user" }
+    }()
+    const env = { TENANCY: fakeDatabase(row).db }
+    expect(await resolveChannelAgent(env, "T", "C")).toEqual({ state: "resolved", agent: AGENT })
+    expect(await requireTenantRole(env, { kind: "session", userID: "user" }, AGENT.tenantID)).toBeUndefined()
+    const missing = { agent_id: null, get tenant_id() { return unexpected() } }
+    expect((await resolveChannelAgent({ TENANCY: fakeDatabase(missing).db }, "T", "C")).state).toBe("invalid")
+    const operator = { TENANCY: fakeDatabase({ get owner_user_id() { return unexpected() } }).db }
+    expect(await requireTenantRole(operator, { kind: "operator" }, AGENT.tenantID)).toBeUndefined()
+  })
+})
 
 describe("conversation namespacing", () => {
   test("puts an agent prefix in front of the legacy key", () => {

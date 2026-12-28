@@ -53,5 +53,12 @@ describe("archive key ring", () => {
   it("stamps the key identity only when one is known", () => {
     expect(archiveMetadata({ encrypted: "1" }, "abc")).toEqual({ encrypted: "1", keyId: "abc" })
     expect(archiveMetadata({ encrypted: "0" }, undefined)).toEqual({ encrypted: "0" })
+    let reads = 0
+    const base = { get keyId() { reads++; return "old" }, kind: "logs" }
+    expect(archiveMetadata(base, "")).toBe(base)
+    expect(reads).toBe(0)
+    const stamped = archiveMetadata(base, "new")
+    expect(reads).toBe(1)
+    expect(Object.entries(stamped)).toEqual([["keyId", "new"], ["kind", "logs"]])
   })
 })

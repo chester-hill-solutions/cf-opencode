@@ -19,7 +19,17 @@ image="$(docker image inspect --format '{{.Id}}' "${AGENT_IMAGE:-cf-opencode:smo
 [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
 echo "Native broker boundary on $image"
 bun --no-env-file scripts/provider-egress-qualification/build-probe.ts
-bun --no-env-file build --target=bun scripts/provider-egress-qualification/docker-host.ts --outfile="$work/host.js"
+# The broker receives a single file, including the Blood backend.
+bun --no-env-file --no-install -e '
+  import { inlineWasmAssets } from "./scripts/lib/inline-wasm"
+  const built = await Bun.build({
+    entrypoints: ["scripts/provider-egress-qualification/docker-host.ts"],
+    target: "bun",
+  })
+  if (!built.success) throw new AggregateError(built.logs, "Native broker bundle failed")
+  const { source } = await inlineWasmAssets(built.outputs)
+  await Bun.write(process.argv[1], source)
+' "$work/host.js"
 CONTROL_TOKEN="$(openssl rand -hex 32)"
 export CONTROL_TOKEN
 guest="$(docker run --pull=never -d --network none --add-host provider.aboiteau:127.0.0.1 --env CONTROL_TOKEN "$image")"

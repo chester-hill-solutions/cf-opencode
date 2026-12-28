@@ -1,0 +1,86 @@
+namespace aboiteau.backend
+
+// Evaluate the predicates against live records, in order. A rejected preview
+// must never trigger a later retention check, storage read or clock sample.
+priv const OPERATOR_POLICY: str = r#"{
+  "basis":"historical_origin_date_attribution",
+  "day":["malformed_projected_day_usage","malformed_projected_day_hold"],
+  "ledger":"malformed_ledger:",
+  "legacy":"uncorrelated_legacy_usage:",
+  "owner":["conversationID","reservationID"],
+  "scope":["conversationID","sessionID","reservationID"],
+  "holdKind":"reservation",
+  "owned":["present","owner","origin","cost"],
+  "rejectWhen":{"hold":false,"retirement":true,"aggregate":true,"source":true,"coverage":true,"overflow":false},
+  "historical":[["sourced",false],["positive",true]],
+  "amounts":[["costUSD","actualCostUSD"],["input","input"],["output","output"]],
+  "blockers":[
+    [["present","owner","stored","cost"],"matching_reservation_missing_or_malformed"],
+    [["retained"],"reservation_date_outside_retention"],
+    [["single","reservation","sameID"],"additional_or_legacy_holds_present"],
+    [["noEpoch"],"existing_cutover_epoch"],
+    [["local"],"existing_receipt_owner_mismatch"]
+  ],
+  "preview":[["changed","snapshot"],["blocked","blocked","blockers"],["date","date"]],
+  "measured":[["sources","session-source","observedActualBlockers"],["invalid","usage-date"]],
+  "observed":"observed_actual",
+  "conflicts":{"receipt":"receipt-id","ownerReceipt":"owner-receipt","hold":"hold-owner",
+    "retirement":"retired","aggregate":"legacy-source","source":"source-exists",
+    "coverage":"coverage-exists","overflow":"overflow"},
+  "prefix":"operator reconciliation conflict: ",
+  "status":409,"invalidStatus":400,
+  "sourcePrefix":"operator-reconciliation:","sourceKind":"operator_observed",
+  "import":["aggregate","source","coverage"],
+  "finish":["release","retirement","receipt","owner"],
+  "reason":"released","released":true,"sourced":true
+}"#
+
+@export("settings_operator_policy")
+priv fn wasm_settings_operator_policy(mut out: [u8]) -> i32 {
+    write_text(OPERATOR_POLICY, mut out)
+}
+
+// Return positions so the host keeps the original JS strings, including
+// unpaired surrogates. Observation evidence never goes through this path.
+priv fn operator_blocker_indices(keys: Vec<str>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by { left, right => objective_evidence_compare(keys[left], keys[right]) }
+    let distinct: Vec<u64> = []
+    for i in 0..order.len() {
+        if i == 0 || keys[order[i]] != keys[order[i - 1]] { distinct.push(order[i]) }
+    }
+    distinct
+}
+
+@export("settings_operator_blockers")
+priv fn wasm_settings_operator_blockers(input: [u8], mut out: [u8]) -> i32 {
+    let keys = std.json.decode_bytes<Vec<str>>(input) ?? { return -2 }
+    write_text(std.json.encode(operator_blocker_indices(keys)), mut out)
+}
+
+// A direct lookup already selected the receipt ID. An owner lookup instead
+// selected the conversation and reservation. Never re-read either on mismatch.
+priv fn operator_replay(by_owner: bool, same_digest: bool) -> str {
+    if !same_digest { return "null" }
+    if by_owner { return r#"["receiptID"]"# }
+    r#"["conversationID","reservationID"]"#
+}
+
+@export("settings_operator_replay")
+priv fn wasm_settings_operator_replay(by_owner: bool, same_digest: bool, mut out: [u8]) -> i32 {
+    write_text(operator_replay(by_owner, same_digest), mut out)
+}
+
+// Legacy keys bypass the reserved getter. Other reserved rows contribute
+// nothing here: the reservation inventory owns their cost.
+@export("settings_operator_day")
+priv fn wasm_settings_operator_day(legacy: bool, reserved: bool) -> i32 {
+    if legacy { 1 } else if reserved { -1 } else { 0 }
+}
+
+// JS addition may concatenate or throw. Classify only the resulting numbers.
+@export("settings_operator_finite")
+priv fn wasm_settings_operator_finite(cost: f64, input: f64, output: f64) -> bool {
+    std.f64.is_finite(cost) && std.f64.is_finite(input) && std.f64.is_finite(output)
+}

@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT } from "./work-order"
+import { WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT } from "./work-order-contract"
 
 /** Planning metadata only. Never a grant, a work admission or a completion receipt. */
 export const objectiveID = z.uuidv4().lowercase()

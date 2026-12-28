@@ -1,0 +1,581 @@
+namespace aboiteau.backend
+
+// Workspace check metadata validation from src/workspace-check.ts.
+// Classes and the async SHA-256 (workspaceCheckRequestSHA256) stay in TypeScript.
+//
+// ABI exports (input is UTF-8 JSON; malformed JSON or UTF-8 returns -2,
+// an output buffer that is too small returns -1):
+//   parse_workspace_check_argv(input, out) -> JSON envelope
+//   parse_workspace_check_request(input, out) -> JSON envelope
+//   workspace_check_request_from(input, out) -> JSON envelope
+//   parse_workspace_check_intent(input, out) -> JSON envelope
+//   same_workspace_check_request(input, out) -> JSON envelope
+//   parse_workspace_check_local_receipt(input, out) -> JSON envelope
+//   workspace_check_record(input, out) -> JSON envelope
+//   workspace_check_string(input, out) -> JSON envelope
+//   workspace_check_integer(input, out) -> JSON envelope
+//
+// Envelopes:
+//   success: {"ok":true,"code":"","message":"","value":<value>}
+//   failure: {"ok":false,"code":"INVALID_WORKSPACE_CHECK",
+//             "message":"Workspace check metadata is invalid or unsupported.",
+//             "value":null}
+//
+// The request value serialization has the exact key order used by the
+// TypeScript object literal: requestID, expectedBindingID, commitOID, argv,
+// imageID, timeoutMs, then target when present. The wrapper can SHA-256 the
+// returned value text directly.
+
+pub const WORKSPACE_CHECK_CODE: str = "INVALID_WORKSPACE_CHECK"
+pub const WORKSPACE_CHECK_MESSAGE: str = "Workspace check metadata is invalid or unsupported."
+
+pub const WORKSPACE_CHECK_MAX_ARGV: u64 = 64
+pub const WORKSPACE_CHECK_MAX_ARG_LENGTH: u64 = 2048
+pub const WORKSPACE_CHECK_MAX_ARGV_BYTES: u64 = 8192
+pub const WORKSPACE_CHECK_MAX_TIMEOUT_MS: f64 = 120000.0
+pub const WORKSPACE_CHECK_MAX_CAPTURED_BYTES: f64 = 65536.0
+pub const WORKSPACE_CHECK_MAX_EXIT_CODE: f64 = 255.0
+pub const WORKSPACE_CHECK_MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
+struct CheckRequestOut {
+    requestID: str
+    expectedBindingID: str
+    commitOID: str
+    argv: Vec<str>
+    imageID: str
+    timeoutMs: f64
+    target: Option<str>
+}
+
+struct CheckSourceOut {
+    treeOID: str
+    sourceSHA256: str
+}
+
+struct CheckIntentOut {
+    request: CheckRequestOut
+    binding: WorkspaceRepositoryBindingOut
+    status: str
+    createdAt: f64
+    source: Option<CheckSourceOut>
+}
+
+struct CheckLogOut {
+    sha256: str
+    bytes: f64
+    capturedBytes: f64
+    truncated: bool
+}
+
+struct CheckFreshnessOut {
+    before: str
+    after: str
+}
+
+struct CheckLogsOut {
+    stdout: CheckLogOut
+    stderr: CheckLogOut
+}
+
+struct CheckMachineExecutionOut {
+    state: str
+    startedAt: f64
+    stoppedAt: f64
+    machineIdentitySHA256: str
+    receiptSHA256: str
+}
+
+struct CheckLocalReceiptOut {
+    request: CheckRequestOut
+    binding: WorkspaceRepositoryBindingOut
+    treeOID: str
+    sourceSHA256: str
+    platform: str
+    startedAt: f64
+    finishedAt: f64
+    outcome: str
+    exitCode: Option<f64>
+    cleanupConfirmed: bool
+    freshness: CheckFreshnessOut
+    logs: CheckLogsOut
+    machineExecution: Option<CheckMachineExecutionOut>
+}
+
+// ---------------------------------------------------------------------------
+// Envelopes
+
+pub fn workspace_check_success_json(value_json: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"message\":\"\",\"value\":${value_json}}"
+}
+
+pub fn workspace_check_failure_json() -> str {
+    "{\"ok\":false,\"code\":\"INVALID_WORKSPACE_CHECK\",\"message\":\"Workspace check metadata is invalid or unsupported.\",\"value\":null}"
+}
+
+// ---------------------------------------------------------------------------
+// Pattern primitives
+
+/// /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+pub fn workspace_check_oid_text(text: str) -> bool {
+    workspace_repository_commit_text(text)
+}
+
+/// /^[0-9a-f]{64}$/
+pub fn workspace_check_digest_text(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for i in 0..text.len() {
+        if !std.enc.is_lower_hex_byte(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+pub fn workspace_check_uuid_text(text: str) -> bool {
+    is_publication_uuid(text)
+}
+
+/// /^sha256:[0-9a-f]{64}$/
+pub fn workspace_check_image_text(text: str) -> bool {
+    let prefix = "sha256:"
+    if text.len() != prefix.len() + 64u64 { return false }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return false }
+    }
+    for i in prefix.len()..text.len() {
+        if !std.enc.is_lower_hex_byte(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// /^[a-z0-9_]+\/[a-z0-9_]+$/
+pub fn workspace_check_platform_text(text: str) -> bool {
+    let slash: i64 = -1
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '/' {
+            if slash >= 0 { return false }
+            slash = i.to_i64()
+        } else if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            return false
+        }
+    }
+    if slash <= 0 { return false }
+    let index = slash.to_u64()
+    index + 1u64 < text.len()
+}
+
+// ---------------------------------------------------------------------------
+// JSON cursor helpers
+
+priv fn workspace_check_list_contains(list: [str], key: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == key { return true }
+    }
+    false
+}
+
+priv fn workspace_check_field(root: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    cursor_field(root, key)
+}
+
+pub fn workspace_check_string_value(cursor: std.json.Cursor) -> Option<str> {
+    if (cursor.kind() ?? .Null) != .Str { return .None }
+    try { .Some(cursor.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn workspace_check_boolean_value(cursor: std.json.Cursor) -> Option<bool> {
+    if (cursor.kind() ?? .Null) != .Bool { return .None }
+    try { .Some(cursor.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn workspace_check_integer_value(cursor: std.json.Cursor, max: f64) -> Option<f64> {
+    match cursor_safe_integer(cursor) {
+        .Some(n) => if n >= 0.0 && n <= max { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Exact own-field closure with JavaScript Object.keys semantics: duplicate
+/// JSON keys collapse to one key, every key must be required or optional, and
+/// every required key must be present. Cursor field lookup returns the first
+/// occurrence of a duplicated key (std.json.Cursor behaviour).
+pub fn workspace_check_has_exact_fields(root: std.json.Cursor, required: [str], optional: [str]) -> bool {
+    if (root.kind() ?? .Null) != .Object { return false }
+    let seen: Vec<str> = []
+    let iter: std.json.Cursor = root
+    loop {
+        let field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let key_option: Option<str> = try { .Some(field.key_str()?) } catch { std.json.Bad { .. } => .None }
+        let key = match key_option {
+            .Some(v) => v,
+            .None => { return false }
+        }
+        if !workspace_check_list_contains(required, key) && !workspace_check_list_contains(optional, key) {
+            return false
+        }
+        if !seen.contains(key) { seen.push(key) }
+    }
+    let expected: u64 = required.len()
+    for name in optional {
+        if seen.contains(name) { expected += 1 }
+    }
+    if seen.len() != expected { return false }
+    for name in required {
+        if !seen.contains(name) { return false }
+    }
+    true
+}
+
+/// Decode an array of JSON strings into a Vec, or None on any non-string.
+pub fn workspace_check_string_array_value(root: std.json.Cursor) -> Option<Vec<str>> {
+    if (root.kind() ?? .Null) != .Array { return .None }
+    let items: Vec<str> = []
+    let iter: std.json.Cursor = root
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let text = match workspace_check_string_value(item) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        items.push(text)
+    }
+    .Some(items)
+}
+
+// ---------------------------------------------------------------------------
+// Argv parsing
+
+priv fn workspace_check_hex4(raw: [u8], start: u64) -> i64 {
+    if start + 4u64 > raw.len() { return -1 }
+    let value: i64 = 0
+    for i in start..start + 4u64 {
+        let digit = hex_value_any_case(raw[i])
+        if digit < 0 { return -1 }
+        value = value * 16 + digit
+    }
+    value
+}
+
+/// The TypeScript argv validator round-trips each JS string through
+/// TextEncoder/TextDecoder(fatal) and rejects any change, which refuses lone
+/// surrogate UTF-16 code units. Blood strings cannot hold surrogates and its
+/// JSON decoder replaces lone escapes with U+FFFD, so inspect the raw JSON
+/// string token for unpaired surrogate escapes before decoding.
+pub fn workspace_check_json_surrogates_valid(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= raw.len() { return false }
+        if raw[i + 1u64] != 'u' {
+            i += 2u64
+            continue
+        }
+        let code = workspace_check_hex4(raw, i + 2u64)
+        if code < 0 { return false }
+        if code >= 0xD800 && code <= 0xDBFF {
+            let next = i + 6u64
+            if next + 6u64 > raw.len() { return false }
+            if raw[next] != '\\' || raw[next + 1u64] != 'u' { return false }
+            let low = workspace_check_hex4(raw, next + 2u64)
+            if low < 0xDC00 || low > 0xDFFF { return false }
+            i = next + 6u64
+            continue
+        }
+        if code >= 0xDC00 && code <= 0xDFFF { return false }
+        i += 6u64
+    }
+    true
+}
+
+pub fn parse_workspace_check_argv_cursor(root: std.json.Cursor) -> Option<Vec<str>> {
+    if (root.kind() ?? .Null) != .Array { return .None }
+    let argv: Vec<str> = []
+    let first_arg: str = ""
+    let count: u64 = 0
+    let total_bytes: u64 = 0
+    let iter: std.json.Cursor = root
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        count += 1
+        if count > WORKSPACE_CHECK_MAX_ARGV { return .None }
+        let raw: [u8] = try { item.raw()? } catch { std.json.Bad { .. } => { return .None } }
+        if !workspace_check_json_surrogates_valid(raw) { return .None }
+        let text = match workspace_check_string_value(item) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if utf16_length(text) > WORKSPACE_CHECK_MAX_ARG_LENGTH { return .None }
+        for i in 0..text.len() {
+            let c = text.byte(i)
+            if c <= 31u8 || c == 127u8 { return .None }
+        }
+        total_bytes += text.len()
+        if count == 1 { first_arg = text.clone() }
+        argv.push(text)
+    }
+    if count == 0 { return .None }
+    if first_arg.len() == 0 || first_arg.byte(0) == '-' { return .None }
+    if total_bytes > WORKSPACE_CHECK_MAX_ARGV_BYTES { return .None }
+    .Some(argv)
+}
+
+// ---------------------------------------------------------------------------
+// Request parsing
+
+priv fn workspace_check_request_fields(root: std.json.Cursor) -> Option<CheckRequestOut> {
+    let request_id = match workspace_check_field(root, "requestID") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_uuid_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let expected_binding_id = match workspace_check_field(root, "expectedBindingID") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_uuid_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let commit_oid = match workspace_check_field(root, "commitOID") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_oid_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let argv = match workspace_check_field(root, "argv") {
+        .Some(v) => match parse_workspace_check_argv_cursor(v) {
+            .Some(list) => list,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let image_id = match workspace_check_field(root, "imageID") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_image_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let timeout_ms = match workspace_check_field(root, "timeoutMs") {
+        .Some(v) => match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_TIMEOUT_MS) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if timeout_ms == 0.0 { return .None }
+    let target: Option<str> = .None
+    match workspace_check_field(root, "target") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(text) => {
+                if text != "bound_base" { return .None }
+                target = .Some(text)
+            },
+            .None => { return .None }
+        },
+        .None => {}
+    }
+    .Some(CheckRequestOut {
+        requestID: request_id,
+        expectedBindingID: expected_binding_id,
+        commitOID: commit_oid,
+        argv,
+        imageID: image_id,
+        timeoutMs: timeout_ms,
+        target,
+    })
+}
+
+pub fn parse_workspace_check_request_cursor(root: std.json.Cursor) -> Option<CheckRequestOut> {
+    let required: [str; 6] = ["requestID", "expectedBindingID", "commitOID", "argv", "imageID", "timeoutMs"]
+    let optional: [str; 1] = ["target"]
+    if !workspace_check_has_exact_fields(root, required, optional) { return .None }
+    workspace_check_request_fields(root)
+}
+
+pub fn workspace_check_request_from_cursor(root: std.json.Cursor) -> Option<CheckRequestOut> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    workspace_check_request_fields(root)
+}
+
+pub fn workspace_check_matches_binding(request: CheckRequestOut, binding: WorkspaceRepositoryBindingOut) -> bool {
+    if binding.bindingID != request.expectedBindingID { return false }
+    match request.target {
+        .Some(target) => {
+            if target != "bound_base" { return false }
+            match binding.baseCommit {
+                .Some(base) => return base == request.commitOID,
+                .None => return false,
+            }
+        },
+        .None => return true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Intent parsing
+
+pub fn parse_workspace_check_intent_cursor(root: std.json.Cursor) -> Option<CheckIntentOut> {
+    let required: [str; 14] = [
+        "requestID", "expectedBindingID", "commitOID", "argv", "imageID", "timeoutMs",
+        "schemaVersion", "mode", "binding", "status", "checksNotRun", "createdAt", "source", "worktreeChanges",
+    ]
+    let optional: [str; 1] = ["target"]
+    if !workspace_check_has_exact_fields(root, required, optional) { return .None }
+    let request = match workspace_check_request_fields(root) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let binding = match workspace_check_field(root, "binding") {
+        .Some(v) => match workspace_repository_parse_receipt_cursor(v) {
+            .Some(b) => b,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let schema_version = match workspace_check_field(root, "schemaVersion") {
+        .Some(v) => match cursor_as_number(v) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if schema_version != 1.0 { return .None }
+    let mode = match workspace_check_field(root, "mode") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if mode != "committed_only" { return .None }
+    if !workspace_check_matches_binding(request, binding) { return .None }
+    let checks_not_run = match workspace_check_field(root, "checksNotRun") {
+        .Some(v) => match workspace_check_boolean_value(v) {
+            .Some(b) => b,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if !checks_not_run { return .None }
+    let worktree_changes = match workspace_check_field(root, "worktreeChanges") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if worktree_changes != "unverified" { return .None }
+    let status = match workspace_check_field(root, "status") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if status != "requested" && status != "exported" { return .None }
+    let source: Option<CheckSourceOut> = .None
+    if status == "exported" {
+        let source_cursor = match workspace_check_field(root, "source") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let source_required: [str; 2] = ["treeOID", "sourceSHA256"]
+        if !workspace_check_has_exact_fields(source_cursor, source_required, []) { return .None }
+        let tree_oid = match workspace_check_field(source_cursor, "treeOID") {
+            .Some(v) => match workspace_check_string_value(v) {
+                .Some(s) => if workspace_check_oid_text(s) { s } else { return .None },
+                .None => { return .None }
+            },
+            .None => { return .None }
+        }
+        let source_sha = match workspace_check_field(source_cursor, "sourceSHA256") {
+            .Some(v) => match workspace_check_string_value(v) {
+                .Some(s) => if workspace_check_digest_text(s) { s } else { return .None },
+                .None => { return .None }
+            },
+            .None => { return .None }
+        }
+        if tree_oid.len() != request.commitOID.len() { return .None }
+        source = .Some(CheckSourceOut { treeOID: tree_oid, sourceSHA256: source_sha })
+    } else {
+        let source_cursor = match workspace_check_field(root, "source") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if (source_cursor.kind() ?? .Null) != .Null { return .None }
+    }
+    let created_at = match workspace_check_field(root, "createdAt") {
+        .Some(v) => match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_SAFE_INTEGER) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    .Some(CheckIntentOut {
+        request,
+        binding,
+        status,
+        createdAt: created_at,
+        source,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Log, freshness and machine execution parsing
+
+priv fn workspace_check_log_cursor(root: std.json.Cursor) -> Option<CheckLogOut> {
+    let required: [str; 4] = ["sha256", "bytes", "capturedBytes", "truncated"]
+    if !workspace_check_has_exact_fields(root, required, []) { return .None }
+    let sha256 = match workspace_check_field(root, "sha256") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_digest_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let bytes = match workspace_check_field(root, "bytes") {
+        .Some(v) => match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_SAFE_INTEGER) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let captured_bytes = match workspace_check_field(root, "capturedBytes") {
+        .Some(v) => match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_CAPTURED_BYTES) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let truncated = match workspace_check_field(root, "truncated") {
+        .Some(v) => match workspace_check_boolean_value(v) {
+            .Some(b) => b,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if captured_bytes > bytes { return .None }
+    if truncated != (bytes > captured_bytes) { return .None }
+    .Some(CheckLogOut {
+        sha256,
+        bytes,
+        capturedBytes: captured_bytes,
+        truncated,
+    })
+}

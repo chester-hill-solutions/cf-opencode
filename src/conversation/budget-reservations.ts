@@ -1,4 +1,6 @@
-import { ConversationStore, type BudgetReservation, type ConversationState, type KeyValueStorage } from "../state"
+import type { BudgetReservationReleaseRequestJson } from "../blood/api-budget-reservations"
+import { budgetReservationsBackend as backend } from "../blood/api-budget-reservations"
+import { ConversationStore, type BudgetReservation, type KeyValueStorage } from "../state"
 import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
 import { errorMessage } from "./error-message"
 import { WorkspaceRevisionBlocked } from "../workspace-revision"
@@ -6,9 +8,6 @@ import { recoveryOwner } from "../recovery"
 import type { DispatchTurnOptions } from "../turns"
 import { bindTurnDeadlineClock, dispatchClockLimits, type DispatchDeadlinePolicy } from "./turn-deadline-clock"
 import { quotaRefusal, utcDayWindow, type QuotaRefusal } from "../tenancy-quota-contract"
-
-const POLL_MS = 2000
-const BUDGET_HOLD_USD = 0.1
 
 export type BudgetReservationResult =
   | { kind: "granted"; reservation: BudgetReservation }
@@ -63,10 +62,6 @@ export interface ConversationBudgetReservationsOptions {
   quota?: BudgetQuotaPort
 }
 
-function finiteBudgetValue(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -75,9 +70,9 @@ async function releaseQuotaHold(options: ConversationBudgetReservationsOptions, 
   await options.quota?.release(reservationID).catch(() => undefined)
 }
 
-async function guardQuota(options: ConversationBudgetReservationsOptions, reservationID: string): Promise<BudgetReservationResult | undefined> {
+async function guardQuota(options: ConversationBudgetReservationsOptions, reservationID: string, amountUSD: number): Promise<BudgetReservationResult | undefined> {
   if (!options.quota) return undefined
-  const quota = await options.quota.reserve(reservationID, BUDGET_HOLD_USD).catch(
+  const quota = await options.quota.reserve(reservationID, amountUSD).catch(
     (error): QuotaBudgetReserveResult => ({ kind: "unavailable", message: errorMessage(error) }),
   )
   if (quota.kind === "allowed") return undefined
@@ -85,77 +80,6 @@ async function guardQuota(options: ConversationBudgetReservationsOptions, reserv
   return quota.kind === "refused"
     ? { kind: "quota_refused", refusal: quota.refusal }
     : { kind: "quota_unavailable", message: quota.message }
-}
-
-function deniedResult(body: Record<string, unknown>): BudgetReservationResult {
-  const spentUSD = finiteBudgetValue(body.spentUSD)
-  const reservedUSD = finiteBudgetValue(body.reservedUSD)
-  const budgetUSD = finiteBudgetValue(body.budgetUSD)
-  const now = Date.now()
-  return {
-    kind: "denied",
-    message: `daily budget reached ($${spentUSD.toFixed(2)} spent + $${reservedUSD.toFixed(2)} reserved of $${budgetUSD.toFixed(2)})`,
-    spentUSD, reservedUSD, budgetUSD,
-    refusal: quotaRefusal({
-      limit: "usage_usd", scope: "agent", used: spentUSD + reservedUSD + BUDGET_HOLD_USD, max: budgetUSD,
-      retryAt: new Date(utcDayWindow(now).endMs).toISOString(),
-    }),
-  }
-}
-
-async function reserveStatusFailure(
-  options: ConversationBudgetReservationsOptions,
-  proposedID: string,
-  response: Response,
-  body: Record<string, unknown>,
-): Promise<BudgetReservationResult | undefined> {
-  if (response.status === 429) {
-    await options.store.clearDeniedBudgetProposal(proposedID).catch(() => false)
-    await releaseQuotaHold(options, proposedID)
-    return deniedResult(body)
-  }
-  if (response.status === 409) {
-    const retired = body.code === "legacy_usage_requires_migration" || body.code === "reservation_retired"
-    if (retired) await options.store.clearDeniedBudgetProposal(proposedID).catch(() => false)
-    await releaseQuotaHold(options, proposedID)
-    return {
-      kind: "conflict",
-      message: typeof body.error === "string" ? body.error : "budget reservation ownership conflict",
-    }
-  }
-  if (response.ok) return undefined
-  await releaseQuotaHold(options, proposedID)
-  return {
-    kind: "unavailable",
-    message: typeof body.error === "string" ? body.error : `budget authority returned ${response.status}`,
-  }
-}
-
-function validReservationReference(body: Record<string, unknown>, proposedID: string): string | undefined {
-  if (body.ok !== true || body.reservationID !== proposedID) return undefined
-  return typeof body.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : undefined
-}
-
-function validRetirement(retirement: unknown, reservation: BudgetReservation, conversationID: string): boolean {
-  if (!isRecord(retirement)) return false
-  if (retirement.conversationID !== conversationID || retirement.reservationID !== reservation.reservationID) return false
-  if (retirement.reason !== "released") return false
-  if (typeof retirement.retiredAt !== "number" || !Number.isFinite(retirement.retiredAt)) return false
-  if (retirement.date === undefined) return true
-  return typeof retirement.date === "string" && (reservation.date === undefined || retirement.date === reservation.date)
-}
-
-function acknowledgedRelease(result: unknown, reservation: BudgetReservation, conversationID: string, abandoning: boolean): boolean {
-  if (!isRecord(result) || result.ok !== true || typeof result.released !== "boolean") return false
-  if (abandoning && isRecord(result.retirement) && result.retirement.operatorReceiptID !== undefined) return false
-  return validRetirement(result.retirement, reservation, conversationID)
-}
-
-function ownsReservation(state: ConversationState | undefined, reservation: BudgetReservation, owner?: string): boolean {
-  if (!state) return false
-  const current = state.budgetReservation
-  return !!current && current.reservationID === reservation.reservationID && current.date === reservation.date &&
-    (owner === undefined || recoveryOwner(state) === owner)
 }
 
 /** Durable Settings reservation and pre-prompt dispatch fences for one conversation. */
@@ -180,52 +104,72 @@ export class ConversationBudgetReservations {
     } catch (error) {
       return { kind: "unavailable", message: errorMessage(error) }
     }
-    if (proposed.dispatched) {
-      return {
-        kind: "already-dispatched",
-        message: "this conversation already has a dispatched reservation",
-        reservation: proposed,
-      }
+    const plan = backend.budgetReservationAcquirePlan({
+      conversationID: this.options.conversationID,
+      proposed,
+    })
+    if (plan.action === "already-dispatched") {
+      return { kind: "already-dispatched", message: plan.message, reservation: plan.reservation }
     }
-    const quotaFailure = await guardQuota(this.options, proposed.reservationID)
-    if (quotaFailure) return quotaFailure
 
+    const quotaFailure = await guardQuota(this.options, proposed.reservationID, plan.request.costUSD)
+    if (quotaFailure) return quotaFailure
     let response: Response
     try {
       response = await this.options.settings().fetch("https://settings/usage/reserve", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          conversationID: this.options.conversationID,
-          reservationID: proposed.reservationID,
-          costUSD: BUDGET_HOLD_USD,
-        }),
+        body: JSON.stringify(plan.request),
       })
     } catch (error) {
       await releaseQuotaHold(this.options, proposed.reservationID)
       return { kind: "unavailable", message: errorMessage(error) }
     }
-    let result: unknown
+
+    let body: unknown = null
+    let unreadable = false
     try {
-      result = await response.json()
+      body = await response.json()
     } catch {
-      await releaseQuotaHold(this.options, proposed.reservationID)
-      return { kind: "unavailable", message: "budget authority returned an unreadable response" }
+      unreadable = true
     }
-    const body = result && typeof result === "object" ? result as Record<string, unknown> : {}
-    const failure = await reserveStatusFailure(this.options, proposed.reservationID, response, body)
-    if (failure) return failure
-    const date = validReservationReference(body, proposed.reservationID)
-    if (!date) {
-      await releaseQuotaHold(this.options, proposed.reservationID)
-      return { kind: "unavailable", message: "budget authority returned an invalid reservation reference" }
+    const decision = backend.budgetReservationAcquireResponse({
+      proposed,
+      status: response.status,
+      ok: response.ok,
+      unreadable,
+      body,
+    })
+    if (decision.action !== "save") {
+      return this.reserveFailure(decision, proposed.reservationID, plan.request.costUSD)
     }
-    const saved = await this.options.store.setBudgetReservationDate(proposed.reservationID, date, queueID).catch(() => false)
-    if (!saved) {
-      await releaseQuotaHold(this.options, proposed.reservationID)
-      return { kind: "unavailable", message: "local reservation ownership changed" }
+    const saved = await this.options.store.setBudgetReservationDate(decision.reservationID, decision.date, queueID).catch(() => false)
+    if (!saved) await releaseQuotaHold(this.options, proposed.reservationID)
+    return backend.budgetReservationAcquireSaved<BudgetReservationResult>({
+      reservationID: decision.reservationID,
+      date: decision.date,
+      saved,
+    })
+  }
+
+  private async reserveFailure(
+    decision: Exclude<ReturnType<typeof backend.budgetReservationAcquireResponse>, { action: "save" }>,
+    reservationID: string,
+    amountUSD: number,
+  ): Promise<BudgetReservationResult> {
+    if ("clearDenied" in decision && decision.clearDenied) {
+      await this.options.store.clearDeniedBudgetProposal(reservationID).catch(() => false)
     }
-    return { kind: "granted", reservation: { reservationID: proposed.reservationID, date, dispatched: false } }
+    await releaseQuotaHold(this.options, reservationID)
+    if (decision.action !== "denied") return decision.result
+    const { spentUSD, reservedUSD, budgetUSD } = decision.result
+    return {
+      ...decision.result,
+      refusal: quotaRefusal({
+        limit: "usage_usd", scope: "agent", used: spentUSD + reservedUSD + amountUSD, max: budgetUSD,
+        retryAt: new Date(utcDayWindow(Date.now()).endMs).toISOString(),
+      }),
+    }
   }
 
   /** Persist dispatch ambiguity and observation before any provider request. */
@@ -235,16 +179,16 @@ export class ConversationBudgetReservations {
     options: DispatchTurnOptions & { verify?: () => Promise<void> } = {},
     deadlinePolicy?: DispatchDeadlinePolicy,
   ): Promise<boolean> {
-    if (!reservation.date) return false
+    const plan = backend.budgetReservationMarkDispatchedPlan({ reservation })
+    if (!plan.proceed) return false
     try {
-      // Resolve trusted settings separately from the options forwarded by existing callers.
       const { policy, maxActiveMs } = dispatchClockLimits(deadlinePolicy)
       await this.options.beforeDispatch()
       await options.verify?.()
       return await mutateConversation(this.options, async ({ storage, store, jobs }) => {
         const marked = await store.markBudgetReservationDispatched(
           reservation.reservationID,
-          reservation.date!,
+          plan.date,
           turnBaseline,
           options,
         )
@@ -255,12 +199,24 @@ export class ConversationBudgetReservations {
         // inside the same serialized state+wake transaction that just marked the
         // matching hold dispatched, so no other writer can replace that wake.
         await jobs.cancelQueuedAdmission()
-        await jobs.observe(Date.now() + POLL_MS, {
-          reservationID: reservation.reservationID,
-          reservationDate: reservation.date!,
+        const observed = backend.budgetReservationMarkDispatchedObserve({
+          reservation,
+          queueID: options.queueID,
           sessionID: state.sessionID,
-          reason: options.queueID ? "queued-prompt-dispatched" : "prompt-dispatched",
+          now: Date.now(),
         })
+        const payload: {
+          reservationID: string
+          reservationDate: string
+          sessionID?: string
+          reason: string
+        } = {
+          reservationID: observed.payload.reservationID,
+          reservationDate: observed.payload.reservationDate,
+          sessionID: observed.hasSessionID && observed.payload.sessionID !== null ? observed.payload.sessionID : undefined,
+          reason: observed.payload.reason,
+        }
+        await jobs.observe(observed.at, payload)
         return true
       })
     } catch (error) {
@@ -271,36 +227,50 @@ export class ConversationBudgetReservations {
 
   /** Release only a matching acknowledged owner; local ownership remains on ambiguity. */
   async release(reservation: BudgetReservation, abandonOwner?: string): Promise<boolean> {
-    if (!reservation.date) return false
+    const datePlan = backend.budgetReservationReleasePlan({
+      conversationID: this.options.conversationID,
+      reservation,
+    })
+    if (datePlan.action === "skip") return false
     const abandoning = abandonOwner !== undefined
-    const current = await (abandoning ? this.options.store.recoveryState() : this.options.store.get()).catch(() => undefined)
-    if (!ownsReservation(current, reservation, abandonOwner)) return false
-    let response: Response
-    try {
-      response = await this.options.settings().fetch("https://settings/usage/release", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          conversationID: this.options.conversationID,
-          reservationID: reservation.reservationID,
-          date: reservation.date,
-        }),
-      })
-    } catch {
-      return false
-    }
-    if (!response.ok) return false
-    let result: unknown
-    try {
-      result = await response.json()
-    } catch {
-      return false
-    }
-    if (!acknowledgedRelease(result, reservation, this.options.conversationID, abandoning)) return false
+    const current = await this.releaseOwner(abandonOwner)
+    if (!current) return false
+    const plan = backend.budgetReservationReleasePlan({
+      conversationID: this.options.conversationID,
+      reservation,
+      current,
+    })
+    if (plan.action !== "release") return false
+    if (!await this.confirmRelease(plan.request, reservation, abandoning)) return false
     const cleared = await (abandoning
       ? this.options.store.commitAbandon(abandonOwner)
-      : this.options.store.clearBudgetReservation(reservation.reservationID, reservation.date)).catch(() => false)
+      : this.options.store.clearBudgetReservation(plan.request.reservationID, plan.request.date)).catch(() => false)
     if (cleared) await releaseQuotaHold(this.options, reservation.reservationID)
     return cleared
+  }
+
+  private async releaseOwner(owner?: string) {
+    const state = await (owner !== undefined ? this.options.store.recoveryState() : this.options.store.get()).catch(() => undefined)
+    if (!state || (owner !== undefined && recoveryOwner(state) !== owner)) return undefined
+    return state.budgetReservation
+  }
+
+  private async confirmRelease(request: BudgetReservationReleaseRequestJson, reservation: BudgetReservation, abandoning: boolean) {
+    try {
+      const response = await this.options.settings().fetch("https://settings/usage/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+      })
+      if (!response.ok) return false
+      const body: unknown = await response.json()
+      if (abandoning && isRecord(body) && isRecord(body.retirement) && body.retirement.operatorReceiptID !== undefined) return false
+      const decision = backend.budgetReservationReleaseResponse({
+        conversationID: this.options.conversationID, reservation, ok: response.ok, unreadable: false, body,
+      })
+      return decision.action === "clear"
+    } catch {
+      return false
+    }
   }
 }

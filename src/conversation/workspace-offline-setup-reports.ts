@@ -1,6 +1,6 @@
-import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
+import type { WorkspaceCheckIntent } from "../workspace-check"
 import {
-  parseWorkspaceOfflineSetupReport, workspaceOfflineSetupEvidence, WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES,
+  parseWorkspaceOfflineSetupReport, WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES,
   type WorkspaceOfflineSetupReport,
 } from "../workspace-offline-setup-report"
 import type { OfflineSetupCollectorConfig } from "../workspace-check-collector"
@@ -8,30 +8,17 @@ import { checkOfflineSetupCollectorConfig } from "../workspace-check-collector"
 import type { Env } from "../env"
 import { readWorkspaceCheckBytes, type ConversationWorkspaceChecks } from "./workspace-checks"
 import { WorkspaceOfflineSetupReportStoreError } from "./workspace-offline-setup-report-store"
+import { workspaceOfflineSetupReportsBackend as backend } from "../blood/api-workspace-offline-setup-reports"
 
-const noStore = { "cache-control": "no-store" }
-const json = (value: unknown, status = 200) => Response.json(value, { status, headers: noStore })
+interface ReplyPlan { kind: string; status: number; body: string; allow: string; cacheControl: string }
 
-function refused(status: number, code: string) { return json({ error: "Offline setup report could not be retained.", code }, status) }
+function reply(plan: ReplyPlan): Response {
+  if (plan.kind === "text") return new Response(plan.body, { status: plan.status, headers: { "cache-control": plan.cacheControl, allow: plan.allow } })
+  return Response.json(JSON.parse(plan.body) as unknown, { status: plan.status, headers: { "cache-control": plan.cacheControl } })
+}
+
 function samePin(left: OfflineSetupCollectorConfig | undefined, right: OfflineSetupCollectorConfig): boolean {
-  return Boolean(left && left.collectorID === right.collectorID && left.imageID === right.imageID && left.platform === right.platform)
-}
-
-function validReportTime(report: WorkspaceOfflineSetupReport, createdAt: number, now: number): boolean {
-  const receipt = report.receipt
-  return receipt.startedAt >= createdAt - 60_000 && receipt.finishedAt >= receipt.startedAt &&
-    receipt.finishedAt <= now + 60_000 && receipt.finishedAt - receipt.startedAt <= receipt.request.timeoutMs + 180_000
-}
-
-function reportMatchesConfig(report: WorkspaceOfflineSetupReport, config: OfflineSetupCollectorConfig): boolean {
-  return report.collectorID === config.collectorID && report.receipt.request.imageID === config.imageID && report.receipt.platform === config.platform
-}
-
-function reportMatchesIntent(report: WorkspaceOfflineSetupReport, intent: WorkspaceCheckIntent | undefined, now: number): intent is WorkspaceCheckIntent {
-  if (!intent || intent.status !== "exported" || !intent.source) return false
-  const receipt = report.receipt
-  return sameWorkspaceCheckRequest(receipt.request, intent) && JSON.stringify(receipt.binding) === JSON.stringify(intent.binding) &&
-    receipt.treeOID === intent.source.treeOID && receipt.sourceSHA256 === intent.source.sourceSHA256 && validReportTime(report, intent.createdAt, now)
+  return backend.workspaceOfflineSetupReportsSamePin({ left: left ?? null, right })
 }
 
 class OfflineSetupReportError extends Error {
@@ -39,12 +26,13 @@ class OfflineSetupReportError extends Error {
 }
 
 function requireReportConfig(report: WorkspaceOfflineSetupReport, config: OfflineSetupCollectorConfig): void {
-  if (!reportMatchesConfig(report, config)) throw new OfflineSetupReportError(403, "OFFLINE_SETUP_REPORT_CONFIG_MISMATCH")
+  const gate = backend.workspaceOfflineSetupReportsConfigGate({ report, config })
+  if (!gate.ok) throw new OfflineSetupReportError(gate.status, gate.code)
 }
 
 function requireReportIntent(report: WorkspaceOfflineSetupReport, intent: WorkspaceCheckIntent | undefined, now: number): asserts intent is WorkspaceCheckIntent {
-  if (!intent) throw new OfflineSetupReportError(404, "WORKSPACE_CHECK_NOT_FOUND")
-  if (!reportMatchesIntent(report, intent, now)) throw new OfflineSetupReportError(409, "OFFLINE_SETUP_REPORT_INTENT_MISMATCH")
+  const gate = backend.workspaceOfflineSetupReportsIntentGate({ report, intent: intent ?? null, now })
+  if (!gate.ok) throw new OfflineSetupReportError(gate.status, gate.code)
 }
 
 async function parseBody(request: Request): Promise<WorkspaceOfflineSetupReport> {
@@ -54,11 +42,11 @@ async function parseBody(request: Request): Promise<WorkspaceOfflineSetupReport>
   } catch { throw new OfflineSetupReportError(400, "INVALID_OFFLINE_SETUP_REPORT") }
 }
 
-async function verifiedReportSource(checks: ConversationWorkspaceChecks, report: WorkspaceOfflineSetupReport, expected: NonNullable<Awaited<ReturnType<ConversationWorkspaceChecks["get"]>>>) {
+async function verifiedReportSource(checks: ConversationWorkspaceChecks, report: WorkspaceOfflineSetupReport, expected: NonNullable<Awaited<ReturnType<ConversationWorkspaceChecks["get"]>>>): Promise<boolean> {
   const source = await checks.readOfflineSetupSource(report.receipt.request.requestID)
-  if (JSON.stringify(source.intent) !== JSON.stringify(expected) || source.identity.commit !== expected.commitOID ||
-    source.identity.tree !== report.receipt.treeOID || source.identity.snapshotSHA256 !== report.receipt.sourceSHA256) return false
-  return JSON.stringify(report.setup) === JSON.stringify(workspaceOfflineSetupEvidence(source))
+  const decision = backend.workspaceOfflineSetupReportsVerifiedSource({ report, expected, source })
+  if (decision.kind === "invalid") throw new Error("Offline setup report source is invalid.")
+  return decision.kind === "match"
 }
 
 /** Authenticated host-only intake. It never enters ordinary check execution or global ownership. */
@@ -67,13 +55,14 @@ export async function workspaceOfflineSetupReportRequest(input: {
 }): Promise<Response> {
   const { request, checks, config, env } = input
   const now = input.now ?? Date.now()
-  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "POST" } })
-  if (!config) return refused(503, "OFFLINE_SETUP_REPORTS_DISABLED")
+  const route = backend.workspaceOfflineSetupReportsRequestPlan({ method: request.method, configPresent: config !== undefined })
+  if (route.action === "reply") return reply(route.reply)
+  if (!config) return reply(backend.workspaceOfflineSetupReportsErrorPlan({ kind: "disabled", status: 503, code: "" }))
   let report: WorkspaceOfflineSetupReport
   try { report = await parseBody(request) }
   catch (error) {
-    if (error instanceof OfflineSetupReportError) return refused(error.status, error.code)
-    return refused(503, "OFFLINE_SETUP_REPORT_UNAVAILABLE")
+    if (error instanceof OfflineSetupReportError) return reply(backend.workspaceOfflineSetupReportsErrorPlan({ kind: "invalid_report", status: error.status, code: error.code }))
+    return reply(backend.workspaceOfflineSetupReportsErrorPlan({ kind: "unexpected", status: 503, code: "" }))
   }
   try {
     requireReportConfig(report, config)
@@ -82,10 +71,10 @@ export async function workspaceOfflineSetupReportRequest(input: {
     if (!await verifiedReportSource(checks, report, expected)) throw new OfflineSetupReportError(409, "OFFLINE_SETUP_REPORT_SOURCE_MISMATCH")
     const retained = await checks.retainOfflineSetupReport(report, expected, now,
       () => samePin(checkOfflineSetupCollectorConfig(env), config))
-    return json(retained.ack)
+    return reply(backend.workspaceOfflineSetupReportsSuccessPlan({ ack: retained.ack }))
   } catch (error) {
-    if (error instanceof OfflineSetupReportError) return refused(error.status, error.code)
-    if (error instanceof WorkspaceOfflineSetupReportStoreError) return refused(error.status, error.code)
-    return refused(503, "OFFLINE_SETUP_REPORT_UNAVAILABLE")
+    if (error instanceof OfflineSetupReportError) return reply(backend.workspaceOfflineSetupReportsErrorPlan({ kind: "report", status: error.status, code: error.code }))
+    if (error instanceof WorkspaceOfflineSetupReportStoreError) return reply(backend.workspaceOfflineSetupReportsErrorPlan({ kind: "store", status: error.status, code: error.code }))
+    return reply(backend.workspaceOfflineSetupReportsErrorPlan({ kind: "unexpected", status: 503, code: "" }))
   }
 }

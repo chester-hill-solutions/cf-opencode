@@ -14,6 +14,7 @@ import {
   type VaultKeyValueStorage,
 } from "@chester-hill-solutions/vault/core"
 import { parseConversationKey, validAgentRef, type AgentRef, type TenancyEnv } from "./tenancy"
+import { vaultConfigured, vaultNamespace, vaultRoute } from "./blood/api-vault-access"
 
 /** Only the environment fields credentials storage needs. */
 export interface VaultEnv {
@@ -35,13 +36,13 @@ export const GITHUB_LOGIN_KEY = "github.login"
 
 /** The one pre-tenancy Settings DO: onboarding, administration, check collector. */
 const LEGACY_SETTINGS_NAME = "global"
-/** The only conversation allowed to own the global DO once tenancy is strict. */
-const PRE_TENANT_CONVERSATION = "onboarding"
 /** Default agent the legacy global scope maps to during migration. */
-export const DEFAULT_AGENT: AgentRef = { tenantID: "default", agentID: "default" }
+export const DEFAULT_AGENT: AgentRef = {
+  tenantID: vaultNamespace.fallback, agentID: vaultNamespace.fallback,
+}
 // Same id alphabet as validTenantID(), which accepts upper case: a case
 // mismatch here would silently send two agents to the shared default vault.
-const AGENT_SETTINGS_NAME = /^tenant:([a-z0-9][a-z0-9_-]{0,63}):agent:([a-z0-9][a-z0-9_-]{0,63})$/i
+const AGENT_SETTINGS_NAME = new RegExp(vaultNamespace.pattern, "i")
 
 /**
  * Public identity of the archive key for one master secret: a fingerprint, never
@@ -59,7 +60,8 @@ export async function archiveKeyId(master: string, workspaceID: string): Promise
  * scope). Single-tenant today; agent-scoped callers use {@link agentVaultWorkspace}.
  */
 export function workspaceID(env: VaultEnv): string {
-  return env.WORKSPACE_ID ?? "default"
+  const id = env.WORKSPACE_ID
+  return vaultConfigured("workspace", id) ? id : vaultNamespace.fallback
 }
 
 /**
@@ -72,14 +74,14 @@ export function legacySettings(env: SettingsEnv): SettingsHandle {
 
 /** Settings DO name for one agent: `tenant:<tenant>:agent:<agent>`. */
 export function agentSettingsName(agent: AgentRef): string {
-  if (!validAgentRef(agent)) throw new Error("invalid tenant/agent id")
-  return `tenant:${agent.tenantID}:agent:${agent.agentID}`
+  if (!validAgentRef(agent)) throw new Error(vaultNamespace.invalid)
+  return `${vaultNamespace.prefix}${agent.tenantID}${vaultNamespace.segment}${agent.agentID}`
 }
 
 /** Vault workspace id for one agent: `<tenant>:<agent>`. */
 export function agentVaultWorkspace(agent: AgentRef): string {
-  if (!validAgentRef(agent)) throw new Error("invalid tenant/agent id")
-  return `${agent.tenantID}:${agent.agentID}`
+  if (!validAgentRef(agent)) throw new Error(vaultNamespace.invalid)
+  return `${agent.tenantID}${vaultNamespace.separator}${agent.agentID}`
 }
 
 /** The agent a Settings DO name belongs to, or undefined for an unscoped DO. */
@@ -98,11 +100,14 @@ export function settingsAgent(name: string | undefined): AgentRef | undefined {
  * conversation is agent-scoped, with the default agent as the pre-tenant target.
  */
 export function settingsNameForConversation(
-  env: Pick<TenancyEnv, "TENANCY">,
+  _env: Pick<TenancyEnv, "TENANCY">,
   key: string | undefined,
 ): string {
-  if (key === PRE_TENANT_CONVERSATION) return LEGACY_SETTINGS_NAME
-  return agentSettingsName(parseConversationKey(key) ?? DEFAULT_AGENT)
+  const agent = parseConversationKey(key)
+  const route = vaultRoute("settings", Boolean(agent), key, () => true)
+  if (route === "agent" && agent) return agentSettingsName(agent)
+  if (route === "legacy") return LEGACY_SETTINGS_NAME
+  return agentSettingsName(DEFAULT_AGENT)
 }
 
 /** Settings DO handle for one conversation. */
@@ -126,7 +131,7 @@ export function seedAgent(_env: Pick<TenancyEnv, "TENANCY">, key: string | undef
  */
 export function settingsVaultWorkspace(name: string | undefined): string {
   const agent = settingsAgent(name)
-  return agent ? agentVaultWorkspace(agent) : "default"
+  return agent ? agentVaultWorkspace(agent) : vaultNamespace.fallback
 }
 
 // Reader-first release: keep legacy rows readable until a separate rollout.
@@ -134,7 +139,7 @@ export const vaultWriteMode = "reader-first"
 
 export function accountVault(env: VaultEnv, storage: VaultKeyValueStorage): Vault | undefined {
   const key = env.VAULT_MASTER_KEY
-  if (!key) return undefined
+  if (!vaultConfigured("master", key)) return undefined
   // Settings serializes requests. Other writers pass an active DO transaction.
   const store = createKeyValueVaultStore(storage, undefined, "serialized")
   return new Vault(store, key, vaultWriteMode)

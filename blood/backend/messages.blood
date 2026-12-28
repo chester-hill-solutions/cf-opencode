@@ -1,0 +1,686 @@
+namespace aboiteau.backend
+
+// Message-shape helpers from src/messages.ts. Queries are read with
+// std.json.Cursor: zero-allocation navigation, no DOM.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TurnPair {
+    present: bool
+    user: str
+    assistant: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TurnFailure {
+    present: bool
+    message: str
+    at_present: bool
+    at: f64
+    id_present: bool
+    id: str
+}
+
+pub struct MessageQuery {
+    messages: std.json.Cursor
+    has_after: bool
+    after_id: str
+    reply_has_after: bool
+    reply_after_id: str
+    has_run_started: bool
+    run_started_at: f64
+    now: f64
+}
+
+pub const MIN_TOOL_ACTIVITY_AT: f64 = 946_684_800_000.0
+pub const TOOL_ACTIVITY_FUTURE_SKEW_MS: f64 = 300_000.0
+
+pub fn to_millis(value: f64) -> f64 {
+    if value < 1.0e12 { value * 1000.0 } else { value }
+}
+
+/// Property of a JSON object only; primitives and arrays answer None.
+pub fn json_property(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    json_get(value, key)
+}
+
+priv fn decode_query(input: [u8]) -> Option<MessageQuery> {
+    let root = std.json.Cursor.new(input)
+    try {
+        // Scalar fields come first in the wire object; messages stays last so
+        // the Cursor never skips the array again for a scalar lookup.
+        let has_after = root.bool_or("has_after", false)?
+        let after_id = root.str_or("after_id", "")?
+        let reply_has_after = root.bool_or("reply_has_after", has_after)?
+        let reply_after_id = root.str_or("reply_after_id", after_id)?
+        let has_run_started = root.bool_or("has_run_started", false)?
+        let run_started_at = root.f64_or("run_started_at", 0.0)?
+        let now = root.f64_or("now", run_started_at)?
+        let messages = root.field("messages")?
+        .Some(MessageQuery { messages, has_after, after_id, reply_has_after, reply_after_id, has_run_started, run_started_at, now })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Offset of the first message of the turn; the slot after after_id when present,
+/// otherwise everything after the latest user message.
+pub fn turn_start_cursor(messages: std.json.Cursor, has_after: bool, after_id: str) -> u64 {
+    let count: u64 = 0
+    let last_user: i64 = -1
+    let compare = has_after && after_id.len() > 0
+    let iter: std.json.Cursor = messages
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if compare && cursor_field_equals(item, "id", after_id) { return count + 1 }
+        if cursor_field_equals(item, "type", "user") { last_user = count.to_i64() }
+        count += 1
+    }
+    (last_user + 1).to_u64()
+}
+
+priv fn content_cursor(message: std.json.Cursor) -> Option<std.json.Cursor> {
+    let content = match cursor_field(message, "content") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (content.kind() ?? .Null) is .Array { .Some(content) } else { .None }
+}
+
+/// All text parts of one message joined by newlines and trimmed.
+pub fn text_of_cursor(message: std.json.Cursor) -> str {
+    let content = match content_cursor(message) {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    let parts: Vec<str> = []
+    let iter: std.json.Cursor = content
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if !cursor_field_equals(item, "type", "text") { continue }
+        match cursor_string(item, "text") {
+            .Some(text) => parts.push(text),
+            .None => {}
+        }
+    }
+    std.text.join(parts, "\n").trim()
+}
+
+pub fn latest_assistant_reply_cursor(messages: std.json.Cursor, has_after: bool, after_id: str) -> str {
+    let start = turn_start_cursor(messages, has_after, after_id)
+    let parts: Vec<str> = []
+    let index: u64 = 0
+    let iter: std.json.Cursor = messages
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let current = index
+        index += 1
+        if current < start { continue }
+        if !cursor_field_equals(item, "type", "assistant") { continue }
+        let content = match content_cursor(item) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        let part_iter: std.json.Cursor = content
+        loop {
+            let part = match (part_iter.next_elem() ?? .None) {
+                .Some(v) => v,
+                .None => break
+            }
+            if !cursor_field_equals(part, "type", "text") { continue }
+            match cursor_string(part, "text") {
+                .Some(text) => parts.push(text),
+                .None => {}
+            }
+        }
+    }
+    std.text.join(parts, "\n\n").trim()
+}
+
+pub fn last_turn_pair_cursor(messages: std.json.Cursor) -> TurnPair {
+    let empty = TurnPair { present: false, user: "", assistant: "" }
+    let last_user: i64 = -1
+    let count: u64 = 0
+    let scan: std.json.Cursor = messages
+    loop {
+        let item = match (scan.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if cursor_field_equals(item, "type", "user") { last_user = count.to_i64() }
+        count += 1
+    }
+    if last_user < 0 { return empty }
+    let index: u64 = 0
+    let user: str = ""
+    let assistant_parts: Vec<str> = []
+    let iter: std.json.Cursor = messages
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let current = index
+        index += 1
+        if current.to_i64() < last_user { continue }
+        if current.to_i64() == last_user {
+            user = text_of_cursor(item)
+        } else if cursor_field_equals(item, "type", "assistant") {
+            let text = text_of_cursor(item)
+            if text.len() > 0 { assistant_parts.push(text) }
+        }
+    }
+    let assistant = std.text.join(assistant_parts, "\n\n").trim()
+    if user.len() > 0 && assistant.len() > 0 {
+        TurnPair { present: true, user, assistant }
+    } else {
+        empty
+    }
+}
+
+priv fn is_terminal_finish(finish: str) -> bool {
+    finish == "stop" || finish == "length" || finish == "content-filter" || finish == "error" || finish == "unknown"
+}
+
+/// A run is settled once the current turn's latest assistant step completed.
+pub fn is_settled_cursor(messages: std.json.Cursor, has_after: bool, after_id: str) -> bool {
+    let start = turn_start_cursor(messages, has_after, after_id)
+    let has_assistant: bool = false
+    let settled: bool = false
+    let index: u64 = 0
+    let iter: std.json.Cursor = messages
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let current = index
+        index += 1
+        if current < start { continue }
+        if !cursor_field_equals(item, "type", "assistant") { continue }
+        has_assistant = true
+        let completed: bool = match cursor_field(item, "time") {
+            .Some(time) => match cursor_field(time, "completed") {
+                .Some(v) => cursor_truthy(v),
+                .None => false,
+            },
+            .None => false,
+        }
+        let finish = cursor_field(item, "finish")
+        settled = if finish is .Some(value) {
+            if cursor_truthy(value) {
+                match cursor_string(item, "finish") {
+                    .Some(text) => is_terminal_finish(text),
+                    .None => false,
+                }
+            } else {
+                completed
+            }
+        } else {
+            completed
+        }
+    }
+    has_assistant && settled
+}
+
+pub fn error_text_cursor(error: std.json.Cursor) -> str {
+    match error.kind() ?? .Null {
+        .Str => {
+            let text = error.as_str() ?? ""
+            if text.len() > 0 { text } else { "run failed" }
+        },
+        .Object => {
+            match cursor_field(error, "message") {
+                .Some(v) => match v.kind() ?? .Null {
+                    .Null => error_type_text(error),
+                    .Str => {
+                        let text = v.as_str() ?? ""
+                        if text.len() > 0 { text } else { "run failed" }
+                    },
+                    _ => "run failed",
+                },
+                .None => error_type_text(error),
+            }
+        },
+        _ => "run failed",
+    }
+}
+
+priv fn error_type_text(error: std.json.Cursor) -> str {
+    match cursor_string(error, "type") {
+        .Some(text) => if text.len() > 0 { text } else { "run failed" },
+        .None => "run failed",
+    }
+}
+
+priv fn created_at_cursor(message: std.json.Cursor) -> Option<f64> {
+    let time = match cursor_field(message, "time") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let created = match cursor_field(time, "created") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    cursor_as_number(created)
+}
+
+priv fn turn_failure_cursor(messages: std.json.Cursor, has_after: bool, after_id: str, has_run_started: bool, run_started_at: f64) -> TurnFailure {
+    let empty = TurnFailure { present: false, message: "", at_present: false, at: 0.0, id_present: false, id: "" }
+    let start = turn_start_cursor(messages, has_after, after_id)
+    let assistant_present: bool = false
+    let assistant_text: str = ""
+    let assistant_at: Option<f64> = .None
+    let assistant_id: Option<str> = .None
+    let idle_present: bool = false
+    let idle_text: str = ""
+    let idle_at: Option<f64> = .None
+    let idle_id: Option<str> = .None
+    let index: u64 = 0
+    let iter: std.json.Cursor = messages
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let current = index
+        index += 1
+        if current < start { continue }
+        let is_assistant = cursor_field_equals(item, "type", "assistant")
+        let is_idle = cursor_field_equals(item, "type", "idle")
+        if !is_assistant && !is_idle { continue }
+        let error = match cursor_field(item, "error") {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if !cursor_truthy(error) { continue }
+        let text = error_text_cursor(error)
+        let at = created_at_cursor(item)
+        let id = cursor_string(item, "id")
+        if is_assistant {
+            assistant_present = true
+            assistant_text = text
+            assistant_at = at
+            assistant_id = id
+        } else {
+            idle_present = true
+            idle_text = text
+            idle_at = at
+            idle_id = id
+        }
+    }
+    if assistant_present {
+        let accepted = !has_run_started || assistant_at.is_none() || to_millis(assistant_at ?? 0.0) >= run_started_at
+        if accepted {
+            return TurnFailure {
+                present: true,
+                message: assistant_text,
+                at_present: assistant_at.is_some(),
+                at: assistant_at ?? 0.0,
+                id_present: assistant_id.is_some(),
+                id: assistant_id ?? "",
+            }
+        }
+    }
+    if !idle_present { return empty }
+    if has_run_started {
+        if idle_at is .Some(value) {
+            if to_millis(value) < run_started_at { return empty }
+        }
+    }
+    TurnFailure {
+        present: true,
+        message: idle_text,
+        at_present: idle_at.is_some(),
+        at: idle_at ?? 0.0,
+        id_present: idle_id.is_some(),
+        id: idle_id ?? "",
+    }
+}
+
+/// Most recent bounded timestamp from a tool part in the current turn; NaN for none.
+pub fn latest_tool_activity_at_cursor(messages: std.json.Cursor, has_after: bool, after_id: str, now: f64) -> f64 {
+    let start = turn_start_cursor(messages, has_after, after_id)
+    let latest = std.f64.NAN
+    let index: u64 = 0
+    let iter: std.json.Cursor = messages
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let current = index
+        index += 1
+        if current < start { continue }
+        if !cursor_field_equals(item, "type", "assistant") { continue }
+        let content = match content_cursor(item) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        let part_iter: std.json.Cursor = content
+        loop {
+            let part = match (part_iter.next_elem() ?? .None) {
+                .Some(v) => v,
+                .None => break
+            }
+            if !cursor_field_equals(part, "type", "tool") { continue }
+            let time = match cursor_field(part, "time") {
+                .Some(v) => v,
+                .None => { continue }
+            }
+            let fields: [str; 3] = ["created", "ran", "completed"]
+            for field in fields {
+                if cursor_field(time, field) is .Some(stamp) {
+                    if cursor_as_number(stamp) is .Some(value) {
+                        if std.f64.is_finite(value) && value > 0.0 {
+                            let at = to_millis(value)
+                            if std.f64.is_finite(at) && at >= MIN_TOOL_ACTIVITY_AT && at <= now + TOOL_ACTIVITY_FUTURE_SKEW_MS {
+                                if std.f64.is_nan(latest) || at > latest { latest = at }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    latest
+}
+
+pub fn failure_key_text(at_present: bool, at: f64, message: str) -> str {
+    let time_text = if at_present { format_number(at) } else { "unknown" }
+    "${time_text}:${message}"
+}
+
+
+/// Everything the conversation poll needs from one pass pair over the messages.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ObserveResult {
+    start: f64
+    reply: str
+    settled: bool
+    failure: TurnFailure
+    tool_activity_present: bool
+    tool_activity: f64
+}
+
+priv fn observe_cursor(
+    messages: std.json.Cursor,
+    has_after: bool,
+    after_id: str,
+    reply_has_after: bool,
+    reply_after_id: str,
+    has_run_started: bool,
+    run_started_at: f64,
+    now: f64,
+) -> ObserveResult {
+    // With no baseline, or when the baseline is not found, the turn is everything
+    // after the latest user message: one pass with a rolling reset at each user.
+    // With a baseline, one pass waits for its id and then evaluates everything after.
+    let rolling = !has_after || after_id.len() == 0
+    let looking = !rolling
+    let matched_baseline = false
+    let start: u64 = 0
+    let last_user: i64 = -1
+    let same_reply_baseline = reply_has_after == has_after && reply_after_id == after_id
+
+    let reply_parts: Vec<str> = []
+    let has_assistant: bool = false
+    let settled_state: bool = false
+    let assistant_failure_present: bool = false
+    let assistant_failure_text: str = ""
+    let assistant_failure_at: Option<f64> = .None
+    let assistant_failure_id: Option<str> = .None
+    let idle_failure_present: bool = false
+    let idle_failure_text: str = ""
+    let idle_failure_at: Option<f64> = .None
+    let idle_failure_id: Option<str> = .None
+    let tool_latest: f64 = std.f64.NAN
+
+    let index: u64 = 0
+    let iter: std.json.Cursor = messages
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let current = index
+        index += 1
+        if looking && !matched_baseline {
+            if cursor_field_equals(item, "id", after_id) {
+                matched_baseline = true
+                start = current + 1
+            } else if cursor_field_equals(item, "type", "user") {
+                last_user = current.to_i64()
+            }
+            continue
+        }
+        if rolling && cursor_field_equals(item, "type", "user") {
+            last_user = current.to_i64()
+            reply_parts.clear()
+            has_assistant = false
+            settled_state = false
+            assistant_failure_present = false
+            assistant_failure_text = ""
+            assistant_failure_at = .None
+            assistant_failure_id = .None
+            idle_failure_present = false
+            idle_failure_text = ""
+            idle_failure_at = .None
+            idle_failure_id = .None
+            tool_latest = std.f64.NAN
+            continue
+        }
+        let is_assistant = cursor_field_equals(item, "type", "assistant")
+        let is_idle = cursor_field_equals(item, "type", "idle")
+        if is_assistant {
+            has_assistant = true
+            let completed: bool = match cursor_field(item, "time") {
+                .Some(time) => match cursor_field(time, "completed") {
+                    .Some(v) => cursor_truthy(v),
+                    .None => false,
+                },
+                .None => false,
+            }
+            settled_state = if cursor_field(item, "finish") is .Some(finish) {
+                if cursor_truthy(finish) {
+                    match cursor_string(item, "finish") {
+                        .Some(text) => is_terminal_finish(text),
+                        .None => false,
+                    }
+                } else {
+                    completed
+                }
+            } else {
+                completed
+            }
+            if cursor_field(item, "error") is .Some(error) {
+                if cursor_truthy(error) {
+                    assistant_failure_present = true
+                    assistant_failure_text = error_text_cursor(error)
+                    assistant_failure_at = created_at_cursor(item)
+                    assistant_failure_id = cursor_string(item, "id")
+                }
+            }
+            match content_cursor(item) {
+                .Some(content) => {
+                    let part_iter: std.json.Cursor = content
+                    loop {
+                        let part = match (part_iter.next_elem() ?? .None) {
+                            .Some(v) => v,
+                            .None => break
+                        }
+                        if same_reply_baseline && cursor_field_equals(part, "type", "text") {
+                            match cursor_string(part, "text") {
+                                .Some(text) => reply_parts.push(text),
+                                .None => {}
+                            }
+                        }
+                        if !cursor_field_equals(part, "type", "tool") { continue }
+                        let time = match cursor_field(part, "time") {
+                            .Some(v) => v,
+                            .None => { continue }
+                        }
+                        let fields: [str; 3] = ["created", "ran", "completed"]
+                        for field in fields {
+                            if cursor_field(time, field) is .Some(stamp) {
+                                if cursor_as_number(stamp) is .Some(value) {
+                                    if std.f64.is_finite(value) && value > 0.0 {
+                                        let at = to_millis(value)
+                                        if std.f64.is_finite(at) && at >= MIN_TOOL_ACTIVITY_AT && at <= now + TOOL_ACTIVITY_FUTURE_SKEW_MS {
+                                            if std.f64.is_nan(tool_latest) || at > tool_latest { tool_latest = at }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .None => {}
+            }
+        } else if is_idle {
+            if cursor_field(item, "error") is .Some(error) {
+                if cursor_truthy(error) {
+                    idle_failure_present = true
+                    idle_failure_text = error_text_cursor(error)
+                    idle_failure_at = created_at_cursor(item)
+                    idle_failure_id = cursor_string(item, "id")
+                }
+            }
+        }
+    }
+
+    if looking && !matched_baseline {
+        // The baseline is gone; retry in rolling after-last-user mode.
+        return observe_cursor(messages, false, "", reply_has_after, reply_after_id, has_run_started, run_started_at, now)
+    }
+    if rolling { start = (last_user + 1).to_u64() }
+
+    let reply = if same_reply_baseline {
+        std.text.join(reply_parts, "\n\n").trim()
+    } else {
+        latest_assistant_reply_cursor(messages, reply_has_after, reply_after_id)
+    }
+    let settled = has_assistant && settled_state
+    let failure = TurnFailure { present: false, message: "", at_present: false, at: 0.0, id_present: false, id: "" }
+    if assistant_failure_present {
+        let accepted = !has_run_started || assistant_failure_at.is_none() || to_millis(assistant_failure_at ?? 0.0) >= run_started_at
+        if accepted {
+            failure = TurnFailure {
+                present: true,
+                message: assistant_failure_text.clone(),
+                at_present: assistant_failure_at.is_some(),
+                at: assistant_failure_at ?? 0.0,
+                id_present: assistant_failure_id.is_some(),
+                id: assistant_failure_id ?? "",
+            }
+        }
+    }
+    if !failure.present && idle_failure_present {
+        let stale = has_run_started && idle_failure_at is .Some(value) && to_millis(idle_failure_at ?? 0.0) < run_started_at
+        if !stale {
+            failure = TurnFailure {
+                present: true,
+                message: idle_failure_text.clone(),
+                at_present: idle_failure_at.is_some(),
+                at: idle_failure_at ?? 0.0,
+                id_present: idle_failure_id.is_some(),
+                id: idle_failure_id ?? "",
+            }
+        }
+    }
+    let tool_present = !std.f64.is_nan(tool_latest)
+    ObserveResult {
+        start: start.to_f64(),
+        reply,
+        settled,
+        failure,
+        tool_activity_present: tool_present,
+        tool_activity: if tool_present { tool_latest } else { 0.0 },
+    }
+}
+
+@export("messages_observe")
+pub fn wasm_messages_observe(input: [u8], mut out: [u8]) -> i32 {
+    let query = match decode_query(input) {
+        .Some(v) => v,
+        .None => { return -1 }
+    }
+    let result = observe_cursor(
+        query.messages, query.has_after, query.after_id,
+        query.reply_has_after, query.reply_after_id,
+        query.has_run_started, query.run_started_at, query.now,
+    )
+    write_text(std.json.encode<ObserveResult>(result), mut out)
+}
+
+@export("to_millis")
+pub fn wasm_to_millis(value: f64) -> f64 { to_millis(value) }
+
+@export("turn_messages_start")
+pub fn wasm_turn_messages_start(input: [u8]) -> i32 {
+    let query = match decode_query(input) {
+        .Some(v) => v,
+        .None => { return -1 }
+    }
+    turn_start_cursor(query.messages, query.has_after, query.after_id).to_i32()
+}
+
+@export("latest_assistant_reply")
+pub fn wasm_latest_assistant_reply(input: [u8], mut out: [u8]) -> i32 {
+    let query = match decode_query(input) {
+        .Some(v) => v,
+        .None => { return -1 }
+    }
+    let reply = latest_assistant_reply_cursor(query.messages, query.has_after, query.after_id)
+    write_text(reply, mut out)
+}
+
+@export("last_turn_pair")
+pub fn wasm_last_turn_pair(input: [u8], mut out: [u8]) -> i32 {
+    let query = match decode_query(input) {
+        .Some(v) => v,
+        .None => { return -1 }
+    }
+    let pair = last_turn_pair_cursor(query.messages)
+    write_text(std.json.encode<TurnPair>(pair), mut out)
+}
+
+@export("is_settled")
+pub fn wasm_is_settled(input: [u8]) -> bool {
+    let query = match decode_query(input) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    is_settled_cursor(query.messages, query.has_after, query.after_id)
+}
+
+@export("turn_failure")
+pub fn wasm_turn_failure(input: [u8], mut out: [u8]) -> i32 {
+    let query = match decode_query(input) {
+        .Some(v) => v,
+        .None => { return -1 }
+    }
+    let failure = turn_failure_cursor(query.messages, query.has_after, query.after_id, query.has_run_started, query.run_started_at)
+    write_text(std.json.encode<TurnFailure>(failure), mut out)
+}
+
+@export("latest_tool_activity_at")
+pub fn wasm_latest_tool_activity_at(input: [u8]) -> f64 {
+    let query = match decode_query(input) {
+        .Some(v) => v,
+        .None => { return std.f64.NAN }
+    }
+    latest_tool_activity_at_cursor(query.messages, query.has_after, query.after_id, query.now)
+}
+
+@export("failure_key")
+pub fn wasm_failure_key(at_present: bool, at: f64, message: [u8], mut out: [u8]) -> i32 {
+    let message_text = match read_text(message) { .Some(t) => t, .None => { return -2 } }
+    write_text(failure_key_text(at_present, at, message_text), mut out)
+}

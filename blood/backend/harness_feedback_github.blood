@@ -1,0 +1,110 @@
+namespace aboiteau.backend
+
+priv const FEEDBACK_MAX_LABELS: u64 = 100
+priv const FEEDBACK_MAX_TITLE: u64 = 128
+priv const FEEDBACK_MAX_BODY: u64 = 8000
+
+@derive(std.Json)
+priv struct FeedbackGithubPolicy {
+    origin: str
+    accept: str
+    version: str
+    agent: str
+    readMs: u64
+    writeMs: u64
+    bodyMs: u64
+    maxBytes: u64
+    maxAfter: u64
+    maxLabels: u64
+    maxTitle: u64
+    maxBody: u64
+    marker: str
+    title: str
+    mention: str
+    indent: str
+    category: str
+}
+
+@export("feedback_github_policy")
+priv fn feedback_github_policy(mut out: [u8]) -> i32 {
+    let policy = FeedbackGithubPolicy {
+        origin: GRS_API_ORIGIN, accept: GRS_API_ACCEPT, version: GRS_API_VERSION,
+        agent: "Aboiteau-Harness-Feedback", readMs: 2500, writeMs: 5000,
+        bodyMs: 2000, maxBytes: 64000, maxAfter: 7200,
+        maxLabels: FEEDBACK_MAX_LABELS, maxTitle: FEEDBACK_MAX_TITLE, maxBody: FEEDBACK_MAX_BODY,
+        marker: "<!-- aboiteau-harness-feedback:v1 ", title: "[Harness] ",
+        mention: "＠", indent: "    ", category: "**Category** "
+    }
+    write_text(std.json.encode(policy), mut out)
+}
+
+@export("feedback_github_labels")
+priv fn feedback_github_labels(count: f64) -> bool {
+    count >= 0.0 && count <= FEEDBACK_MAX_LABELS.to_f64()
+}
+
+@export("feedback_github_link")
+priv fn feedback_github_link(safe: bool, positive: bool, url: bool, labels: bool) -> bool {
+    safe && positive && url && labels
+}
+
+// Missing strings have length -1. Keep an explicitly undefined pull_request
+// as an own property (2); omit an absent one (1). Zero rejects the issue.
+@export("feedback_github_details")
+priv fn feedback_github_details(link: bool, title: f64, body: f64, open: bool, present: bool, missing: bool) -> i32 {
+    if !link || !open || title < 0.0 || title > FEEDBACK_MAX_TITLE.to_f64() ||
+        body < 0.0 || body > FEEDBACK_MAX_BODY.to_f64() { return 0 }
+    if !present { return 1 }
+    if missing { 2 } else { 0 }
+}
+
+@export("feedback_github_event")
+priv fn feedback_github_event(labeled: bool, ready: bool, user: bool, name: bool, safe: bool, positive: bool, issue: bool) -> bool {
+    labeled && ready && user && name && safe && positive && issue
+}
+
+@export("feedback_github_approved")
+priv fn feedback_github_approved(source: bool, link: bool, digest: [u8], labeled: bool, ready: bool) -> bool {
+    source && link && labeled && ready && branch_token_sha256_text(read_text(digest) ?? "")
+}
+
+@export("feedback_github_current")
+priv fn feedback_github_current(title: bool, body: bool, number: bool) -> bool {
+    title && body && number
+}
+
+// A successful write can still be unconfirmed, or missing its label.
+@export("feedback_github_receipt")
+priv fn feedback_github_receipt(link: bool, labeled: bool) -> i32 {
+    if !link { return 0 }
+    if labeled { 2 } else { 1 }
+}
+
+// 1 requires a bounded receipt read; 2 is definitive rejection.
+@export("feedback_github_write")
+priv fn feedback_github_write(status: f64) -> i32 {
+    if status == 201.0 { return 1 }
+    if status == 400.0 || status == 401.0 || status == 403.0 || status == 404.0 ||
+        status == 410.0 || status == 422.0 || status == 429.0 { return 2 }
+    0
+}
+
+@export("feedback_github_transient")
+priv fn feedback_github_transient(status: f64) -> bool {
+    status >= 500.0 || status == 408.0
+}
+
+@export("feedback_github_limited")
+priv fn feedback_github_limited(status: f64, after: bool, exhausted: bool) -> bool {
+    status == 429.0 || (status == 403.0 && (after || exhausted))
+}
+
+@export("feedback_github_delay")
+priv fn feedback_github_delay(limited: bool, seconds: f64, reset_ms: f64) -> f64 {
+    let after = seconds * 1000.0
+    if !limited { return std.num.max(2000.0, after) }
+    // Math.max propagates a malformed reset even with a valid Retry-After.
+    if !std.f64.is_finite(reset_ms) && !(reset_ms < 0.0) { return 60000.0 }
+    let delay = std.num.max(reset_ms, after)
+    if delay > 0.0 { delay } else { 60000.0 }
+}

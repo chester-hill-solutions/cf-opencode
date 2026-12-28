@@ -1,0 +1,530 @@
+namespace aboiteau.backend
+
+// Runtime upgrade intent and restore-barrier validation from
+// src/runtime-upgrade.ts.
+//
+// ABI exports (input is UTF-8 JSON; malformed UTF-8/JSON returns -2,
+// an output buffer that is too small returns -1, otherwise bytes written):
+//   parse_runtime_upgrade_pending(input, out) -> JSON envelope
+//   runtime_upgrade_timeout_ms(input, out) -> JSON envelope
+//   verify_restored_runtime_upgrade(input, out) -> JSON envelope
+//   runtime_upgrade_restore_error(input, out) -> JSON envelope
+//
+// Envelopes:
+//   success: {"ok":true,"value":<value>}
+//   failure: {"ok":false,"error":"<RuntimeUpgradeError message>"}
+//
+// parse_runtime_upgrade_pending:
+//   input: the persisted pending intent value (any JSON value).
+//   success value: normalized pending object with key order planID,
+//     conversationID, sessionID, contextDigest, sourceGeneration,
+//     targetImage, checkpointManifest, startedAt.
+//     checkpointManifest key order: workspace, state, fingerprint?,
+//     stateFingerprint?, createdAt; workspace/state: key, size, encrypted.
+//   failure errors are the exact parseRuntimeUpgradePending messages:
+//     "runtime upgrade intent is malformed"
+//     "runtime upgrade requires a valid split checkpoint manifest"
+//     "runtime upgrade checkpoint fingerprint is malformed"
+//     "runtime upgrade state fingerprint is malformed"
+//
+// runtime_upgrade_timeout_ms:
+//   input: raw JSON value of VerifyRestoredRuntimeUpgradeInput.timeoutMs.
+//     null (like an absent/nullish value) selects the 10000 ms default;
+//     number/string/boolean are coerced like JavaScript Math.min(x, 10000).
+//   success value: finite positive number <= 10000.
+//   failure error: "invalid restore verification timeout"
+//
+// verify_restored_runtime_upgrade:
+//   input object fields:
+//     pending (any)                    - persisted intent
+//     actualTargetImage (any)          - selected image observed at restore
+//     eventPersistence (any)           - evented runtime proof
+//     currentGeneration (any)          - generation observed after restore
+//     timeoutMs? (any)                 - null/absent = 10000, capped at 10000
+//     session (any)                    - observed client.get result
+//     context (any)                    - observed client.context result
+//     contextDigest (any)              - SHA-256 of canonical context (TS)
+//     completedAt (number)             - resolved by TS as
+//                                          input.completedAt ?? Date.now()
+//   Missing/null/non-number completedAt returns -2 (malformed ABI input).
+//   success value: completion receipt with the pending fields first (in
+//     normalized key order), then targetGeneration and completedAt.
+//   failure errors are the exact verifyRestoredRuntimeUpgrade messages:
+//     "runtime upgrade intent is malformed"
+//     "runtime upgrade requires a valid split checkpoint manifest"
+//     "runtime upgrade checkpoint fingerprint is malformed"
+//     "runtime upgrade state fingerprint is malformed"
+//     "runtime upgrade target image changed"
+//     "restored runtime does not retain events"
+//     "runtime generation did not change"
+//     "invalid restore verification timeout"
+//     "original session was not restored"
+//     "original session history is unreadable"
+//     "original session history changed during runtime upgrade"
+//
+// runtime_upgrade_restore_error:
+//   input object fields:
+//     aborted (any)                     - signal.aborted; true is true
+//     ownError (any)                    - RuntimeUpgradeError message, or
+//                                          null/absent for any other error
+//   success value: the error message the caller should throw:
+//     aborted -> "restored runtime verification timed out or was cancelled"
+//     ownError string -> that exact message
+//     otherwise -> "restored session history could not be verified"
+//
+// SHA-256 of session context (digestRuntimeContext in
+// src/runtime-quiescence.ts), timers, AbortController, Promise.race and
+// Object.freeze stay in TypeScript. withinDeadline's immediate abort throws
+// RUNTIME_UPGRADE_CANCELLED_ERROR ("runtime verification was cancelled").
+//
+// Unicode note: unpaired surrogate escapes are refused with the
+// corresponding validation error (Blood strings are valid UTF-8 scalars)
+// instead of being silently decoded to U+FFFD.
+
+pub const RUNTIME_UPGRADE_DEFAULT_TIMEOUT_MS: f64 = 10_000.0
+pub const RUNTIME_UPGRADE_TEXT_LIMIT: u64 = 512
+pub const RUNTIME_UPGRADE_IMAGE_LIMIT: u64 = 2048
+
+pub const RUNTIME_UPGRADE_PENDING_FIELDS: [str; 8] = [
+    "planID", "conversationID", "sessionID", "contextDigest", "sourceGeneration",
+    "targetImage", "checkpointManifest", "startedAt",
+]
+pub const RUNTIME_UPGRADE_MANIFEST_FIELDS: [str; 5] = [
+    "workspace", "state", "fingerprint", "stateFingerprint", "createdAt",
+]
+pub const RUNTIME_UPGRADE_ARCHIVE_FIELDS: [str; 3] = ["key", "size", "encrypted"]
+
+pub const RUNTIME_UPGRADE_MALFORMED_ERROR: str = "runtime upgrade intent is malformed"
+pub const RUNTIME_UPGRADE_MANIFEST_ERROR: str = "runtime upgrade requires a valid split checkpoint manifest"
+pub const RUNTIME_UPGRADE_CHECKPOINT_FINGERPRINT_ERROR: str = "runtime upgrade checkpoint fingerprint is malformed"
+pub const RUNTIME_UPGRADE_STATE_FINGERPRINT_ERROR: str = "runtime upgrade state fingerprint is malformed"
+pub const RUNTIME_UPGRADE_TARGET_IMAGE_ERROR: str = "runtime upgrade target image changed"
+pub const RUNTIME_UPGRADE_EVENTS_ERROR: str = "restored runtime does not retain events"
+pub const RUNTIME_UPGRADE_GENERATION_ERROR: str = "runtime generation did not change"
+pub const RUNTIME_UPGRADE_TIMEOUT_ERROR: str = "invalid restore verification timeout"
+pub const RUNTIME_UPGRADE_SESSION_ERROR: str = "original session was not restored"
+pub const RUNTIME_UPGRADE_CONTEXT_ERROR: str = "original session history is unreadable"
+pub const RUNTIME_UPGRADE_HISTORY_ERROR: str = "original session history changed during runtime upgrade"
+pub const RUNTIME_UPGRADE_ABORT_ERROR: str = "restored runtime verification timed out or was cancelled"
+pub const RUNTIME_UPGRADE_UNVERIFIED_ERROR: str = "restored session history could not be verified"
+pub const RUNTIME_UPGRADE_CANCELLED_ERROR: str = "runtime verification was cancelled"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RuntimeUpgradeArchiveOut {
+    key: str
+    size: f64
+    encrypted: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RuntimeUpgradeManifestOut {
+    workspace: RuntimeUpgradeArchiveOut
+    state: RuntimeUpgradeArchiveOut
+    fingerprint: Option<str>
+    stateFingerprint: Option<str>
+    createdAt: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RuntimeUpgradeManifestResult {
+    ok: bool
+    error: str
+    manifest: RuntimeUpgradeManifestOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RuntimeUpgradePendingOut {
+    planID: str
+    conversationID: str
+    sessionID: str
+    contextDigest: str
+    sourceGeneration: str
+    targetImage: str
+    checkpointManifest: RuntimeUpgradeManifestOut
+    startedAt: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RuntimeUpgradePendingResult {
+    ok: bool
+    error: str
+    pending: RuntimeUpgradePendingOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RuntimeUpgradeCompletionOut {
+    pending: RuntimeUpgradePendingOut
+    targetGeneration: str
+    completedAt: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RuntimeUpgradeVerifyResult {
+    ok: bool
+    error: str
+    completion: RuntimeUpgradeCompletionOut
+}
+
+// ---------------------------------------------------------------------------
+// Empty values
+
+pub fn runtime_upgrade_empty_archive() -> RuntimeUpgradeArchiveOut {
+    RuntimeUpgradeArchiveOut { key: "", size: 0.0, encrypted: false }
+}
+
+pub fn runtime_upgrade_empty_manifest() -> RuntimeUpgradeManifestOut {
+    RuntimeUpgradeManifestOut {
+        workspace: runtime_upgrade_empty_archive(),
+        state: runtime_upgrade_empty_archive(),
+        fingerprint: .None,
+        stateFingerprint: .None,
+        createdAt: 0.0,
+    }
+}
+
+pub fn runtime_upgrade_empty_pending() -> RuntimeUpgradePendingOut {
+    RuntimeUpgradePendingOut {
+        planID: "",
+        conversationID: "",
+        sessionID: "",
+        contextDigest: "",
+        sourceGeneration: "",
+        targetImage: "",
+        checkpointManifest: runtime_upgrade_empty_manifest(),
+        startedAt: 0.0,
+    }
+}
+
+pub fn runtime_upgrade_empty_completion() -> RuntimeUpgradeCompletionOut {
+    RuntimeUpgradeCompletionOut {
+        pending: runtime_upgrade_empty_pending(),
+        targetGeneration: "",
+        completedAt: 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cursor helpers
+
+/// Decode a JSON string cursor, refusing unpaired surrogate escapes.
+pub fn runtime_upgrade_cursor_string(cursor: std.json.Cursor) -> Option<str> {
+    if (cursor.kind() ?? .Null) != .Str { return .None }
+    let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    if !workspace_check_json_surrogates_valid(raw) { return .None }
+    try { .Some(cursor.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn runtime_upgrade_cursor_bool(cursor: std.json.Cursor) -> Option<bool> {
+    if (cursor.kind() ?? .Null) != .Bool { return .None }
+    try { .Some(cursor.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn runtime_upgrade_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    if (cursor.kind() ?? .Null) != .Object { return .None }
+    cursor_field(cursor, key)
+}
+
+pub fn runtime_upgrade_field_string(cursor: std.json.Cursor, key: str) -> Option<str> {
+    match runtime_upgrade_field(cursor, key) {
+        .Some(value) => runtime_upgrade_cursor_string(value),
+        .None => .None,
+    }
+}
+
+/// Field closure using decoded JSON keys (escaped key spellings still match).
+pub fn runtime_upgrade_only_fields(root: std.json.Cursor, allowed: [str]) -> bool {
+    if (root.kind() ?? .Null) != .Object { return false }
+    let iter: std.json.Cursor = root
+    loop {
+        let field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let key = try { field.key_str()? } catch { std.json.Bad { .. } => { return false } }
+        let known: bool = for name in allowed {
+            if key == name { break true }
+        } else { false }
+        if !known { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Field validators
+
+/// bounded(value): string with non-whitespace content and length <= 512
+/// UTF-16 code units (JavaScript String.length, raw value kept).
+pub fn runtime_upgrade_bounded_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    if utf16_length(text) > RUNTIME_UPGRADE_TEXT_LIMIT { return false }
+    trim_js(text).len() > 0
+}
+
+/// ^[a-f0-9]{64}$
+pub fn runtime_upgrade_sha256_text(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let c = text.byte(i)
+        if !std.enc.is_lower_hex_byte(c) { return false }
+    }
+    true
+}
+
+priv fn runtime_upgrade_image_prefix_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '.' || c == '_' || c == ':' || c == '/' || c == '-'
+}
+
+/// ^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$ without a length bound.
+pub fn runtime_upgrade_pinned_image_matches(text: str) -> bool {
+    if text.len() < 73u64 { return false }
+    let at: i64 = -1
+    for i in 0..text.len() {
+        if text.byte(i) == '@' {
+            if at >= 0 { return false }
+            at = i.to_i64()
+        }
+    }
+    if at <= 0 { return false }
+    let at_index = at.to_u64()
+    let marker = "@sha256:"
+    if at_index + marker.len() + 64u64 != text.len() { return false }
+    for i in 0..at_index {
+        if !runtime_upgrade_image_prefix_char(text.byte(i)) { return false }
+    }
+    for i in 0..marker.len() {
+        if text.byte(at_index + i) != marker.byte(i) { return false }
+    }
+    let digest_start = at_index + marker.len()
+    for i in 0..64u64 {
+        let c = text.byte(digest_start + i)
+        if !std.enc.is_lower_hex_byte(c) { return false }
+    }
+    true
+}
+
+/// ^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$ with String.length <= 2048.
+pub fn runtime_upgrade_pinned_image_text(text: str) -> bool {
+    if utf16_length(text) > RUNTIME_UPGRADE_IMAGE_LIMIT { return false }
+    runtime_upgrade_pinned_image_matches(text)
+}
+
+/// Number.isSafeInteger(value) && value > 0.
+pub fn runtime_upgrade_positive_integer(cursor: std.json.Cursor) -> Option<f64> {
+    match cursor_safe_integer(cursor) {
+        .Some(n) => if n > 0.0 { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest parsing
+
+pub fn runtime_upgrade_parse_archive_cursor(root: std.json.Cursor) -> Option<RuntimeUpgradeArchiveOut> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    if !runtime_upgrade_only_fields(root, RUNTIME_UPGRADE_ARCHIVE_FIELDS) { return .None }
+    let key_cursor = match cursor_field(root, "key") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let key = match runtime_upgrade_cursor_string(key_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !runtime_upgrade_bounded_text(key) { return .None }
+    let size_cursor = match cursor_field(root, "size") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let size = match runtime_upgrade_positive_integer(size_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let encrypted_cursor = match cursor_field(root, "encrypted") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let encrypted = match runtime_upgrade_cursor_bool(encrypted_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(RuntimeUpgradeArchiveOut { key, size, encrypted })
+}
+
+pub fn parse_runtime_upgrade_manifest_cursor(root: std.json.Cursor) -> RuntimeUpgradeManifestResult {
+    let failed = RuntimeUpgradeManifestResult {
+        ok: false,
+        error: RUNTIME_UPGRADE_MANIFEST_ERROR.clone(),
+        manifest: runtime_upgrade_empty_manifest(),
+    }
+    if (root.kind() ?? .Null) != .Object { return failed }
+    if !runtime_upgrade_only_fields(root, RUNTIME_UPGRADE_MANIFEST_FIELDS) { return failed }
+    let workspace_cursor = match cursor_field(root, "workspace") {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    let workspace = match runtime_upgrade_parse_archive_cursor(workspace_cursor) {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    let state_cursor = match cursor_field(root, "state") {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    let state = match runtime_upgrade_parse_archive_cursor(state_cursor) {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    if workspace.key == state.key { return failed }
+    let created_cursor = match cursor_field(root, "createdAt") {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    let created_at = match runtime_upgrade_positive_integer(created_cursor) {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    let fingerprint: Option<str> = .None
+    match cursor_field(root, "fingerprint") {
+        .Some(value) => {
+            let text = match runtime_upgrade_cursor_string(value) {
+                .Some(v) => v,
+                .None => {
+                    return RuntimeUpgradeManifestResult {
+                        ok: false,
+                        error: RUNTIME_UPGRADE_CHECKPOINT_FINGERPRINT_ERROR.clone(),
+                        manifest: runtime_upgrade_empty_manifest(),
+                    }
+                }
+            }
+            if !runtime_upgrade_sha256_text(text) {
+                return RuntimeUpgradeManifestResult {
+                    ok: false,
+                    error: RUNTIME_UPGRADE_CHECKPOINT_FINGERPRINT_ERROR.clone(),
+                    manifest: runtime_upgrade_empty_manifest(),
+                }
+            }
+            fingerprint = .Some(text)
+        },
+        .None => {}
+    }
+    let state_fingerprint: Option<str> = .None
+    match cursor_field(root, "stateFingerprint") {
+        .Some(value) => {
+            let text = match runtime_upgrade_cursor_string(value) {
+                .Some(v) => v,
+                .None => {
+                    return RuntimeUpgradeManifestResult {
+                        ok: false,
+                        error: RUNTIME_UPGRADE_STATE_FINGERPRINT_ERROR.clone(),
+                        manifest: runtime_upgrade_empty_manifest(),
+                    }
+                }
+            }
+            if !runtime_upgrade_sha256_text(text) {
+                return RuntimeUpgradeManifestResult {
+                    ok: false,
+                    error: RUNTIME_UPGRADE_STATE_FINGERPRINT_ERROR.clone(),
+                    manifest: runtime_upgrade_empty_manifest(),
+                }
+            }
+            state_fingerprint = .Some(text)
+        },
+        .None => {}
+    }
+    RuntimeUpgradeManifestResult {
+        ok: true,
+        error: "",
+        manifest: RuntimeUpgradeManifestOut {
+            workspace,
+            state,
+            fingerprint,
+            stateFingerprint: state_fingerprint,
+            createdAt: created_at,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pending intent parsing
+
+pub fn parse_runtime_upgrade_pending_cursor(root: std.json.Cursor) -> RuntimeUpgradePendingResult {
+    let malformed = RuntimeUpgradePendingResult {
+        ok: false,
+        error: RUNTIME_UPGRADE_MALFORMED_ERROR.clone(),
+        pending: runtime_upgrade_empty_pending(),
+    }
+    if (root.kind() ?? .Null) != .Object { return malformed }
+    if !runtime_upgrade_only_fields(root, RUNTIME_UPGRADE_PENDING_FIELDS) { return malformed }
+    for name in RUNTIME_UPGRADE_PENDING_FIELDS {
+        if runtime_upgrade_field(root, name) is .None { return malformed }
+    }
+    // Checkpoint manifest validation runs before the remaining field checks in TS.
+    let manifest_cursor = match runtime_upgrade_field(root, "checkpointManifest") {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    let manifest_result = parse_runtime_upgrade_manifest_cursor(manifest_cursor)
+    if !manifest_result.ok {
+        return RuntimeUpgradePendingResult {
+            ok: false,
+            error: manifest_result.error,
+            pending: runtime_upgrade_empty_pending(),
+        }
+    }
+    let plan_id = match runtime_upgrade_field_string(root, "planID") {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    if !runtime_upgrade_bounded_text(plan_id) { return malformed }
+    let conversation_id = match runtime_upgrade_field_string(root, "conversationID") {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    if !runtime_upgrade_bounded_text(conversation_id) { return malformed }
+    let session_id = match runtime_upgrade_field_string(root, "sessionID") {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    if !runtime_upgrade_bounded_text(session_id) { return malformed }
+    let context_digest = match runtime_upgrade_field_string(root, "contextDigest") {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    if !runtime_upgrade_sha256_text(context_digest) { return malformed }
+    let source_generation = match runtime_upgrade_field_string(root, "sourceGeneration") {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    if !runtime_upgrade_bounded_text(source_generation) { return malformed }
+    let target_image = match runtime_upgrade_field_string(root, "targetImage") {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    if !runtime_upgrade_pinned_image_text(target_image) { return malformed }
+    let started_cursor = match runtime_upgrade_field(root, "startedAt") {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    let started_at = match runtime_upgrade_positive_integer(started_cursor) {
+        .Some(v) => v,
+        .None => { return malformed }
+    }
+    RuntimeUpgradePendingResult {
+        ok: true,
+        error: "",
+        pending: RuntimeUpgradePendingOut {
+            planID: plan_id,
+            conversationID: conversation_id,
+            sessionID: session_id,
+            contextDigest: context_digest,
+            sourceGeneration: source_generation,
+            targetImage: target_image,
+            checkpointManifest: manifest_result.manifest,
+            startedAt: started_at,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timeout parsing

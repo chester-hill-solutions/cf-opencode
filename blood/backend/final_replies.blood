@@ -1,0 +1,525 @@
+namespace aboiteau.backend
+
+// Pure final-reply outbox validation and payload decisions from
+// src/conversation/final-replies.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   final_reply_parse {"value": any} -> {"ok":true}
+//     | {"ok":false,"error":"state"|"turn"}
+//   final_reply_payload {"text": str, "sourceDigest": str,
+//     "replyFormat": str|null, "channel": str}
+//     -> {"schemaVersion":1,"text":str}
+//     | {"schemaVersion":2,"segments":[str],"text":str,"sourceDigest":str}
+//   final_reply_source_matches {"schemaVersion": number, "rowText": str,
+//     "rowSourceDigest": str|null, "sourceText": str, "sourceDigest": str} -> bool
+//   final_reply_same_owner {"state": {sessionID,runStartedAt,turnBaseline},
+//     "row": {sessionID,runStartedAt,turnBaseline}} -> bool
+//   final_reply_retry_plan {"attempts": number, "now": number}
+//     -> {"attempts": number, "nextAttemptAt": number}
+
+const FRE_MAX_LEGACY_BYTES: u64 = 98304
+const FRE_CHUNK_CHARS: u64 = 3900
+const FRE_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv fn fre_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn fre_string(document: std.json.Value, key: str) -> Option<str> {
+    match fre_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn fre_number(document: std.json.Value, key: str) -> Option<f64> {
+    match fre_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn fre_safe_integer(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n &&
+                std.f64.abs(n) <= FRE_MAX_SAFE_INTEGER { .Some(n) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn fre_field_safe_integer(document: std.json.Value, key: str) -> Option<f64> {
+    match fre_field(document, key) {
+        .Some(v) => fre_safe_integer(v),
+        .None => .None,
+    }
+}
+
+priv fn fre_lower_hex64(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64u64 {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn fre_null_or_string(document: std.json.Value, key: str) -> bool {
+    match fre_field(document, key) {
+        .Some(.Null) => true,
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn fre_valid_target(row: std.json.Value) -> bool {
+    let target = match fre_field(row, "target") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !target.is_object() { return false }
+    let channel = match fre_string(target, "channel") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if channel.len() == 0 { return false }
+    match fre_field(target, "replyTs") {
+        .None => true,
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn fre_valid_ownership(row: std.json.Value) -> bool {
+    let id = match fre_string(row, "id") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !fre_lower_hex64(id) { return false }
+    let session_id = match fre_string(row, "sessionID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if session_id.len() == 0 { return false }
+    match fre_field(row, "runStartedAt") {
+        .Some(.Null) => {},
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(n) => if !std.f64.is_finite(n) { return false },
+            .None => { return false }
+        },
+        _ => { return false },
+    }
+    if !fre_null_or_string(row, "turnBaseline") { return false }
+    if !fre_null_or_string(row, "reservationID") { return false }
+    fre_null_or_string(row, "reservationDate")
+}
+
+priv fn fre_valid_delivery(row: std.json.Value) -> bool {
+    match fre_field(row, "text") {
+        .Some(.Str { .. }) => {},
+        _ => { return false },
+    }
+    let status = match fre_string(row, "status") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if status != "pending" && status != "delivered" { return false }
+    let attempts = match fre_field_safe_integer(row, "attempts") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if attempts < 0.0 { return false }
+    if fre_field_safe_integer(row, "nextAttemptAt") is .None { return false }
+    fre_field_safe_integer(row, "createdAt") is .Some(_)
+}
+
+priv fn fre_valid_turn_id(row: std.json.Value) -> bool {
+    match fre_field(row, "turnID") {
+        .None => true,
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn fre_valid_segments(candidate: std.json.Value) -> bool {
+    let items = match candidate {
+        .List { items } => items,
+        _ => { return false }
+    }
+    if items.len() == 0 || items.len() > MAX_SEGMENTS { return false }
+    let total: u64 = 0
+    for i in 0..items.len() {
+        let segment = match items[i] {
+            .Str { value } => value,
+            _ => { return false }
+        }
+        let length = utf16_length(segment)
+        if length == 0 || length > MAX_SEGMENT_CHARS { return false }
+        total += segment.len()
+        if total > MAX_SEGMENT_BYTES { return false }
+    }
+    total <= MAX_SEGMENT_BYTES
+}
+
+priv fn fre_valid_cursor(row: std.json.Value, segment_count: f64) -> bool {
+    let next_chunk = match fre_field_safe_integer(row, "nextChunk") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if next_chunk < 0.0 || next_chunk > segment_count { return false }
+    let status = fre_string(row, "status") ?? ""
+    status != "pending" || next_chunk < segment_count
+}
+
+priv fn fre_parse_legacy(row: std.json.Value) -> bool {
+    let text = match fre_string(row, "text") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if text.len() > FRE_MAX_LEGACY_BYTES { return false }
+    let chunks = chunk_text_units(std.utf16.utf8_to_utf16(text), FRE_CHUNK_CHARS)
+    let chunk_count = chunks.len().to_f64()
+    let next_chunk = match fre_field_safe_integer(row, "nextChunk") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if next_chunk < 0.0 || next_chunk > chunk_count { return false }
+    let status = fre_string(row, "status") ?? ""
+    status != "pending" || next_chunk < chunk_count
+}
+
+priv fn fre_parse_prepared(row: std.json.Value) -> bool {
+    let text = match fre_string(row, "text") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if text.len() > MAX_REPLY_BYTES { return false }
+    let segments = match fre_field(row, "segments") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !fre_valid_segments(segments) { return false }
+    let segment_count = match fre_field(row, "segments") {
+        .Some(.List { items }) => items.len().to_f64(),
+        _ => { return false }
+    }
+    let digest = match fre_string(row, "sourceDigest") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !fre_lower_hex64(digest) { return false }
+    fre_valid_cursor(row, segment_count)
+}
+
+pub fn final_reply_parse_value(document: std.json.Value) -> str {
+    let row = fre_field(document, "value") ?? .Null
+    if !row.is_object() { return r#"{"ok":false,"error":"state"}"# }
+    if !fre_valid_target(row) || !fre_valid_ownership(row) ||
+        !fre_valid_delivery(row) {
+        return r#"{"ok":false,"error":"state"}"#
+    }
+    if !fre_valid_turn_id(row) { return r#"{"ok":false,"error":"turn"}"# }
+    let schema = match fre_field(row, "schemaVersion") {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? -1.0,
+        _ => -1.0,
+    }
+    if schema == 1.0 {
+        if fre_parse_legacy(row) { return r#"{"ok":true}"# }
+        return r#"{"ok":false,"error":"state"}"#
+    }
+    if schema == 2.0 {
+        if fre_parse_prepared(row) { return r#"{"ok":true}"# }
+        return r#"{"ok":false,"error":"state"}"#
+    }
+    r#"{"ok":false,"error":"state"}"#
+}
+
+priv fn fre_legacy_text(text: str) -> str {
+    if text.len() > FRE_MAX_LEGACY_BYTES { TOO_LARGE_FALLBACK.clone() } else { text.clone() }
+}
+
+pub fn final_reply_payload_value(document: std.json.Value) -> Option<str> {
+    let text = match fre_string(document, "text") { .Some(v) => v, .None => { return .None } }
+    let source_digest = match fre_string(document, "sourceDigest") { .Some(v) => v, .None => { return .None } }
+    let channel = match fre_string(document, "channel") { .Some(v) => v, .None => { return .None } }
+    let reply_format = match fre_field(document, "replyFormat") {
+        .Some(.Str { value }) => value,
+        _ => ""
+    }
+    if reply_format == "markdown" || reply_format == "markdown:${channel}" {
+        let segments = prepare_reply_segments(std.bytes.of_str(text))
+        let body = std.json.encode<Vec<str>>(segments.segments)
+        let rendered = std.json.encode<str>(segments.text)
+        return .Some("{\"schemaVersion\":2,\"segments\":${body},\"text\":${rendered},\"sourceDigest\":${std.json.encode<str>(source_digest)}}")
+    }
+    let legacy = fre_legacy_text(text)
+    .Some("{\"schemaVersion\":1,\"text\":${std.json.encode<str>(legacy)}}")
+}
+
+pub fn final_reply_source_matches_value(document: std.json.Value) -> bool {
+    let schema = match fre_field(document, "schemaVersion") {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? -1.0,
+        _ => -1.0,
+    }
+    if schema == 1.0 {
+        let row_text = match fre_string(document, "rowText") { .Some(v) => v, .None => { return false } }
+        let source_text = match fre_string(document, "sourceText") { .Some(v) => v, .None => { return false } }
+        let legacy = fre_legacy_text(source_text)
+        return row_text == legacy
+    }
+    if schema == 2.0 {
+        let row_digest = match fre_string(document, "rowSourceDigest") { .Some(v) => v, .None => { return false } }
+        let source_digest = match fre_string(document, "sourceDigest") { .Some(v) => v, .None => { return false } }
+        return row_digest == source_digest
+    }
+    false
+}
+
+priv fn fre_optional_string(document: std.json.Value, key: str) -> Option<str> {
+    match fre_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn fre_optional_number(document: std.json.Value, key: str) -> Option<f64> {
+    match fre_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn fre_same_option_string(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => right is .None,
+    }
+}
+
+priv fn fre_same_option_number(left: Option<f64>, right: Option<f64>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => right is .None,
+    }
+}
+
+pub fn final_reply_same_owner_value(document: std.json.Value) -> bool {
+    let state = match fre_field(document, "state") { .Some(v) => v, .None => { return false } }
+    let row = match fre_field(document, "row") { .Some(v) => v, .None => { return false } }
+    if !state.is_object() || !row.is_object() { return false }
+    let state_session = fre_optional_string(state, "sessionID")
+    let row_session = fre_optional_string(row, "sessionID")
+    if !fre_same_option_string(state_session, row_session) { return false }
+    let state_started = fre_optional_number(state, "runStartedAt")
+    let row_started = fre_optional_number(row, "runStartedAt")
+    if !fre_same_option_number(state_started, row_started) { return false }
+    let state_baseline = fre_optional_string(state, "turnBaseline")
+    let row_baseline = fre_optional_string(row, "turnBaseline")
+    fre_same_option_string(state_baseline, row_baseline)
+}
+
+pub fn final_reply_retry_plan_value(document: std.json.Value) -> Option<str> {
+    let attempts = match fre_number(document, "attempts") { .Some(v) => v, .None => { return .None } }
+    let now = match fre_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let exponent = if attempts < 6.0 { attempts } else { 6.0 }
+    let factor: f64 = 1.0
+    let step: f64 = 0.0
+    while step < exponent {
+        factor = factor * 2.0
+        step += 1.0
+    }
+    let delay = 5000.0 * factor
+    if delay > 300000.0 { delay = 300000.0 }
+    let next_attempts = attempts + 1.0
+    if next_attempts > 32.0 { next_attempts = 32.0 }
+    let next_attempt_at = now + delay
+    .Some("{\"attempts\":${js_number_to_string(next_attempts)},\"nextAttemptAt\":${js_number_to_string(next_attempt_at)}}")
+}
+
+pub fn final_reply_parse_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(final_reply_parse_value(document), mut out)
+}
+
+pub fn final_reply_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match final_reply_payload_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn final_reply_source_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(if final_reply_source_matches_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn final_reply_same_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(if final_reply_same_owner_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn final_reply_retry_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match final_reply_retry_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("final_reply_parse")
+pub fn wasm_final_reply_parse(input: [u8], mut out: [u8]) -> i32 {
+    final_reply_parse_abi(input, mut out)
+}
+
+@export("final_reply_payload")
+pub fn wasm_final_reply_payload(input: [u8], mut out: [u8]) -> i32 {
+    final_reply_payload_abi(input, mut out)
+}
+
+@export("final_reply_source_matches")
+pub fn wasm_final_reply_source_matches(input: [u8], mut out: [u8]) -> i32 {
+    final_reply_source_matches_abi(input, mut out)
+}
+
+@export("final_reply_same_owner")
+pub fn wasm_final_reply_same_owner(input: [u8], mut out: [u8]) -> i32 {
+    final_reply_same_owner_abi(input, mut out)
+}
+
+@export("final_reply_retry_plan")
+pub fn wasm_final_reply_retry_plan(input: [u8], mut out: [u8]) -> i32 {
+    final_reply_retry_plan_abi(input, mut out)
+}
+
+// The host keeps the actual rows and executes these indices in order. Equal
+// timestamps retain storage order even when selecting newest acknowledgements.
+@derive(Copy)
+priv struct FrePosition {
+    index: u64,
+    at: f64,
+}
+
+priv fn fre_queue(document: std.json.Value, stage: str) -> Option<str> {
+    let rows = match fre_field(document, "rows") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let positions: Vec<FrePosition> = []
+    let pending: u64 = 0
+    let earliest: f64 = 0.0
+    let prune = stage == "prepare"
+    for i in 0..rows.len() {
+        let status = fre_string(rows[i], "status") ?? ""
+        if status != "pending" && status != "delivered" { return .None }
+        if status == "pending" {
+            if stage == "pending" { return .Some("true") }
+            pending += 1
+            if stage == "next" {
+                let at = match fre_number(rows[i], "nextAttemptAt") { .Some(v) => v, .None => { return .None } }
+                if pending == 1 || at < earliest { earliest = at }
+            }
+        }
+        if (prune && status == "delivered") || (stage == "order" && status == "pending") {
+            let at = match fre_number(rows[i], "createdAt") { .Some(v) => v, .None => { return .None } }
+            positions.push(FrePosition { index: i, at: if prune { -at } else { at } })
+        }
+    }
+    if stage == "pending" { return .Some("false") }
+    if stage == "next" {
+        return .Some(if pending == 0 { "null" } else { js_number_to_string(earliest) })
+    }
+    if prune && pending >= 20 {
+        return .Some(r#"{"action":"refuse","message":"The Slack delivery backlog is full. Open this turn in Work to read the retained reply."}"#)
+    }
+    positions.sort_by { a, b =>
+        if a.at < b.at { .Less }
+        else if a.at > b.at { .Greater }
+        else if a.index < b.index { .Less }
+        else if a.index > b.index { .Greater }
+        else { .Equal }
+    }
+    let indices: Vec<u64> = []
+    for i in 0..positions.len() {
+        if !prune || i >= 19 { indices.push(positions[i].index) }
+    }
+    let order = std.json.encode<Vec<u64>>(indices)
+    if prune { return .Some("{\"action\":\"enqueue\",\"remove\":${order},\"initial\":{\"status\":\"pending\",\"nextChunk\":0,\"attempts\":0}}") }
+    .Some(order)
+}
+
+priv fn fre_ack(document: std.json.Value) -> Option<str> {
+    if (fre_string(document, "status") ?? "") != "pending" { return .Some("null") }
+    let cursor = match fre_number(document, "nextChunk") { .Some(v) => v, .None => { return .None } }
+    let index = match fre_number(document, "index") { .Some(v) => v, .None => { return .None } }
+    if cursor != index { return .Some("null") }
+    let count = match fre_number(document, "segmentCount") { .Some(v) => v, .None => { return .None } }
+    let next = cursor + 1.0
+    let status = if next == count { "delivered" } else { "pending" }
+    .Some("{\"nextChunk\":${js_number_to_string(next)},\"attempts\":0,\"status\":\"${status}\"}")
+}
+
+priv fn fre_plan(document: std.json.Value) -> Option<str> {
+    let stage = fre_string(document, "stage") ?? ""
+    if stage == "pending" || stage == "next" || stage == "prepare" || stage == "order" { return fre_queue(document, stage) }
+    if stage == "resume" {
+        if !json_truthy(fre_field(document, "source") ?? .Null) ||
+            !json_truthy(fre_field(document, "target") ?? .Null) { return .Some("\"conflict\"") }
+        let status = fre_string(document, "status") ?? ""
+        return .Some(if status == "pending" { "\"schedule\"" } else { "\"done\"" })
+    }
+    if stage == "ack" { return fre_ack(document) }
+    if stage == "segments" {
+        let text = match fre_string(document, "text") { .Some(v) => v, .None => { return .None } }
+        let chunks = chunk_text_units(std.utf16.utf8_to_utf16(text), FRE_CHUNK_CHARS)
+        return .Some(std.json.encode<Vec<str>>(chunks))
+    }
+    if stage == "stop" {
+        let turn = fre_field(document, "turn") ?? .Null
+        return .Some(if has_verified_stop(turn) { "\"delete\"" } else { "\"checkHold\"" })
+    }
+    if stage == "hold" {
+        let held = match fre_string(document, "holdDate") {
+            .Some(date) => fre_same_option_string(.Some(date), fre_string(document, "reservationDate")),
+            .None => false,
+        }
+        return .Some(if held { "\"wait\"" } else { "\"checkStop\"" })
+    }
+    if stage == "cancel" {
+        let state = fre_string(document, "state") ?? ""
+        return .Some(if is_terminal_turn(state) { "\"checkDue\"" } else { "\"wait\"" })
+    }
+    let at = match fre_number(document, "nextAttemptAt") { .Some(v) => v, .None => { return .None } }
+    let now = match fre_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    if stage == "due" {
+        let sent = match fre_number(document, "sent") { .Some(v) => v, .None => { return .None } }
+        return .Some(if at > now || sent >= 4.0 { "0" } else { js_number_to_string(4.0 - sent) })
+    }
+    if stage == "wake" {
+        let wake = if now + 1000.0 > at { now + 1000.0 } else { at }
+        let earliest = fre_number(document, "earliest") ?? wake
+        return .Some(js_number_to_string(if earliest < wake { earliest } else { wake }))
+    }
+    .None
+}
+
+@export("final_reply_plan")
+pub fn wasm_final_reply_plan(input: [u8], mut out: [u8]) -> i32 {
+    final_reply_plan_abi(input, mut out)
+}
+
+pub fn final_reply_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = match fre_plan(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(plan, mut out)
+}

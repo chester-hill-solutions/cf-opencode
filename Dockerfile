@@ -126,6 +126,7 @@ COPY runtime/opencode/crab-browser/server.ts ./runtime/opencode/crab-browser/ser
 # The whole tree: the control server's imports are transitive, and a fixed file
 # list ships an image that cannot resolve a newly imported module.
 COPY src ./src
+COPY blood/backend/aboiteau_backend.wasm ./blood/backend/aboiteau_backend.wasm
 # Runtime launch guard reuses the checked-in compatibility matrix and lock pins.
 COPY scripts/portability/packages.ts scripts/portability/matrix.json scripts/portability/runtime-guard.ts ./scripts/portability/
 COPY stow-workspace.ts ./stow-workspace.ts

@@ -1,0 +1,428 @@
+namespace aboiteau.backend
+
+pub fn workspace_access_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<WaConstantsOut>(workspace_access_constants_value()), mut out)
+}
+
+pub fn workspace_access_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaPathIn = try { std.json.decode_bytes<WaPathIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaRouteOut>(workspace_access_route_value(parsed.path)), mut out)
+}
+
+pub fn workspace_access_tool_method_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaMethodIn = try { std.json.decode_bytes<WaMethodIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaGateOut>(workspace_access_tool_method_value(parsed.method)), mut out)
+}
+
+pub fn workspace_access_tool_auth_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaToolAuthIn = try { std.json.decode_bytes<WaToolAuthIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaGateOut>(workspace_access_tool_auth_value(parsed)), mut out)
+}
+
+pub fn workspace_access_issue_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaValueIn = try { std.json.decode_bytes<WaValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaIssueInputOut>(workspace_access_issue_input_value(parsed.value)), mut out)
+}
+
+pub fn workspace_access_submit_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaValueIn = try { std.json.decode_bytes<WaValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaSubmitInputOut>(workspace_access_submit_input_value(parsed.value)), mut out)
+}
+
+pub fn workspace_access_tool_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaValueIn = try { std.json.decode_bytes<WaValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaToolInputOut>(workspace_access_tool_input_value(parsed.value)), mut out)
+}
+
+pub fn workspace_access_scope_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaStateSessionIn = try { std.json.decode_bytes<WaStateSessionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaScopeEnvelopeOut>(WaScopeEnvelopeOut { scope: workspace_access_scope_for_value(parsed.state, parsed.sessionID) }), mut out)
+}
+
+pub fn workspace_access_tool_scope_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaStateSessionIn = try { std.json.decode_bytes<WaStateSessionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaToolScopeOut>(workspace_access_tool_scope_value(parsed.state, parsed.sessionID)), mut out)
+}
+
+pub fn workspace_access_has_live_link_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaLiveLinkIn = try { std.json.decode_bytes<WaLiveLinkIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_has_live_link_value(parsed.row, parsed.origin, parsed.hash, parsed.now) { 1 } else { 0 }
+}
+
+pub fn workspace_access_active_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaActiveIn = try { std.json.decode_bytes<WaActiveIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_active_request_value(parsed.state, parsed.row) { 1 } else { 0 }
+}
+
+pub fn workspace_access_catalog_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaCatalogIn = try { std.json.decode_bytes<WaCatalogIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaResponseOut>(workspace_access_catalog_reply_value(parsed)), mut out)
+}
+
+pub fn workspace_access_error_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaErrorReplyIn = try { std.json.decode_bytes<WaErrorReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaResponseOut>(workspace_access_error_reply_value(parsed.kind)), mut out)
+}
+
+pub fn workspace_access_lookup_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaLookupResultIn = try { std.json.decode_bytes<WaLookupResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaLookupResultOut>(workspace_access_lookup_result_value(parsed)), mut out)
+}
+
+pub fn workspace_access_saved_status_action_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaResultIn = try { std.json.decode_bytes<WaResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaActionOut>(workspace_access_saved_status_action_value(parsed.result)), mut out)
+}
+
+pub fn workspace_access_workspace_source_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaRequesterIn = try { std.json.decode_bytes<WaRequesterIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaWorkspaceSourceOut>(workspace_access_workspace_source_value(parsed.requester)), mut out)
+}
+
+pub fn workspace_access_request_access_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaRequestAccessIn = try { std.json.decode_bytes<WaRequestAccessIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaRequestAccessOut>(workspace_access_request_access_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_access_credential_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaCredentialIn = try { std.json.decode_bytes<WaCredentialIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_access_credential_input_value(parsed), mut out)
+}
+
+pub fn workspace_access_connections_equal_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaConnectionsEqualIn = try { std.json.decode_bytes<WaConnectionsEqualIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_connections_equal_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_access_stage_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaStageRecordIn = try { std.json.decode_bytes<WaStageRecordIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(wa_encode_value(workspace_access_stage_record_value(parsed)), mut out)
+}
+
+pub fn workspace_access_stage_prior_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaStagePriorIn = try { std.json.decode_bytes<WaStagePriorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_stage_prior_matches_value(parsed.prior, parsed.fresh) { 1 } else { 0 }
+}
+
+pub fn workspace_access_prompt_claim_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaPromptClaimIn = try { std.json.decode_bytes<WaPromptClaimIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaPromptClaimOut>(workspace_access_prompt_claim_value(parsed)), mut out)
+}
+
+pub fn workspace_access_prompt_message_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaPromptMessageIn = try { std.json.decode_bytes<WaPromptMessageIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(wa_encode_value(workspace_access_prompt_message_value(parsed)), mut out)
+}
+
+pub fn workspace_access_prompt_posted_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaPromptPostedIn = try { std.json.decode_bytes<WaPromptPostedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaPromptPostedOut>(workspace_access_prompt_posted_value(parsed)), mut out)
+}
+
+pub fn workspace_access_intake_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaIntakeRouteIn = try { std.json.decode_bytes<WaIntakeRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaActionOut>(workspace_access_intake_route_value(parsed)), mut out)
+}
+
+pub fn workspace_access_issue_link_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaIssueLinkGateIn = try { std.json.decode_bytes<WaIssueLinkGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaActionOut>(workspace_access_issue_link_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_access_issue_link_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaIssueLinkResultIn = try { std.json.decode_bytes<WaIssueLinkResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaIssueLinkResultOut>(workspace_access_issue_link_result_value(parsed)), mut out)
+}
+
+pub fn workspace_access_submit_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaSubmitGateIn = try { std.json.decode_bytes<WaSubmitGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaActionOut>(workspace_access_submit_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_access_submit_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaResultIn = try { std.json.decode_bytes<WaResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaSubmitResultOut>(workspace_access_submit_result_value(parsed.result)), mut out)
+}
+
+pub fn workspace_access_accept_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaAcceptGateIn = try { std.json.decode_bytes<WaAcceptGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_accept_gate_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_access_verified_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaVerifiedRecordIn = try { std.json.decode_bytes<WaVerifiedRecordIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(wa_encode_value(workspace_access_verified_record_value(parsed)), mut out)
+}
+
+pub fn workspace_access_finish_remember_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaFinishRememberIn = try { std.json.decode_bytes<WaFinishRememberIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaFinishRememberOut>(workspace_access_finish_remember_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_access_migrate_verified_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaRowIn = try { std.json.decode_bytes<WaRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_migrate_verified_value(parsed.row) { 1 } else { 0 }
+}
+
+pub fn workspace_access_migrate_remembered_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaRowIn = try { std.json.decode_bytes<WaRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_migrate_remembered_value(parsed.row) { 1 } else { 0 }
+}
+
+pub fn workspace_access_remember_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaRememberReplyIn = try { std.json.decode_bytes<WaRememberReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaResponseOut>(workspace_access_remember_reply_value(parsed.saved)), mut out)
+}
+
+pub fn workspace_access_observe_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaStateIn = try { std.json.decode_bytes<WaStateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_observe_entry_value(parsed.state) { 1 } else { 0 }
+}
+
+pub fn workspace_access_observe_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaObserveStartIn = try { std.json.decode_bytes<WaObserveStartIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaObserveStartOut>(workspace_access_observe_start_value(parsed)), mut out)
+}
+
+pub fn workspace_access_observe_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaObservePlanIn = try { std.json.decode_bytes<WaObservePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaObservePlanOut>(workspace_access_observe_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_access_continue_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaContinueGateIn = try { std.json.decode_bytes<WaContinueGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaContinueGateOut>(workspace_access_continue_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_access_expire_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaExpireIn = try { std.json.decode_bytes<WaExpireIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaExpireDecisionOut>(workspace_access_expire_decision_value(parsed)), mut out)
+}
+
+pub fn workspace_access_resume_needs_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaResumeNeedsPatchIn = try { std.json.decode_bytes<WaResumeNeedsPatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_resume_needs_patch_value(parsed.current, parsed.requester) { 1 } else { 0 }
+}
+
+pub fn workspace_access_resume_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaRequesterIn = try { std.json.decode_bytes<WaRequesterIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaResumePatchOut>(workspace_access_resume_patch_value(parsed.requester)), mut out)
+}
+
+pub fn workspace_access_verified_prompt_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaRowIn = try { std.json.decode_bytes<WaRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_access_verified_prompt_value(parsed.row), mut out)
+}
+
+pub fn workspace_access_unavailable_verified_text_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaPromptTextIn = try { std.json.decode_bytes<WaPromptTextIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_access_unavailable_verified_text_value(parsed.prompt), mut out)
+}
+
+pub fn workspace_access_resume_status_text_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaResumeStatusIn = try { std.json.decode_bytes<WaResumeStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_access_resume_status_text_value(parsed), mut out)
+}
+
+pub fn workspace_access_resume_remember_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaRowIn = try { std.json.decode_bytes<WaRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaResumeRememberOut>(workspace_access_resume_remember_gate_value(parsed.row)), mut out)
+}
+
+pub fn workspace_access_can_resume_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WaCanResumeIn = try { std.json.decode_bytes<WaCanResumeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_can_resume_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_access_synthetic_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaSyntheticIn = try { std.json.decode_bytes<WaSyntheticIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaSyntheticPayloadOut>(workspace_access_synthetic_payload_value(parsed)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Exports
+
+@export("workspace_access_constants")
+pub fn wasm_workspace_access_constants(input: [u8], mut out: [u8]) -> i32 { workspace_access_constants_abi(input, mut out) }
+
+@export("workspace_access_route")
+pub fn wasm_workspace_access_route(input: [u8], mut out: [u8]) -> i32 { workspace_access_route_abi(input, mut out) }
+
+@export("workspace_access_tool_method")
+pub fn wasm_workspace_access_tool_method(input: [u8], mut out: [u8]) -> i32 { workspace_access_tool_method_abi(input, mut out) }
+
+@export("workspace_access_tool_auth")
+pub fn wasm_workspace_access_tool_auth(input: [u8], mut out: [u8]) -> i32 { workspace_access_tool_auth_abi(input, mut out) }
+
+@export("workspace_access_issue_input")
+pub fn wasm_workspace_access_issue_input(input: [u8], mut out: [u8]) -> i32 { workspace_access_issue_input_abi(input, mut out) }
+
+@export("workspace_access_submit_input")
+pub fn wasm_workspace_access_submit_input(input: [u8], mut out: [u8]) -> i32 { workspace_access_submit_input_abi(input, mut out) }
+
+@export("workspace_access_tool_input")
+pub fn wasm_workspace_access_tool_input(input: [u8], mut out: [u8]) -> i32 { workspace_access_tool_input_abi(input, mut out) }
+
+@export("workspace_access_scope")
+pub fn wasm_workspace_access_scope(input: [u8], mut out: [u8]) -> i32 { workspace_access_scope_abi(input, mut out) }
+
+@export("workspace_access_tool_scope")
+pub fn wasm_workspace_access_tool_scope(input: [u8], mut out: [u8]) -> i32 { workspace_access_tool_scope_abi(input, mut out) }
+
+@export("workspace_access_has_live_link")
+pub fn wasm_workspace_access_has_live_link(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_has_live_link_abi(input, mut out) == 1
+}
+
+@export("workspace_access_active_request")
+pub fn wasm_workspace_access_active_request(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_active_request_abi(input, mut out) == 1
+}
+
+@export("workspace_access_catalog_reply")
+pub fn wasm_workspace_access_catalog_reply(input: [u8], mut out: [u8]) -> i32 { workspace_access_catalog_reply_abi(input, mut out) }
+
+@export("workspace_access_error_reply")
+pub fn wasm_workspace_access_error_reply(input: [u8], mut out: [u8]) -> i32 { workspace_access_error_reply_abi(input, mut out) }
+
+@export("workspace_access_lookup_result")
+pub fn wasm_workspace_access_lookup_result(input: [u8], mut out: [u8]) -> i32 { workspace_access_lookup_result_abi(input, mut out) }
+
+@export("workspace_access_saved_status_action")
+pub fn wasm_workspace_access_saved_status_action(input: [u8], mut out: [u8]) -> i32 { workspace_access_saved_status_action_abi(input, mut out) }
+
+@export("workspace_access_workspace_source")
+pub fn wasm_workspace_access_workspace_source(input: [u8], mut out: [u8]) -> i32 { workspace_access_workspace_source_abi(input, mut out) }
+
+@export("workspace_access_request_access_plan")
+pub fn wasm_workspace_access_request_access_plan(input: [u8], mut out: [u8]) -> i32 { workspace_access_request_access_plan_abi(input, mut out) }
+
+@export("workspace_access_credential_input")
+pub fn wasm_workspace_access_credential_input(input: [u8], mut out: [u8]) -> i32 { workspace_access_credential_input_abi(input, mut out) }
+
+@export("workspace_access_connections_equal")
+pub fn wasm_workspace_access_connections_equal(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_connections_equal_abi(input, mut out) == 1
+}
+
+@export("workspace_access_stage_record")
+pub fn wasm_workspace_access_stage_record(input: [u8], mut out: [u8]) -> i32 { workspace_access_stage_record_abi(input, mut out) }
+
+@export("workspace_access_stage_prior_matches")
+pub fn wasm_workspace_access_stage_prior_matches(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_stage_prior_matches_abi(input, mut out) == 1
+}
+
+@export("workspace_access_prompt_claim")
+pub fn wasm_workspace_access_prompt_claim(input: [u8], mut out: [u8]) -> i32 { workspace_access_prompt_claim_abi(input, mut out) }
+
+@export("workspace_access_prompt_message")
+pub fn wasm_workspace_access_prompt_message(input: [u8], mut out: [u8]) -> i32 { workspace_access_prompt_message_abi(input, mut out) }
+
+@export("workspace_access_prompt_posted")
+pub fn wasm_workspace_access_prompt_posted(input: [u8], mut out: [u8]) -> i32 { workspace_access_prompt_posted_abi(input, mut out) }
+
+@export("workspace_access_intake_route")
+pub fn wasm_workspace_access_intake_route(input: [u8], mut out: [u8]) -> i32 { workspace_access_intake_route_abi(input, mut out) }
+
+@export("workspace_access_issue_link_gate")
+pub fn wasm_workspace_access_issue_link_gate(input: [u8], mut out: [u8]) -> i32 { workspace_access_issue_link_gate_abi(input, mut out) }
+
+@export("workspace_access_issue_link_result")
+pub fn wasm_workspace_access_issue_link_result(input: [u8], mut out: [u8]) -> i32 { workspace_access_issue_link_result_abi(input, mut out) }
+
+@export("workspace_access_submit_gate")
+pub fn wasm_workspace_access_submit_gate(input: [u8], mut out: [u8]) -> i32 { workspace_access_submit_gate_abi(input, mut out) }
+
+@export("workspace_access_submit_result")
+pub fn wasm_workspace_access_submit_result(input: [u8], mut out: [u8]) -> i32 { workspace_access_submit_result_abi(input, mut out) }
+
+@export("workspace_access_accept_gate")
+pub fn wasm_workspace_access_accept_gate(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_accept_gate_abi(input, mut out) == 1
+}
+
+@export("workspace_access_verified_record")
+pub fn wasm_workspace_access_verified_record(input: [u8], mut out: [u8]) -> i32 { workspace_access_verified_record_abi(input, mut out) }
+
+@export("workspace_access_finish_remember_gate")
+pub fn wasm_workspace_access_finish_remember_gate(input: [u8], mut out: [u8]) -> i32 { workspace_access_finish_remember_gate_abi(input, mut out) }
+
+@export("workspace_access_migrate_verified")
+pub fn wasm_workspace_access_migrate_verified(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_migrate_verified_abi(input, mut out) == 1
+}
+
+@export("workspace_access_migrate_remembered")
+pub fn wasm_workspace_access_migrate_remembered(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_migrate_remembered_abi(input, mut out) == 1
+}
+
+@export("workspace_access_remember_reply")
+pub fn wasm_workspace_access_remember_reply(input: [u8], mut out: [u8]) -> i32 { workspace_access_remember_reply_abi(input, mut out) }
+
+@export("workspace_access_observe_entry")
+pub fn wasm_workspace_access_observe_entry(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_observe_entry_abi(input, mut out) == 1
+}
+
+@export("workspace_access_observe_start")
+pub fn wasm_workspace_access_observe_start(input: [u8], mut out: [u8]) -> i32 { workspace_access_observe_start_abi(input, mut out) }
+
+@export("workspace_access_observe_plan")
+pub fn wasm_workspace_access_observe_plan(input: [u8], mut out: [u8]) -> i32 { workspace_access_observe_plan_abi(input, mut out) }
+
+@export("workspace_access_continue_gate")
+pub fn wasm_workspace_access_continue_gate(input: [u8], mut out: [u8]) -> i32 { workspace_access_continue_gate_abi(input, mut out) }
+
+@export("workspace_access_expire_decision")
+pub fn wasm_workspace_access_expire_decision(input: [u8], mut out: [u8]) -> i32 { workspace_access_expire_decision_abi(input, mut out) }
+
+@export("workspace_access_resume_needs_patch")
+pub fn wasm_workspace_access_resume_needs_patch(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_resume_needs_patch_abi(input, mut out) == 1
+}
+
+@export("workspace_access_resume_patch")
+pub fn wasm_workspace_access_resume_patch(input: [u8], mut out: [u8]) -> i32 { workspace_access_resume_patch_abi(input, mut out) }
+
+@export("workspace_access_verified_prompt")
+pub fn wasm_workspace_access_verified_prompt(input: [u8], mut out: [u8]) -> i32 { workspace_access_verified_prompt_abi(input, mut out) }
+
+@export("workspace_access_unavailable_verified_text")
+pub fn wasm_workspace_access_unavailable_verified_text(input: [u8], mut out: [u8]) -> i32 { workspace_access_unavailable_verified_text_abi(input, mut out) }
+
+@export("workspace_access_resume_status_text")
+pub fn wasm_workspace_access_resume_status_text(input: [u8], mut out: [u8]) -> i32 { workspace_access_resume_status_text_abi(input, mut out) }
+
+@export("workspace_access_resume_remember_gate")
+pub fn wasm_workspace_access_resume_remember_gate(input: [u8], mut out: [u8]) -> i32 { workspace_access_resume_remember_gate_abi(input, mut out) }
+
+@export("workspace_access_can_resume")
+pub fn wasm_workspace_access_can_resume(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_can_resume_abi(input, mut out) == 1
+}
+
+@export("workspace_access_synthetic_payload")
+pub fn wasm_workspace_access_synthetic_payload(input: [u8], mut out: [u8]) -> i32 { workspace_access_synthetic_payload_abi(input, mut out) }

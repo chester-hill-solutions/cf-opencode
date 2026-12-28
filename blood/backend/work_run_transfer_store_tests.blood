@@ -1,0 +1,153 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/work_run_transfer_store.blood.
+
+priv fn wts_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = if kind == "constants" { work_run_transfer_store_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reply" { work_run_transfer_store_reply_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "email" { work_run_transfer_store_normalize_email_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "row" { work_run_transfer_store_row_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "recipient" { work_run_transfer_store_recipient_offer_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimed" { work_run_transfer_store_claimed_row_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wts_live_row(reply: str) -> str {
+    "{\"id\":\"o1\",\"request_id\":\"r1\",\"source_conversation\":\"c1\",\"recipient_sha256\":\"aaa\",\"expires_at\":1000,\"source_turn_id\":\"t1\",\"source_finished_at\":900,\"source_reply_sha256\":\"bbb\",\"reply\":${reply},\"claimed_at\":null,\"claimed_tenant_id\":null,\"claimed_user_id\":null}"
+}
+
+priv fn wts_recipient(row: str, now: str, sha_json: str, user: str, tenant: str) -> str {
+    wts_out("recipient", "{\"row\":${row},\"now\":${now},\"recipientSHA256\":${sha_json},\"userID\":\"${user}\",\"tenantID\":\"${tenant}\"}")
+}
+
+priv fn wts_claimed(row: str, user: str, tenant: str) -> str {
+    wts_out("claimed", "{\"row\":${row},\"userID\":\"${user}\",\"tenantID\":\"${tenant}\"}")
+}
+
+const WTS_LIVE_RECORD: str = "{\"id\":\"o1\",\"requestID\":\"r1\",\"sourceConversation\":\"c1\",\"recipientSHA256\":\"aaa\",\"expiresAt\":1000.0,\"source\":{\"turnID\":\"t1\",\"finishedAt\":900.0,\"replySHA256\":\"bbb\"},\"reply\":\"answer\",\"claimedAt\":null,\"claimedTenantID\":null,\"claimedUserID\":null}"
+const WTS_CLAIMED_ROW: str = "{\"id\":\"o1\",\"request_id\":\"r1\",\"source_conversation\":\"c1\",\"recipient_sha256\":\"aaa\",\"expires_at\":1000,\"source_turn_id\":\"t1\",\"source_finished_at\":900,\"source_reply_sha256\":\"bbb\",\"reply\":\"answer\",\"claimed_at\":950,\"claimed_tenant_id\":\"tenant-1\",\"claimed_user_id\":\"user-1\"}"
+const WTS_CLAIMED_RECORD: str = "{\"id\":\"o1\",\"requestID\":\"r1\",\"sourceConversation\":\"c1\",\"recipientSHA256\":\"aaa\",\"expiresAt\":1000.0,\"source\":{\"turnID\":\"t1\",\"finishedAt\":900.0,\"replySHA256\":\"bbb\"},\"reply\":\"answer\",\"claimedAt\":950.0,\"claimedTenantID\":\"tenant-1\",\"claimedUserID\":\"user-1\"}"
+
+test "work_run_transfer_store constants and reply byte gate" {
+    assert wts_out("constants", "{}") ==
+        r#"{"selectColumns":"id, request_id, source_conversation, recipient_sha256,\n  expires_at, source_turn_id, source_finished_at, source_reply_sha256, reply,\n  claimed_at, claimed_tenant_id, claimed_user_id","replyLimit":65536.0,"listLimit":20.0,"cleanupLimit":100.0,"replyTooLargeError":"work run transfer reply exceeds 65536 UTF-8 bytes","insertNotRetainedError":"work run transfer insert was not retained"}"#
+    let ok = r#"{"ok":true,"error":""}"#
+    assert wts_out("reply", r#"{"reply":null}"#) == ok
+    assert wts_out("reply", r#"{}"#) == ok
+    assert wts_out("reply", r#"{"reply":""}"#) == ok
+    assert wts_out("reply", "{\"reply\":\"${"a".repeat(65_536)}\"}") == ok
+    let too_large = r#"{"ok":false,"error":"work run transfer reply exceeds 65536 UTF-8 bytes"}"#
+    assert wts_out("reply", "{\"reply\":\"${"a".repeat(65_537)}\"}") == too_large
+    // UTF-8 bytes, not characters: 2-byte, 3-byte and 4-byte boundaries.
+    assert wts_out("reply", "{\"reply\":\"${"\u{00E9}".repeat(32_768)}\"}") == ok
+    assert wts_out("reply", "{\"reply\":\"${"\u{00E9}".repeat(32_769)}\"}") == too_large
+    assert wts_out("reply", "{\"reply\":\"${"\u{20AC}".repeat(21_846)}\"}") == too_large
+    assert wts_out("reply", "{\"reply\":\"${"\u{1F426}".repeat(16_384)}\"}") == ok
+    assert wts_out("reply", "{\"reply\":\"${"\u{1F426}".repeat(16_385)}\"}") == too_large
+    // A lone surrogate escape decodes to U+FFFD at 3 UTF-8 bytes, matching TextEncoder.
+    assert wts_out("reply", "{\"reply\":\"${"\\ud800".repeat(21_845)}\"}") == ok
+    assert wts_out("reply", "{\"reply\":\"${"\\ud800".repeat(21_846)}\"}") == too_large
+    assert wts_out("reply", r#"{"reply":5}"#) == "REFUSED:-2"
+    assert wts_out("reply", "[]") == "REFUSED:-2"
+    assert wts_out("reply", "{") == "REFUSED:-2"
+    let small: [u8; 8] = [0; 8]
+    assert work_run_transfer_store_reply_gate_abi(std.bytes.of_str(r#"{"reply":null}"#), mut small) == -1
+}
+
+test "work_run_transfer_store row projection mirrors fromRow field order and nulls" {
+    let row = "{\"id\":\"id-1\",\"request_id\":\"req-1\",\"source_conversation\":\"conv-1\",\"recipient_sha256\":\"digest-a\",\"expires_at\":123,\"source_turn_id\":\"turn_1\",\"source_finished_at\":45,\"source_reply_sha256\":\"digest-b\",\"reply\":\"R\u{00E9}ply \u{2713}\",\"claimed_at\":null,\"claimed_tenant_id\":null,\"claimed_user_id\":null}"
+    assert wts_out("row", "{\"row\":${row}}") ==
+        r#"{"id":"id-1","requestID":"req-1","sourceConversation":"conv-1","recipientSHA256":"digest-a","expiresAt":123.0,"source":{"turnID":"turn_1","finishedAt":45.0,"replySHA256":"digest-b"},"reply":"Réply ✓","claimedAt":null,"claimedTenantID":null,"claimedUserID":null}"#
+    assert wts_out("row", "{\"row\":${WTS_CLAIMED_ROW}}") == WTS_CLAIMED_RECORD
+    // Missing nullable keys project as null; missing row/null/false return null.
+    let minimal = r#"{"id":"o1","request_id":"r1","source_conversation":"c1","recipient_sha256":"aaa","expires_at":1000,"source_turn_id":"t1","source_finished_at":900,"source_reply_sha256":"bbb"}"#
+    assert wts_out("row", "{\"row\":${minimal}}") ==
+        r#"{"id":"o1","requestID":"r1","sourceConversation":"c1","recipientSHA256":"aaa","expiresAt":1000.0,"source":{"turnID":"t1","finishedAt":900.0,"replySHA256":"bbb"},"reply":null,"claimedAt":null,"claimedTenantID":null,"claimedUserID":null}"#
+    assert wts_out("row", r#"{"row":null}"#) == "null"
+    assert wts_out("row", r#"{}"#) == "null"
+    assert wts_out("row", r#"{"row":false}"#) == "null"
+    assert wts_out("row", r#"{"row":0}"#) == "null"
+    assert wts_out("row", r#"{"row":""}"#) == "null"
+    assert wts_out("row", "[]") == "REFUSED:-2"
+    assert wts_out("row", "null") == "REFUSED:-2"
+    assert wts_out("row", r#"{"row":[]}"#) == "REFUSED:-2"
+    assert wts_out("row", r#"{"row":{"id":"x"}}"#) == "REFUSED:-2"
+    assert wts_out("row", r#"{"row":{"id":1}}"#) == "REFUSED:-2"
+    assert wts_out("row", "{") == "REFUSED:-2"
+    let wrong_reply = r#"{"row":{"id":"o1","request_id":"r1","source_conversation":"c1","recipient_sha256":"aaa","expires_at":1000,"source_turn_id":"t1","source_finished_at":900,"source_reply_sha256":"bbb","reply":5}}"#
+    assert wts_out("row", wrong_reply) == "REFUSED:-2"
+    let small: [u8; 8] = [0; 8]
+    assert work_run_transfer_store_row_abi(std.bytes.of_str("{\"row\":${WTS_CLAIMED_ROW}}"), mut small) == -1
+}
+
+test "work_run_transfer_store email normalization trims JS whitespace and lowercases ASCII only" {
+    assert wts_out("email", r#"{"email":"  User@Example.COM  "}"#) == r#"{"email":"user@example.com"}"#
+    assert wts_out("email", "{\"email\":\"\\t\\r\\nUser@Example.COM\u{00A0}\u{FEFF}\"}") ==
+        r#"{"email":"user@example.com"}"#
+    assert wts_out("email", r#"{"email":"MiXeD+Tag@Sub.Example"}"#) == r#"{"email":"mixed+tag@sub.example"}"#
+    // Non-ASCII uppercase is not part of JavaScript /[A-Z]/g.
+    assert wts_out("email", "{\"email\":\"\u{00C4}BC@Example.COM\"}") == "{\"email\":\"\u{00C4}bc@example.com\"}"
+    assert wts_out("email", r#"{"email":"A B"}"#) == r#"{"email":"a b"}"#
+    assert wts_out("email", r#"{"email":""}"#) == r#"{"email":""}"#
+    assert wts_out("email", "{\"email\":\" \\t\\n\"}") == r#"{"email":""}"#
+    assert wts_out("email", r#"{"email":5}"#) == "REFUSED:-2"
+    assert wts_out("email", r#"{}"#) == "REFUSED:-2"
+    assert wts_out("email", "{") == "REFUSED:-2"
+    let small: [u8; 4] = [0; 4]
+    assert work_run_transfer_store_normalize_email_abi(std.bytes.of_str(r#"{"email":"A"}"#), mut small) == -1
+}
+
+test "work_run_transfer_store recipient eligibility covers live, expired and owned branches" {
+    let live = wts_live_row(r#""answer""#)
+    assert wts_recipient(live, "999", r#""aaa""#, "user-1", "tenant-1") == WTS_LIVE_RECORD
+    // Expiry is strict: expires_at > now.
+    assert wts_recipient(live, "1000", r#""aaa""#, "user-1", "tenant-1") == "null"
+    assert wts_recipient(live, "1001", r#""aaa""#, "user-1", "tenant-1") == "null"
+    assert wts_recipient(live, "999", r#""bbb""#, "user-1", "tenant-1") == "null"
+    assert wts_recipient(live, "999", "null", "user-1", "tenant-1") == "null"
+    // Missing reply is never readable, even for the matching recipient or owner.
+    let no_reply = wts_live_row("null")
+    assert wts_recipient(no_reply, "999", r#""aaa""#, "user-1", "tenant-1") == "null"
+    // Claimed offers are readable only by their owner, regardless of expiry/hash.
+    assert wts_recipient(WTS_CLAIMED_ROW, "2000", r#""aaa""#, "user-1", "tenant-1") == WTS_CLAIMED_RECORD
+    assert wts_recipient(WTS_CLAIMED_ROW, "2000", "null", "user-1", "tenant-1") == WTS_CLAIMED_RECORD
+    assert wts_recipient(WTS_CLAIMED_ROW, "2000", "null", "user-2", "tenant-1") == "null"
+    assert wts_recipient(WTS_CLAIMED_ROW, "2000", "null", "user-1", "tenant-2") == "null"
+    // A claimed row no longer matches the live recipient branch, even with its original hash.
+    assert wts_recipient(WTS_CLAIMED_ROW, "999", r#""aaa""#, "user-2", "tenant-2") == "null"
+    // The OR owner branch does not depend on claimed_at being set (SQL predicate parity).
+    let weird = r#"{"id":"o1","request_id":"r1","source_conversation":"c1","recipient_sha256":"aaa","expires_at":1000,"source_turn_id":"t1","source_finished_at":900,"source_reply_sha256":"bbb","reply":"answer","claimed_at":null,"claimed_tenant_id":"tenant-1","claimed_user_id":"user-1"}"#
+    assert wts_recipient(weird, "5000", "null", "user-1", "tenant-1") ==
+        r#"{"id":"o1","requestID":"r1","sourceConversation":"c1","recipientSHA256":"aaa","expiresAt":1000.0,"source":{"turnID":"t1","finishedAt":900.0,"replySHA256":"bbb"},"reply":"answer","claimedAt":null,"claimedTenantID":"tenant-1","claimedUserID":"user-1"}"#
+    let claimed_no_reply = r#"{"id":"o1","request_id":"r1","source_conversation":"c1","recipient_sha256":"aaa","expires_at":1000,"source_turn_id":"t1","source_finished_at":900,"source_reply_sha256":"bbb","reply":null,"claimed_at":950,"claimed_tenant_id":"tenant-1","claimed_user_id":"user-1"}"#
+    assert wts_recipient(claimed_no_reply, "2000", "null", "user-1", "tenant-1") == "null"
+    assert wts_recipient("null", "999", r#""aaa""#, "user-1", "tenant-1") == "null"
+    assert wts_recipient("null", "999", "null", "user-1", "tenant-1") == "null"
+    assert wts_recipient(live, "999", "5", "user-1", "tenant-1") == "REFUSED:-2"
+    assert wts_recipient(live, "\"999\"", r#""aaa""#, "user-1", "tenant-1") == "REFUSED:-2"
+    assert wts_out("recipient", "{\"row\":${live},\"now\":999,\"recipientSHA256\":\"aaa\"}") == "REFUSED:-2"
+    assert wts_out("recipient", "{\"row\":${live},\"now\":999,\"recipientSHA256\":\"aaa\",\"userID\":\"u\",\"tenantID\":5}") == "REFUSED:-2"
+    assert wts_out("recipient", "{") == "REFUSED:-2"
+}
+
+test "work_run_transfer_store claimed row ownership projection" {
+    assert wts_claimed(WTS_CLAIMED_ROW, "user-1", "tenant-1") == WTS_CLAIMED_RECORD
+    assert wts_claimed(WTS_CLAIMED_ROW, "user-2", "tenant-1") == "null"
+    assert wts_claimed(WTS_CLAIMED_ROW, "user-1", "tenant-2") == "null"
+    let live = wts_live_row(r#""answer""#)
+    assert wts_claimed(live, "user-1", "tenant-1") == "null"
+    // Ownership SQL predicate did not require claimed_at; preserve that edge.
+    let weird = r#"{"id":"o1","request_id":"r1","source_conversation":"c1","recipient_sha256":"aaa","expires_at":1000,"source_turn_id":"t1","source_finished_at":900,"source_reply_sha256":"bbb","reply":"answer","claimed_at":null,"claimed_tenant_id":"tenant-1","claimed_user_id":"user-1"}"#
+    assert wts_claimed(weird, "user-1", "tenant-1") ==
+        r#"{"id":"o1","requestID":"r1","sourceConversation":"c1","recipientSHA256":"aaa","expiresAt":1000.0,"source":{"turnID":"t1","finishedAt":900.0,"replySHA256":"bbb"},"reply":"answer","claimedAt":null,"claimedTenantID":"tenant-1","claimedUserID":"user-1"}"#
+    assert wts_claimed("null", "user-1", "tenant-1") == "null"
+    assert wts_out("claimed", "{\"row\":${WTS_CLAIMED_ROW},\"userID\":\"user-1\"}") == "REFUSED:-2"
+    assert wts_out("claimed", "{\"row\":${WTS_CLAIMED_ROW},\"userID\":5,\"tenantID\":\"tenant-1\"}") == "REFUSED:-2"
+    assert wts_out("claimed", "{") == "REFUSED:-2"
+    let invalid_utf8: [u8; 2] = [255, 255]
+    let out: [u8; 64] = [0; 64]
+    assert work_run_transfer_store_claimed_row_abi(invalid_utf8, mut out) == -2
+}

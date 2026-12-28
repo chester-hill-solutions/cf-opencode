@@ -1,92 +1,54 @@
-import { z } from "zod"
-import { KEY_PATTERN } from "./conversation-key"
+import { sha256Hex } from "./control-auth"
+import { slackDispatchAccess } from "./slack-dispatch-access"
 import type { Env } from "./env"
 import { logEvent } from "./log"
-import { slackDispatchAccess } from "./slack-dispatch-access"
-import { agentKeyPrefix, parseConversationKey } from "./tenancy"
 import { conversationStub } from "./worker-routes"
+import { slackIntakeBackend as backend } from "./blood/api-slack-intake"
+import type {
+  SlackIntakeAlarmPlanJson,
+  SlackIntakeCompletePlanJson,
+  SlackIntakeDispatchResultJson,
+  SlackIntakeInputJson,
+  SlackIntakePending,
+  SlackIntakeResponsePlanJson,
+  SlackIntakeTerminalJson,
+} from "./blood/api-slack-intake"
 
-export const SLACK_INTAKE_PATH = "/slack/intake"
-const PENDING = "slack-intake:pending:"
-const HISTORY = "slack-intake:receipt:"
-const SEQUENCE = "slack-intake:sequence"
-const MAX_PENDING = 32
-const MAX_HISTORY = 200
-const MAX_EVENT_BYTES = 96 * 1024
-const RETENTION_MS = 24 * 60 * 60_000
-// The shared publish route allows a 120s push and bounded GitHub calls after it.
-const DISPATCH_TIMEOUT_MS = 240_000
-const BACKOFF_MS = [1_000, 5_000, 15_000] as const
-const MAX_ATTEMPTS = BACKOFF_MS.length + 1
+const INTAKE = backend.slackIntakeConstants()
+export const SLACK_INTAKE_PATH = INTAKE.path as "/slack/intake"
+const PENDING = INTAKE.pendingPrefix
+const HISTORY = INTAKE.historyPrefix
+const SEQUENCE = INTAKE.sequenceKey
+const DISPATCH_TIMEOUT_MS = INTAKE.dispatchTimeoutMs
 
-const eventID = z.string().regex(/^[A-Za-z0-9:._-]{1,256}$/)
-const slackField = z.string().max(256)
-const file = z.object({
-  id: slackField.optional(), name: slackField.optional(), mimetype: slackField.optional(),
-  filetype: slackField.optional(), size: z.number().optional(),
-  url_private: z.string().optional(), url_private_download: z.string().optional(),
-})
-const event = z.object({
-  type: slackField, channel: eventID, ts: eventID, channel_type: slackField.optional(),
-  thread_ts: eventID.optional(), text: z.string().optional(), user: slackField.optional(),
-  bot_id: slackField.optional(), subtype: slackField.optional(), files: z.array(file).optional(),
-})
-const intake = z.object({
-  key: z.string().regex(KEY_PATTERN),
-  teamID: slackField.optional(),
-  dispatch: z.object({
-    eventID, appUrl: z.string().max(512).optional(), replyTs: eventID.optional(), event,
-  }),
-})
-type Intake = z.infer<typeof intake>
+type Intake = SlackIntakeInputJson
 
-type Terminal =
-  | { state: "delivered" }
-  | { state: "failed" | "unconfirmed"; reason: string }
+type Pending = SlackIntakePending<Intake>
+type Receipt = Omit<Pending, "input" | "nextAt"> & SlackIntakeTerminalJson & { finishedAt: number }
+type DispatchResult = SlackIntakeDispatchResultJson
 
-interface Identity {
-  eventID: string
-  key: string
-  digest: string
-  attempts: number
-  receivedAt: number
-}
-type Receipt = Identity & Terminal & { finishedAt: number; sequence: number }
-type Pending = Identity & { input: Intake; sequence: number; nextAt: number }
-type DispatchResult = Terminal | { state: "retry"; reason: string }
-
-type IntakeStorage = Pick<DurableObjectStorage, "get" | "list">
-
-function threadKey(key: string): string {
-  const agent = parseConversationKey(key)
-  return agent ? key.slice(agentKeyPrefix(agent).length) : key
+// Keep up to 32 large event bodies in the host. The claim carries the original
+// index through sorting so the same input can be restored before storage.
+function pendingMetadata(rows: Map<string, Pending>) {
+  return Array.from(rows.values(), (row, input) => ({ ...row, input }))
 }
 
 /** Keep Slack retries in one mailbox even when the tenant binding changes. */
 export function slackIntakeStub(env: Pick<Env, "SETTINGS">, key: string) {
-  return env.SETTINGS.getByName(`slack-intake:${threadKey(key)}`)
+  return env.SETTINGS.getByName(backend.slackIntakeStubName({ key }).name)
 }
 
-async function pendingRows(storage: IntakeStorage) {
-  const rows = await storage.list<Pending>({ prefix: PENDING })
-  return [...rows.values()].sort((left, right) => left.sequence - right.sequence)
+function intakeResponse(plan: SlackIntakeResponsePlanJson): Response {
+  const headers: Record<string, string> = {}
+  if (plan.allow !== null) headers.allow = plan.allow
+  if (plan.cacheControl !== null) headers["cache-control"] = plan.cacheControl
+  if (!plan.json) return new Response(plan.body as string | null, { status: plan.status, headers })
+  return Response.json(plan.body, { status: plan.status, headers })
 }
 
-async function digestInput(input: Intake) {
-  // The first receipt owns the route and app origin even if a replay arrives elsewhere.
-  const { event, replyTs } = input.dispatch
-  const bytes = new TextEncoder().encode(JSON.stringify([input.teamID ?? null, event, replyTs ?? null]))
-  const digest = await crypto.subtle.digest("SHA-256", bytes)
-  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("")
-}
-
-function intactReceipt(receipt: Receipt | undefined, now: number): Receipt | undefined {
-  return receipt && now - receipt.finishedAt < RETENTION_MS ? receipt : undefined
-}
-
-async function armHead(txn: DurableObjectTransaction, head: Pending | undefined) {
-  if (head) await txn.setAlarm(head.nextAt)
-  else await txn.deleteAlarm()
+async function applyAlarm(txn: DurableObjectTransaction, alarm: SlackIntakeAlarmPlanJson): Promise<void> {
+  if (alarm.kind === "set") await txn.setAlarm(alarm.nextAt)
+  else if (alarm.kind === "delete") await txn.deleteAlarm()
 }
 
 /** Receipt and wake commit together before Slack gets a successful acknowledgement. */
@@ -94,128 +56,127 @@ async function accept(storage: DurableObjectStorage, input: Intake, digest: stri
   const id = input.dispatch.eventID
   const now = Date.now()
   const result = await storage.transaction(async txn => {
-    const [saved, pending] = await Promise.all([txn.get<Receipt>(HISTORY + id), pendingRows(txn)])
-    const prior = pending.find(row => row.eventID === id) ?? intactReceipt(saved, now)
-    if (prior) {
-      if (prior.digest !== digest) return { status: 409, error: "Slack event identity conflict" }
-      await armHead(txn, pending[0])
-      return { status: 202, key: prior.key }
+    const [saved, pending] = await Promise.all([
+      txn.get<Receipt>(HISTORY + id),
+      txn.list<Pending>({ prefix: PENDING }),
+    ])
+    const plan = backend.slackIntakeAcceptPlan({
+      input, digest, now, saved: saved ?? null, pending: pendingMetadata(pending),
+    })
+    if (plan.action === "reply") {
+      await applyAlarm(txn, plan.alarm)
+      return plan.response
     }
-    if (pending.length >= MAX_PENDING) return { status: 503, error: "Slack intake is full" }
-    const sequence = ((await txn.get<number>(SEQUENCE)) ?? 0) + 1
-    const row: Pending = { eventID: id, key: input.key, digest, attempts: 0, receivedAt: now, nextAt: now, sequence, input }
-    await txn.put({ [PENDING + id]: row, [SEQUENCE]: sequence })
-    await armHead(txn, pending[0] ?? row)
-    return { status: 202, key: row.key }
+    const sequence = await txn.get<number>(SEQUENCE)
+    const store = backend.slackIntakeAcceptStorePlan({
+      input, digest, now, currentSequence: sequence ?? null,
+    })
+    await txn.put(store.put)
+    await applyAlarm(txn, plan.alarm)
+    return plan.response
   })
-  return result.status === 202
-    ? Response.json({ key: result.key }, { status: 202 })
-    : Response.json({ error: result.error }, { status: result.status })
+  return intakeResponse(result)
 }
 
 async function status(storage: DurableObjectStorage, key: string) {
-  const [pending, history] = await Promise.all([pendingRows(storage), storage.list<Receipt>({ prefix: HISTORY })])
-  const recent = [...history.values()].filter(row => intactReceipt(row, Date.now()))
-  const deliveries = [...pending.map(row => ({ ...row, state: "pending" as const })), ...recent]
-    .filter(row => row.key === key).sort((left, right) => right.sequence - left.sequence)
-    .slice(0, MAX_HISTORY)
-    .map(row => ({
-      eventID: row.eventID, state: row.state, attempts: row.attempts, receivedAt: row.receivedAt,
-      ...("reason" in row ? { reason: row.reason } : {}),
-    }))
-  return Response.json({ deliveries }, { headers: { "cache-control": "no-store" } })
+  const [pending, history] = await Promise.all([
+    storage.list<Pending>({ prefix: PENDING }),
+    storage.list<Receipt>({ prefix: HISTORY }),
+  ])
+  const plan = backend.slackIntakeStatusPlan({
+    key, observedAt: Array.from(history.values(), () => Date.now()), pending: pendingMetadata(pending), history: [...history.values()],
+  })
+  return intakeResponse(plan)
 }
 
 export async function handleSlackIntake(request: Request, storage: DurableObjectStorage): Promise<Response> {
-  if (request.method === "GET") {
-    const key = new URL(request.url).searchParams.get("key")
-    if (!key || !KEY_PATTERN.test(key)) return Response.json({ error: "invalid conversation key" }, { status: 400 })
-    return status(storage, key)
-  }
-  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } })
+  const requestPlan = backend.slackIntakeRequestPlan({
+    method: request.method,
+    queryKey: request.method === "GET" ? new URL(request.url).searchParams.get("key") : null,
+  })
+  if (requestPlan.action === "reply") return intakeResponse(requestPlan.response)
+  if (requestPlan.action === "status") return status(storage, requestPlan.key)
   const body = await request.text()
-  if (new TextEncoder().encode(body).byteLength > MAX_EVENT_BYTES) return Response.json({ error: "Slack event is too large" }, { status: 413 })
-  const parsed = intake.safeParse(parseBody(body))
-  if (!parsed.success) return Response.json({ error: "invalid Slack event" }, { status: 400 })
-  return accept(storage, parsed.data, await digestInput(parsed.data))
+  const byteLength = new TextEncoder().encode(body).byteLength
+  const bodyPlan = backend.slackIntakeBodyPlan({ byteLength, payload: byteLength > INTAKE.maxEventBytes ? null : parseBody(body) })
+  if (bodyPlan.action === "reply") return intakeResponse(bodyPlan.response)
+  return accept(storage, bodyPlan.intake, await sha256Hex(JSON.stringify(bodyPlan.identity)))
 }
 
 function parseBody(body: string): unknown {
   try { return JSON.parse(body) } catch { return null }
 }
 
-function retryTime(attempts: number): number {
-  return BACKOFF_MS[attempts - 1] ?? BACKOFF_MS.at(-1) ?? 0
-}
-
-async function complete(txn: DurableObjectTransaction, row: Pending, result: Terminal) {
-  const { eventID: id, key, digest, attempts, receivedAt } = row
-  const finishedAt = Date.now()
-  const receipt: Receipt = { eventID: id, key, digest, attempts, receivedAt, finishedAt, sequence: row.sequence, ...result }
-  await txn.put(HISTORY + id, receipt)
-  await txn.delete(PENDING + id)
+async function applyComplete(
+  txn: DurableObjectTransaction,
+  complete: SlackIntakeCompletePlanJson,
+  finishedAt: number,
+): Promise<void> {
+  await txn.put(complete.receiptKey, complete.receipt)
+  await txn.delete(complete.pendingKey)
   const history = await txn.list<Receipt>({ prefix: HISTORY })
-  const ordered = [...history.entries()].sort(([, left], [, right]) => right.sequence - left.sequence)
-  const expired = ordered.filter(([, entry], index) => index >= MAX_HISTORY || !intactReceipt(entry, finishedAt)).map(([entryKey]) => entryKey)
-  await Promise.all([expired.slice(0, 128), expired.slice(128)].filter(keys => keys.length).map(keys => txn.delete(keys)))
-  await armHead(txn, (await pendingRows(txn))[0])
+  const prune = backend.slackIntakeHistoryPrunePlan({
+    entries: [...history.entries()], now: finishedAt,
+  })
+  if (prune.batches.length > 0) {
+    await Promise.all(prune.batches.map(keys => txn.delete(keys)))
+  }
+  const pending = await txn.list<Pending>({ prefix: PENDING })
+  await applyAlarm(txn, backend.slackIntakeAlarmPlan({ rows: pendingMetadata(pending) }))
 }
 
 /** Reserve a retry before crossing the DO boundary so a crash leaves a durable wake. */
 function claimDelivery(storage: DurableObjectStorage): Promise<Pending | undefined> {
   return storage.transaction(async txn => {
-    const row = (await pendingRows(txn))[0]
-    if (!row) return undefined
-    const now = Date.now()
-    if (row.nextAt > now) {
-      await armHead(txn, row)
+    const rows = await txn.list<Pending>({ prefix: PENDING })
+    const plan = backend.slackIntakeClaimPlan({ rows: pendingMetadata(rows), now: rows.size ? Date.now() : 0 })
+    if (plan.action === "idle") {
+      await applyAlarm(txn, plan.alarm)
       return undefined
     }
-    if (row.attempts >= MAX_ATTEMPTS) {
-      await complete(txn, row, { state: "unconfirmed", reason: "retry-exhausted" })
+    if (plan.action === "complete") {
+      const finishedAt = Date.now()
+      const complete = backend.slackIntakeCompletePlan({
+        row: plan.row, result: plan.result, finishedAt,
+      })
+      await applyComplete(txn, complete, finishedAt)
       return undefined
     }
-    const attempts = row.attempts + 1
-    const claimed = { ...row, attempts, nextAt: now + DISPATCH_TIMEOUT_MS + retryTime(attempts) }
-    await txn.put(PENDING + row.eventID, claimed)
-    await armHead(txn, claimed)
+    const original = [...rows.values()][plan.claimed.input]
+    if (!original) throw new Error("Slack intake claim referenced a missing row")
+    const claimed = { ...plan.claimed, input: original.input }
+    await txn.put(plan.putKey, claimed)
+    await applyAlarm(txn, plan.alarm)
     return claimed
   })
 }
 
-const handledResponse = z.object({
-  ok: z.literal(true), duplicate: z.boolean().optional(), unconfirmed: z.boolean().optional(),
-  queued: z.boolean().optional(), image: z.string().optional(),
-})
-
 async function forwardingResult(response: Response): Promise<DispatchResult> {
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {})
-    if (response.status >= 500 || response.status === 429) return { state: "retry", reason: "dispatch-unavailable" }
-    return { state: "failed", reason: `dispatch-http-${response.status}` }
+  const http = backend.slackIntakeForwardHttpPlan({ ok: response.ok, status: response.status })
+  if (http.result !== null) {
+    if (http.cancelBody) await response.body?.cancel().catch(() => {})
+    return http.result
   }
-  const body = handledResponse.safeParse(await response.json().catch(() => null))
-  if (!body.success) return { state: "retry", reason: "invalid-dispatch-ack" }
-  if (body.data.duplicate || body.data.unconfirmed) return { state: "unconfirmed", reason: "dispatch-outcome-unknown" }
-  if (body.data.queued === false || body.data.image) return { state: "failed", reason: "conversation-refused-event" }
-  return { state: "delivered" }
+  const body = await response.json().catch(() => null)
+  return backend.slackIntakeForwardAckPlan({ payload: body })
 }
 
 async function forward(env: Env, row: Pending, signal: AbortSignal): Promise<DispatchResult> {
   const { key, teamID, dispatch: { event: { user, channel } } } = row.input
   const authorization = await slackDispatchAccess(env, { key, teamID, user, channel })
-  if (authorization === "retry") return { state: "retry", reason: "tenancy-unavailable" }
-  if (authorization === "denied") return { state: "failed", reason: "authorization-changed" }
+  if (authorization === "retry") return INTAKE.retryAccess
+  if (authorization === "denied") return INTAKE.denied
   signal.throwIfAborted()
+  const body = backend.slackIntakeForwardBodyPlan({ input: row.input }).body
   const response = await conversationStub(env, row.key).fetch("https://conversation/slack", {
-    method: "POST", body: JSON.stringify({ ...row.input.dispatch, teamID: row.input.teamID }), signal,
+    method: "POST", body: JSON.stringify(body), signal,
   })
   return forwardingResult(response)
 }
 
 async function dispatch(env: Env, row: Pending): Promise<DispatchResult> {
   const controller = new AbortController()
-  const retry = { state: "retry", reason: "dispatch-unavailable" } as const
+  const retry = INTAKE.unavailable
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<DispatchResult>(resolve => {
     timer = setTimeout(() => { controller.abort(); resolve(retry) }, DISPATCH_TIMEOUT_MS)
@@ -227,30 +188,31 @@ async function dispatch(env: Env, row: Pending): Promise<DispatchResult> {
   }
 }
 
-function terminalResult(result: DispatchResult, attempts: number): Terminal {
-  if (result.state === "retry") return { state: "unconfirmed", reason: "retry-exhausted" }
-  if (result.state === "failed" && attempts > 1) return { state: "unconfirmed", reason: "prior-dispatch-unknown" }
-  return result
-}
-
 export async function drainSlackIntake(storage: DurableObjectStorage, env: Env): Promise<void> {
   const row = await claimDelivery(storage)
   if (!row) return
   const result = await dispatch(env, row)
   const terminal = await storage.transaction(async txn => {
     const current = await txn.get<Pending>(PENDING + row.eventID)
-    if (current?.sequence !== row.sequence || current.attempts !== row.attempts) return
-    if (result.state === "retry" && row.attempts < MAX_ATTEMPTS) {
-      const next = { ...row, nextAt: Date.now() + retryTime(row.attempts) }
-      await txn.put(PENDING + row.eventID, next)
-      await armHead(txn, next)
+    const plan = backend.slackIntakeDrainPlan({ row, current: current ?? null, result })
+    if (plan.action === "ignore") return
+    if (plan.action === "retry") {
+      const now = Date.now()
+      const retry = backend.slackIntakeRetryPlan({ row, now })
+      await txn.put(retry.putKey, retry.row)
+      await applyAlarm(txn, retry.alarm)
       return
     }
-    const outcome = terminalResult(result, row.attempts)
-    await complete(txn, row, outcome)
-    return outcome
+    const now = Date.now()
+    const complete = backend.slackIntakeCompletePlan({
+      row, result: plan.terminalResult, finishedAt: now,
+    })
+    await applyComplete(txn, complete, now)
+    return plan.terminalResult
   })
   if (terminal && terminal.state !== "delivered") {
-    logEvent("slack.intake.delivery", { conversationKey: row.key, state: terminal.state, reason: terminal.reason, attempts: row.attempts })
+    logEvent("slack.intake.delivery", {
+      conversationKey: row.key, state: terminal.state, reason: terminal.reason, attempts: row.attempts,
+    })
   }
 }

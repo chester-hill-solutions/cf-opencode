@@ -6,7 +6,8 @@ import {
   Sidebar, SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem,
   SidebarProvider, SidebarTrigger, Spinner, Toolbar, Typography, useSidebar,
 } from "@aboiteau/ui"
-import { agentKeyPrefix, conversationKey, type AgentRef } from "../../src/tenancy"
+import type { AgentRef } from "../../src/tenancy"
+import { agentKeyPrefix, conversationKey } from "../shared/contracts/tenancy"
 import { activeAgent } from "../shared/agent-scope"
 import { AgentSwitcher } from "../shared/agent-switcher"
 import { usePendingWorkRequests, useSession } from "../shared/session"

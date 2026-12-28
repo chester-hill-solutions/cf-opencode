@@ -1,4 +1,3 @@
-import { z } from "zod"
 import type { Env } from "../env"
 import type { ConversationStore, AutomationScope } from "../state"
 import { readBoundedJsonResponse } from "../http-json"
@@ -7,21 +6,22 @@ import { DEFAULT_AGENT, conversationSettings } from "../vault"
 import { modelCredential } from "../provider-channel/keys"
 import { parseConversationKey } from "../tenancy"
 import { readGitHubReviewRepository } from "../github-review-source"
-import { deriveGitHubReviewWebhookSecret, GITHUB_REVIEW_DELIVERY_PATH, githubReviewWebhookPath } from "../github-review-webhook"
-import { githubReviewPreviewInput } from "../github-review-preview-contract"
+import { deriveGitHubReviewWebhookSecret, githubReviewWebhookPath } from "../github-review-webhook"
 import { GitHubReviewAccounting, parseGitHubReviewProviderConfig } from "./github-review-accounting"
 import { GitHubReviewJournal, sameReviewScope, type ReviewDelivery, type ReviewScope, type ReviewSettings } from "./github-review-journal"
 import { GitHubReviewRunner } from "./github-review-runner"
+import { githubReviewAutomationBackend } from "../blood/api-github-review-automation"
+import { automationsBackend } from "../blood/api-automations"
 
-const RULE_PATH = "/workspace/automation/github/review"
-const CONNECTION_PATH = `${RULE_PATH}/connection`
-const ruleInput = githubReviewPreviewInput.omit({ pullNumber: true }).extend({
-  expectedRevision: z.number().int().positive().nullable(),
-  expectedBindingID: z.string().uuid(),
-  enabled: z.boolean(),
-  task: z.string().trim().min(1).max(4096).refine(task => new TextEncoder().encode(task).byteLength <= 4096),
-})
-type RuleInput = z.infer<typeof ruleInput>
+type RuleInput = {
+  reviewer: { kind: "user" | "team"; id: number }
+  baseBranch: string
+  requiredLabels: string[]
+  expectedRevision: number | null
+  expectedBindingID: string
+  enabled: boolean
+  task: string
+}
 
 interface AutomationOptions {
   env: Env
@@ -38,16 +38,17 @@ function reply(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } })
 }
 
-function method(allow: string): Response {
-  return new Response("method not allowed", { status: 405, headers: { allow } })
+function errorResponse(kind: string): Response {
+  const plan = githubReviewAutomationBackend.githubReviewAutomationErrorPlan(kind)
+  return Response.json({ error: plan.error }, { status: plan.status, headers: { "cache-control": plan.cacheControl } })
 }
 
 export function isGitHubReviewRead(request: Request, path: string): boolean {
-  return request.method === "GET" && (path === RULE_PATH || path === CONNECTION_PATH)
+  return githubReviewAutomationBackend.githubReviewAutomationIsRead(request.method, path)
 }
 
 export function isGitHubReviewPath(path: string): boolean {
-  return path === GITHUB_REVIEW_DELIVERY_PATH || path === RULE_PATH || path === CONNECTION_PATH
+  return githubReviewAutomationBackend.githubReviewAutomationIsPath(path)
 }
 
 export class GitHubReviewAutomation {
@@ -82,9 +83,9 @@ export class GitHubReviewAutomation {
 
   private async scope(): Promise<ReviewScope | undefined> {
     const scope = await this.options.scope()
-    if (!scope?.bindingID) return undefined
+    if (!scope || !automationsBackend.automationsReviewScopeReady(scope) || !scope.bindingID) return undefined
     const binding = (await this.options.store.get()).workspaceRepository
-    if (binding?.bindingID !== scope.bindingID) return undefined
+    if (!binding || !automationsBackend.automationsReviewBindingMatches(scope, binding)) return undefined
     return { profileID: scope.profileID, bindingID: scope.bindingID, repository: new URL(binding.repository).pathname.slice(1) }
   }
 
@@ -99,79 +100,91 @@ export class GitHubReviewAutomation {
   hasUnresolved() { return this.journal.hasUnresolved() }
 
   fetch(request: Request, path: string): Promise<Response> {
-    if (path === GITHUB_REVIEW_DELIVERY_PATH) return this.deliver(request)
-    if (path === CONNECTION_PATH) return request.method === "GET" ? this.connection() : Promise.resolve(method("GET"))
-    if (path !== RULE_PATH) return Promise.resolve(reply({ error: "not found" }, 404))
-    if (request.method === "GET") return this.read()
-    if (request.method === "PUT") return this.save(request)
-    return Promise.resolve(method("GET, PUT"))
+    const route = githubReviewAutomationBackend.githubReviewAutomationRoute(request.method, path)
+    if (route.action === "not_found") return Promise.resolve(reply({ error: route.error }, route.status))
+    if (route.action === "method_not_allowed") {
+      return Promise.resolve(new Response(route.message, { status: route.status, headers: { allow: route.allow } }))
+    }
+    if (route.action === "deliver") return this.deliver(request)
+    if (route.action === "connection") return this.connection()
+    if (route.action === "read") return this.read()
+    if (route.action === "save") return this.save(request)
+    return Promise.resolve(errorResponse("not_found"))
   }
 
   private async read(): Promise<Response> {
-    const { rule, pending, recent, unconfirmed } = await this.journal.get()
-    return reply({ rule, pending: pending.map(run => run.receipt), recent, unconfirmed: unconfirmed ?? null })
+    return reply(githubReviewAutomationBackend.githubReviewAutomationReadView(await this.journal.get()))
   }
 
   private async connection(): Promise<Response> {
     const { rule } = await this.journal.get()
     const key = this.options.key()
     const master = this.options.env.GITHUB_REVIEW_WEBHOOK_KEY
-    if (!rule || !key || !sameReviewScope(rule.scope, await this.scope())) return reply({ error: "GitHub review rule is unavailable" }, 409)
-    if (!master) return reply({ error: "GitHub webhooks are not configured" }, 503)
+    if (!rule || !key || !githubReviewAutomationBackend.githubReviewAutomationConnectionPrecheck(rule, key)) return errorResponse("rule_unavailable")
+    const scope = await this.scope()
+    const gate = githubReviewAutomationBackend.githubReviewAutomationConnectionGate({ rule, key, scope: scope ?? null, master: master ?? null })
+    if (gate !== "derive" || !master) return errorResponse(gate === "derive" ? "webhooks_unconfigured" : gate)
     const secret = await deriveGitHubReviewWebhookSecret(master, key, rule.ruleID).catch(() => undefined)
-    if (!secret) return reply({ error: "GitHub webhooks are not configured" }, 503)
-    return reply({ path: githubReviewWebhookPath(key, rule.ruleID), secret, event: "pull_request" })
+    return this.connectionReply(rule, key, secret)
+  }
+
+  private connectionReply(rule: ReviewSettings, key: string, secret: string | undefined): Response {
+    if (!secret || !githubReviewAutomationBackend.githubReviewAutomationConnectionSecretGate(secret)) return errorResponse("webhooks_unconfigured")
+    const replyPath = githubReviewWebhookPath(key, rule.ruleID)
+    return reply(githubReviewAutomationBackend.githubReviewAutomationConnectionReply(replyPath, secret))
   }
 
   private async save(request: Request): Promise<Response> {
     const body = await readBoundedJsonResponse(new Response(request.body, { headers: request.headers }), 16 * 1024, 5000).catch(() => null)
-    const parsed = ruleInput.safeParse(body)
-    if (!parsed.success) return reply({ error: "Invalid GitHub review settings" }, 400)
-    const input = parsed.data
+    const parsed = githubReviewAutomationBackend.githubReviewAutomationParseRuleInput<RuleInput>(body)
+    if (!parsed.ok || parsed.value === null) return errorResponse("invalid_settings")
+    const input = parsed.value
     const next = await this.prepareRule(input)
     if (next instanceof Response) return next
     const saved = await this.options.lock(async () => {
       if (!sameReviewScope(next.scope, await this.scope())) return false
       return this.journal.save(input.expectedRevision, next)
     })
-    return saved ? this.read() : reply({ error: "GitHub review settings or repository changed" }, 409)
+    return githubReviewAutomationBackend.githubReviewAutomationSaveOutcome(saved) === "read" ? this.read() : errorResponse("save_conflict")
   }
 
   private async prepareRule(input: RuleInput): Promise<ReviewSettings | Response> {
-    if (input.enabled && !await this.available()) return reply({ error: "GitHub webhooks and the report provider must be configured" }, 503)
+    if (input.enabled && !await this.available()) return errorResponse("provider_unconfigured")
     const scope = await this.scope()
-    if (!scope || scope.bindingID !== input.expectedBindingID) return reply({ error: "The selected Work repository changed" }, 409)
+    if (!scope || !automationsBackend.automationsVerifyBinding(scope, input.expectedBindingID)) return errorResponse("repository_changed")
     const { rule: previous } = await this.journal.get()
-    if ((previous?.revision ?? null) !== input.expectedRevision) return reply({ error: "GitHub review settings changed" }, 409)
+    if (!githubReviewAutomationBackend.githubReviewAutomationRevisionMatches(previous ?? null, input.expectedRevision)) return errorResponse("settings_changed")
     return this.buildRule(input, scope, previous)
   }
 
   private async buildRule(input: RuleInput, scope: ReviewScope, previous: ReviewSettings | null): Promise<ReviewSettings | Response> {
-    const existing = sameReviewScope(previous?.scope, scope) ? previous : null
-    const repositoryID = existing?.repositoryID ?? (await readGitHubReviewRepository({ repository: scope.repository, token: await this.token(scope.repository) }).catch(() => null))?.repositoryID
-    if (!repositoryID) return reply({ error: "The bound GitHub repository could not be verified" }, 503)
-    return {
-      ruleID: existing?.ruleID ?? crypto.randomUUID(), revision: (input.expectedRevision ?? 0) + 1,
-      scope, repositoryID, repository: scope.repository, task: input.task, enabled: input.enabled,
-      reviewer: input.reviewer, baseBranch: input.baseBranch, labels: input.requiredLabels,
+    const basis = githubReviewAutomationBackend.githubReviewAutomationRuleBasis(previous ?? null, scope)
+    let repositoryID = basis.repositoryID
+    if (repositoryID === null) {
+      repositoryID = (await readGitHubReviewRepository({ repository: scope.repository, token: await this.token(scope.repository) }).catch(() => null))?.repositoryID ?? null
     }
+    if (!githubReviewAutomationBackend.githubReviewAutomationRepositoryGate(repositoryID)) return errorResponse("repository_unverified")
+    const newRuleID = basis.ruleID === null ? crypto.randomUUID() : null
+    return githubReviewAutomationBackend.githubReviewAutomationBuildRule<ReviewSettings>({ input, scope, basis, repositoryID, newRuleID })
   }
 
   private async available(): Promise<boolean> {
     const { GITHUB_REVIEW_WEBHOOK_KEY: master } = this.options.env
     const key = this.options.key()
-    if (!master || !key || !await this.providerCredential() || !this.providerConfig()) return false
+    if (!master || !key) return false
+    const provider = await this.providerCredential()
+    if (!githubReviewAutomationBackend.githubReviewAutomationAvailableCredentials(master, key, provider ?? null)) return false
+    if (!githubReviewAutomationBackend.githubReviewAutomationAvailableConfig(this.providerConfig() ?? null)) return false
     return Boolean(await deriveGitHubReviewWebhookSecret(master, key, "00000000-0000-4000-8000-000000000000").catch(() => undefined))
   }
 
   private async deliver(request: Request): Promise<Response> {
-    if (request.method !== "POST") return method("POST")
     const body = await request.json() as ReviewDelivery
     return this.options.lock(async () => {
       const scope = await this.scope()
       if (!scope) return new Response(null, { status: 204 })
       const accepted = await this.journal.deliver(body, scope)
-      return new Response(null, { status: accepted === "ack" ? 204 : 503 })
+      return new Response(null, { status: githubReviewAutomationBackend.githubReviewAutomationDeliveryStatus(accepted) })
     })
   }
 }

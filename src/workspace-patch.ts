@@ -1,46 +1,55 @@
-export const WORKSPACE_PATCH_MAX_BYTES = 4 * 1024 * 1024
-export const WORKSPACE_PATCH_HEADER_MAX_BYTES = 1024
-const patchTitle = "Aboiteau workspace patch v1\n"
+/**
+ * Workspace patch metadata. Validation, header parsing and byte-count checks
+ * run in blood/backend/workspace_patch.blood.
+ */
+import { workBackend as backend } from "./blood/api-work"
+import {
+  type ParseWorkspacePatch, type WorkspacePatchRevision, patchError,
+  WORKSPACE_PATCH_HEADER_MAX_BYTES, WORKSPACE_PATCH_MAX_BYTES,
+} from "./workspace-patch-contract"
 
-export interface WorkspacePatchRevision {
-  base: string
-  commit: string
-  tree: string
-}
+export { type WorkspacePatchRevision, WORKSPACE_PATCH_HEADER_MAX_BYTES, WORKSPACE_PATCH_MAX_BYTES }
 
-function isOID(value: unknown): value is string {
-  return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
-}
+if (backend.workspacePatchHeaderMaxBytes() !== WORKSPACE_PATCH_HEADER_MAX_BYTES ||
+    backend.workspacePatchMaxBytes() !== WORKSPACE_PATCH_MAX_BYTES) throw new Error("Patch limits disagree with Blood")
 
 export function parseWorkspacePatchRevision(base: unknown, commit: unknown, tree: unknown): WorkspacePatchRevision {
-  if (!isOID(base) || !isOID(commit) || !isOID(tree) || tree.length !== base.length || commit.length !== base.length) {
-    throw new Error("A patch requires the full reviewed base, commit and tree IDs.")
+  const revision = backend.parseWorkspacePatchRevision(base, commit, tree)
+  if (revision === undefined) {
+    throw new Error(patchError.revision)
   }
-  return { base, commit, tree }
+  return { base: revision.base, commit: revision.commit, tree: revision.tree }
 }
 
 export function workspacePatchFilename(commit: string): string {
-  return `aboiteau-${commit.slice(0, 12)}.patch`
+  return backend.workspacePatchFilename(commit)
 }
 
 export function workspacePatchHeader(repository: string, revision: WorkspacePatchRevision, diffBytes?: number): string {
-  return `${patchTitle}${JSON.stringify({ repository, ...revision, diffBytes })}\n\n`
+  return backend.workspacePatchHeader(repository, revision, diffBytes)
 }
 
-/** Read only the metadata as text. The Git patch itself may have non-UTF-8 bytes. */
-export function parseWorkspacePatch(
-  bytes: Uint8Array<ArrayBuffer>, expectedRepository?: string, options?: { requireDiffBytes: boolean },
-): { revision: WorkspacePatchRevision; diff: Uint8Array<ArrayBuffer> } {
-  const end = bytes.subarray(0, WORKSPACE_PATCH_HEADER_MAX_BYTES).indexOf(10, patchTitle.length)
-  const header = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes.subarray(0, Math.max(0, end)))
-  if (!header.startsWith(patchTitle) || bytes[end + 1] !== 10) throw new Error("The file has no Aboiteau patch metadata.")
-  const { repository, base, commit, tree, diffBytes } = JSON.parse(header.slice(patchTitle.length)) as Record<string, unknown>
-  if (expectedRepository !== undefined && repository !== expectedRepository) throw new Error("The patch belongs to a different repository.")
-  const diff = bytes.subarray(end + 2)
-  if (diff.byteLength > WORKSPACE_PATCH_MAX_BYTES) throw new Error("The patch exceeds the 4 MiB size limit.")
-  // Older v1 patches omit the count. Never infer completeness from the last Git line.
-  if ((options?.requireDiffBytes || diffBytes !== undefined) && diffBytes !== diff.byteLength) {
-    throw new Error("The patch byte count does not match its header. Refresh Review and download the patch again.")
+export const parseWorkspacePatch: ParseWorkspacePatch = (bytes, expectedRepository, options) => {
+  const result = backend.parseWorkspacePatch(bytes, expectedRepository)
+  if (result.code === 1) throw new Error(patchError.metadata)
+  if (result.code === 2) throw new Error(patchError.repository)
+  if (result.code === 3) throw new Error(patchError.size)
+  if (result.code === 4 || invalidRequiredCount(bytes, result, options)) {
+    throw new Error(patchError.count)
   }
-  return { revision: parseWorkspacePatchRevision(base, commit, tree), diff }
+  if (result.code === 5) throw new Error(patchError.revision)
+  if (result.code === 6) throw new TypeError("The encoded data was not valid for encoding utf-8")
+  if (result.code !== 0) throw new Error(patchError.metadata)
+  return {
+    revision: { base: result.base, commit: result.commit, tree: result.tree },
+    diff: bytes.subarray(result.diff_offset),
+  }
+}
+
+// Blood checks a supplied count. New snapshots also require it to be present.
+function invalidRequiredCount(bytes: Uint8Array, result: { code: number; diff_offset: number }, options?: { requireDiffBytes: boolean }): boolean {
+  if (result.code !== 0 || !options?.requireDiffBytes) return false
+  const header = new TextDecoder().decode(bytes.subarray(0, result.diff_offset - 2))
+  const metadata: unknown = JSON.parse(header.slice(header.indexOf("\n") + 1))
+  return !metadata || typeof metadata !== "object" || !("diffBytes" in metadata) || metadata.diffBytes !== bytes.byteLength - result.diff_offset
 }

@@ -1,4 +1,5 @@
 import type { ContainerPort } from "../opencode"
+import { runtimeAccessBackend as backend } from "../blood/api-runtime-access"
 import { RuntimeUseGate } from "./runtime-gate"
 
 export interface RuntimeIdentity {
@@ -16,6 +17,15 @@ export interface ConversationRuntimeAccessOptions {
   onUseComplete?(): Promise<void> | void
 }
 
+function warmGate(identity: RuntimeIdentity) {
+  return backend.runtimeAccessWarmGate({
+    ready: Boolean(identity.ready),
+    running: Boolean(identity.running),
+    portPresent: Boolean(identity.port),
+    generationPresent: Boolean(identity.generation),
+  })
+}
+
 /** Serializes preparation and destructive transitions against active runtime use. */
 export class ConversationRuntimeAccess {
   private readonly gate = new RuntimeUseGate()
@@ -30,8 +40,7 @@ export class ConversationRuntimeAccess {
   get activityEpoch(): number { return this.demandEpoch }
   /** Whether a runtime can be borrowed without preparing one. */
   get warm(): boolean {
-    const identity = this.options.identity()
-    return identity.ready && identity.running && Boolean(identity.port && identity.generation)
+    return warmGate(this.options.identity()).ok
   }
 
   prepare(): Promise<ContainerPort> {
@@ -51,20 +60,29 @@ export class ConversationRuntimeAccess {
     for (;;) {
       await this.prepare()
       const captured = this.options.identity()
+      const port = captured.port
       let invoked = false
       let result: { matched: false } | { matched: true; value: T }
       try {
         result = await this.gate.use(async () => {
           await this.options.assertAvailable?.()
           const current = this.options.identity()
-          if (!captured.ready || !captured.running || !captured.port ||
-            current.ready !== true || current.running !== true ||
-            current.port !== captured.port || current.generation !== captured.generation) {
-            return { matched: false as const }
-          }
+          const matched = backend.runtimeAccessReadyMatch({
+            capturedReady: Boolean(captured.ready),
+            capturedRunning: Boolean(captured.running),
+            capturedPortPresent: Boolean(port),
+            currentReady: current.ready === true,
+            currentRunning: current.running === true,
+            samePort: current.port === port,
+            capturedGenerationPresent: captured.generation !== undefined,
+            capturedGeneration: captured.generation ?? "",
+            currentGenerationPresent: current.generation !== undefined,
+            currentGeneration: current.generation ?? "",
+          })
+          if (!matched || !port) return { matched: false as const }
 
           invoked = true
-          return { matched: true as const, value: await operation(captured.port) }
+          return { matched: true as const, value: await operation(port) }
         })
       } finally {
         // Completion hooks may do checkpoint work, so run them after releasing
@@ -82,11 +100,11 @@ export class ConversationRuntimeAccess {
     return this.gate.use(async () => {
       await this.options.assertAvailable?.()
       const identity = this.options.identity()
-      if (!identity.ready || !identity.running || !identity.port || !identity.generation) {
-        throw new Error("warm runtime unavailable")
-      }
+      const gate = warmGate(identity)
+      const port = identity.port
+      if (!gate.ok || !port) throw new Error(gate.error)
       await this.options.assertWarm?.()
-      return operation(identity.port)
+      return operation(port)
     })
   }
 

@@ -1,0 +1,349 @@
+namespace aboiteau.backend
+
+// Pure workspace-preflight route policy from
+// src/conversation/workspace-preflight-route.ts.
+//
+// GET-only method dispatch, warm/control-token gate, control fetch and bounded
+// body-read descriptor, response status/body parse gate, report schema-version
+// classification, feedback overlay plus canonical report validation/projection,
+// response header mutation plan and process-failure not-running/unavailable
+// replies live here. Request/Response construction, headers cloning, TextDecoder
+// and JSON parsing, body streaming through readWorkspaceCheckBytes,
+// AbortSignal timeouts, container control I/O, feedback capability reads,
+// Error throwing and async orchestration stay in TypeScript. This module reuses
+// workspace_preflight.blood validation/projection, conversation_admissions.blood
+// ordered object spread and abi.blood JSON/UTF helpers instead of duplicating.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level shape
+// returns -2, a too-small output buffer returns -1).
+
+pub const WPR_URL: str = "http://container/workspace/preflight"
+pub const WPR_ALLOW: str = "GET"
+pub const WPR_METHOD_MESSAGE: str = "method not allowed"
+pub const WPR_METHOD_BODY: str = "{\"error\":\"method not allowed\"}"
+pub const WPR_NO_STORE: str = "no-store"
+pub const WPR_NOT_RUNNING_CODE: str = "WORKSPACE_NOT_RUNNING"
+pub const WPR_NOT_RUNNING_ERROR: str = "Workspace inspection requires an already running workspace. Use the existing message/start workflow first."
+pub const WPR_UNAVAILABLE_CODE: str = "WORKSPACE_PREFLIGHT_UNAVAILABLE"
+pub const WPR_UNAVAILABLE_ERROR: str = "Workspace inspection is unavailable; retry later."
+pub const WPR_CONTROL_METHOD: str = "GET"
+pub const WPR_REDIRECT: str = "manual"
+pub const WPR_CONTROL_TIMEOUT_MS: f64 = 10_000.0
+pub const WPR_READ_TIMEOUT_MS: f64 = 10_000.0
+pub const WPR_MAX_BODY_BYTES: f64 = 262_144.0
+pub const WPR_REPORT_CONTENT_TYPE: str = "application/json"
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct WprMethodIn {
+    method: str
+}
+
+@derive(std.Json)
+pub struct WprRouteOut {
+    action: str
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WprGateIn {
+    warm: bool = false
+    controlToken: str = ""
+}
+
+@derive(std.Json)
+pub struct WprGateOut {
+    action: str
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WprControlOut {
+    url: str
+    method: str
+    timeoutMs: f64
+    redirect: str
+    maxBodyBytes: f64
+    readTimeoutMs: f64
+    cacheControl: str
+}
+
+@derive(Copy, std.Json)
+pub struct WprResponseGateIn {
+    status: f64 = 0.0
+    bodyPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WprResponseGateOut {
+    action: str
+}
+
+@derive(std.Json)
+pub struct WprResponseClassifyIn {
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WprResponseClassifyOut {
+    action: str
+}
+
+@derive(std.Json)
+pub struct WprResponsePlanIn {
+    value: std.json.Value = .Null
+    feedback: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WprResponsePlanOut {
+    action: str
+    error: str
+    body: str
+    cacheControl: str
+    contentType: str
+    deleteContentLength: bool
+}
+
+@derive(Copy, std.Json)
+pub struct WprFailureIn {
+    warm: bool = false
+    running: bool = false
+}
+
+@derive(std.Json)
+pub struct WprReplyOut {
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+// ---------------------------------------------------------------------------
+// Reply and plan builders
+
+priv fn wpr_not_running_body() -> str {
+    "{\"error\":\"${WPR_NOT_RUNNING_CODE}\",\"code\":\"${WPR_NOT_RUNNING_CODE}\",\"message\":\"${WPR_NOT_RUNNING_ERROR}\"}"
+}
+
+priv fn wpr_unavailable_body() -> str {
+    "{\"error\":\"${WPR_UNAVAILABLE_CODE}\",\"code\":\"${WPR_UNAVAILABLE_CODE}\",\"message\":\"${WPR_UNAVAILABLE_ERROR}\"}"
+}
+
+priv fn wpr_not_running_reply() -> WprReplyOut {
+    WprReplyOut {
+        status: 409.0,
+        cacheControl: WPR_NO_STORE.clone(),
+        body: wpr_not_running_body(),
+        allow: "",
+    }
+}
+
+priv fn wpr_unavailable_reply() -> WprReplyOut {
+    WprReplyOut {
+        status: 503.0,
+        cacheControl: WPR_NO_STORE.clone(),
+        body: wpr_unavailable_body(),
+        allow: "",
+    }
+}
+
+pub fn workspace_preflight_route_value(input: WprMethodIn) -> WprRouteOut {
+    if input.method == "GET" {
+        return WprRouteOut {
+            action: "inspect",
+            status: 0.0,
+            cacheControl: "",
+            body: "",
+            allow: "",
+        }
+    }
+    WprRouteOut {
+        action: "method_not_allowed",
+        status: 405.0,
+        cacheControl: "",
+        body: WPR_METHOD_BODY.clone(),
+        allow: WPR_ALLOW.clone(),
+    }
+}
+
+pub fn workspace_preflight_gate_value(input: WprGateIn) -> WprGateOut {
+    if input.warm && input.controlToken.len() > 0 {
+        return WprGateOut {
+            action: "proceed",
+            status: 0.0,
+            cacheControl: "",
+            body: "",
+            allow: "",
+        }
+    }
+    let reply = wpr_not_running_reply()
+    WprGateOut {
+        action: "reply",
+        status: reply.status,
+        cacheControl: reply.cacheControl,
+        body: reply.body,
+        allow: reply.allow,
+    }
+}
+
+pub fn workspace_preflight_control_plan_value() -> WprControlOut {
+    WprControlOut {
+        url: WPR_URL.clone(),
+        method: WPR_CONTROL_METHOD.clone(),
+        timeoutMs: WPR_CONTROL_TIMEOUT_MS,
+        redirect: WPR_REDIRECT.clone(),
+        maxBodyBytes: WPR_MAX_BODY_BYTES,
+        readTimeoutMs: WPR_READ_TIMEOUT_MS,
+        cacheControl: WPR_NO_STORE.clone(),
+    }
+}
+
+pub fn workspace_preflight_response_gate_value(input: WprResponseGateIn) -> WprResponseGateOut {
+    let parse = input.status == 200.0 && input.bodyPresent
+    WprResponseGateOut { action: if parse { "parse" } else { "passthrough" } }
+}
+
+priv fn wpr_schema_one(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    match ca_field_number(value, "schemaVersion") {
+        .Some(number) => number == 1.0,
+        .None => false,
+    }
+}
+
+pub fn workspace_preflight_response_classify_value(input: WprResponseClassifyIn) -> WprResponseClassifyOut {
+    if wpr_schema_one(input.value) {
+        WprResponseClassifyOut { action: "validate" }
+    } else {
+        WprResponseClassifyOut { action: "passthrough" }
+    }
+}
+
+pub fn workspace_preflight_response_plan_value(input: WprResponsePlanIn) -> WprResponsePlanOut {
+    if !wpr_schema_one(input.value) {
+        return WprResponsePlanOut {
+            action: "passthrough",
+            error: "",
+            body: "",
+            cacheControl: WPR_NO_STORE.clone(),
+            contentType: "",
+            deleteContentLength: false,
+        }
+    }
+    // Spread the container's record then override feedback, matching the
+    // TypeScript object literal order (existing key updates in place).
+    let record = ca_set(input.value, "feedback", input.feedback)
+    match workspace_preflight_validate_value(record) {
+        .Ok(body) => WprResponsePlanOut {
+            action: "report",
+            error: "",
+            body,
+            cacheControl: WPR_NO_STORE.clone(),
+            contentType: WPR_REPORT_CONTENT_TYPE.clone(),
+            deleteContentLength: true,
+        },
+        .Err(error) => WprResponsePlanOut {
+            action: "error",
+            error,
+            body: "",
+            cacheControl: WPR_NO_STORE.clone(),
+            contentType: "",
+            deleteContentLength: false,
+        },
+    }
+}
+
+pub fn workspace_preflight_failure_value(input: WprFailureIn) -> WprReplyOut {
+    if !input.warm || !input.running {
+        wpr_not_running_reply()
+    } else {
+        wpr_unavailable_reply()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn wpr_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WprMethodIn = try { std.json.decode_bytes<WprMethodIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WprRouteOut>(workspace_preflight_route_value(parsed)), mut out)
+}
+
+pub fn wpr_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WprGateIn = try { std.json.decode_bytes<WprGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WprGateOut>(workspace_preflight_gate_value(parsed)), mut out)
+}
+
+pub fn wpr_control_plan_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<WprControlOut>(workspace_preflight_control_plan_value()), mut out)
+}
+
+pub fn wpr_response_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WprResponseGateIn = try { std.json.decode_bytes<WprResponseGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WprResponseGateOut>(workspace_preflight_response_gate_value(parsed)), mut out)
+}
+
+pub fn wpr_response_classify_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WprResponseClassifyIn = try { std.json.decode_bytes<WprResponseClassifyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WprResponseClassifyOut>(workspace_preflight_response_classify_value(parsed)), mut out)
+}
+
+pub fn wpr_response_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WprResponsePlanIn = try { std.json.decode_bytes<WprResponsePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WprResponsePlanOut>(workspace_preflight_response_plan_value(parsed)), mut out)
+}
+
+pub fn wpr_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WprFailureIn = try { std.json.decode_bytes<WprFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WprReplyOut>(workspace_preflight_failure_value(parsed)), mut out)
+}
+
+@export("workspace_preflight_route")
+pub fn wasm_workspace_preflight_route(input: [u8], mut out: [u8]) -> i32 {
+    wpr_route_abi(input, mut out)
+}
+
+@export("workspace_preflight_gate")
+pub fn wasm_workspace_preflight_gate(input: [u8], mut out: [u8]) -> i32 {
+    wpr_gate_abi(input, mut out)
+}
+
+@export("workspace_preflight_control_plan")
+pub fn wasm_workspace_preflight_control_plan(mut out: [u8]) -> i32 {
+    wpr_control_plan_abi(mut out)
+}
+
+@export("workspace_preflight_response_gate")
+pub fn wasm_workspace_preflight_response_gate(input: [u8], mut out: [u8]) -> i32 {
+    wpr_response_gate_abi(input, mut out)
+}
+
+@export("workspace_preflight_response_classify")
+pub fn wasm_workspace_preflight_response_classify(input: [u8], mut out: [u8]) -> i32 {
+    wpr_response_classify_abi(input, mut out)
+}
+
+@export("workspace_preflight_response_plan")
+pub fn wasm_workspace_preflight_response_plan(input: [u8], mut out: [u8]) -> i32 {
+    wpr_response_plan_abi(input, mut out)
+}
+
+@export("workspace_preflight_failure")
+pub fn wasm_workspace_preflight_failure(input: [u8], mut out: [u8]) -> i32 {
+    wpr_failure_abi(input, mut out)
+}

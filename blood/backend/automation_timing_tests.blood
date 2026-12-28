@@ -1,0 +1,199 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/automation_timing.blood.
+
+priv fn atmt_out(kind: str, input: str) -> str {
+    let out: [u8; 262144] = [0; 262144]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "normalizeCron" { automation_timing_normalize_cron_abi(bytes, mut out) }
+    else if kind == "cadence" { automation_timing_cadence_abi(bytes, mut out) }
+    else if kind == "same" { automation_timing_same_schedule_abi(bytes, mut out) }
+    else if kind == "saved" { automation_timing_saved_rule_plan_abi(bytes, mut out) }
+    else if kind == "preview" { automation_timing_preview_plan_abi(bytes, mut out) }
+    else if kind == "project" { automation_timing_preview_project_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn atmt_prior(rule: str, scope: str, slack_destination: str) -> str {
+    "{\"rule\":${rule},\"scope\":${scope},\"slackDestination\":${slack_destination}}"
+}
+
+priv fn atmt_rule(cron: bool, schedule_enabled: bool, effective_at: str, missed: str) -> str {
+    if cron {
+        "{\"schemaVersion\":2,\"cron\":\"00 09 * * 1-5\",\"scheduleEnabled\":${ca_bool_json(schedule_enabled)},\"ruleID\":\"rule-1\",\"revision\":4,\"effectiveAt\":${effective_at},\"enabled\":true,\"task\":\"Check\",\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"missedRunPolicy\":\"${missed}\"}"
+    } else {
+        "{\"schemaVersion\":1,\"ruleID\":\"rule-1\",\"revision\":4,\"effectiveAt\":${effective_at},\"enabled\":true,\"task\":\"Check\",\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"missedRunPolicy\":\"${missed}\"}"
+    }
+}
+
+priv fn atmt_input(expected_profile: str, expected_binding: str, task: str, local_time: str, zone: str, enabled: bool, policy: str, cron_field: str, schedule_field: str) -> str {
+    "{\"expectedRevision\":null,\"expectedProfileID\":\"${expected_profile}\",\"expectedBindingID\":${expected_binding},\"task\":\"${task}\",\"localTime\":\"${local_time}\",\"timeZone\":\"${zone}\",\"enabled\":${ca_bool_json(enabled)},\"missedRunPolicy\":\"${policy}\"${cron_field}${schedule_field}}"
+}
+
+test "automation_timing normalize cron trims, uppercases and collapses runs" {
+    assert atmt_out("normalizeCron", r#"{"text":" 0  9\t* * * "}"#) == r#"{"value":"0 9 * * *"}"#
+    assert atmt_out("normalizeCron", r#"{"text":"*/15   9-17  *  jan,mAr   mon-fri"}"#) ==
+        r#"{"value":"*/15 9-17 * JAN,MAR MON-FRI"}"#
+    assert atmt_out("normalizeCron", r#"{"text":"\t \t"}"#) == r#"{"value":""}"#
+    assert atmt_out("normalizeCron", r#"{"text":"0 9 * * 1-5"}"#) == r#"{"value":"0 9 * * 1-5"}"#
+    assert automation_timing_normalize_cron_text("  ŉ\tǰ  ΐ և ᾀ ᾈ ﬗ ") == "ʼN J̌ Ϊ́ ԵՒ ἈΙ ἈΙ ՄԽ"
+    assert atmt_out("normalizeCron", r#"{"text":"é ß ﬁ"}"#) == r#"{"value":"É SS FI"}"#
+    for bad in ["{", "", "[]", "null", "{}", r#"{"text":1}"#] {
+        assert atmt_out("normalizeCron", bad) == "REFUSED:-2"
+    }
+    let small: [u8; 4] = [0; 4]
+    assert automation_timing_normalize_cron_abi(std.bytes.of_str(r#"{"text":"0 9 * * *"}"#), mut small) == -1
+}
+
+test "automation_timing cadence picks v1 or v2 and preserves key order" {
+    assert atmt_out("cadence", "{}") == r#"{"schemaVersion":1}"#
+    assert atmt_out("cadence", r#"{"cron":null}"#) == r#"{"schemaVersion":1}"#
+    assert atmt_out("cadence", r#"{"cron":""}"#) == r#"{"schemaVersion":1}"#
+    assert atmt_out("cadence", r#"{"cron":null,"scheduleEnabled":null}"#) == r#"{"schemaVersion":1}"#
+    assert atmt_out("cadence", r#"{"scheduleEnabled":false}"#) == r#"{"schemaVersion":2,"scheduleEnabled":false}"#
+    assert atmt_out("cadence", r#"{"cron":"0 9 * * *"}"#) == r#"{"schemaVersion":2,"cron":"0 9 * * *","scheduleEnabled":true}"#
+    assert atmt_out("cadence", r#"{"cron":"0 9 * * *","scheduleEnabled":false}"#) == r#"{"schemaVersion":2,"cron":"0 9 * * *","scheduleEnabled":false}"#
+    for bad in ["{", "", "[]", "null", "1"] {
+        assert atmt_out("cadence", bad) == "REFUSED:-2"
+    }
+}
+
+test "automation_timing same schedule compares all nine fields and defaults" {
+    let rule = atmt_rule(false, true, "100", "skip")
+    let scope = r#"{"profileID":"p1","bindingID":null}"#
+    let prior = atmt_prior(rule, scope, "null")
+    let input = atmt_input("p1", "null", "Check", "09:00", "UTC", true, "skip", "", "")
+    assert atmt_out("same", "{\"input\":${input},\"prior\":${prior},\"destinationURL\":null}") == "true"
+
+    let slash = atmt_prior(rule, scope, r#"{"url":"https://slack.example/root"}"#)
+    assert atmt_out("same", "{\"input\":${input},\"prior\":${slash},\"destinationURL\":null}") == "false"
+    assert atmt_out("same", "{\"input\":${input},\"prior\":${slash},\"destinationURL\":\"https://slack.example/root\"}") == "true"
+
+    let changed = atmt_input("p2", "null", "Check", "09:00", "UTC", true, "skip", "", "")
+    assert atmt_out("same", "{\"input\":${changed},\"prior\":${prior},\"destinationURL\":null}") == "false"
+    let binding_input = atmt_input("p1", "\"b1\"", "Check", "09:00", "UTC", true, "skip", "", "")
+    assert atmt_out("same", "{\"input\":${binding_input},\"prior\":${prior},\"destinationURL\":null}") == "false"
+    let moved = atmt_input("p1", "null", "Check", "09:30", "UTC", true, "skip", "", "")
+    assert atmt_out("same", "{\"input\":${moved},\"prior\":${prior},\"destinationURL\":null}") == "false"
+    let disabled = atmt_input("p1", "null", "Check", "09:00", "UTC", false, "skip", "", "")
+    assert atmt_out("same", "{\"input\":${disabled},\"prior\":${prior},\"destinationURL\":null}") == "false"
+    let catch_up = atmt_input("p1", "null", "Check", "09:00", "UTC", true, "catch-up-once", "", "")
+    assert atmt_out("same", "{\"input\":${catch_up},\"prior\":${prior},\"destinationURL\":null}") == "false"
+
+    let v2_rule = atmt_rule(true, true, "100", "skip")
+    let v2_prior = atmt_prior(v2_rule, scope, "null")
+    let v2_input = atmt_input("p1", "null", "Check", "09:00", "UTC", true, "skip", ",\"cron\":\"00 09 * * 1-5\"", "")
+    assert atmt_out("same", "{\"input\":${v2_input},\"prior\":${v2_prior},\"destinationURL\":null}") == "true"
+    let v2_paused = atmt_input("p1", "null", "Check", "09:00", "UTC", true, "skip", ",\"cron\":\"00 09 * * 1-5\"", ",\"scheduleEnabled\":false")
+    assert atmt_out("same", "{\"input\":${v2_paused},\"prior\":${v2_prior},\"destinationURL\":null}") == "false"
+    let v1_input = atmt_input("p1", "null", "Check", "09:00", "UTC", true, "skip", "", "")
+    assert atmt_out("same", "{\"input\":${v1_input},\"prior\":${v2_prior},\"destinationURL\":null}") == "false"
+
+    for bad in [
+        "{}",
+        r#"{"input":{},"prior":{},"destinationURL":1}"#,
+        r#"{"input":null,"prior":{},"destinationURL":null}"#,
+        r#"{"input":{},"prior":[],"destinationURL":null}"#
+    ] {
+        assert atmt_out("same", bad) == "REFUSED:-2"
+    }
+}
+
+test "automation_timing saved rule plan creates new rules and reuses unchanged identity" {
+    let input = atmt_input("p1", "null", "Check", "09:00", "UTC", true, "skip", "", "")
+    let new_plan = atmt_out("saved", "{\"input\":${input},\"prior\":null,\"now\":5000,\"destinationURL\":null}")
+    assert new_plan == "{\"unchanged\":false,\"generateRuleID\":true,\"validateCronNext\":false,\"cronError\":\"No future cron occurrence\",\"rule\":{\"schemaVersion\":1,\"ruleID\":null,\"revision\":1,\"effectiveAt\":5000,\"task\":\"Check\",\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"enabled\":true,\"missedRunPolicy\":\"skip\"}}"
+
+    let rule = atmt_rule(false, true, "100", "skip")
+    let prior = atmt_prior(rule, r#"{"profileID":"p1","bindingID":null}"#, "null")
+    let same = atmt_out("saved", "{\"input\":${input},\"prior\":${prior},\"now\":5000,\"destinationURL\":null}")
+    assert same.contains(r#""unchanged":true,"generateRuleID":false,"validateCronNext":false"#)
+    assert same.contains(r#""ruleID":"rule-1","revision":4,"effectiveAt":100"#)
+
+    let changed_input = atmt_input("p1", "null", "Check", "10:00", "UTC", true, "skip", "", "")
+    let changed = atmt_out("saved", "{\"input\":${changed_input},\"prior\":${prior},\"now\":5000,\"destinationURL\":null}")
+    assert changed.contains(r#""unchanged":false,"generateRuleID":false,"validateCronNext":false"#)
+    assert changed.contains(r#""ruleID":"rule-1","revision":5,"effectiveAt":5000"#)
+    assert changed.contains(r#""localTime":"10:00""#)
+
+    let v2_input = atmt_input("p1", "null", "Check", "09:00", "UTC", true, "skip", ",\"cron\":\"00 09 * * 1-5\"", "")
+    let v2_plan = atmt_out("saved", "{\"input\":${v2_input},\"prior\":null,\"now\":5000,\"destinationURL\":null}")
+    assert v2_plan.contains(r#""validateCronNext":true"#)
+    assert v2_plan.contains(r#""schemaVersion":2,"cron":"00 09 * * 1-5","scheduleEnabled":true,"ruleID":null,"revision":1,"effectiveAt":5000"#)
+
+    let default_policy = r#"{"expectedRevision":null,"expectedProfileID":"p1","expectedBindingID":null,"task":"Check","localTime":"09:00","timeZone":"UTC","enabled":true}"#
+    let default_plan = atmt_out("saved", "{\"input\":${default_policy},\"prior\":null,\"now\":5000,\"destinationURL\":null}")
+    assert default_plan.contains(r#""missedRunPolicy":"skip""#)
+
+    for bad in [
+        "{}",
+        r#"{"input":null,"prior":null,"now":1,"destinationURL":null}"#,
+        r#"{"input":{},"prior":null,"now":null,"destinationURL":null}"#,
+        r#"{"input":{},"prior":1,"now":1,"destinationURL":null}"#,
+        r#"{"input":{},"prior":null,"now":1,"destinationURL":false}"#
+    ] {
+        assert atmt_out("saved", bad) == "REFUSED:-2"
+    }
+}
+
+test "automation_timing preview plan builds daily and cron previews with count" {
+    let daily = atmt_out("preview", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"America/Toronto\"},\"now\":1700000000000}")
+    assert daily == "{\"rule\":{\"schemaVersion\":1,\"ruleID\":\"preview\",\"revision\":1,\"task\":\"Preview\",\"enabled\":true,\"effectiveAt\":1700000000000,\"localTime\":\"09:00\",\"timeZone\":\"America/Toronto\"},\"count\":1}"
+
+    let three = atmt_out("preview", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"count\":3},\"now\":42}")
+    assert three.contains(r#""count":3}"#)
+    assert three.contains(r#""task":"Preview","enabled":true,"effectiveAt":42"#)
+
+    let cron = atmt_out("preview", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"cron\":\"00 09 * * 1-5\"},\"now\":42}")
+    assert cron.contains(r#""schemaVersion":2,"cron":"00 09 * * 1-5","scheduleEnabled":true,"ruleID":"preview""#)
+
+    let paused = atmt_out("preview", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"scheduleEnabled\":false},\"now\":42}")
+    assert paused.contains(r#""schemaVersion":2,"scheduleEnabled":false,"ruleID":"preview""#)
+
+    for bad in [
+        "{}",
+        r#"{"input":null,"now":1}"#,
+        r#"{"input":{},"now":null}"#,
+        r#"{"input":[],"now":1}"#
+    ] {
+        assert atmt_out("preview", bad) == "REFUSED:-2"
+    }
+}
+
+test "automation_timing preview project orders results and maps cron errors" {
+    let next = r#"[{"localDate":"2026-01-15","dueAt":1768482000000}]"#
+    let three = atmt_out("project", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"count\":3},\"nextRuns\":${next}}")
+    assert three == "{\"error\":null,\"result\":{\"nextRun\":{\"localDate\":\"2026-01-15\",\"dueAt\":1768482000000},\"nextRuns\":[{\"localDate\":\"2026-01-15\",\"dueAt\":1768482000000}],\"description\":\"Every day at 09:00\"}}"
+
+    let single = atmt_out("project", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\"},\"nextRuns\":${next}}")
+    assert single == "{\"error\":null,\"result\":{\"nextRun\":{\"localDate\":\"2026-01-15\",\"dueAt\":1768482000000}}}"
+
+    let empty = atmt_out("project", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"count\":3},\"nextRuns\":[]}")
+    assert empty == "{\"error\":null,\"result\":{\"nextRun\":null,\"nextRuns\":[],\"description\":\"Every day at 09:00\"}}"
+
+    let cron = atmt_out("project", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"cron\":\"00 09 * * 1-5\",\"count\":3},\"nextRuns\":${next}}")
+    assert cron == "{\"error\":null,\"result\":{\"nextRun\":{\"localDate\":\"2026-01-15\",\"dueAt\":1768482000000},\"nextRuns\":[{\"localDate\":\"2026-01-15\",\"dueAt\":1768482000000}],\"description\":\"09:00 · weekdays\"}}"
+
+    let future = atmt_out("project", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"cron\":\"00 09 * * 1-5\"},\"nextRuns\":[]}")
+    assert future == r#"{"error":"No future occurrence","result":null}"#
+
+    let invalid_cron = atmt_out("project", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"cron\":\"bad\"},\"nextRuns\":${next}}")
+    assert invalid_cron == r#"{"error":"Invalid five-field cron expression","result":null}"#
+
+    let future_first = atmt_out("project", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"cron\":\"bad\"},\"nextRuns\":[]}")
+    assert future_first == r#"{"error":"No future occurrence","result":null}"#
+
+    let falsy_count = atmt_out("project", "{\"input\":{\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"count\":0},\"nextRuns\":${next}}")
+    assert falsy_count == "{\"error\":null,\"result\":{\"nextRun\":{\"localDate\":\"2026-01-15\",\"dueAt\":1768482000000}}}"
+
+    for bad in [
+        "{}",
+        r#"{"input":null,"nextRuns":[]}"#,
+        r#"{"input":{},"nextRuns":null}"#,
+        r#"{"input":{},"nextRuns":{}}"#
+    ] {
+        assert atmt_out("project", bad) == "REFUSED:-2"
+    }
+}

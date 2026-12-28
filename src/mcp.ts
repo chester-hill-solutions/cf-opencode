@@ -6,8 +6,9 @@ import type { ApiKeyCapability, ApiKeyPrincipal } from "./api-keys"
 import { authorizeConversationKey, mcpToolCapability } from "./api-key-scope"
 import { callerContextHeaders } from "./caller-context"
 import { conversationStub, KEY_PATTERN } from "./worker-routes"
-import { GITHUB_REVIEW_PREVIEW_PATH, githubReviewPreviewInput, githubReviewPreviewOutput } from "./github-review-preview-contract"
-import { waitCanReturn, type WorkAttention } from "./work-progress"
+import { mcpBackend as backend } from "./blood/api-mcp"
+import type { McpCall } from "./blood/api-mcp"
+import { githubReviewPreviewInput, githubReviewPreviewOutput } from "./github-review-preview-contract"
 import { workTurnURL } from "./work-turn-link"
 import { WORK_ORDER_DETAIL_LIMIT } from "./work-order"
 import { delegationEnvelopeSchema, parseDelegationSubmission } from "./delegation"
@@ -160,7 +161,11 @@ interface McpSession {
   principal: ApiKeyPrincipal
   callerHeaders: Record<string, string>
 }
-interface ToolCall { tool: string; key: string; path: string; body?: unknown; delivery?: string }
+interface ToolCall { tool: string; key: string; plan: McpCall; id?: string; body?: unknown; delivery?: string }
+
+function conversationPath(plan: McpCall, id?: string): string {
+  return plan.path + (id === undefined ? "" : encodeURIComponent(id)) + (plan.suffix ?? "")
+}
 
 function requireToolScope(session: McpSession, key: string, tool: string, delivery?: string): void {
   const capability: ApiKeyCapability | undefined = mcpToolCapability(tool, delivery)
@@ -170,10 +175,12 @@ function requireToolScope(session: McpSession, key: string, tool: string, delive
 }
 
 async function call(session: McpSession, input: ToolCall): Promise<unknown> {
-  const { tool, key, path, body, delivery } = input
+  const { tool, key, plan, delivery } = input
   requireToolScope(session, key, tool, delivery)
+  const path = conversationPath(plan, input.id)
+  const body = plan.body === "empty" ? {} : input.body
   const response = await conversationStub(session.env, key).fetch(`https://conversation${path}`, {
-    method: body === undefined ? "GET" : "POST",
+    method: plan.method,
     headers: {
       ...session.callerHeaders,
       ...(body === undefined ? {} : { "content-type": "application/json" }),
@@ -181,12 +188,12 @@ async function call(session: McpSession, input: ToolCall): Promise<unknown> {
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
   const payload = await response.json().catch(() => undefined) as { error?: string } | undefined
-  if (!response.ok) throw new ContractError(response.status, payload?.error ?? "request_failed")
-  return payload
+  const result = backend.mcpResult(response.ok, payload !== undefined, tool === "submit", "timeoutMs" in plan)
+  if (result.action === "error") throw new ContractError(response.status, payload?.error ?? result.fallback)
+  return result.action === "default" ? result.value : payload
 }
 
-function structured(payload: unknown) {
-  const value = payload === undefined ? { ok: true } : payload
+function structured(value: unknown) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(value) }],
     structuredContent: value as Record<string, unknown>,
@@ -206,11 +213,11 @@ function submitReceipt(payload: unknown, input: { conversation: string; delivery
 }
 
 /** Bounded polling; recursion keeps the wait out of a loop the auditor rejects. */
-async function waitForTurn(session: McpSession, input: { key: string; turnID: string; deadline: number }): Promise<unknown> {
-  const status = await call(session, { tool: "status", key: input.key, path: `/turns/${encodeURIComponent(input.turnID)}` }) as { turn?: { state?: string; attention?: WorkAttention | null } }
-  if (waitCanReturn(status.turn)) return { ...status, timedOut: false }
-  if (Date.now() >= input.deadline) return { ...status, timedOut: true }
-  await new Promise((resolve) => setTimeout(resolve, 1000))
+async function waitForTurn(session: McpSession, input: { key: string; turnID: string; deadline: number; plan: McpCall }): Promise<unknown> {
+  const status = await call(session, { tool: "status", key: input.key, plan: input.plan, id: input.turnID }) as { turn?: { state?: string; attention?: unknown } }
+  const poll = backend.mcpPoll(status.turn?.state, Boolean(status.turn?.attention), () => Date.now() >= input.deadline)
+  if ("timedOut" in poll) return { ...status, timedOut: poll.timedOut }
+  await new Promise((resolve) => setTimeout(resolve, poll.delayMs))
   return waitForTurn(session, input)
 }
 
@@ -238,8 +245,34 @@ function registerSubmitTool(mcp: McpServer, session: McpSession, requestURL?: st
   })
   if (delegation.error) throw new ContractError(400, delegation.error)
   return structured(submitReceipt(await call(session, {
-    tool: "submit", key: input.conversation, path: "/message", body: input, delivery: input.delivery,
+    tool: "submit", key: input.conversation, plan: backend.mcpTool("submit"), body: input, delivery: input.delivery,
   }), input, requestURL))
+  })
+}
+
+function registerQuestions(mcp: McpServer, session: McpSession) {
+  mcp.registerTool("questions", {
+    title: "Pending questions",
+    description: "Permissions and form questions currently blocking the conversation.",
+    inputSchema: z.object({ conversation }),
+    outputSchema: QUESTION_LIST,
+  }, async (input) => structured(await call(session, { tool: "questions", key: input.conversation, plan: backend.mcpTool("questions") })))
+
+  mcp.registerTool("answer", {
+    title: "Answer a question",
+    description: "Answer one pending permission or form question. The first answer wins. An optional idempotencyKey returns a scoped acknowledgement digest.",
+    inputSchema: ANSWER,
+    outputSchema: ACK,
+  }, async (input) => {
+    const plan = backend.mcpAnswer(input.decision, Boolean(input.message))
+    const values = { ...input, turnID: input.turn }
+    return structured(await call(session, {
+      tool: "answer", key: input.conversation, plan, id: input.questionID,
+      body: {
+        ...Object.fromEntries(plan.fields.map(field => [field, values[field]])),
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      },
+    }))
   })
 }
 
@@ -257,7 +290,7 @@ function server(env: Env, actor: Extract<AuthActor, { kind: "apiKey" }>, request
     annotations: { readOnlyHint: true },
     inputSchema: githubReviewPreviewInput.extend({ conversation: conversation.regex(KEY_PATTERN) }),
     outputSchema: githubReviewPreviewOutput,
-  }, async ({ conversation: key, ...input }) => structured(await call(session, { tool: "preview_github_review", key, path: GITHUB_REVIEW_PREVIEW_PATH, body: input })))
+  }, async ({ conversation: key, ...input }) => structured(await call(session, { tool: "preview_github_review", key, plan: backend.mcpTool("preview_github_review"), body: input })))
 
   registerSubmitTool(mcp, session, requestURL)
 
@@ -266,7 +299,7 @@ function server(env: Env, actor: Extract<AuthActor, { kind: "apiKey" }>, request
     description: "Lifecycle, accounting state, cancellation and output availability for one turn.",
     inputSchema: z.object({ conversation, turn }),
     outputSchema: TURN_ENVELOPE,
-  }, async (input) => structured(await call(session, { tool: "status", key: input.conversation, path: `/turns/${encodeURIComponent(input.turn)}` })))
+  }, async (input) => structured(await call(session, { tool: "status", key: input.conversation, plan: backend.mcpTool("status"), id: input.turn })))
 
   mcp.registerTool("wait", {
     title: "Wait for a turn",
@@ -277,23 +310,27 @@ function server(env: Env, actor: Extract<AuthActor, { kind: "apiKey" }>, request
       timeoutSeconds: z.number().int().min(1).max(45).optional(),
     }),
     outputSchema: WAIT_ENVELOPE,
-  }, async (input) => structured(await waitForTurn(session, {
-    key: input.conversation, turnID: input.turn, deadline: Date.now() + (input.timeoutSeconds ?? 45) * 1000,
-  })))
+  }, async (input) => {
+    const now = Date.now()
+    const plan = backend.mcpWait(input.timeoutSeconds)
+    return structured(await waitForTurn(session, {
+      key: input.conversation, turnID: input.turn, deadline: now + plan.timeoutMs, plan,
+    }))
+  })
 
   mcp.registerTool("read", {
     title: "Read the reply",
     description: "Assistant output produced by one turn, when the conversation still retains it.",
     inputSchema: z.object({ conversation, turn }),
     outputSchema: REPLY,
-  }, async (input) => structured(await call(session, { tool: "read", key: input.conversation, path: `/turns/${encodeURIComponent(input.turn)}/reply` })))
+  }, async (input) => structured(await call(session, { tool: "read", key: input.conversation, plan: backend.mcpTool("read"), id: input.turn })))
 
   mcp.registerTool("cancel", {
     title: "Cancel a turn",
     description: "Cancel exactly one turn. Reports requested, queuedCleared, observedStop and settled independently.",
     inputSchema: z.object({ conversation, turn }),
     outputSchema: CANCELLATION,
-  }, async (input) => structured(await call(session, { tool: "cancel", key: input.conversation, path: `/turns/${encodeURIComponent(input.turn)}/cancel`, body: {} })))
+  }, async (input) => structured(await call(session, { tool: "cancel", key: input.conversation, plan: backend.mcpTool("cancel"), id: input.turn })))
 
   mcp.registerTool("continue", {
     title: "Continue a turn",
@@ -301,35 +338,11 @@ function server(env: Env, actor: Extract<AuthActor, { kind: "apiKey" }>, request
     inputSchema: z.object({ conversation, turn, idempotencyKey: answerKey }),
     outputSchema: CONTINUATION,
   }, async (input) => structured(await call(session, {
-    tool: "continue", key: input.conversation, path: `/turns/${encodeURIComponent(input.turn)}/continue`,
+    tool: "continue", key: input.conversation, plan: { method: "POST", path: "/turns/", suffix: "/continue", body: "input" }, id: input.turn,
     body: { idempotencyKey: input.idempotencyKey },
   })))
 
-  mcp.registerTool("questions", {
-    title: "Pending questions",
-    description: "Permissions and form questions currently blocking the conversation.",
-    inputSchema: z.object({ conversation }),
-    outputSchema: QUESTION_LIST,
-  }, async (input) => structured(await call(session, { tool: "questions", key: input.conversation, path: "/questions" })))
-
-  mcp.registerTool("answer", {
-    title: "Answer a question",
-    description: "Answer one pending permission or form question. The first answer wins. An optional idempotencyKey returns a scoped acknowledgement digest.",
-    inputSchema: ANSWER,
-    outputSchema: ACK,
-  }, async (input) => {
-    const answer = input.decision
-      ? { decision: input.decision, ...(input.decision === "reject" && input.message ? { message: input.message } : {}) }
-      : { answer: input.answer }
-    return structured(await call(session, {
-      tool: "answer", key: input.conversation, path: `/questions/${encodeURIComponent(input.questionID)}`,
-      body: {
-        ...answer, turnID: input.turn,
-        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
-      },
-    }))
-  })
-
+  registerQuestions(mcp, session)
   return mcp
 }
 

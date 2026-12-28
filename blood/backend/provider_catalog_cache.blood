@@ -1,0 +1,661 @@
+namespace aboiteau.backend
+
+// Pure provider catalog cache decisions from src/conversation/provider-catalog-cache.ts.
+// The TypeScript class keeps the Map, DurableObjectStorage and async wiring; Blood owns
+// connection attachment and cache eligibility/retention decisions.
+//
+// Safe handling for malformed-but-valid JSON inputs (the TypeScript original assumes
+// the AgentIntegration/CredentialEntry shapes and would throw):
+// - attach_connections requires metadata to be a JSON object. A "models" key (even
+//   with a null value) returns metadata unchanged. Otherwise a missing/non-array data
+//   field contributes no providers, non-object data entries are skipped, and methods
+//   count only when present as a non-empty JSON array.
+// - Missing credentials/now in attach_connections default to []/0 in the ABI; a
+//   present non-array credentials value is refused (-2). Credential entries without
+//   a string integrationID or value.type are ignored.
+// - Unknown provider fields are preserved in input order, needsAuth is removed from
+//   each info object, and connections is appended after the remaining info keys.
+
+pub const PROVIDER_CATALOG_SLOT_PREFIX: str = "catalog:2.6.4:v1:"
+pub const PROVIDER_CATALOG_CACHE_TTL_MS: f64 = 300_000.0
+pub const PROVIDER_CATALOG_MEMORY_RETENTION_BYTES: f64 = 1_000_000.0
+pub const PROVIDER_CATALOG_STORAGE_RETENTION_BYTES: f64 = 96_000.0
+
+/// Cache slot key: "catalog:2.6.4:v1:" + operation.
+pub fn provider_catalog_slot_text(operation: str) -> str {
+    "${PROVIDER_CATALOG_SLOT_PREFIX}${operation}"
+}
+
+/// JavaScript truthiness of a decoded JSON value.
+pub fn provider_catalog_truthy(candidate: std.json.Value) -> bool {
+    json_truthy(candidate)
+}
+
+/// Owned string at object[key], or None when absent or not a string.
+pub fn provider_catalog_string(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+/// Finite number at object[key], or None when absent or not a number.
+pub fn provider_catalog_number(value: std.json.Value, key: str) -> Option<f64> {
+    match value.get_view(key) {
+        .Some(found) => match found {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// True when object[key] is a JSON array with at least one element.
+pub fn provider_catalog_has_items(value: std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .Some(found) => match found {
+            .List { items } => items.len() > 0,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Append a field after all existing object keys.
+pub fn provider_catalog_append_field(value: std.json.Value, key: str, field: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match value {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                keys.push(old_keys[i].clone())
+                values.push(old_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    keys.push(key.clone())
+    values.push(field.clone())
+    .Object { keys, values }
+}
+
+/// Credential integrationID, None for malformed entries.
+pub fn provider_catalog_credential_integration_id(credential: std.json.Value) -> Option<str> {
+    if !credential.is_object() { return .None }
+    provider_catalog_string(credential, "integrationID")
+}
+
+/// Credential value.type, None when missing or malformed.
+pub fn provider_catalog_credential_type(credential: std.json.Value) -> Option<str> {
+    match json_get(credential, "value") {
+        .Some(value) => provider_catalog_string(value, "type"),
+        .None => .None,
+    }
+}
+
+/// Credential value.expires, None when missing, non-numeric or malformed.
+pub fn provider_catalog_credential_expires(credential: std.json.Value) -> Option<f64> {
+    match json_get(credential, "value") {
+        .Some(value) => provider_catalog_number(value, "expires"),
+        .None => .None,
+    }
+}
+
+/// First credential whose integrationID equals the provider id. External entries still
+/// win the find, matching Array.prototype.find in the TypeScript original.
+priv fn provider_catalog_find_credential(credentials: std.json.Value, integration_id: str) -> Option<std.json.Value> {
+    match credentials {
+        .List { items } => {
+            for i in 0..items.len() {
+                match provider_catalog_credential_integration_id(items[i]) {
+                    .Some(id) => if id == integration_id { return .Some(items[i].clone()) },
+                    .None => {}
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Connection object: {id, type, needsAuth?} with needsAuth only when true.
+priv fn provider_catalog_connection_value(credential: std.json.Value, kind: str, needs_auth: bool, expired: bool) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("id")
+    let cred_id: str = provider_catalog_string(credential, "id") ?? ""
+    values.push(.Str { value: cred_id })
+    keys.push("type")
+    values.push(.Str { value: kind.clone() })
+    if needs_auth || expired {
+        keys.push("needsAuth")
+        values.push(.Bool { value: true })
+    }
+    .Object { keys, values }
+}
+
+/// Attach the first matching credential to one integration entry and remove its
+/// incoming needsAuth flag. Returns None when the filtered entry has neither methods
+/// nor connections.
+priv fn provider_catalog_attach_provider(item: std.json.Value, credentials: std.json.Value, now: f64) -> Option<std.json.Value> {
+    if !item.is_object() { return .None }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let needs_auth: bool = false
+    match item {
+        .Object { keys: item_keys, values: item_values } => {
+            let n = std.num.min<u64>(item_keys.len(), item_values.len())
+            for i in 0..n {
+                if item_keys[i] == "needsAuth" {
+                    needs_auth = provider_catalog_truthy(item_values[i])
+                } else {
+                    keys.push(item_keys[i].clone())
+                    values.push(item_values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    let provider_id: Option<str> = provider_catalog_string(item, "id")
+    let connections: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match provider_id {
+        .Some(id) => match provider_catalog_find_credential(credentials, id) {
+            .Some(credential) => match provider_catalog_credential_type(credential) {
+                .Some(kind) => if kind != "external" {
+                    let expired = kind == "oauth" && match provider_catalog_credential_expires(credential) {
+                        .Some(expires) => expires <= now,
+                        .None => false,
+                    }
+                    connections.push(provider_catalog_connection_value(credential, kind, needs_auth, expired))
+                },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    if !provider_catalog_has_items(item, "methods") && connections.len() == 0 { return .None }
+    keys.push("connections")
+    values.push(.List { items: connections })
+    .Some(.Object { keys, values })
+}
+
+priv fn provider_catalog_providers_have_id(providers: buf<std.json.Value>, integration_id: str) -> bool {
+    for i in 0..providers.len() {
+        match provider_catalog_string(providers[i], "id") {
+            .Some(id) => if id == integration_id { return true },
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Provider retained for a credential whose integration is absent from the catalogue.
+priv fn provider_catalog_missing_provider(integration_id: str, credential: std.json.Value, kind: str) -> std.json.Value {
+    let cred_id: str = provider_catalog_string(credential, "id") ?? ""
+    let connection_keys: buf<str> = std.buf.new<str>()
+    let connection_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    connection_keys.push("id")
+    connection_values.push(.Str { value: cred_id })
+    connection_keys.push("type")
+    connection_values.push(.Str { value: kind.clone() })
+    let connection: std.json.Value = .Object { keys: connection_keys, values: connection_values }
+    let connections: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    connections.push(connection)
+    let methods: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("id")
+    values.push(.Str { value: integration_id.clone() })
+    keys.push("name")
+    values.push(.Str { value: integration_id.clone() })
+    keys.push("methods")
+    values.push(.List { items: methods })
+    keys.push("unavailable")
+    values.push(.Bool { value: true })
+    keys.push("connections")
+    values.push(.List { items: connections })
+    .Object { keys, values }
+}
+
+/// attachConnections(metadata, { credentials }, now).
+/// If metadata has a "models" key (even with a null value), it is returned unchanged.
+/// Otherwise each data entry loses needsAuth, gets its first matching non-external
+/// connection, is kept only when methods or connections are non-empty, and missing
+/// non-external credentials append one unavailable provider per new integrationID.
+pub fn provider_catalog_attach_connections(metadata: std.json.Value, credentials: std.json.Value, now: f64) -> std.json.Value {
+    if metadata.get_view("models").is_some() { return metadata.clone() }
+    let providers: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match metadata.get_view("data") {
+        .Some(found) => match found {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match provider_catalog_attach_provider(items[i], credentials, now) {
+                        .Some(provider) => providers.push(provider),
+                        .None => {}
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    match credentials {
+        .List { items } => {
+            for i in 0..items.len() {
+                let credential = items[i].clone()
+                match provider_catalog_credential_integration_id(credential) {
+                    .Some(integration_id) => match provider_catalog_credential_type(credential) {
+                        .Some(kind) => if kind != "external" && !provider_catalog_providers_have_id(providers, integration_id) {
+                            providers.push(provider_catalog_missing_provider(integration_id, credential, kind))
+                        },
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("data")
+    values.push(.List { items: providers })
+    .Object { keys, values }
+}
+
+/// Cache read eligibility:
+/// !command.owner || command.refresh -> false;
+/// entry must exist, match owner and snapshot revision;
+/// now < entry.asOf || now >= entry.expires -> false.
+pub fn provider_catalog_cache_read_allowed(command: std.json.Value, snapshot_revision: Option<f64>, entry: std.json.Value, now: f64) -> bool {
+    if !command.is_object() { return false }
+    let owner = match provider_catalog_string(command, "owner") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if owner.len() == 0 { return false }
+    match json_get(command, "refresh") {
+        .Some(refresh) => if provider_catalog_truthy(refresh) { return false },
+        .None => {}
+    }
+    if !entry.is_object() { return false }
+    let entry_owner = match provider_catalog_string(entry, "owner") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if entry_owner != owner { return false }
+    let entry_revision = match provider_catalog_number(entry, "revision") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    let expected_revision = match snapshot_revision {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if entry_revision != expected_revision { return false }
+    let as_of = match provider_catalog_number(entry, "asOf") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    let expires = match provider_catalog_number(entry, "expires") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if now < as_of || now >= expires { return false }
+    true
+}
+
+/// Smallest credential OAuth expiry after asOf, or asOf + 300000 when none
+/// qualifies. None only when credentials is not a JSON array.
+pub fn provider_catalog_cache_expires(credentials: std.json.Value, as_of: f64) -> Option<f64> {
+    match credentials {
+        .List { items } => {
+            let earliest: f64 = as_of + PROVIDER_CATALOG_CACHE_TTL_MS
+            for i in 0..items.len() {
+                let credential = items[i].clone()
+                match provider_catalog_credential_type(credential) {
+                    .Some(kind) => if kind == "oauth" {
+                        match provider_catalog_credential_expires(credential) {
+                            .Some(value) => if value > as_of && value < earliest { earliest = value },
+                            .None => {}
+                        }
+                    },
+                    .None => {}
+                }
+            }
+            .Some(earliest)
+        },
+        _ => .None
+    }
+}
+
+/// Memory retention threshold (<= 1,000,000 UTF-8 bytes).
+pub fn provider_catalog_retain_memory(bytes: f64) -> bool {
+    bytes <= PROVIDER_CATALOG_MEMORY_RETENTION_BYTES
+}
+
+/// Durable storage retention threshold (<= 96,000 UTF-8 bytes).
+pub fn provider_catalog_retain_storage(bytes: f64) -> bool {
+    bytes <= PROVIDER_CATALOG_STORAGE_RETENTION_BYTES
+}
+
+/// UTF-8 JSON byte length of metadata, matching TextEncoder().encode(JSON.stringify(metadata)).
+pub fn provider_catalog_metadata_bytes(metadata: std.json.Value) -> f64 {
+    std.json.encode<std.json.Value>(metadata).len().to_f64()
+}
+
+/// JSON number for a generated timestamp/count. Integral values encode without a
+/// trailing .0, matching JavaScript JSON.stringify(number) for integers.
+pub fn provider_catalog_number_value(number: f64) -> std.json.Value {
+    if std.f64.is_finite(number) && number == std.f64.floor(number) && std.f64.abs(number) <= 9_007_199_254_740_991.0 {
+        return .Number { value: std.json.Number { text: std.json.encode<i64>(number.to_i64()) } }
+    }
+    .Number { value: std.json.Number { text: std.json.encode<f64>(number) } }
+}
+
+priv fn provider_catalog_cache_marker(status: str, as_of: f64) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("status")
+    values.push(.Str { value: status.clone() })
+    keys.push("asOf")
+    values.push(provider_catalog_number_value(as_of))
+    .Object { keys, values }
+}
+
+/// Full cache read decision. Input:
+/// { command, snapshot: { revision, credentials? }, entry, now, attachNow? }.
+/// Returns None for malformed shape; otherwise {hit, asOf, payload}.
+/// Misses return {hit:false, asOf:null, payload:null}.
+pub fn provider_catalog_cache_read(input: std.json.Value) -> Option<std.json.Value> {
+    if !input.is_object() { return .None }
+    let command = match json_get(input, "command") { .Some(v) => v, .None => { return .None } }
+    if !command.is_object() { return .None }
+    let snapshot = match json_get(input, "snapshot") { .Some(v) => v, .None => { return .None } }
+    if !snapshot.is_object() { return .None }
+    let revision = match provider_catalog_number(snapshot, "revision") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let credentials: std.json.Value = match json_get(snapshot, "credentials") {
+        .Some(v) => match v {
+            .List { .. } => v,
+            _ => { return .None }
+        },
+        .None => .List { items: std.buf.new<std.json.Value>() },
+    }
+    let now = match provider_catalog_number(input, "now") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let attach_now: f64 = provider_catalog_number(input, "attachNow") ?? now
+    let entry: std.json.Value = json_get(input, "entry") ?? .Null
+    let hit = entry.is_object() && provider_catalog_cache_read_allowed(command, .Some(revision), entry, now)
+    if !hit {
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        keys.push("hit")
+        values.push(.Bool { value: false })
+        keys.push("asOf")
+        values.push(.Null)
+        keys.push("payload")
+        values.push(.Null)
+        return .Some(.Object { keys, values })
+    }
+    let as_of = match provider_catalog_number(entry, "asOf") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let metadata = match json_get(entry, "metadata") { .Some(v) => v, .None => { return .None } }
+    if !metadata.is_object() { return .None }
+    let payload = provider_catalog_attach_connections(metadata, credentials, attach_now)
+    let cached_payload = provider_catalog_append_field(payload, "cache", provider_catalog_cache_marker("cached", as_of))
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("hit")
+    values.push(.Bool { value: true })
+    keys.push("asOf")
+    values.push(provider_catalog_number_value(as_of))
+    keys.push("payload")
+    values.push(cached_payload)
+    .Some(.Object { keys, values })
+}
+
+/// Full live cache decision. Input:
+/// { command, snapshot: { revision, credentials? }, metadata, now, attachNow? }.
+/// Returns None for malformed shape; otherwise a JSON object with cacheable, key,
+/// expires, bytes, storeMemory, storeStorage and payload. When command.owner is
+/// falsy, cacheable is false, key/expires/bytes are null and payload has no cache
+/// marker (matching the TypeScript early return).
+pub fn provider_catalog_live_cache_entry(input: std.json.Value) -> Option<std.json.Value> {
+    if !input.is_object() { return .None }
+    let command = match json_get(input, "command") { .Some(v) => v, .None => { return .None } }
+    if !command.is_object() { return .None }
+    let snapshot = match json_get(input, "snapshot") { .Some(v) => v, .None => { return .None } }
+    if !snapshot.is_object() { return .None }
+    match provider_catalog_number(snapshot, "revision") {
+        .Some(_) => {}
+        .None => { return .None }
+    }
+    let credentials: std.json.Value = match json_get(snapshot, "credentials") {
+        .Some(v) => match v {
+            .List { .. } => v,
+            _ => { return .None }
+        },
+        .None => .List { items: std.buf.new<std.json.Value>() },
+    }
+    let metadata = match json_get(input, "metadata") { .Some(v) => v, .None => { return .None } }
+    if !metadata.is_object() { return .None }
+    let now = match provider_catalog_number(input, "now") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let attach_now: f64 = provider_catalog_number(input, "attachNow") ?? now
+    let payload = provider_catalog_attach_connections(metadata, credentials, attach_now)
+    let owner = match provider_catalog_string(command, "owner") {
+        .Some(value) => value,
+        .None => ""
+    }
+    let cacheable = owner.len() > 0
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("cacheable")
+    values.push(.Bool { value: cacheable })
+    if !cacheable {
+        keys.push("key")
+        values.push(.Null)
+        keys.push("expires")
+        values.push(.Null)
+        keys.push("bytes")
+        values.push(.Null)
+        keys.push("storeMemory")
+        values.push(.Bool { value: false })
+        keys.push("storeStorage")
+        values.push(.Bool { value: false })
+        keys.push("payload")
+        values.push(payload)
+        return .Some(.Object { keys, values })
+    }
+    let operation = provider_catalog_string(command, "operation") ?? ""
+    let key = provider_catalog_slot_text(operation)
+    let bytes = provider_catalog_metadata_bytes(metadata)
+    let expires = provider_catalog_cache_expires(credentials, now) ?? (now + PROVIDER_CATALOG_CACHE_TTL_MS)
+    let store_memory = provider_catalog_retain_memory(bytes)
+    let store_storage = provider_catalog_retain_storage(bytes)
+    let live_payload = provider_catalog_append_field(payload, "cache", provider_catalog_cache_marker("live", now))
+    keys.push("key")
+    values.push(.Str { value: key })
+    keys.push("expires")
+    values.push(provider_catalog_number_value(expires))
+    keys.push("bytes")
+    values.push(provider_catalog_number_value(bytes))
+    keys.push("storeMemory")
+    values.push(.Bool { value: store_memory })
+    keys.push("storeStorage")
+    values.push(.Bool { value: store_storage })
+    keys.push("payload")
+    values.push(live_payload)
+    .Some(.Object { keys, values })
+}
+
+/// ABI body: raw UTF-8 operation text -> cache slot text.
+/// -2 malformed UTF-8, -1 output buffer too small, otherwise bytes written.
+pub fn catalog_slot_abi(input: [u8], mut out: [u8]) -> i32 {
+    let operation = match read_text(input) {
+        .Some(text) => text,
+        .None => { return -2 }
+    }
+    write_text(provider_catalog_slot_text(operation), mut out)
+}
+
+@export("catalog_slot")
+pub fn wasm_catalog_slot(input: [u8], mut out: [u8]) -> i32 {
+    catalog_slot_abi(input, mut out)
+}
+
+/// ABI body: JSON {metadata, credentials, now} -> attached metadata JSON.
+/// -2 malformed UTF-8/JSON or invalid shape, -1 output buffer too small.
+pub fn attach_connections_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !document.is_object() { return -2 }
+    let metadata = match json_get(document, "metadata") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !metadata.is_object() { return -2 }
+    let credentials: std.json.Value = match json_get(document, "credentials") {
+        .Some(value) => match value {
+            .List { .. } => value,
+            _ => { return -2 }
+        },
+        .None => .List { items: std.buf.new<std.json.Value>() },
+    }
+    let now: f64 = match json_get(document, "now") {
+        .Some(value) => match value {
+            .Number { value: number } => match number_as_f64(number) {
+                .Some(found) => found,
+                .None => { return -2 }
+            },
+            _ => { return -2 }
+        },
+        .None => 0.0
+    }
+    write_text(std.json.encode<std.json.Value>(provider_catalog_attach_connections(metadata, credentials, now)), mut out)
+}
+
+@export("attach_connections")
+pub fn wasm_attach_connections(input: [u8], mut out: [u8]) -> i32 {
+    attach_connections_abi(input, mut out)
+}
+
+/// ABI body: JSON {command, snapshotRevision, entry, now} -> boolean eligibility.
+/// Malformed JSON or invalid shape returns false.
+pub fn cache_read_allowed_abi(input: [u8]) -> bool {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if !document.is_object() { return false }
+    let command = match json_get(document, "command") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if !command.is_object() { return false }
+    let revision: Option<f64> = match provider_catalog_number(document, "snapshotRevision") {
+        .Some(value) => Option.Some(value),
+        .None => match json_get(document, "snapshot") {
+            .Some(snapshot) => provider_catalog_number(snapshot, "revision"),
+            .None => Option.None
+        }
+    }
+    let entry = json_get(document, "entry") ?? .Null
+    let now = match provider_catalog_number(document, "now") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    provider_catalog_cache_read_allowed(command, revision, entry, now)
+}
+
+@export("cache_read_allowed")
+pub fn wasm_cache_read_allowed(input: [u8]) -> bool {
+    cache_read_allowed_abi(input)
+}
+
+/// ABI body: JSON {command, snapshot, entry, now, attachNow?} -> {hit, asOf, payload}.
+/// -2 malformed UTF-8/JSON or invalid shape, -1 output buffer too small.
+pub fn cache_read_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    match provider_catalog_cache_read(document) {
+        .Some(result) => write_text(std.json.encode<std.json.Value>(result), mut out),
+        .None => -2,
+    }
+}
+
+@export("cache_read")
+pub fn wasm_cache_read(input: [u8], mut out: [u8]) -> i32 {
+    cache_read_abi(input, mut out)
+}
+
+/// ABI body: (asOf, JSON credentials array) -> cache expiry timestamp.
+/// -2.0 on malformed UTF-8/JSON or non-array credentials.
+pub fn cache_expires_abi(as_of: f64, credentials: [u8]) -> f64 {
+    let document = match read_json(credentials) {
+        .Some(value) => value,
+        .None => { return -2.0 }
+    }
+    match provider_catalog_cache_expires(document, as_of) {
+        .Some(value) => value,
+        .None => -2.0,
+    }
+}
+
+@export("cache_expires")
+pub fn wasm_cache_expires(as_of: f64, credentials: [u8]) -> f64 {
+    cache_expires_abi(as_of, credentials)
+}
+
+/// ABI body: memory retention threshold (bytes <= 1,000,000).
+pub fn cache_retain_memory_abi(bytes: f64) -> bool {
+    provider_catalog_retain_memory(bytes)
+}
+
+@export("cache_retain_memory")
+pub fn wasm_cache_retain_memory(bytes: f64) -> bool {
+    cache_retain_memory_abi(bytes)
+}
+
+/// ABI body: durable storage retention threshold (bytes <= 96,000).
+pub fn cache_retain_storage_abi(bytes: f64) -> bool {
+    provider_catalog_retain_storage(bytes)
+}
+
+@export("cache_retain_storage")
+pub fn wasm_cache_retain_storage(bytes: f64) -> bool {
+    cache_retain_storage_abi(bytes)
+}
+
+/// ABI body: JSON {command, snapshot, metadata, now, attachNow?} -> live cache decision.
+/// -2 malformed UTF-8/JSON or invalid shape, -1 output buffer too small.
+pub fn live_cache_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    match provider_catalog_live_cache_entry(document) {
+        .Some(result) => write_text(std.json.encode<std.json.Value>(result), mut out),
+        .None => -2,
+    }
+}
+
+@export("live_cache_entry")
+pub fn wasm_live_cache_entry(input: [u8], mut out: [u8]) -> i32 {
+    live_cache_entry_abi(input, mut out)
+}

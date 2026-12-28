@@ -1,0 +1,411 @@
+namespace aboiteau.backend
+
+// Workspace lifecycle records from src/workspace-profile.ts.
+
+pub const WORKSPACE_CONTROL_EVENT_PREFIX: str = "workspaceLifecycle:controlEvent:"
+pub const WORKSPACE_PROFILE_KEY: str = "workspaceLifecycle:profile"
+pub const WORKSPACE_DISCARD_ALIAS_PREFIX: str = "workspaceLifecycle:discardAlias:"
+pub const WORKSPACE_DISCARD_PREFIX: str = "workspaceLifecycle:discard:"
+pub const METADATA_ERROR: str = "Invalid workspace metadata"
+pub const PROFILE_ERROR: str = "Invalid workspace profile"
+pub const DISCARD_ERROR: str = "Invalid workspace discard"
+pub const ALIAS_ERROR: str = "Invalid workspace discard alias"
+pub const EVENT_ERROR: str = "Invalid workspace event"
+pub const EVENT_IDENTITY_ERROR: str = "Invalid workspace event identity"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkspaceProfileOut {
+    schemaVersion: f64
+    profileID: str
+    revision: f64
+    retention: str
+    name: Option<str>
+    status: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProfileParseOut {
+    ok: bool
+    error: str
+    profile: WorkspaceProfileOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscardRecordOut {
+    schemaVersion: f64
+    requestID: str
+    expectedProfileID: str
+    expectedRevision: f64
+    status: str
+    createdAt: f64
+    completedAt: Option<f64>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscardParseOut {
+    ok: bool
+    error: str
+    record: DiscardRecordOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscardAliasOut {
+    schemaVersion: f64
+    requestID: str
+    expectedProfileID: str
+    expectedRevision: f64
+    status: str
+    createdAt: f64
+    completedAt: Option<f64>
+    canonicalRequestID: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AliasParseOut {
+    ok: bool
+    error: str
+    record: DiscardAliasOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ControlEventOut {
+    schemaVersion: f64
+    eventID: str
+    at: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ControlEventParseOut {
+    ok: bool
+    error: str
+    event: ControlEventOut
+}
+
+priv fn empty_profile() -> WorkspaceProfileOut {
+    WorkspaceProfileOut { schemaVersion: 1.0, profileID: "", revision: 0.0, retention: "", name: .None, status: "" }
+}
+
+priv fn profile_failed(error: str) -> ProfileParseOut {
+    ProfileParseOut { ok: false, error: error.clone(), profile: empty_profile() }
+}
+
+priv fn empty_discard() -> DiscardRecordOut {
+    DiscardRecordOut { schemaVersion: 1.0, requestID: "", expectedProfileID: "", expectedRevision: 0.0,
+        status: "", createdAt: 0.0, completedAt: .None }
+}
+
+priv fn discard_failed(error: str) -> DiscardParseOut {
+    DiscardParseOut { ok: false, error: error.clone(), record: empty_discard() }
+}
+
+priv fn empty_alias() -> DiscardAliasOut {
+    DiscardAliasOut { schemaVersion: 1.0, requestID: "", expectedProfileID: "", expectedRevision: 0.0,
+        status: "", createdAt: 0.0, completedAt: .None, canonicalRequestID: "" }
+}
+
+priv fn alias_failed(error: str) -> AliasParseOut {
+    AliasParseOut { ok: false, error: error.clone(), record: empty_alias() }
+}
+
+priv fn empty_control_event() -> ControlEventOut {
+    ControlEventOut { schemaVersion: 1.0, eventID: "", at: 0.0 }
+}
+
+priv fn event_failed(error: str) -> ControlEventParseOut {
+    ControlEventParseOut { ok: false, error: error.clone(), event: empty_control_event() }
+}
+
+priv fn uuid_field(cursor: std.json.Cursor, key: str) -> Option<str> {
+    match cursor_string(cursor, key) {
+        .Some(text) => if is_publication_uuid(text) { .Some(text) } else { .None },
+        .None => .None,
+    }
+}
+
+/// encodeURIComponent: leaves A-Z a-z 0-9 - _ . ! ~ * ' ( ) and percent-encodes UTF-8 bytes.
+pub fn encode_uri_component(text: str) -> str {
+    chs.encoding.encode_uri_component(text)
+}
+
+/// Full event key, or None when the event identity is invalid.
+pub fn control_event_key_value(event_id: str) -> Option<str> {
+    if event_id.len() == 0 || utf16_length(event_id) > 256 { return .None }
+    for c in event_id.chars() {
+        if c <= 0x20 || c == 0x7F { return .None }
+    }
+    let out: str = WORKSPACE_CONTROL_EVENT_PREFIX.clone()
+    out.push(encode_uri_component(event_id))
+    .Some(out)
+}
+
+pub fn parse_profile_text(input: [u8]) -> ProfileParseOut {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return profile_failed(METADATA_ERROR) }
+    let allowed: [str; 6] = ["schemaVersion", "profileID", "revision", "retention", "name", "status"]
+    if !cursor_only_fields(root, allowed) || cursor_field_count(root) != 6 {
+        return profile_failed(METADATA_ERROR)
+    }
+    let schema_version = match cursor_field(root, "schemaVersion") {
+        .Some(v) => cursor_as_number(v) ?? -1.0,
+        .None => -1.0
+    }
+    if schema_version != 1.0 { return profile_failed(PROFILE_ERROR) }
+    let profile_id = match uuid_field(root, "profileID") {
+        .Some(v) => v,
+        .None => { return profile_failed(PROFILE_ERROR) }
+    }
+    let revision = match cursor_field(root, "revision") {
+        .Some(v) => match cursor_safe_integer(v) {
+            .Some(n) => n,
+            .None => { return profile_failed(PROFILE_ERROR) }
+        },
+        .None => { return profile_failed(PROFILE_ERROR) }
+    }
+    if revision < 1.0 { return profile_failed(PROFILE_ERROR) }
+    let retention = match cursor_string(root, "retention") {
+        .Some(v) => v,
+        .None => { return profile_failed(PROFILE_ERROR) }
+    }
+    if retention != "persistent" && retention != "disposable" { return profile_failed(PROFILE_ERROR) }
+    let status = match cursor_string(root, "status") {
+        .Some(v) => v,
+        .None => { return profile_failed(PROFILE_ERROR) }
+    }
+    if status != "active" && status != "discarding" { return profile_failed(PROFILE_ERROR) }
+    let name: Option<str> = match cursor_field(root, "name") {
+        .Some(v) => match v.kind() ?? .Null {
+            .Null => .None,
+            .Str => {
+                let text = try { v.as_str()? } catch { std.json.Bad { .. } => { return profile_failed(PROFILE_ERROR) } }
+                let trimmed = text.trim()
+                if trimmed.len() == 0 || trimmed != text || utf16_length(text) > 80 {
+                    return profile_failed(PROFILE_ERROR)
+                }
+                for j in 0..text.len() {
+                    let byte = text.byte(j)
+                    if byte <= 31 || byte == 127 { return profile_failed(PROFILE_ERROR) }
+                }
+                .Some(text)
+            },
+            _ => { return profile_failed(PROFILE_ERROR) }
+        },
+        .None => { return profile_failed(PROFILE_ERROR) }
+    }
+    ProfileParseOut {
+        ok: true,
+        error: "",
+        profile: WorkspaceProfileOut {
+            schemaVersion: 1.0,
+            profileID: profile_id,
+            revision,
+            retention,
+            name,
+            status,
+        },
+    }
+}
+
+/// Validates the seven discard fields at `root`.
+priv fn discard_fields(root: std.json.Cursor) -> Option<DiscardRecordOut> {
+    let version = match cursor_field(root, "schemaVersion") {
+        .Some(v) => cursor_as_number(v) ?? -1.0,
+        .None => -1.0
+    }
+    if version != 1.0 { return .None }
+    let request_id = uuid_field(root, "requestID") ?? { return .None }
+    let expected_profile = uuid_field(root, "expectedProfileID") ?? { return .None }
+    let expected_revision = match cursor_field(root, "expectedRevision") {
+        .Some(v) => match cursor_safe_integer(v) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if expected_revision < 1.0 { return .None }
+    let status = match cursor_string(root, "status") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if status != "prepared" && status != "pending" && status != "complete" { return .None }
+    let created_at = match cursor_field(root, "createdAt") {
+        .Some(v) => match cursor_safe_integer(v) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if created_at < 0.0 { return .None }
+    let completed: Option<f64> = .None
+    match cursor_field(root, "completedAt") {
+        .Some(v) => {
+            if status == "complete" {
+                let value = match cursor_safe_integer(v) {
+                    .Some(n) => n,
+                    .None => { return .None }
+                }
+                if value < created_at { return .None }
+                completed = .Some(value)
+            } else {
+                if !((v.kind() ?? .Null) is .Null) { return .None }
+            }
+        },
+        .None => { return .None }
+    }
+    .Some(DiscardRecordOut {
+        schemaVersion: 1.0,
+        requestID: request_id,
+        expectedProfileID: expected_profile,
+        expectedRevision: expected_revision,
+        status,
+        createdAt: created_at,
+        completedAt: completed,
+    })
+}
+
+pub fn parse_discard_text(input: [u8]) -> DiscardParseOut {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return discard_failed(METADATA_ERROR) }
+    let allowed: [str; 7] = ["schemaVersion", "requestID", "expectedProfileID", "expectedRevision", "status", "createdAt", "completedAt"]
+    if !cursor_only_fields(root, allowed) || cursor_field_count(root) != 7 {
+        return discard_failed(METADATA_ERROR)
+    }
+    match discard_fields(root) {
+        .Some(record) => DiscardParseOut { ok: true, error: "", record },
+        .None => discard_failed(DISCARD_ERROR),
+    }
+}
+
+pub fn parse_alias_text(input: [u8]) -> AliasParseOut {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return alias_failed(ALIAS_ERROR) }
+    let canonical = match uuid_field(root, "canonicalRequestID") {
+        .Some(v) => v,
+        .None => { return alias_failed(ALIAS_ERROR) }
+    }
+    let allowed: [str; 8] = ["schemaVersion", "requestID", "expectedProfileID", "expectedRevision", "status", "createdAt", "completedAt", "canonicalRequestID"]
+    if !cursor_only_fields(root, allowed) || cursor_field_count(root) != 8 {
+        return alias_failed(METADATA_ERROR)
+    }
+    match discard_fields(root) {
+        .Some(record) => AliasParseOut {
+            ok: true,
+            error: "",
+            record: DiscardAliasOut {
+                schemaVersion: record.schemaVersion,
+                requestID: record.requestID,
+                expectedProfileID: record.expectedProfileID,
+                expectedRevision: record.expectedRevision,
+                status: record.status,
+                createdAt: record.createdAt,
+                completedAt: record.completedAt,
+                canonicalRequestID: canonical,
+            },
+        },
+        .None => alias_failed(DISCARD_ERROR),
+    }
+}
+
+pub fn parse_control_event_text(input: [u8]) -> ControlEventParseOut {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return event_failed(EVENT_ERROR) }
+    let allowed: [str; 3] = ["schemaVersion", "eventID", "at"]
+    if !cursor_only_fields(root, allowed) || cursor_field_count(root) != 3 {
+        return event_failed(EVENT_ERROR)
+    }
+    let version = match cursor_field(root, "schemaVersion") {
+        .Some(v) => cursor_as_number(v) ?? -1.0,
+        .None => -1.0
+    }
+    if version != 1.0 { return event_failed(EVENT_ERROR) }
+    let event_id = match cursor_string(root, "eventID") {
+        .Some(v) => v,
+        .None => { return event_failed(EVENT_ERROR) }
+    }
+    let at = match cursor_field(root, "at") {
+        .Some(v) => match cursor_safe_integer(v) {
+            .Some(n) => n,
+            .None => { return event_failed(EVENT_ERROR) }
+        },
+        .None => { return event_failed(EVENT_ERROR) }
+    }
+    if at < 0.0 { return event_failed(EVENT_ERROR) }
+    if control_event_key_value(event_id) is .None {
+        return event_failed(EVENT_IDENTITY_ERROR)
+    }
+    ControlEventParseOut {
+        ok: true,
+        error: "",
+        event: ControlEventOut { schemaVersion: 1.0, eventID: event_id, at },
+    }
+}
+
+/// Validated preferences, inert requests and retained control identities do not imply runtime history.
+pub fn is_lifecycle_metadata(key: str, value_input: [u8]) -> bool {
+    if key.starts_with(WORKSPACE_CONTROL_EVENT_PREFIX) {
+        let parsed = parse_control_event_text(value_input)
+        if !parsed.ok { return false }
+        return match control_event_key_value(parsed.event.eventID) {
+            .Some(computed) => computed == key,
+            .None => false,
+        }
+    }
+    if key == WORKSPACE_PROFILE_KEY {
+        let parsed = parse_profile_text(value_input)
+        return parsed.ok && parsed.profile.status == "active"
+    }
+    if key.starts_with(WORKSPACE_DISCARD_ALIAS_PREFIX) {
+        let parsed = parse_alias_text(value_input)
+        if !parsed.ok { return false }
+        let expected: str = WORKSPACE_DISCARD_ALIAS_PREFIX.clone()
+        expected.push(parsed.record.requestID)
+        return key == expected && parsed.record.status != "pending"
+    }
+    if key.starts_with(WORKSPACE_DISCARD_PREFIX) {
+        let parsed = parse_discard_text(value_input)
+        if !parsed.ok { return false }
+        let expected: str = WORKSPACE_DISCARD_PREFIX.clone()
+        expected.push(parsed.record.requestID)
+        return key == expected && parsed.record.status != "pending"
+    }
+    false
+}
+
+@export("parse_workspace_profile")
+pub fn wasm_parse_workspace_profile(input: [u8], mut out: [u8]) -> i32 {
+    let result = parse_profile_text(input)
+    write_text(std.json.encode<ProfileParseOut>(result), mut out)
+}
+
+@export("parse_workspace_discard_record")
+pub fn wasm_parse_workspace_discard_record(input: [u8], mut out: [u8]) -> i32 {
+    let result = parse_discard_text(input)
+    write_text(std.json.encode<DiscardParseOut>(result), mut out)
+}
+
+@export("parse_workspace_discard_alias")
+pub fn wasm_parse_workspace_discard_alias(input: [u8], mut out: [u8]) -> i32 {
+    let result = parse_alias_text(input)
+    write_text(std.json.encode<AliasParseOut>(result), mut out)
+}
+
+@export("parse_workspace_control_event")
+pub fn wasm_parse_workspace_control_event(input: [u8], mut out: [u8]) -> i32 {
+    let result = parse_control_event_text(input)
+    write_text(std.json.encode<ControlEventParseOut>(result), mut out)
+}
+
+@export("workspace_control_event_key")
+pub fn wasm_workspace_control_event_key(input: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    let key = match control_event_key_value(text) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(key, mut out)
+}
+
+@export("is_workspace_lifecycle_metadata")
+pub fn wasm_is_workspace_lifecycle_metadata(key: [u8], value_input: [u8]) -> bool {
+    let key_text = match read_text(key) { .Some(v) => v, .None => { return false } }
+    is_lifecycle_metadata(key_text, value_input)
+}

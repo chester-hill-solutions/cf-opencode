@@ -1,0 +1,401 @@
+namespace aboiteau.backend
+
+// Blood regression tests for slack_adapter.blood.
+
+priv fn sa_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "precheck" { slack_adapter_precheck_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "target" { slack_adapter_target_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { slack_adapter_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "upgradePending" { slack_adapter_upgrade_pending_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "workspaceServices" { slack_adapter_workspace_services_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "leave" { slack_adapter_leave_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "setupUrl" { slack_adapter_setup_url_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "message" { slack_adapter_message_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reservation" { slack_adapter_reservation_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "imageSelection" { slack_adapter_image_selection_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "imageCompatibility" { slack_adapter_image_compatibility_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "secureAccessBrief" { slack_adapter_secure_access_brief_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retentionPrompt" { slack_adapter_retention_prompt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "workspaceBrief" { slack_adapter_workspace_brief_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "promptContext" { slack_adapter_prompt_context_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "promptFinal" { slack_adapter_prompt_final_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "accessIdentity" { slack_adapter_access_identity_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "workspaceContext" { slack_adapter_workspace_context_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "errorText" { slack_adapter_error_text_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueFailure" { slack_adapter_queue_failure_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueResult" { slack_adapter_queue_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requireIdle" { slack_adapter_require_idle_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "usageText" { slack_adapter_usage_text_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionDetail" { slack_adapter_session_detail_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionPatch" { slack_adapter_session_patch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "turn" { slack_adapter_turn_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopGate" { slack_adapter_stop_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopPostBody" { slack_adapter_stop_post_body_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopStoreNotice" { slack_adapter_stop_store_notice_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopNoticeGate" { slack_adapter_stop_notice_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopUpdateBody" { slack_adapter_stop_update_body_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "deliveryAction" { slack_adapter_delivery_action_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "postChunked" { slack_adapter_post_chunked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "finalReply" { slack_adapter_final_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "finalReplyAck" { slack_adapter_final_reply_ack_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionPost" { slack_adapter_permission_post_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "apiRetry" { slack_adapter_api_retry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "apiResult" { slack_adapter_api_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "controlEventId" { slack_adapter_control_event_id_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sa_bool_refresh(input: str) -> i32 {
+    slack_adapter_delivery_refresh_abi(std.bytes.of_str(input))
+}
+
+test "slack_adapter precheck, mention stripping and command classification" {
+    assert sa_out("precheck", r#"{"event":{},"botUserId":""}"#) == r#"{"ignore":true,"channel":"","text":"","hasImage":false,"isDm":false,"commandValid":false,"commandName":"","commandArgs":""}"#
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0"},"botUserId":""}"#).contains("\"ignore\":true")
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","text":"hello"},"botUserId":"UBOT"}"#) ==
+        r#"{"ignore":false,"channel":"C1","text":"hello","hasImage":false,"isDm":false,"commandValid":false,"commandName":"","commandArgs":""}"#
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","text":"  <@UBOT> hello <@UBOT>  "},"botUserId":"UBOT"}"#) ==
+        r#"{"ignore":false,"channel":"C1","text":"hello","hasImage":false,"isDm":false,"commandValid":false,"commandName":"","commandArgs":""}"#
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","text":"  spaced  "},"botUserId":""}"#).contains(r#""text":"spaced""#)
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","text":"hello","bot_id":"B1"}}"#).contains("\"ignore\":true")
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","text":"hello","subtype":"message_changed"}}"#).contains("\"ignore\":true")
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","subtype":"file_share"}}"#).contains("\"ignore\":true")
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","subtype":"file_share","files":[{"name":"a.png"}]}}"#) ==
+        r#"{"ignore":false,"channel":"C1","text":"Describe the attached image.","hasImage":true,"isDm":false,"commandValid":false,"commandName":"","commandArgs":""}"#
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","text":"  "}}"#).contains("\"ignore\":true")
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","text":"!Model provider/model#fast","channel_type":"im"}}"#) ==
+        r#"{"ignore":false,"channel":"C1","text":"!Model provider/model#fast","hasImage":false,"isDm":true,"commandValid":true,"commandName":"model","commandArgs":"provider/model#fast"}"#
+    assert sa_out("precheck", r#"{"event":{"channel":"C1","ts":"1.0","text":"hello","files":[]}}"#).contains("\"hasImage\":false")
+    assert sa_out("precheck", "[]") == "REFUSED:-2"
+    assert sa_out("precheck", "{") == "REFUSED:-2"
+}
+
+test "slack_adapter target, route, workspace services, leave, setup url and event identity" {
+    assert sa_out("target", r#"{"channel":"C1","replyTs":""}"#) == r#"{"channel":"C1"}"#
+    assert sa_out("target", r#"{"channel":"C1","replyTs":"1.0"}"#) == r#"{"channel":"C1","replyTs":"1.0"}"#
+
+    let ignore = sa_out("route", r#"{"eventType":"message","channel":"C1","ts":"1.0","isDm":false,"slackEngaged":false,"commandValid":false}"#)
+    assert ignore == r#"{"ignore":true,"patchEngaged":false,"eventIDPresent":false,"eventID":""}"#
+    assert sa_out("route", r#"{"eventType":"message","channel":"C1","ts":"1.0","threadTs":"1.0","isDm":false,"slackEngaged":false}"#).contains("\"ignore\":true")
+    assert sa_out("route", r#"{"eventType":"message","channel":"C1","ts":"1.0","threadTs":"1.0","isDm":false,"slackEngaged":true}"#) ==
+        r#"{"ignore":false,"patchEngaged":false,"eventIDPresent":false,"eventID":""}"#
+    assert sa_out("route", r#"{"eventType":"app_mention","channel":"C1","ts":"1.0","isDm":false,"slackEngaged":false}"#) ==
+        r#"{"ignore":false,"patchEngaged":true,"eventIDPresent":false,"eventID":""}"#
+    assert sa_out("route", r#"{"eventType":"app_mention","channel":"C1","ts":"1.0","isDm":true,"slackEngaged":false}"#).contains("\"patchEngaged\":false")
+    assert sa_out("route", r#"{"eventType":"message","channel":"C1","ts":"1.0","isDm":true,"slackEngaged":false}"#).contains("\"ignore\":false")
+    assert sa_out("route", r#"{"eventType":"app_mention","channel":"C1","ts":"123.4","isDm":false,"commandValid":true}"#) ==
+        r#"{"ignore":false,"patchEngaged":true,"eventIDPresent":true,"eventID":"slack:C1:123.4"}"#
+    assert sa_out("route", r#"{"eventType":"app_mention","channel":"C1","ts":"1.0","hasEventID":true,"eventID":"e1"}"#).contains(r#""eventID":"e1""#)
+    assert sa_out("route", r#"{"eventType":"app_mention","channel":"C1","ts":"1.0","hasEventID":true,"eventID":""}"#).contains(r#""eventIDPresent":true,"eventID":"""#)
+    assert sa_out("route", r#"{"eventType":"app_mention","channel":"C1","ts":"1.0","commandValid":false}"#).contains("\"eventIDPresent\":false")
+
+    assert sa_out("workspaceServices", r#"{"enabledConfigured":false}"#) == r#"{"mode":"full"}"#
+    assert sa_out("workspaceServices", r#"{"enabledConfigured":true,"enabled":true}"#) == r#"{"mode":"full"}"#
+    assert sa_out("workspaceServices", r#"{"enabledConfigured":true,"enabled":false,"reviewEnabled":true,"hasReview":true}"#) == r#"{"mode":"review"}"#
+    assert sa_out("workspaceServices", r#"{"enabledConfigured":true,"enabled":false,"reviewEnabled":true,"hasReview":false}"#) == r#"{"mode":"none"}"#
+    assert sa_out("workspaceServices", r#"{"enabledConfigured":true,"enabled":false,"reviewEnabled":false,"hasReview":true}"#) == r#"{"mode":"none"}"#
+
+    assert sa_out("leave", r#"{"isDm":true}"#) == r#"{"patch":false,"reply":"This is a DM; use `!new` for a fresh session or `!stop` to interrupt work."}"#
+    assert sa_out("leave", r#"{"isDm":false}"#) == r#"{"patch":true,"reply":"Stopped following this thread. Mention me to re-engage; use `!stop` to interrupt current work."}"#
+    assert sa_out("setupUrl", r#"{"origin":"https://harness.test"}"#) == "https://harness.test/onboarding/"
+    assert sa_out("setupUrl", r#"{"origin":""}"#) == "the web app's /onboarding/ page"
+
+    assert sa_out("upgradePending", "{}") == r#"{"message":"Runtime upgrade is pending. No message was queued; an operator must resume the upgrade first.","error":"runtime upgrade pending","status":409}"#
+    assert sa_out("upgradePending", "[]") == "REFUSED:-2"
+    assert sa_out("controlEventId", r#"{"hasEventID":true,"eventID":"","channel":"C1","ts":"1.0"}"#) == ""
+    assert sa_out("controlEventId", r#"{"hasEventID":true,"eventID":"e1","channel":"C1","ts":"1.0"}"#) == "e1"
+    assert sa_out("controlEventId", r#"{"hasEventID":false,"channel":"C1","ts":"1.0"}"#) == "slack:C1:1.0"
+}
+
+test "slack_adapter message table and reservation decisions" {
+    assert sa_out("message", r#"{"key":"workspace_controls_limited"}"#) == "Workspace controls are limited here."
+    assert sa_out("message", r#"{"key":"review_only_check"}"#) == "Checks run in the configured check channel. No check was requested."
+    assert sa_out("message", r#"{"key":"review_only_checks"}"#) == "Checks are listed in the configured check channel."
+    assert sa_out("message", r#"{"key":"image_busy"}"#) == "⏳ I'm busy with another turn, so I didn't send or queue this image. Please resend it when I'm ready."
+    assert sa_out("message", r#"{"key":"image_context_failed"}"#).starts_with("⚠️ I couldn't prepare that image message.")
+    assert sa_out("message", r#"{"key":"image_session_start"}"#).starts_with("⚠️ I couldn't start the session")
+    assert sa_out("message", r#"{"key":"image_session_model"}"#).contains("Check with `!model`")
+    assert sa_out("message", r#"{"key":"already_dispatched"}"#).contains("unresolved dispatch result")
+    assert sa_out("message", r#"{"key":"mark_dispatched_failed"}"#).starts_with("⚠️ Could not persist dispatch state.")
+    assert sa_out("message", r#"{"key":"slack_token_missing"}"#) == "SLACK_BOT_TOKEN is not configured"
+    assert sa_out("message", r#"{"key":"final_reply_unavailable"}"#) == "Slack delivery is unavailable"
+    assert sa_out("message", r#"{"key":"final_reply_unacknowledged"}"#) == "Slack delivery was not acknowledged"
+    assert sa_out("message", r#"{"key":"model_ref_invalid"}"#) == "Use a provider/model reference from `!model`."
+    assert sa_out("message", r#"{"key":"setup_fallback"}"#) == "the web app's /onboarding/ page"
+    assert sa_out("message", r#"{"key":"image_invalid","detail":"bad image"}"#) == "⚠️ bad image Nothing was sent or reserved; please resend the image."
+    assert sa_out("message", r#"{"key":"budget_denied","detail":"over budget"}"#) == "⚠️ over budget. Raise the budget in settings or wait for the daily reset."
+    assert sa_out("message", r#"{"key":"budget_conflict","detail":"busy"}"#) == "⚠️ busy. No prompt was sent; please try again shortly."
+    assert sa_out("message", r#"{"key":"dispatch_unknown","detail":"timeout"}"#) == "prompt dispatch outcome is unknown; reservation retained: timeout"
+    assert sa_out("message", r#"{"key":"nope"}"#) == "REFUSED:-2"
+
+    assert sa_out("reservation", r#"{"kind":"denied","message":"limit"}"#) == r#"{"action":"refuse","message":"⚠️ limit. Raise the budget in settings or wait for the daily reset."}"#
+    assert sa_out("reservation", r#"{"kind":"conflict","message":"held"}"#) == r#"{"action":"refuse","message":"⚠️ held. No prompt was sent; please try again shortly."}"#
+    assert sa_out("reservation", r#"{"kind":"unavailable","message":"down"}"#).contains("No prompt was sent; please try again shortly.")
+    assert sa_out("reservation", r#"{"kind":"already-dispatched"}"#) == r#"{"action":"resume","message":"⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles."}"#
+    assert sa_out("reservation", r#"{"kind":"granted"}"#) == r#"{"action":"proceed","message":""}"#
+    assert sa_out("reservation", r#"{"kind":"other"}"#) == r#"{"action":"proceed","message":""}"#
+}
+
+test "slack_adapter image selection and compatibility messages" {
+    assert sa_out("imageSelection", r#"{"session":{"id":"s","model":{"providerID":"provider","id":"model"}}}"#) == r#"{"present":true,"providerID":"provider","id":"model"}"#
+    assert sa_out("imageSelection", r#"{"session":{"model":{"providerID":"provider","id":5}}}"#) == r#"{"present":false,"providerID":"","id":""}"#
+    assert sa_out("imageSelection", r#"{"session":{"model":null}}"#) == r#"{"present":false,"providerID":"","id":""}"#
+    assert sa_out("imageSelection", r#"{"session":null}"#) == r#"{"present":false,"providerID":"","id":""}"#
+
+    assert sa_out("imageCompatibility", r#"{"status":"compatible","catalogueUnavailable":true}"#) == "⚠️ I couldn't check image support right now, so nothing was sent or reserved. Please resend the image when the bot is ready."
+    assert sa_out("imageCompatibility", r#"{"status":"compatible"}"#) == ""
+    assert sa_out("imageCompatibility", r#"{"status":"unknown","suggestions":[]}"#) == "⚠️ I couldn't confirm that the selected model can read images, so nothing was sent or reserved. Use `!model` to check available models or `!setup` to connect a provider, then resend the image."
+    assert sa_out("imageCompatibility", r#"{"status":"unknown","suggestions":[{"providerID":"a&b","id":"c<d"}]}"#) == "⚠️ I couldn't confirm that the selected model can read images, so nothing was sent or reserved. Compatible connected models: a&amp;b/c&lt;d. Choose one with !model provider/model, then resend the image."
+    assert sa_out("imageCompatibility", r#"{"status":"unsupported","suggestions":[]}"#) == "⚠️ No connected model reports image input support, so nothing was sent or reserved. Use `!setup` to connect a compatible provider, then resend the image."
+    assert sa_out("imageCompatibility", r#"{"status":"unsupported","suggestions":[{"providerID":"p","id":"m"}]}"#) == "⚠️ The selected model can't read images, so nothing was sent or reserved. Compatible connected models: p/m. Switch with !model provider/model, then resend the image."
+    assert sa_out("imageCompatibility", r#"{"status":"weird","suggestions":[{"providerID":"p","id":"m"}]}"#).contains("The selected model can't read images")
+}
+
+test "slack_adapter prompts, briefs and retention text" {
+    let basic = sa_out("secureAccessBrief", r#"{"prompt":"hello","workspaceStatusOrigin":false}"#)
+    assert basic.starts_with("<slack_access>\nSlack credential handling:")
+    assert basic.ends_with("</slack_access>\n\nhello")
+    assert !basic.contains("workspace_status before inspecting")
+    let hosted = sa_out("secureAccessBrief", r#"{"prompt":"hello","workspaceStatusOrigin":true}"#)
+    assert hosted.contains("workspace_status before inspecting")
+
+    assert sa_out("retentionPrompt", r#"{"ok":false}"#) == "Workspace retention could not be verified. Do not infer permission to discard or delete workspace data."
+    assert sa_out("retentionPrompt", r#"{"ok":true,"retention":"persistent","status":"active"}"#) == "Workspace retention is explicitly persistent; profile status is active. Persistent is the default and keeps existing work in place. Finishing work or going idle never authorizes automatic deletion. Only explicit user workspace controls change retention; words such as temporary do not authorize disposal. Do not perform workspace disposal with shell tools; direct the user to !workspace discard."
+    assert sa_out("retentionPrompt", r#"{"ok":true,"retention":"disposable","status":"discarding"}"#).contains("A disposable profile uses recovery checkpoints")
+
+    assert sa_out("workspaceBrief", r#"{"enabled":false}"#) == ""
+    let general = sa_out("workspaceBrief", r#"{"enabled":true,"hasWorkspaceRepository":false,"workspaceRepo":"  \t ","retention":""}"#)
+    assert general.starts_with("<workspace_context>\n/workspace is this conversation's general workspace.")
+    assert general.contains("Creating a checkout with tools does not register a conversation repository binding")
+    assert general.contains("This container ships a fixed toolset.")
+    assert general.ends_with("</workspace_context>")
+    let bound = sa_out("workspaceBrief", r#"{"enabled":true,"hasWorkspaceRepository":true,"workspaceRepo":"","retention":"Workspace retention is explicitly persistent; profile status is active."}"#)
+    assert bound.contains("/workspace is this conversation's working directory")
+    assert !bound.contains("Creating a checkout with tools")
+    assert bound.contains("Workspace retention is explicitly persistent")
+    let repo_setting = sa_out("workspaceBrief", r#"{"enabled":true,"hasWorkspaceRepository":false,"workspaceRepo":"https://github.com/a/b","retention":""}"#)
+    assert repo_setting.contains("/workspace is this conversation's working directory")
+
+    assert sa_out("promptContext", r#"{"channel":"C1","threadTs":"","text":"hello","messages":[]}"#) == "hello"
+    let wrapped = sa_out("promptContext", r#"{"channel":"C1","threadTs":"1.0","text":"hello","messages":[{"user":"U1","text":"earlier","ts":"0.5"},{"user":"U2","text":"current","ts":"1.0"}],"botUserId":"UBOT","excludeTs":"1.0"}"#)
+    assert wrapped == "<slack_context channel=\"C1\" source=\"thread 1.0\">\n<@U1>: earlier\n</slack_context>\n\n<message>\nhello\n</message>"
+    let history = sa_out("promptContext", r#"{"channel":"C1","threadTs":"","text":"hello","messages":[{"user":"UBOT","text":"self","ts":"0.5"},{"user":"U1","text":"earlier","ts":"0.4"}],"botUserId":"UBOT","excludeTs":"1.0"}"#)
+    assert history.starts_with("<slack_context channel=\"C1\" source=\"recent channel history\">")
+    assert history.contains("<@U1>: earlier")
+
+    let final = sa_out("promptFinal", r#"{"remembered":"<soul>s</soul>","workspaceBrief":"<workspace_context>w</workspace_context>","prompt":"hello","workspaceStatusOrigin":false}"#)
+    assert final.starts_with("<soul>s</soul>\n\n<workspace_context>w</workspace_context>\n\n<slack_access>")
+    assert final.ends_with("</slack_access>\n\nhello")
+    let no_blocks = sa_out("promptFinal", r#"{"remembered":"","workspaceBrief":"","prompt":"hello","workspaceStatusOrigin":false}"#)
+    assert no_blocks.starts_with("<slack_access>")
+}
+
+test "slack_adapter access identity and workspace context" {
+    assert sa_out("accessIdentity", r#"{"event":{"user":"U123","thread_ts":"1.0","ts":"0.9"},"teamID":"T123","appUrl":"https://harness.test","target":{"channel":"C123"}}"#) ==
+        r#"{"user":"U123","team":"T123","origin":"https://harness.test","thread":"1.0","channel":"C123"}"#
+    assert sa_out("accessIdentity", r#"{"event":{"user":"U123","thread_ts":"1.0","ts":"0.9"},"teamID":"T123","appUrl":"https://harness.test","target":{"channel":"C123","replyTs":"2.0"}}"#).contains(r#""thread":"2.0""#)
+    assert sa_out("accessIdentity", r#"{"event":{"user":"U123","ts":"0.9"},"teamID":"T123","appUrl":"https://harness.test","target":{"channel":"C123"}}"#).contains(r#""thread":"0.9""#)
+    assert sa_out("accessIdentity", r#"{"event":{"user":"U123","thread_ts":"","ts":"0.9"},"teamID":"T123","appUrl":"https://harness.test","target":{"channel":"C123"}}"#) == "null"
+    assert sa_out("accessIdentity", r#"{"event":{"user":"U123","ts":"0.9"},"teamID":"T123","appUrl":"http://harness.test","target":{"channel":"C123"}}"#) == "null"
+    assert sa_out("accessIdentity", r#"{"event":{"user":"u123","ts":"0.9"},"teamID":"T123","appUrl":"https://harness.test","target":{"channel":"C123"}}"#) == "null"
+    assert sa_out("accessIdentity", r#"{"event":{"user":"U","ts":"0.9"},"teamID":"T123","appUrl":"https://harness.test","target":{"channel":"C123"}}"#) == "null"
+    assert sa_out("accessIdentity", r#"{"event":{"user":"U123","ts":"0.9"},"appUrl":"https://harness.test","target":{"channel":"C123"}}"#) == "null"
+    let max_actor = "A${"A".repeat(63)}"
+    let too_long = "A${"A".repeat(64)}"
+    assert sa_out("accessIdentity", "{\"event\":{\"user\":\"${max_actor}\",\"ts\":\"1\"},\"teamID\":\"T123\",\"appUrl\":\"https://h.test\",\"target\":{\"channel\":\"C123\"}}").contains("\"user\":\"${max_actor}\"")
+    assert sa_out("accessIdentity", "{\"event\":{\"user\":\"${too_long}\",\"ts\":\"1\"},\"teamID\":\"T123\",\"appUrl\":\"https://h.test\",\"target\":{\"channel\":\"C123\"}}") == "null"
+
+    assert sa_out("workspaceContext", r#"{"workspaceURLPresent":true,"workspaceURL":"https://w.test/x","retryWorkspace":true}"#) == r#"{"workspaceURL":"https://w.test/x"}"#
+    assert sa_out("workspaceContext", r#"{"workspaceURLPresent":false,"workspaceURL":"","retryWorkspace":true}"#) == r#"{"retryWorkspace":true}"#
+    assert sa_out("workspaceContext", r#"{"workspaceURLPresent":false,"workspaceURL":"","retryWorkspace":false}"#) == "{}"
+}
+
+test "slack_adapter error, queue, idle and usage decisions" {
+    assert sa_out("errorText", r#"{"message":"boom","turnID":"","turns":null}"#) == "⚠️ boom"
+    assert sa_out("errorText", r#"{"message":"boom","turnID":"turn_other","turns":[{"id":"turn_1","admissionFailure":"session_start_retry_limit"}]}"#) == "⚠️ boom"
+    assert sa_out("errorText", r#"{"message":"failed","turnID":"turn_1","turns":[{"id":"turn_1","admissionFailure":"session_start_retry_limit"}]}"#) == "⚠️ failed\nThe session could not start after retries. Resolve the startup failure, then submit again with a new key."
+    assert sa_out("errorText", r#"{"message":"failed","turnID":"turn_1","turns":[{"id":"turn_1","admissionFailure":"bogus"}]}"#) == "⚠️ failed\nundefined"
+    assert sa_out("errorText", r#"{"message":"failed","turnID":"turn_1","turns":[{"id":"turn_1"}]}"#) == "⚠️ failed"
+
+    assert sa_out("queueFailure", r#"{"result":{"kind":"queue_full","depth":5,"limit":5},"priorError":"x"}"#) == "⚠️ The follow-up queue is full (5/5). Nothing was queued; try again when a slot opens."
+    assert sa_out("queueFailure", r#"{"result":{"kind":"admission_in_progress"},"priorError":"x"}"#) == "⚠️ Another message is still starting. Nothing was queued; please retry shortly."
+    assert sa_out("queueFailure", r#"{"result":{"kind":"unavailable"},"priorError":"x"}"#) == "⚠️ The follow-up queue is unavailable. Nothing was queued; please retry shortly."
+    assert sa_out("queueFailure", r#"{"result":{"kind":"replayed"},"priorError":"boom"}"#) == "⚠️ I couldn't prepare the message (boom). Nothing was queued; please retry."
+    assert sa_out("queueFailure", r#"{"result":{"kind":"replayed"},"priorError":""}"#) == "⚠️ I couldn't prepare the message (). Nothing was queued; please retry."
+
+    assert sa_out("queueResult", r#"{"result":{"kind":"enqueued","id":"q1","position":1,"depth":5,"limit":5}}"#) == r#"{"kind":"enqueued","position":1,"depth":5,"limit":5}"#
+    assert sa_out("queueResult", r#"{"result":{"kind":"unavailable","message":"down"}}"#) == r#"{"kind":"unavailable"}"#
+    assert sa_out("queueResult", r#"{"result":{"kind":"replayed","turn":{"id":"t"}}}"#) == r#"{"kind":"replayed"}"#
+    assert sa_out("queueResult", r#"{"result":{"kind":"conflict","turnID":"t"}}"#) == r#"{"kind":"conflict"}"#
+    assert sa_out("queueResult", r#"{"result":{"kind":"expired"}}"#) == r#"{"kind":"expired"}"#
+    assert sa_out("queueResult", r#"{"result":{"kind":"queue_full","depth":3,"limit":4}}"#) == r#"{"kind":"queue_full","depth":3,"limit":4}"#
+    assert sa_out("queueResult", r#"{"result":{"kind":"admission_in_progress","depth":1,"limit":2}}"#) == r#"{"kind":"admission_in_progress","depth":1,"limit":2}"#
+    assert sa_out("queueResult", r#"{"result":{"kind":"enqueued","position":1}}"#) == r#"{"kind":"enqueued","position":1}"#
+
+    let ok = sa_out("requireIdle", r#"{"upgradePending":false,"active":false,"pumping":false,"recovery":false,"busyPhase":false,"hasQueue":false,"hasBudgetReservation":false}"#)
+    assert ok == r#"{"ok":true,"error":""}"#
+    let pending = sa_out("requireIdle", r#"{"upgradePending":true,"active":true}"#)
+    assert pending == r#"{"ok":false,"error":"A runtime upgrade is pending. Resume it before changing the model or session."}"#
+    for busy in [
+        r#"{"active":true}"#,
+        r#"{"pumping":true}"#,
+        r#"{"recovery":true}"#,
+        r#"{"busyPhase":true}"#,
+        r#"{"hasQueue":true}"#,
+        r#"{"hasBudgetReservation":true}"#,
+    ] {
+        assert sa_out("requireIdle", busy) == r#"{"ok":false,"error":"This conversation has unfinished work. Use `!stop`, then wait for settlement; `!status` shows any retained usage hold."}"#
+    }
+
+    let usage = sa_out("usageText", r#"{"usage":{"date":"2026-11-14","costUSD":0,"reservedUSD":1.23456,"input":100,"output":25},"dailyBudgetUSD":0}"#)
+    assert usage == "*Workspace usage — 2026-11-14 (UTC)*\nReported spend: $0.0000\nReserved: $1.2346\nTokens: 100 in / 25 out\nDaily budget: unlimited\nProvider quota and billing may differ from reported usage."
+    let budget = sa_out("usageText", r#"{"usage":{"date":"d","costUSD":2.5,"reservedUSD":0,"input":0,"output":0},"dailyBudgetUSD":12.345}"#)
+    assert budget.contains("Daily budget: $12.35")
+    assert budget.contains("Reported spend: $2.5000")
+    let history0 = sa_out("usageText", r#"{"usage":{"date":"d","costUSD":0,"reservedUSD":0,"input":0,"output":0,"historicalUsageUnreconciled":true,"unknownReconciliationCount":0},"dailyBudgetUSD":null}"#)
+    assert history0.ends_with("\n⚠ Historical usage remains unreconciled.")
+    let history1 = sa_out("usageText", r#"{"usage":{"date":"d","costUSD":0,"reservedUSD":0,"input":0,"output":0,"historicalUsageUnreconciled":true,"unknownReconciliationCount":1},"dailyBudgetUSD":-1}"#)
+    assert history1.ends_with(" (1 unknown amount acknowledged).")
+    let history2 = sa_out("usageText", r#"{"usage":{"date":"d","costUSD":0,"reservedUSD":0,"input":0,"output":0,"historicalUsageUnreconciled":true,"unknownReconciliationCount":2},"dailyBudgetUSD":null}"#)
+    assert history2.ends_with(" (2 unknown amounts acknowledged).")
+    let big = sa_out("usageText", r#"{"usage":{"date":"d","costUSD":123.456789,"reservedUSD":-0.00001,"input":7,"output":8},"dailyBudgetUSD":0}"#)
+    assert big.contains("Reported spend: $123.4568")
+}
+
+test "slack_adapter session detail, reset patch and turn records" {
+    assert sa_out("sessionDetail", r#"{"sessionID":"s1","detail":{"id":"s1","location":{"directory":"/workspace"}}}"#) == r#"{"ok":true,"error":"","modelPresent":false,"model":""}"#
+    assert sa_out("sessionDetail", r#"{"sessionID":"s1","detail":{"id":"s1","parentID":"p","location":{"directory":"/workspace"}}}"#) == r#"{"ok":false,"error":"That session does not belong to this conversation's workspace.","modelPresent":false,"model":""}"#
+    assert sa_out("sessionDetail", r#"{"sessionID":"s1","detail":{"id":"s1","parentID":"","location":{"directory":"/workspace"}}}"#).contains("\"ok\":true")
+    assert sa_out("sessionDetail", r#"{"sessionID":"s1","detail":{"id":"s1","location":{"directory":"/other"}}}"#).contains("\"ok\":false")
+    assert sa_out("sessionDetail", r#"{"sessionID":"s1","detail":{"id":"s2","location":{"directory":"/workspace"}}}"#).contains("\"ok\":false")
+    assert sa_out("sessionDetail", r#"{"sessionID":"s1","detail":{"id":"s1","location":{"directory":"/workspace"},"model":{"providerID":"p","id":"m","variant":""}}}"#) == r#"{"ok":true,"error":"","modelPresent":true,"model":"p/m"}"#
+    assert sa_out("sessionDetail", r#"{"sessionID":"s1","detail":{"id":"s1","location":{"directory":"/workspace"},"model":{"providerID":"p","id":"m","variant":"fast"}}}"#) == r#"{"ok":true,"error":"","modelPresent":true,"model":"p/m#fast"}"#
+    assert sa_out("sessionDetail", r#"{"sessionID":"s1","detail":{"id":"s1","location":{"directory":"/workspace"},"model":null}}"#) == r#"{"ok":true,"error":"","modelPresent":false,"model":""}"#
+
+    let patch = sa_out("sessionPatch", r#"{"hasSessionID":true,"sessionID":"ses_1","hasModelOverride":false,"modelOverride":"","channel":"C1","hasReplyTs":true,"replyTs":"1.0"}"#)
+    assert patch == r#"{"sessionID":"ses_1","modelOverride":{"__aboiteauUndefined__":true},"transport":"slack","slack":{"channel":"C1","replyTs":"1.0"},"turnBaseline":{"__aboiteauUndefined__":true},"runStartedAt":{"__aboiteauUndefined__":true},"pending":{},"announcedForms":[],"permissionNotifications":{"__aboiteauUndefined__":true},"lastReply":{"__aboiteauUndefined__":true},"lastSlackReply":{"__aboiteauUndefined__":true},"reportedError":{"__aboiteauUndefined__":true},"lastTurnError":{"__aboiteauUndefined__":true},"usage":{"__aboiteauUndefined__":true},"usageCursor":{"__aboiteauUndefined__":true},"usageTerminal":{"__aboiteauUndefined__":true},"usageExecution":{"__aboiteauUndefined__":true},"usageError":{"__aboiteauUndefined__":true},"settlementError":{"__aboiteauUndefined__":true},"turnRetry":{"__aboiteauUndefined__":true}}"#
+    assert sa_out("sessionPatch", r#"{"hasSessionID":false,"hasModelOverride":true,"modelOverride":"p/m","channel":"C1","hasReplyTs":false}"#).contains(r#""sessionID":{"__aboiteauUndefined__":true},"modelOverride":"p/m","transport":"slack","slack":{"channel":"C1"},"#)
+
+    let turn = sa_out("turn", r#"{"id":"abc","now":100,"digest":"d1","state":"queued","hasRequester":false}"#)
+    assert turn == r#"{"id":"turn_abc","state":"queued","acceptedAt":100,"delivery":"queue","digest":"d1"}"#
+    let attached = sa_out("turn", r#"{"id":"abc","now":100,"digest":"d1","state":"accepted","hasRequester":true,"requester":{"user":"U1","team":"T1","channel":"C1","origin":"https://h.test","thread":"1.0","workspaceURL":"https://w.test"}}"#)
+    assert attached.ends_with(r#","slackAccessRequester":{"user":"U1","team":"T1","channel":"C1","origin":"https://h.test","thread":"1.0","workspaceURL":"https://w.test"}}"#)
+}
+
+test "slack_adapter stop notice decisions and bodies" {
+    assert sa_out("stopGate", r#"{"result":{"ok":true,"stopRequested":true,"turnID":"turn_1"},"followUp":""}"#) == r#"{"action":"post","message":""}"#
+    assert sa_out("stopGate", r#"{"result":{"ok":true,"stopRequested":false,"turnID":""},"followUp":"next"}"#) == r#"{"action":"message","message":"Follow-up queued; no active turn needed interruption."}"#
+    assert sa_out("stopGate", r#"{"result":{"ok":true,"stopRequested":false,"turnID":""},"followUp":""}"#) == r#"{"action":"message","message":"Queued follow-ups cleared; no active turn needed interruption."}"#
+    assert sa_out("stopGate", r#"{"result":{"ok":false,"outcome":"ambiguous"},"followUp":""}"#) == r#"{"action":"message","message":"Stop outcome is unknown; the hold and follow-up are retained: undefined"}"#
+    let denied = sa_out("stopGate", r#"{"result":{"ok":false,"error":"nope"},"followUp":""}"#)
+    assert denied.contains("Stop was refused:")
+
+    assert sa_out("stopPostBody", r#"{"channel":"C1","hasReplyTs":false,"text":"Stop requested.","blocks":[{"type":"section"}]}"#) ==
+        r#"{"text":"Stop requested.","blocks":[{"type":"section"}],"channel":"C1","unfurl_links":false,"unfurl_media":false}"#
+    assert sa_out("stopPostBody", r#"{"channel":"C1","hasReplyTs":true,"replyTs":"","text":"t","blocks":[]}"#) ==
+        r#"{"text":"t","blocks":[],"channel":"C1","thread_ts":"","unfurl_links":false,"unfurl_media":false}"#
+
+    assert sa_out("stopStoreNotice", r#"{"channel":"C1","hasReplyTs":false,"ts":"2.0"}"#) == r#"{"record":true,"value":{"channel":"C1","messageTs":"2.0"}}"#
+    assert sa_out("stopStoreNotice", r#"{"channel":"C1","hasReplyTs":true,"replyTs":"1.0","ts":"2.0"}"#) == r#"{"record":true,"value":{"channel":"C1","replyTs":"1.0","messageTs":"2.0"}}"#
+    assert sa_out("stopStoreNotice", r#"{"channel":"C1","ts":""}"#) == r#"{"record":false,"value":null}"#
+    assert sa_out("stopStoreNotice", r#"{"channel":"C1","ts":123}"#) == r#"{"record":false,"value":null}"#
+    assert sa_out("stopStoreNotice", r#"{"channel":"C1"}"#) == r#"{"record":false,"value":null}"#
+
+    assert sa_out("stopNoticeGate", r#"{"turn":null}"#) == r#"{"update":false,"channel":"","messageTs":""}"#
+    assert sa_out("stopNoticeGate", r#"{"turn":{"state":"completed"}}"#) == r#"{"update":false,"channel":"","messageTs":""}"#
+    assert sa_out("stopNoticeGate", r#"{"turn":{"state":"running","slackStopNotice":{"channel":"C1","messageTs":"2.0"}}}"#) == r#"{"update":false,"channel":"","messageTs":""}"#
+    assert sa_out("stopNoticeGate", r#"{"turn":{"state":"completed","slackStopNotice":{"channel":"C1","messageTs":"2.0"}}}"#) == r#"{"update":true,"channel":"C1","messageTs":"2.0"}"#
+    assert sa_out("stopNoticeGate", r#"{"turn":{"state":"failed","slackStopNotice":{"channel":"C1","messageTs":"2.0"}}}"#).contains("\"update\":true")
+    assert sa_out("stopNoticeGate", r#"{"turn":{"state":"cancelled","slackStopNotice":null}}"#).contains("\"update\":false")
+
+    assert sa_out("stopUpdateBody", r#"{"channel":"C1","messageTs":"2.0","text":"Stopped.","blocks":[]}"#) ==
+        r#"{"channel":"C1","ts":"2.0","text":"Stopped.","blocks":[]}"#
+}
+
+test "slack_adapter delivery actions, chunking and final replies" {
+    assert sa_bool_refresh(r#"{"eventType":"settled","hasTurnID":true,"hasToken":true}"#) == 1
+    assert sa_bool_refresh(r#"{"eventType":"settled","hasTurnID":false,"hasToken":true}"#) == 0
+    assert sa_bool_refresh(r#"{"eventType":"assistant","hasTurnID":true,"hasToken":true}"#) == 0
+    assert sa_bool_refresh(r#"{"eventType":"settled","hasTurnID":true,"hasToken":false}"#) == 0
+    assert sa_bool_refresh("{") == 0
+
+    assert sa_out("deliveryAction", r#"{"eventType":"assistant","hasToken":true,"hasSlack":true}"#) == r#"{"action":"assistant"}"#
+    assert sa_out("deliveryAction", r#"{"eventType":"permission","hasToken":true,"hasSlack":true}"#) == r#"{"action":"permission"}"#
+    assert sa_out("deliveryAction", r#"{"eventType":"error","hasToken":true,"hasSlack":true}"#) == r#"{"action":"error"}"#
+    assert sa_out("deliveryAction", r#"{"eventType":"assistant","hasToken":false,"hasSlack":true}"#) == r#"{"action":"none"}"#
+    assert sa_out("deliveryAction", r#"{"eventType":"assistant","hasToken":true,"hasSlack":false}"#) == r#"{"action":"none"}"#
+    assert sa_out("deliveryAction", r#"{"eventType":"settled","hasToken":true,"hasSlack":true}"#) == r#"{"action":"none"}"#
+
+    assert sa_out("postChunked", r#"{"channel":"C1","text":"hi","hasThreadTs":false,"hasBlocks":false}"#) ==
+        r#"{"calls":[{"method":"chat.postMessage","body":{"channel":"C1","text":"hi"}}]}"#
+    assert sa_out("postChunked", r#"{"channel":"C1","text":"hi","hasThreadTs":true,"threadTs":"","hasBlocks":false}"#) ==
+        r#"{"calls":[{"method":"chat.postMessage","body":{"channel":"C1","text":"hi"}}]}"#
+    assert sa_out("postChunked", r#"{"channel":"C1","text":"hi","hasThreadTs":true,"threadTs":"1.0","hasBlocks":false}"#) ==
+        r#"{"calls":[{"method":"chat.postMessage","body":{"channel":"C1","text":"hi","thread_ts":"1.0"}}]}"#
+    assert sa_out("postChunked", r#"{"channel":"C1","text":"hi","hasThreadTs":false,"hasBlocks":true,"blocks":[{"type":"section"}]}"#) ==
+        r#"{"calls":[{"method":"chat.postMessage","body":{"channel":"C1","text":"hi","blocks":[{"type":"section"}],"unfurl_links":false,"unfurl_media":false}}]}"#
+    assert sa_out("postChunked", r#"{"channel":"C1","text":"hi","hasThreadTs":true,"threadTs":"","hasBlocks":true,"blocks":[]}"#) ==
+        r#"{"calls":[{"method":"chat.postMessage","body":{"channel":"C1","thread_ts":"","text":"hi","blocks":[],"unfurl_links":false,"unfurl_media":false}}]}"#
+    let long_text = "a".repeat(3901)
+    let chunked = sa_out("postChunked", "{\"channel\":\"C1\",\"text\":\"${long_text}\",\"hasThreadTs\":false,\"hasBlocks\":false}")
+    assert chunked.contains(r#"{"channel":"C1","text":"aaaa"#)
+    assert chunked.split("chat.postMessage").len() == 3
+
+    assert sa_out("finalReply", r#"{"channel":"C1","replyTs":"1.0","text":"hi","format":"text","hasToken":true}"#) ==
+        r#"{"ok":true,"error":"","body":"{\"channel\":\"C1\",\"thread_ts\":\"1.0\",\"text\":\"hi\",\"parse\":\"none\",\"unfurl_links\":false,\"unfurl_media\":false}","responseLimit":32768.0}"#
+    assert sa_out("finalReply", r#"{"channel":"C1","replyTs":"","text":"**hi**","format":"markdown","hasToken":true}"#) ==
+        r#"{"ok":true,"error":"","body":"{\"channel\":\"C1\",\"markdown_text\":\"**hi**\",\"link_names\":false,\"unfurl_links\":false,\"unfurl_media\":false}","responseLimit":262144.0}"#
+    assert sa_out("finalReply", r#"{"channel":"C1","text":"hi","format":"text","hasToken":false}"#) ==
+        r#"{"ok":false,"error":"Slack delivery is unavailable","body":"","responseLimit":0.0}"#
+
+    assert sa_out("finalReplyAck", r#"{"body":{"ok":true}}"#) == r#"{"ok":true,"error":""}"#
+    for bad in [r#"{"body":{"ok":false}}"#, r#"{"body":{}}"#, r#"{"body":{"ok":1}}"#, r#"{"body":{"ok":"true"}}"#, r#"{"body":null}"#, r#"{"body":[]}"#] {
+        assert sa_out("finalReplyAck", bad) == r#"{"ok":false,"error":"Slack delivery was not acknowledged"}"#
+    }
+}
+
+test "slack_adapter permission cards, API retry and error decisions" {
+    let inspection = sa_out("permissionPost", r#"{"event":{"type":"permission","requestID":"r1","action":"repository_inspection","resources":["docs"],"turnID":"turn_1"},"key":"conversation","channel":"C1","replyTs":""}"#)
+    assert inspection == r#"{"channel":"C1","text":"🔐 Approval needed — repository_inspection","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"🔐 *Approval needed* — `repository_inspection`\n• `docs`"}},{"type":"actions","elements":[{"type":"button","text":{"type":"plain_text","text":"Approve once"},"style":"primary","action_id":"oc_perm_once","value":"{\"key\":\"conversation\",\"requestID\":\"r1\",\"channel\":\"C1\"}"},{"type":"button","text":{"type":"plain_text","text":"Allow repository inspection"},"action_id":"oc_perm_inspect","value":"{\"key\":\"conversation\",\"requestID\":\"r1\",\"channel\":\"C1\"}"},{"type":"button","text":{"type":"plain_text","text":"Deny"},"style":"danger","action_id":"oc_perm_reject","value":"{\"key\":\"conversation\",\"requestID\":\"r1\",\"channel\":\"C1\"}"}]}]}"#
+    let shell = sa_out("permissionPost", r#"{"event":{"type":"permission","requestID":"r2","action":"shell","resources":["grep x"],"turnID":"turn_1"},"key":"k","channel":"C1","replyTs":"1.0"}"#)
+    assert shell.contains("\"thread_ts\":\"1.0\"")
+    assert shell.contains("\"action_id\":\"oc_perm_always\"")
+    assert shell.contains("\"action_id\":\"oc_perm_tools\"")
+    assert shell.contains("🔐 Approval needed — shell")
+    let no_turn = sa_out("permissionPost", r#"{"event":{"type":"permission","requestID":"r3","action":"repository_inspection","resources":["docs"]},"key":"k","channel":"C1"}"#)
+    assert !no_turn.contains("oc_perm_inspect")
+    assert !no_turn.contains("oc_perm_always")
+    assert no_turn.contains("• _(no resources)_") == false
+    let unknown = sa_out("permissionPost", r#"{"event":{"requestID":"r4"},"key":"k","channel":"C1"}"#)
+    assert unknown.contains("🔐 Approval needed — unknown action")
+    assert unknown.contains(r#""text":"🔐 *Approval needed* — `unknown action`\n• _(no resources)_""#)
+    let escaped = sa_out("permissionPost", r#"{"event":{"requestID":"r5","action":"a&b<c","resources":["x&y<z>"]},"key":"k","channel":"C1"}"#)
+    assert escaped.contains("• `x&amp;y&lt;z&gt;`")
+    assert escaped.contains("`a&amp;b&lt;c`")
+    let no_request = sa_out("permissionPost", r#"{"event":{"action":"shell"},"key":"k","channel":"C1"}"#)
+    assert no_request.contains("\"value\":\"{\\\"key\\\":\\\"k\\\",\\\"channel\\\":\\\"C1\\\"}\"")
+
+    assert sa_out("apiRetry", r#"{"method":"chat.postMessage","status":500,"attempt":0,"retryAfter":""}"#) == r#"{"action":"parse","delayMs":0.0,"error":""}"#
+    assert sa_out("apiRetry", r#"{"method":"chat.postMessage","status":429,"attempt":0,"retryAfter":"1.5"}"#) == r#"{"action":"retry","delayMs":1500.0,"error":""}"#
+    assert sa_out("apiRetry", r#"{"method":"chat.postMessage","status":429,"attempt":0,"retryAfter":"60"}"#) == r#"{"action":"retry","delayMs":30000.0,"error":""}"#
+    assert sa_out("apiRetry", r#"{"method":"chat.postMessage","status":429,"attempt":0,"retryAfter":""}"#) == r#"{"action":"retry","delayMs":1000.0,"error":""}"#
+    assert sa_out("apiRetry", r#"{"method":"chat.postMessage","status":429,"attempt":2,"retryAfter":"1"}"#) == r#"{"action":"error","delayMs":0.0,"error":"chat.postMessage: rate_limited"}"#
+    assert sa_out("apiRetry", r#"{"method":"chat.postMessage","status":428,"attempt":5,"retryAfter":""}"#) == r#"{"action":"parse","delayMs":0.0,"error":""}"#
+
+    assert sa_out("apiResult", r#"{"method":"chat.postMessage","ok":true}"#) == r#"{"ok":true,"error":""}"#
+    assert sa_out("apiResult", r#"{"method":"chat.postMessage","ok":false,"hasError":false}"#) == r#"{"ok":false,"error":"chat.postMessage: unknown_error"}"#
+    assert sa_out("apiResult", r#"{"method":"chat.postMessage","ok":false,"hasError":true,"error":"channel_not_found"}"#) == r#"{"ok":false,"error":"chat.postMessage: channel_not_found"}"#
+    assert sa_out("apiResult", r#"{"method":"chat.postMessage","ok":false,"hasError":true,"error":""}"#) == r#"{"ok":false,"error":"chat.postMessage: "}"#
+}
+
+test "slack_adapter ABI refuses malformed JSON and small output buffers" {
+    for kind in ["precheck", "target", "route", "upgradePending", "workspaceServices", "leave", "setupUrl", "message", "reservation", "imageSelection", "imageCompatibility", "secureAccessBrief", "retentionPrompt", "workspaceBrief", "promptContext", "promptFinal", "accessIdentity", "workspaceContext", "errorText", "queueFailure", "queueResult", "requireIdle", "usageText", "sessionDetail", "sessionPatch", "turn", "stopGate", "stopPostBody", "stopStoreNotice", "stopNoticeGate", "stopUpdateBody", "deliveryAction", "postChunked", "finalReply", "finalReplyAck", "permissionPost", "apiRetry", "apiResult", "controlEventId"] {
+        assert sa_out(kind, "{") == "REFUSED:-2"
+    }
+    let out: [u8; 4] = [0; 4]
+    let small = slack_adapter_setup_url_abi(std.bytes.of_str(r#"{"origin":"https://example.test"}"#), mut out)
+    assert small == -1
+}

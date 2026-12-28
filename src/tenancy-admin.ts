@@ -1,3 +1,6 @@
+import {
+  adminLayout, adminStep as step, type AdminError, type AgentInput, type AgentRow, type ChannelRow, type TenantRow,
+} from "./blood/api-tenancy-admin"
 import { bootstrapRoute } from "./workspace-team-route"
 /**
  * Operator provisioning for tenants, agents and Slack channel bindings.
@@ -36,72 +39,29 @@ export interface TenancyAdminEnv {
  */
 const OPERATOR_WRITABLE_SECRET_KEYS: ReadonlySet<string> = new Set([SLACK_CLIENT_SECRET_KEY])
 
-interface TenantRow {
-  id: string
-  slack_team_id: string | null
-  name: string
-  created_at: number
-}
-
-interface AgentRow {
-  id: string
-  tenant_id: string
-  name: string
-  workspace_repo: string | null
-  workspace_branch: string | null
-  model: string | null
-  created_at: number
-}
-
-interface ChannelRow {
-  slack_team_id: string
-  channel_id: string
-  agent_id: string
-  created_at: number
-}
-
 const badRequest = (error: string) => Response.json({ error }, { status: 400 })
-const notFound = () => Response.json({ error: "not found" }, { status: 404 })
-const conflict = (error: string) => Response.json({ error }, { status: 409 })
+function refusal(code: AdminError) {
+  const [status, error] = adminLayout().errors[code]
+  return Response.json({ error }, { status })
+}
 const methodNotAllowed = (allow: string) =>
   new Response("method not allowed", { status: 405, headers: { allow } })
 
-function database(env: TenancyAdminEnv): TenancyDatabase | undefined {
-  return env.TENANCY
+function length(value: unknown) {
+  return typeof value === "string" ? value.length : -1
 }
 
-function text(value: unknown, max = 200): string | undefined {
-  return typeof value === "string" && value.length > 0 && value.length <= max ? value : undefined
+function validID(value: unknown) {
+  return typeof value === "string" && validTenantID(value)
 }
 
-/** Slack team and channel ids share one boring alphabet with tenant ids. */
-function slackID(value: unknown): string | undefined {
-  const id = text(value, 64)
-  return id && /^[a-z0-9][a-z0-9_-]*$/i.test(id) ? id : undefined
-}
-
-function optionalField(value: unknown, max = 512): { ok: true; value?: string } | { ok: false } {
-  if (value === undefined) return { ok: true }
-  const parsed = text(value, max)
-  return parsed ? { ok: true, value: parsed } : { ok: false }
-}
-
-function tenantView(row: TenantRow) {
-  return { id: row.id, slackTeamID: row.slack_team_id, name: row.name, createdAt: row.created_at }
-}
-
-function agentView(row: AgentRow) {
-  return {
-    id: row.id, tenantID: row.tenant_id, name: row.name,
-    ...(row.workspace_repo ? { workspaceRepo: row.workspace_repo } : {}),
-    ...(row.workspace_branch ? { workspaceBranch: row.workspace_branch } : {}),
-    ...(row.model ? { model: row.model } : {}),
-    createdAt: row.created_at,
+function view<Row>(fields: [keyof Row, string, boolean?][], row: Row) {
+  const result: Record<string, unknown> = {}
+  for (const [column, field, optional] of fields) {
+    const value = row[column]
+    if (!optional || value) result[field] = value
   }
-}
-
-function channelView(row: ChannelRow) {
-  return { slackTeamID: row.slack_team_id, channelID: row.channel_id, agentID: row.agent_id, createdAt: row.created_at }
+  return result
 }
 
 /**
@@ -114,20 +74,24 @@ export async function tenancyAdminRoute(
   url: URL,
 ): Promise<Response | undefined> {
   const parts = url.pathname.split("/").filter(Boolean)
-  const section = parts[1]
-  if (parts[0] !== "api" || (section !== "tenants" && section !== "agents")) return undefined
+  const section = step("scope", parts.slice(0, 2).join("/"))
+  if (!section) return undefined
   const denied = authorizeApiToken(request, env)
   if (denied) return denied
-  const db = database(env)
-  if (!db) return Response.json({ error: "tenancy database is not configured" }, { status: 503 })
+  const db = env.TENANCY
+  if (!db) return refusal("database")
   try {
     return section === "tenants"
       ? await tenantsRoute(request, env, db, parts)
       : await agentsRoute(request, db, url, parts)
   } catch {
     logEvent("tenancy.admin.failed", { route: parts.slice(1, 3).join("/") })
-    return Response.json({ error: "tenancy database operation failed" }, { status: 503 })
+    return refusal("failed")
   }
+}
+
+function decodedID(raw: string | undefined) {
+  return safeDecode(raw ?? "") ?? ""
 }
 
 async function tenantsRoute(
@@ -136,57 +100,54 @@ async function tenantsRoute(
   db: TenancyDatabase,
   parts: string[],
 ): Promise<Response> {
-  if (parts.length === 2) return tenantsCollectionRoute(request, db)
-  if (parts.join("/") === "api/tenants/default/agents/default/browser-access") return adminGrantRoute(request, env.SETTINGS)
-  const tenantID = safeDecode(parts[2] ?? "")
-  if (!tenantID || !validTenantID(tenantID)) return badRequest("invalid tenant id")
-  if (parts[3] === "workspace") return bootstrapRoute(request, env.SETTINGS, tenantID, parts.slice(4).join("/"))
-  return tenantDetailRoute(request, env, db, { tenantID, suffix: parts.slice(3) })
+  const route = step("tenants", parts.length === 6 ? parts.slice(2).join("/") : "", parts.length)
+  if (route === "collection") return tenantsCollectionRoute(request, db)
+  if (route === "grant") return adminGrantRoute(request, env.SETTINGS)
+  const tenantID = decodedID(parts[2])
+  const target = step("tenant", parts[3], parts.length, validTenantID(tenantID))
+  switch (target) {
+    case "workspace": return bootstrapRoute(request, env.SETTINGS, tenantID, parts.slice(4).join("/"))
+    case "secret": return tenantSecretsRoute(request, env, db, tenantID)
+    case "owner": return step("owner", parts[4]) === "reset"
+      ? ownerPasswordResetRoute(request, env, db, tenantID) : refusal("missing")
+    case "agent": return tenantAgentRoute(request, env, db, { tenantID, parts })
+    default: return refusal(target)
+  }
+}
+
+async function tenantAgentRoute(
+  request: Request, env: TenancyAdminEnv, db: TenancyDatabase, { tenantID, parts }: { tenantID: string; parts: string[] },
+) {
+  const agentID = decodedID(parts[4])
+  const target = step("agent", parts[5], 0, validTenantID(agentID))
+  if (target === "internet") return operatorInternetRoute(request, env, db, { tenantID, agentID })
+  if (target === "budget") return agentBudgetRoute(request, env, db, { tenantID, agentID })
+  return refusal(target)
 }
 
 async function tenantsCollectionRoute(request: Request, db: TenancyDatabase): Promise<Response> {
-  if (request.method === "GET") {
-    const { results } = await db.prepare(
-      "SELECT id, slack_team_id, name, created_at FROM tenants ORDER BY created_at, id",
-    ).bind().all<TenantRow>()
-    return Response.json({ tenants: results.map(tenantView) })
-  }
-  if (request.method === "POST") return createTenant(request, db)
-  return methodNotAllowed("GET, POST")
-}
-
-async function tenantDetailRoute(
-  request: Request,
-  env: TenancyAdminEnv,
-  db: TenancyDatabase,
-  target: { tenantID: string; suffix: string[] },
-): Promise<Response> {
-  const { tenantID, suffix } = target
-  if (suffix.length === 3 && suffix[0] === "agents") {
-    const agentID = safeDecode(suffix[1] ?? "")
-    if (!validTenantID(agentID)) return badRequest("invalid agent id")
-    if (suffix[2] === "internet") return operatorInternetRoute(request, env, db, { tenantID, agentID })
-    if (suffix[2] === "budget") return agentBudgetRoute(request, env, db, { tenantID, agentID })
-  }
-  if (suffix.length === 1 && suffix[0] === "secrets") return tenantSecretsRoute(request, env, db, tenantID)
-  if (suffix.join("/") === "owner/password-reset") {
-    return ownerPasswordResetRoute(request, env, db, tenantID)
-  }
-  return notFound()
+  const action = step("collection", request.method)
+  if (action === "create") return createTenant(request, db)
+  if (action !== "list") return methodNotAllowed(action)
+  const { results } = await db.prepare(
+    "SELECT id, slack_team_id, name, created_at FROM tenants ORDER BY created_at, id",
+  ).bind().all<TenantRow>()
+  return Response.json({ tenants: results.map(row => view(adminLayout().tenant, row)) })
 }
 
 /** Expose only the daily reservation limit. Settings serializes updates with holds. */
 async function agentBudgetRoute(request: Request, env: TenancyAdminEnv, db: TenancyDatabase, agent: AgentRef) {
-  if (!["GET", "PUT"].includes(request.method)) return methodNotAllowed("GET, PUT")
-  if (!await agentBelongsToTenant(db, agent)) return notFound()
-  if (!env.SETTINGS) return Response.json({ error: "settings unavailable" }, { status: 503 })
+  const action = step("budget", request.method)
+  if (action === "GET, PUT") return methodNotAllowed(action)
+  if (!await agentBelongsToTenant(db, agent)) return refusal("missing")
+  if (!env.SETTINGS) return refusal("settings")
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
-  const update = request.method === "PUT" ? await budgetUpdate(request) : undefined
+  const update = action === "update" ? await budgetUpdate(request) : undefined
   if (update instanceof Response) return update
   const response = await settings.fetch(update ? "https://settings/put" : "https://settings/get", update)
-  if (!response.ok) return Response.json({ error: "agent budget unavailable" }, { status: 503 })
+  if (!response.ok) return refusal("budgetUnavailable")
   const { dailyBudgetUSD, policyBounds } = await response.json<{ dailyBudgetUSD: number; policyBounds?: { dailyBudgetUSD: number } }>()
-  if (!Number.isFinite(dailyBudgetUSD)) return Response.json({ error: "invalid agent budget" }, { status: 503 })
+  if (!Number.isFinite(dailyBudgetUSD)) return refusal("invalidBudget")
   const budget = agentBudgetView(agent, dailyBudgetUSD, policyBounds)
   if (update) logEvent("tenancy.admin.budget", budget)
   return Response.json(budget, { headers: { "cache-control": "no-store" } })
@@ -195,17 +156,17 @@ async function agentBudgetRoute(request: Request, env: TenancyAdminEnv, db: Tena
 /** Separate a tighter owner limit from the operator ceiling without exposing any other policy. */
 function agentBudgetView(agent: AgentRef, dailyBudgetUSD: number, bounds?: { dailyBudgetUSD: number }) {
   const operatorDailyBudgetUSD = bounds?.dailyBudgetUSD ?? dailyBudgetUSD
-  return { ...agent, dailyBudgetUSD, ...(operatorDailyBudgetUSD !== dailyBudgetUSD && { operatorDailyBudgetUSD }) }
+  const field = step("ceiling", "", 0, operatorDailyBudgetUSD === dailyBudgetUSD)
+  return { ...agent, dailyBudgetUSD, ...(field && { [field]: operatorDailyBudgetUSD }) }
 }
 
 async function budgetUpdate(request: Request): Promise<RequestInit | Response> {
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return badRequest(parsed.error)
   const { dailyBudgetUSD } = parsed.value
-  if (Object.keys(parsed.value).length !== 1 || typeof dailyBudgetUSD !== "number" ||
-    !Number.isFinite(dailyBudgetUSD) || dailyBudgetUSD < 0 || dailyBudgetUSD > 100_000) {
-    return badRequest("Supply only dailyBudgetUSD as a number between 0 and 100000.")
-  }
+  const error = step("limit", "", typeof dailyBudgetUSD === "number" ? dailyBudgetUSD : NaN,
+    Object.keys(parsed.value).length === 1)
+  if (error) return refusal(error)
   return { method: "POST", body: JSON.stringify({ dailyBudgetUSD }), headers: { "content-type": "application/json" } }
 }
 
@@ -224,13 +185,9 @@ interface OperatorSecretWrite {
 /** Validate the one writable key and a bounded value; a Response is the refusal. */
 function operatorSecretInput(body: Record<string, unknown>): OperatorSecretWrite | Response {
   const { key, value } = body
-  if (typeof key !== "string" || !OPERATOR_WRITABLE_SECRET_KEYS.has(key)) {
-    return Response.json({ error: "secret key is not writable by the operator" }, { status: 403 })
-  }
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048) {
-    return badRequest("value must be a non-empty string of at most 2048 characters")
-  }
-  return { key, value }
+  const error = step("credential", "", length(value), typeof key === "string" && OPERATOR_WRITABLE_SECRET_KEYS.has(key))
+  if (error) return refusal(error)
+  return { key: key as string, value: value as string }
 }
 
 async function tenantSecretsRoute(
@@ -239,7 +196,8 @@ async function tenantSecretsRoute(
   db: TenancyDatabase,
   tenantID: string,
 ): Promise<Response> {
-  if (request.method !== "POST") return methodNotAllowed("POST")
+  const action = step("secret", request.method)
+  if (action !== "write") return methodNotAllowed(action)
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return badRequest(parsed.error)
   const input = operatorSecretInput(parsed.value)
@@ -248,11 +206,11 @@ async function tenantSecretsRoute(
     return input
   }
   const tenant = await db.prepare("SELECT id FROM tenants WHERE id = ?1").bind(tenantID).first<{ id: string }>()
-  if (!tenant) return notFound()
+  if (!tenant) return refusal("missing")
   const agentID = await defaultAgentID(db, tenantID)
-  if (!agentID) return conflict("tenant has no default agent")
+  if (!agentID) return refusal("defaultAgent")
   const settings = env.SETTINGS
-  if (!settings) return Response.json({ error: "settings storage is not configured" }, { status: 503 })
+  if (!settings) return refusal("storage")
   const written = await settings.getByName(agentSettingsName({ tenantID, agentID })).fetch(
     "https://settings/secrets/put",
     {
@@ -261,7 +219,7 @@ async function tenantSecretsRoute(
       body: JSON.stringify(input),
     },
   )
-  if (!written.ok) return Response.json({ error: "secret write failed" }, { status: 503 })
+  if (!written.ok) return refusal("writeFailed")
   // Key name only; the value never reaches a log.
   logEvent("tenancy.admin.secret", { action: "write", tenantID, agentID, key: input.key })
   return Response.json({ ok: true, key: input.key })
@@ -280,20 +238,21 @@ async function ownerPasswordResetRoute(
   db: TenancyDatabase,
   tenantID: string,
 ): Promise<Response> {
-  if (request.method !== "POST") return methodNotAllowed("POST")
+  const action = step("reset", request.method)
+  if (action !== "write") return methodNotAllowed(action)
   const tenant = await db
     .prepare("SELECT id, owner_user_id FROM tenants WHERE id = ?1")
     .bind(tenantID)
     .first<{ id: string; owner_user_id: string | null }>()
-  if (!tenant) return notFound()
-  if (!tenant.owner_user_id) return conflict("tenant has no owner")
+  if (!tenant) return refusal("missing")
+  if (!tenant.owner_user_id) return refusal("owner")
   const user = await db
     .prepare('SELECT id, email FROM "user" WHERE id = ?1')
     .bind(tenant.owner_user_id)
     .first<{ id: string; email: string }>()
-  if (!user?.email) return notFound()
+  if (!user?.email) return refusal("missing")
   if (!env.BETTER_AUTH_SECRET || !env.APP_ORIGIN) {
-    return Response.json({ error: "auth is not configured" }, { status: 503 })
+    return refusal("auth")
   }
   let resetToken: string | undefined
   // createAuth reads tenancy, origin and secret here; the Settings binding is
@@ -319,26 +278,14 @@ async function ownerPasswordResetRoute(
   return resetToken ? Response.json({ status: true, resetToken }) : Response.json({ status: true })
 }
 
-/** A tenant id that is valid and leaves room for its derived default agent id. */
-function tenantIDInput(value: unknown): string | Response {
-  if (typeof value !== "string" || !validTenantID(value)) {
-    return badRequest("id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
-  }
-  if (!validDefaultAgentTenantID(value)) {
-    return badRequest("id must be at most 56 characters so its default agent id fits")
-  }
-  return value
-}
-
 async function createTenant(request: Request, db: TenancyDatabase): Promise<Response> {
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return badRequest(parsed.error)
-  const id = tenantIDInput(parsed.value.id)
-  if (id instanceof Response) return id
-  const slackTeamID = slackID(parsed.value.slackTeamID)
-  const name = text(parsed.value.name)
-  if (!slackTeamID) return badRequest("slackTeamID is required")
-  if (!name) return badRequest("name is required")
+  const { id, slackTeamID, name } = parsed.value
+  const error = step("id", "", 0, validID(id)) ||
+    step("default", "", 0, validDefaultAgentTenantID(id as string)) ||
+    step("team", "", 0, validID(slackTeamID)) || step("name", "", length(name))
+  if (error) return refusal(error)
   const createdAt = Date.now()
   const inserted = await db.prepare("INSERT INTO tenants (id, slack_team_id, name, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING")
     .bind(id, slackTeamID, name, createdAt).run()
@@ -346,71 +293,58 @@ async function createTenant(request: Request, db: TenancyDatabase): Promise<Resp
     const existing = await db.prepare(
       "SELECT id, slack_team_id, name, created_at FROM tenants WHERE id = ?1 AND slack_team_id = ?2 AND name = ?3",
     ).bind(id, slackTeamID, name).first<TenantRow>()
-    return existing ? Response.json({ tenant: tenantView(existing), created: false }) : conflict("tenant id or Slack team already exists")
+    return existing ? Response.json({ tenant: view(adminLayout().tenant, existing), created: false }) : refusal("tenantConflict")
   }
-  logEvent("tenancy.admin.tenant", { action: "create", tenantID: id })
-  return Response.json({ tenant: { id, slackTeamID, name, createdAt }, created: true }, { status: 201 })
+  logEvent("tenancy.admin.tenant", { action: "create", tenantID: id as string })
+  const tenant = view(adminLayout().tenant, { id, slack_team_id: slackTeamID, name, created_at: createdAt } as TenantRow)
+  return Response.json({ tenant, created: true }, { status: 201 })
 }
 
 async function agentsRoute(request: Request, db: TenancyDatabase, url: URL, parts: string[]): Promise<Response> {
-  return parts.length === 2
-    ? collectionRoute(request, db, url)
-    : channelRoute(request, db, url, parts)
-}
-
-async function collectionRoute(request: Request, db: TenancyDatabase, url: URL): Promise<Response> {
-  if (request.method === "GET") return listAgents(db, url)
-  if (request.method === "POST") return createAgent(request, db)
-  return methodNotAllowed("GET, POST")
-}
-
-async function channelRoute(request: Request, db: TenancyDatabase, url: URL, parts: string[]): Promise<Response> {
-  const agentID = safeDecode(parts[2] ?? "")
-  if (!agentID || parts.length !== 4 || parts[3] !== "channels") return notFound()
-  if (request.method === "GET") return listChannels(db, agentID)
-  if (request.method === "PUT") return bindChannel(request, db, agentID)
-  if (request.method === "DELETE") return unbindChannel(db, url, agentID)
-  return methodNotAllowed("GET, PUT, DELETE")
+  if (step("agents", "", parts.length) === "collection") {
+    const action = step("collection", request.method)
+    if (action === "list") return listAgents(db, url)
+    if (action === "create") return createAgent(request, db)
+    return methodNotAllowed(action)
+  }
+  const agentID = decodedID(parts[2])
+  if (step("channel", parts[3], parts.length, !!agentID) === "missing") return refusal("missing")
+  const action = step("channels", request.method)
+  if (action === "GET, PUT, DELETE") return methodNotAllowed(action)
+  if (!validTenantID(agentID)) return refusal("invalidAgent")
+  if (action === "list") return listChannels(db, agentID)
+  if (action === "bind") return bindChannel(request, db, agentID)
+  return unbindChannel(db, url, agentID)
 }
 
 async function listAgents(db: TenancyDatabase, url: URL): Promise<Response> {
   const tenantID = url.searchParams.get("tenantID")
-  if (tenantID !== null && !validTenantID(tenantID)) return badRequest("invalid tenantID")
+  const error = step("filter", "", 0, tenantID === null || validTenantID(tenantID))
+  if (error) return refusal(error)
   const columns = "id, tenant_id, name, workspace_repo, workspace_branch, model, created_at"
   const statement = tenantID
     ? db.prepare(`SELECT ${columns} FROM agents WHERE tenant_id = ?1 ORDER BY created_at, id`).bind(tenantID)
     : db.prepare(`SELECT ${columns} FROM agents ORDER BY created_at, id`).bind()
   const { results } = await statement.all<AgentRow>()
-  return Response.json({ agents: results.map(agentView) })
-}
-
-interface AgentInput {
-  id: string
-  tenantID: string
-  name: string
-  workspaceRepo?: string
-  workspaceBranch?: string
-  model?: string
+  return Response.json({ agents: results.map(row => view(adminLayout().agent, row)) })
 }
 
 function agentInput(value: Record<string, unknown>): AgentInput | Response {
-  const { id, tenantID } = value
-  if (typeof id !== "string" || !validTenantID(id)) return badRequest("id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
-  if (typeof tenantID !== "string" || !validTenantID(tenantID)) return badRequest("tenantID must match ^[a-z0-9][a-z0-9_-]{0,63}$")
-  const name = text(value.name)
-  if (!name) return badRequest("name is required")
-  const repo = optionalField(value.workspaceRepo)
-  const branch = optionalField(value.workspaceBranch, 256)
-  const model = optionalField(value.model, 200)
-  if (!repo.ok || !branch.ok || !model.ok) return badRequest("optional fields must be non-empty strings")
-  return { id, tenantID, name, workspaceRepo: repo.value, workspaceBranch: branch.value, model: model.value }
+  const { id, tenantID, name, workspaceRepo, workspaceBranch, model } = value
+  const error = step("id", "", 0, validID(id)) || step("tenantID", "", 0, validID(tenantID)) ||
+    step("name", "", length(name))
+  if (error) return refusal(error)
+  for (const field of ["workspaceRepo", "workspaceBranch", "model"]) {
+    if (value[field] === undefined) continue
+    const invalid = step("optional", field, length(value[field]))
+    if (invalid) return refusal(invalid)
+  }
+  return { id, tenantID, name, workspaceRepo, workspaceBranch, model } as AgentInput
 }
 
 function sameAgent(row: AgentRow, input: AgentInput): boolean {
-  return row.tenant_id === input.tenantID && row.name === input.name &&
-    (row.workspace_repo ?? undefined) === input.workspaceRepo &&
-    (row.workspace_branch ?? undefined) === input.workspaceBranch &&
-    (row.model ?? undefined) === input.model
+  return adminLayout().replay.every(([column, field]) =>
+    (row[column] ?? undefined) === input[field])
 }
 
 async function createAgent(request: Request, db: TenancyDatabase): Promise<Response> {
@@ -419,7 +353,7 @@ async function createAgent(request: Request, db: TenancyDatabase): Promise<Respo
   const input = agentInput(parsed.value)
   if (input instanceof Response) return input
   const tenant = await db.prepare("SELECT id FROM tenants WHERE id = ?1").bind(input.tenantID).first<{ id: string }>()
-  if (!tenant) return Response.json({ error: "tenant not found" }, { status: 404 })
+  if (!tenant) return refusal("noTenant")
   const row: AgentRow = {
     id: input.id, tenant_id: input.tenantID, name: input.name,
     workspace_repo: input.workspaceRepo ?? null, workspace_branch: input.workspaceBranch ?? null,
@@ -433,35 +367,34 @@ async function createAgent(request: Request, db: TenancyDatabase): Promise<Respo
       "SELECT id, tenant_id, name, workspace_repo, workspace_branch, model, created_at FROM agents WHERE id = ?1",
     ).bind(input.id).first<AgentRow>()
     return existing && sameAgent(existing, input)
-      ? Response.json({ agent: agentView(existing), created: false })
-      : conflict("agent id already exists")
+      ? Response.json({ agent: view(adminLayout().agent, existing), created: false })
+      : refusal("agentConflict")
   }
   logEvent("tenancy.admin.agent", { action: "create", agentID: input.id })
-  return Response.json({ agent: agentView(row), created: true }, { status: 201 })
+  return Response.json({ agent: view(adminLayout().agent, row), created: true }, { status: 201 })
 }
 
 async function listChannels(db: TenancyDatabase, agentID: string): Promise<Response> {
-  if (!validTenantID(agentID)) return badRequest("invalid agent id")
   const agent = await db.prepare("SELECT id FROM agents WHERE id = ?1").bind(agentID).first<{ id: string }>()
-  if (!agent) return notFound()
+  if (!agent) return refusal("missing")
   const { results } = await db.prepare(
     "SELECT slack_team_id, channel_id, agent_id, created_at FROM channel_bindings WHERE agent_id = ?1 ORDER BY created_at, channel_id",
   ).bind(agentID).all<ChannelRow>()
-  return Response.json({ channels: results.map(channelView) })
+  return Response.json({ channels: results.map(row => view(adminLayout().channel, row)) })
 }
 
 async function bindChannel(request: Request, db: TenancyDatabase, agentID: string): Promise<Response> {
-  if (!validTenantID(agentID)) return badRequest("invalid agent id")
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return badRequest(parsed.error)
-  const channelID = slackID(parsed.value.channelID)
-  if (!channelID) return badRequest("channelID is required")
+  const channelID = parsed.value.channelID
+  const error = step("binding", "", 0, validID(channelID))
+  if (error) return refusal(error)
   const agent = await db.prepare(
     `SELECT a.id AS agent_id, t.slack_team_id AS slack_team_id
        FROM agents a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = ?1`,
   ).bind(agentID).first<{ agent_id: string; slack_team_id: string | null }>()
-  if (!agent) return notFound()
-  if (!agent.slack_team_id) return conflict("tenant has no Slack team")
+  if (!agent) return refusal("missing")
+  if (!agent.slack_team_id) return refusal("noTeam")
   const createdAt = Date.now()
   const inserted = await db.prepare(`INSERT INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at)
       SELECT t.slack_team_id, ?2, a.id, ?4 FROM agents a JOIN tenants t ON t.id = a.tenant_id
@@ -473,17 +406,20 @@ async function bindChannel(request: Request, db: TenancyDatabase, agentID: strin
       "SELECT * FROM channel_bindings WHERE slack_team_id = ?1 AND channel_id = ?2",
     ).bind(agent.slack_team_id, channelID).first<ChannelRow>()
     return existing?.agent_id === agentID
-      ? Response.json({ channel: channelView(existing), created: false })
-      : conflict("Slack channel binding changed or belongs to another agent")
+      ? Response.json({ channel: view(adminLayout().channel, existing), created: false })
+      : refusal("channelConflict")
   }
   logEvent("tenancy.admin.channel", { action: "bind", agentID })
-  return Response.json({ channel: { slackTeamID: agent.slack_team_id, channelID, agentID, createdAt }, created: true }, { status: 201 })
+  const channel = view(adminLayout().channel, {
+    slack_team_id: agent.slack_team_id, channel_id: channelID as string, agent_id: agentID, created_at: createdAt,
+  })
+  return Response.json({ channel, created: true }, { status: 201 })
 }
 
 async function unbindChannel(db: TenancyDatabase, url: URL, agentID: string): Promise<Response> {
-  if (!validTenantID(agentID)) return badRequest("invalid agent id")
-  const channelID = slackID(url.searchParams.get("channelID"))
-  if (!channelID) return badRequest("channelID is required")
+  const channelID = url.searchParams.get("channelID")
+  const error = step("binding", "", 0, validID(channelID))
+  if (error) return refusal(error)
   await db.prepare("DELETE FROM channel_bindings WHERE agent_id = ?1 AND channel_id = ?2").bind(agentID, channelID).run()
   return new Response(null, { status: 204 })
 }

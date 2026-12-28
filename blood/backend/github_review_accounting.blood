@@ -1,0 +1,503 @@
+namespace aboiteau.backend
+
+// Pure GitHub review accounting decisions from
+// src/conversation/github-review-accounting.ts.
+//
+// ABI exports:
+//   parse_github_review_provider_config(input, out)
+//     JSON string | null -> config JSON object | null
+//   github_review_reserve_cost(input, out)
+//     config object -> JSON number
+//   github_review_usage_cost(input, out)
+//     {"config": object, "usage": object}
+//     -> {"ok": bool, "error": str, "value": {costUSD,input,output} | null}
+//   github_review_valid_date(input, out)
+//     JSON string -> JSON true | false
+//   github_review_valid_usage_amounts(input, out)
+//     JSON {costUSD,input,output} -> JSON true | false
+//   github_review_usage_acknowledged(input, out)
+//     {"body": any, "amounts": {costUSD,input,output}} -> JSON true | false
+//   github_review_release_acknowledged(input, out)
+//     {"body": any, "conversationID": str, "reservationID": str, "date": str}
+//     -> JSON true | false
+//   github_review_reserve_response(input, out)
+//     {"status": number, "ok": bool, "reservationID": str, "body": any}
+//     -> {kind:"granted",date} | {kind:"denied"} | {kind:"retry"}
+// Malformed JSON / wrong top-level shape returns -2; small output returns -1.
+
+pub const GR_ISSUE_RANGE: str = "GitHub review token usage is invalid"
+pub const GR_COST_ERROR: str = "GitHub review usage cost is invalid"
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct GrUsageCostOut {
+    costUSD: f64
+    input: f64
+    output: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GrUsageCostEnvelope {
+    ok: bool
+    error: str
+    value: Option<GrUsageCostOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct GrReserveResponseOut {
+    kind: str
+    date: Option<str> = .None
+}
+
+@derive(Copy)
+struct GrRates {
+    input: f64
+    cached: Option<f64>
+    output: f64
+}
+
+priv fn gr_record(value: std.json.Value) -> bool {
+    value.is_object()
+}
+
+priv fn gr_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn gr_json_number(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn gr_rate_positive(value: std.json.Value) -> Option<f64> {
+    let rate = match gr_json_number(value) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if std.f64.is_finite(rate) && rate > 0.0 && rate <= 1000.0 { .Some(rate) } else { .None }
+}
+
+priv fn gr_rate_zero(value: std.json.Value) -> Option<f64> {
+    let rate = match gr_json_number(value) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if std.f64.is_finite(rate) && rate >= 0.0 && rate <= 1000.0 { .Some(rate) } else { .None }
+}
+
+priv fn gr_valid_model(value: str) -> bool {
+    if value.len() == 0 || value.len() > 64 { return false }
+    let first = value.byte(0)
+    let first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1..value.len() {
+        let c = value.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn gr_config_key(value: str) -> bool {
+    value == "model" || value == "inputUSDPerMillion" ||
+        value == "cachedInputUSDPerMillion" || value == "outputUSDPerMillion"
+}
+
+priv fn gr_parse_config_value(value: std.json.Value) -> Option<str> {
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if !gr_config_key(keys[i]) { return .None }
+            }
+        },
+        _ => { return .None }
+    }
+    let model = match gr_field(value, "model") {
+        .Some(.Str { value: text }) => if gr_valid_model(text) { text } else { return .None },
+        _ => { return .None }
+    }
+    let input_rate = match gr_field(value, "inputUSDPerMillion") {
+        .Some(v) => match gr_rate_positive(v) { .Some(r) => r, .None => { return .None } },
+        .None => { return .None }
+    }
+    let output_rate = match gr_field(value, "outputUSDPerMillion") {
+        .Some(v) => match gr_rate_positive(v) { .Some(r) => r, .None => { return .None } },
+        .None => { return .None }
+    }
+    let cached_rate: Option<f64> = match gr_field(value, "cachedInputUSDPerMillion") {
+        .Some(v) => match gr_rate_zero(v) {
+            .Some(r) => if r <= input_rate { .Some(r) } else { return .None },
+            .None => { return .None }
+        },
+        .None => .None,
+    }
+    let out: str = "{\"model\":"
+    out.push(std.json.encode<str>(model))
+    out.push(",\"inputUSDPerMillion\":")
+    out.push(js_number_to_string(input_rate))
+    match cached_rate {
+        .Some(rate) => {
+            out.push(",\"cachedInputUSDPerMillion\":")
+            out.push(js_number_to_string(rate))
+        },
+        .None => {}
+    }
+    out.push(",\"outputUSDPerMillion\":")
+    out.push(js_number_to_string(output_rate))
+    out.push("}")
+    .Some(out)
+}
+
+pub fn parse_github_review_provider_config_value(raw: std.json.Value) -> str {
+    let text = match raw {
+        .Str { value } => value,
+        _ => { return "null" }
+    }
+    if text.len() == 0 || utf16_length(text) > 512 { return "null" }
+    let parsed = std.json.Value.parse(text) ?? .Null
+    match gr_parse_config_value(parsed) {
+        .Some(v) => v,
+        .None => "null",
+    }
+}
+
+priv fn gr_config_rates(config: std.json.Value) -> Option<GrRates> {
+    let input_rate = match gr_field(config, "inputUSDPerMillion") {
+        .Some(v) => match gr_rate_positive(v) { .Some(r) => r, .None => { return .None } },
+        .None => { return .None }
+    }
+    let output_rate = match gr_field(config, "outputUSDPerMillion") {
+        .Some(v) => match gr_rate_positive(v) { .Some(r) => r, .None => { return .None } },
+        .None => { return .None }
+    }
+    let cached: Option<f64> = match gr_field(config, "cachedInputUSDPerMillion") {
+        .Some(.Null) => .None,
+        .Some(v) => match gr_rate_zero(v) { .Some(r) => .Some(r), .None => { return .None } },
+        .None => .None,
+    }
+    .Some(GrRates { input: input_rate, cached, output: output_rate })
+}
+
+pub fn github_review_reserve_cost_value(config: std.json.Value) -> Option<f64> {
+    let input_rate = match gr_field(config, "inputUSDPerMillion") {
+        .Some(v) => match gr_json_number(v) { .Some(r) => r, .None => { return .None } },
+        .None => 0.0
+    }
+    let output_rate = match gr_field(config, "outputUSDPerMillion") {
+        .Some(v) => match gr_json_number(v) { .Some(r) => r, .None => { return .None } },
+        .None => 0.0
+    }
+    .Some((140_000.0 * input_rate + 4_096.0 * output_rate) / 1_000_000.0)
+}
+
+pub fn accounting_count(value: f64) -> bool {
+    value >= 0.0 && review_summary_is_safe_integer(value)
+}
+
+priv fn gr_safe_nonneg(value: Option<std.json.Value>) -> Option<f64> {
+    let parsed = match value {
+        .Some(v) => match gr_json_number(v) { .Some(n) => n, .None => { return .None } },
+        .None => { return .None }
+    }
+    if !accounting_count(parsed) { return .None }
+    .Some(parsed)
+}
+
+priv fn gr_usage_failure() -> GrUsageCostEnvelope {
+    GrUsageCostEnvelope { ok: false, error: GR_ISSUE_RANGE.clone(), value: .None }
+}
+
+pub fn github_review_usage_cost_value(config: std.json.Value, usage: std.json.Value) -> GrUsageCostEnvelope {
+    let rates = match gr_config_rates(config) {
+        .Some(v) => v,
+        .None => { return GrUsageCostEnvelope { ok: false, error: GR_ISSUE_RANGE.clone(), value: .None } }
+    }
+    let input = match gr_safe_nonneg(gr_field(usage, "prompt_tokens")) {
+        .Some(v) => v,
+        .None => { return gr_usage_failure() }
+    }
+    let output = match gr_safe_nonneg(gr_field(usage, "completion_tokens")) {
+        .Some(v) => v,
+        .None => { return gr_usage_failure() }
+    }
+    let cached: f64 = match gr_field(usage, "prompt_tokens_details") {
+        .Some(.Object { .. }) => match gr_field(match gr_field(usage, "prompt_tokens_details") { .Some(v) => v, .None => .Null }, "cached_tokens") {
+            .Some(.Null) => 0.0,
+            .Some(v) => match gr_safe_nonneg(.Some(v)) { .Some(n) => n, .None => { return gr_usage_failure() } },
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+    if cached > input { return gr_usage_failure() }
+    let cached_rate = match rates.cached {
+        .Some(v) => v,
+        .None => rates.input,
+    }
+    let uncached = input - cached
+    let cost = (uncached * rates.input + cached * cached_rate + output * rates.output) / 1_000_000.0
+    if !std.f64.is_finite(cost) {
+        return GrUsageCostEnvelope { ok: false, error: GR_COST_ERROR.clone(), value: .None }
+    }
+    GrUsageCostEnvelope {
+        ok: true,
+        error: "",
+        value: .Some(GrUsageCostOut { costUSD: cost, input, output }),
+    }
+}
+
+pub fn github_review_valid_date_value(value: std.json.Value) -> bool {
+    let text = match value {
+        .Str { value: text } => text,
+        _ => { return false }
+    }
+    if text.len() != 10 { return false }
+    if text.byte(4) != '-' || text.byte(7) != '-' { return false }
+    let digits: [u64; 8] = [0, 1, 2, 3, 5, 6, 8, 9]
+    for i in 0..8u64 {
+        let c = text.byte(digits[i])
+        if c < '0' || c > '9' { return false }
+    }
+    let year = (text.byte(0) - '0').to_i64() * 1000 + (text.byte(1) - '0').to_i64() * 100 +
+        (text.byte(2) - '0').to_i64() * 10 + (text.byte(3) - '0').to_i64()
+    let month = (text.byte(5) - '0').to_i64() * 10 + (text.byte(6) - '0').to_i64()
+    let day = (text.byte(8) - '0').to_i64() * 10 + (text.byte(9) - '0').to_i64()
+    if month < 1 || month > 12 || day < 1 { return false }
+    let leap = year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)
+    let days: i64 = if month == 2 {
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+    day <= days
+}
+
+priv fn gr_valid_amounts_value(amounts: std.json.Value) -> bool {
+    if !gr_record(amounts) { return false }
+    for key in ["costUSD", "input", "output"] {
+        let v = match gr_field(amounts, key) {
+            .Some(found) => match gr_json_number(found) {
+                .Some(n) => n,
+                .None => { return false }
+            },
+            .None => { return false }
+        }
+        if !std.f64.is_finite(v) || v < 0.0 { return false }
+    }
+    true
+}
+
+priv fn gr_at_least(value: Option<std.json.Value>, minimum: f64) -> bool {
+    let parsed = match value {
+        .Some(v) => match gr_json_number(v) { .Some(n) => n, .None => { return false } },
+        .None => { return false }
+    }
+    std.f64.is_finite(parsed) && parsed >= minimum
+}
+
+pub fn github_review_usage_acknowledged_value(body: std.json.Value, amounts: std.json.Value) -> bool {
+    if !gr_record(body) { return false }
+    if gr_field(body, "ok") != .Some(.Bool { value: true }) { return false }
+    let amounts_ok = match gr_field(amounts, "costUSD") {
+        .Some(.Number { value: number }) => match number_as_f64(number) { .Some(v) => v, .None => 0.0 },
+        _ => 0.0
+    }
+    let input_min = match gr_field(amounts, "input") {
+        .Some(.Number { value: number }) => match number_as_f64(number) { .Some(v) => v, .None => 0.0 },
+        _ => 0.0
+    }
+    let output_min = match gr_field(amounts, "output") {
+        .Some(.Number { value: number }) => match number_as_f64(number) { .Some(v) => v, .None => 0.0 },
+        _ => 0.0
+    }
+    gr_at_least(gr_field(body, "costUSD"), amounts_ok) &&
+        gr_at_least(gr_field(body, "input"), input_min) &&
+        gr_at_least(gr_field(body, "output"), output_min)
+}
+
+pub fn github_review_release_acknowledged_value(
+    body: std.json.Value,
+    conversation_id: str,
+    reservation_id: str,
+    date: str,
+) -> bool {
+    if !gr_record(body) { return false }
+    if gr_field(body, "ok") != .Some(.Bool { value: true }) { return false }
+    match gr_field(body, "released") {
+        .Some(.Bool { .. }) => {}
+        _ => { return false }
+    }
+    let retirement = match gr_field(body, "retirement") {
+        .Some(.Object { .. }) => match gr_field(body, "retirement") { .Some(v) => v, .None => { return false } },
+        _ => { return false }
+    }
+    let matches: bool = match gr_field(retirement, "conversationID") {
+        .Some(.Str { value }) => value == conversation_id,
+        _ => false
+    }
+    if !matches { return false }
+    let matches_reservation: bool = match gr_field(retirement, "reservationID") {
+        .Some(.Str { value }) => value == reservation_id,
+        _ => false
+    }
+    if !matches_reservation { return false }
+    let matches_date: bool = match gr_field(retirement, "date") {
+        .Some(.Str { value }) => value == date,
+        _ => false
+    }
+    if !matches_date { return false }
+    let matches_reason: bool = match gr_field(retirement, "reason") {
+        .Some(.Str { value }) => value == "released",
+        _ => false
+    }
+    if !matches_reason { return false }
+    match gr_field(retirement, "retiredAt") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => std.f64.is_finite(v),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn github_review_reserve_response_value(
+    status: f64,
+    ok: bool,
+    reservation_id: str,
+    body: std.json.Value,
+) -> GrReserveResponseOut {
+    if status == 429.0 { return GrReserveResponseOut { kind: "denied", date: .None } }
+    if !ok { return GrReserveResponseOut { kind: "retry", date: .None } }
+    if !gr_record(body) { return GrReserveResponseOut { kind: "retry", date: .None } }
+    if gr_field(body, "ok") != .Some(.Bool { value: true }) { return GrReserveResponseOut { kind: "retry", date: .None } }
+    let body_id = match gr_field(body, "reservationID") {
+        .Some(.Str { value }) => value,
+        _ => { return GrReserveResponseOut { kind: "retry", date: .None } }
+    }
+    if body_id != reservation_id { return GrReserveResponseOut { kind: "retry", date: .None } }
+    let date = match gr_field(body, "date") {
+        .Some(.Str { value }) => value,
+        _ => { return GrReserveResponseOut { kind: "retry", date: .None } }
+    }
+    if !github_review_valid_date_value(.Str { value: date.clone() }) {
+        return GrReserveResponseOut { kind: "retry", date: .None }
+    }
+    GrReserveResponseOut { kind: "granted", date: .Some(date) }
+}
+
+pub fn parse_github_review_provider_config_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(parse_github_review_provider_config_value(document), mut out)
+}
+
+pub fn github_review_reserve_cost_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let cost = match github_review_reserve_cost_value(document) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(js_number_to_string(cost), mut out)
+}
+
+pub fn github_review_usage_cost_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let config = match gr_field(document, "config") { .Some(v) => v, .None => { return -2 } }
+    let usage = match gr_field(document, "usage") { .Some(v) => v, .None => { return -2 } }
+    let result = github_review_usage_cost_value(config, usage)
+    write_text(std.json.encode<GrUsageCostEnvelope>(result), mut out)
+}
+
+pub fn github_review_valid_date_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if github_review_valid_date_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn github_review_valid_usage_amounts_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if gr_valid_amounts_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn github_review_usage_acknowledged_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let body = gr_field(document, "body") ?? .Null
+    let amounts = gr_field(document, "amounts") ?? .Null
+    write_text(if github_review_usage_acknowledged_value(body, amounts) { "true" } else { "false" }, mut out)
+}
+
+pub fn github_review_release_acknowledged_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let body = gr_field(document, "body") ?? .Null
+    let conversation_id = match gr_field(document, "conversationID") { .Some(.Str { value }) => value, _ => { return -2 } }
+    let reservation_id = match gr_field(document, "reservationID") { .Some(.Str { value }) => value, _ => { return -2 } }
+    let date = match gr_field(document, "date") { .Some(.Str { value }) => value, _ => { return -2 } }
+    let ok = github_review_release_acknowledged_value(body, conversation_id, reservation_id, date)
+    write_text(if ok { "true" } else { "false" }, mut out)
+}
+
+pub fn github_review_reserve_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let status = match gr_field(document, "status") {
+        .Some(v) => match gr_json_number(v) { .Some(n) => n, .None => { return -2 } },
+        .None => { return -2 }
+    }
+    let ok = match gr_field(document, "ok") {
+        .Some(.Bool { value }) => value,
+        _ => { return -2 }
+    }
+    let reservation_id = match gr_field(document, "reservationID") { .Some(.Str { value }) => value, _ => { return -2 } }
+    let body = gr_field(document, "body") ?? .Null
+    let result = github_review_reserve_response_value(status, ok, reservation_id, body)
+    let text: str = match result.date {
+        .Some(date) => "{\"kind\":\"granted\",\"date\":${std.json.encode<str>(date)}}",
+        .None => "{\"kind\":\"${result.kind}\"}",
+    }
+    write_text(text, mut out)
+}
+
+@export("parse_github_review_provider_config")
+pub fn wasm_parse_github_review_provider_config(input: [u8], mut out: [u8]) -> i32 {
+    parse_github_review_provider_config_abi(input, mut out)
+}
+
+@export("github_review_reserve_cost")
+pub fn wasm_github_review_reserve_cost(input: [u8], mut out: [u8]) -> i32 {
+    github_review_reserve_cost_abi(input, mut out)
+}
+
+@export("github_review_usage_cost")
+pub fn wasm_github_review_usage_cost(input: [u8], mut out: [u8]) -> i32 {
+    github_review_usage_cost_abi(input, mut out)
+}
+
+@export("github_review_valid_date")
+pub fn wasm_github_review_valid_date(input: [u8], mut out: [u8]) -> i32 {
+    github_review_valid_date_abi(input, mut out)
+}
+
+@export("github_review_valid_usage_amounts")
+pub fn wasm_github_review_valid_usage_amounts(input: [u8], mut out: [u8]) -> i32 {
+    github_review_valid_usage_amounts_abi(input, mut out)
+}
+
+@export("github_review_usage_acknowledged")
+pub fn wasm_github_review_usage_acknowledged(input: [u8], mut out: [u8]) -> i32 {
+    github_review_usage_acknowledged_abi(input, mut out)
+}
+
+@export("github_review_release_acknowledged")
+pub fn wasm_github_review_release_acknowledged(input: [u8], mut out: [u8]) -> i32 {
+    github_review_release_acknowledged_abi(input, mut out)
+}
+
+@export("github_review_reserve_response")
+pub fn wasm_github_review_reserve_response(input: [u8], mut out: [u8]) -> i32 {
+    github_review_reserve_response_abi(input, mut out)
+}

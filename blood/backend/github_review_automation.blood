@@ -1,0 +1,792 @@
+namespace aboiteau.backend
+
+// Pure policy and request-planning decisions from
+// src/conversation/github-review-automation.ts.
+//
+// Rule-input validation/normalisation, route/method precedence, read
+// projections, connection availability/scope/master gates and success body,
+// revision and repository gates, rule-settings assembly, save outcome and
+// delivery status live here. Storage/Durable Object reads and writes, GitHub
+// and provider network I/O, WebCrypto secret derivation and SHA-256, UUIDs,
+// clocks, Response construction, error classes/throw mapping and orchestration
+// stay in TypeScript.
+//
+// Reuses abi.blood JSON/UTF helpers, conversation_admissions.blood ordered
+// object/strict-equality helpers, github_review_journal.blood same_scope,
+// branch_grant.blood UUID validation, agent_policy.blood Cc control check and
+// provider_catalog_cache.blood integer JSON numbers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a wrong
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   github_review_automation_constants {} -> constants
+//   github_review_automation_is_read {method,path} -> bool
+//   github_review_automation_is_path {path} -> bool
+//   github_review_automation_route {method,path} -> route plan
+//   github_review_automation_error_plan {kind} -> {status,error,cacheControl}
+//   github_review_automation_parse_rule_input {value} -> {ok,value}
+//   github_review_automation_read_view {journal} -> {rule,pending,recent,unconfirmed}
+//   github_review_automation_available_credentials {master,key,provider} -> bool
+//   github_review_automation_available_config {providerConfig} -> bool
+//   github_review_automation_connection_precheck {rule,key} -> bool
+//   github_review_automation_connection_gate {rule,key,scope,master} -> str
+//   github_review_automation_connection_secret_gate {secret} -> bool
+//   github_review_automation_connection_reply {path,secret} -> {path,secret,event}
+//   github_review_automation_revision_matches {previous,expectedRevision} -> bool
+//   github_review_automation_rule_basis {previous,scope} -> {existing,ruleID,repositoryID}
+//   github_review_automation_repository_gate {repositoryID} -> bool
+//   github_review_automation_build_rule {input,scope,basis,repositoryID,newRuleID} -> ReviewSettings
+//   github_review_automation_save_outcome {saved} -> "read" | "conflict"
+//   github_review_automation_delivery_status {accepted} -> number
+
+pub const GRA_RULE_PATH: str = "/workspace/automation/github/review"
+pub const GRA_CONNECTION_PATH: str = "/workspace/automation/github/review/connection"
+pub const GRA_DELIVERY_PATH: str = "/github/review-delivery"
+pub const GRA_EVENT: str = "pull_request"
+pub const GRA_NO_STORE: str = "no-store"
+pub const GRA_METHOD_NOT_ALLOWED: str = "method not allowed"
+pub const GRA_NOT_FOUND: str = "not found"
+
+pub const GRA_ERROR_INVALID_SETTINGS: str = "Invalid GitHub review settings"
+pub const GRA_ERROR_RULE_UNAVAILABLE: str = "GitHub review rule is unavailable"
+pub const GRA_ERROR_WEBHOOKS_UNCONFIGURED: str = "GitHub webhooks are not configured"
+pub const GRA_ERROR_PROVIDER_UNCONFIGURED: str = "GitHub webhooks and the report provider must be configured"
+pub const GRA_ERROR_REPOSITORY_CHANGED: str = "The selected Work repository changed"
+pub const GRA_ERROR_SETTINGS_CHANGED: str = "GitHub review settings changed"
+pub const GRA_ERROR_REPOSITORY_UNVERIFIED: str = "The bound GitHub repository could not be verified"
+pub const GRA_ERROR_SAVE_CONFLICT: str = "GitHub review settings or repository changed"
+
+pub const GRA_TASK_LIMIT: u64 = 4096
+pub const GRA_LABEL_LIMIT: u64 = 20
+pub const GRA_LABEL_LENGTH_LIMIT: u64 = 50
+pub const GRA_BRANCH_LIMIT: u64 = 200
+pub const GRA_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+pub const GRA_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+
+pub const GRA_RULE_INPUT_FIELDS: [str; 7] = [
+    "reviewer", "baseBranch", "requiredLabels", "expectedRevision",
+    "expectedBindingID", "enabled", "task",
+]
+pub const GRA_REVIEWER_FIELDS: [str; 2] = ["kind", "id"]
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+pub fn gra_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+pub fn gra_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+pub fn gra_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn gra_null() -> std.json.Value {
+    .Null
+}
+
+priv fn gra_undefined_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push(GRA_UNDEFINED_KEY.clone())
+    values.push(gra_bool(true))
+    .Object { keys, values }
+}
+
+priv fn gra_is_undefined_marker(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 { return false }
+            if keys[0] != GRA_UNDEFINED_KEY { return false }
+            match values[0] {
+                .Bool { value: flag } => flag,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn gra_is_nullish(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        .Object { .. } => gra_is_undefined_marker(value),
+        _ => false,
+    }
+}
+
+priv fn gra_prop(value: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(value, key) {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+priv fn gra_prop_or_undefined(value: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(value, key) {
+        .Some(found) => found,
+        .None => gra_undefined_value(),
+    }
+}
+
+priv fn gra_is_truthy(value: std.json.Value) -> bool {
+    if gra_is_undefined_marker(value) { return false }
+    json_truthy(value)
+}
+
+priv fn gra_truthy_option(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(found) => gra_is_truthy(found),
+        .None => false,
+    }
+}
+
+priv fn gra_truthy_field(document: std.json.Value, key: str) -> bool {
+    gra_truthy_option(ca_opt_field(document, key))
+}
+
+priv fn gra_strict_keys(value: std.json.Value, allowed: [str]) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            if keys.len() != allowed.len() { return false }
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let known: bool = for name in allowed {
+                    if key == name { break true }
+                } else { false }
+                if !known { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn gra_positive_int(candidate: Option<std.json.Value>) -> Option<f64> {
+    match candidate {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    parsed > 0.0 && parsed <= GRA_MAX_SAFE_INTEGER {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn gra_same_scope(left: std.json.Value, right: std.json.Value) -> bool {
+    let pair = ca_empty_object()
+    let pair = ca_set(pair, "left", left)
+    let pair = ca_set(pair, "right", right)
+    github_review_journal_same_scope_value(pair)
+}
+
+// ---------------------------------------------------------------------------
+// Constants, routes and error plans
+
+pub fn github_review_automation_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "rulePath", gra_str(GRA_RULE_PATH))
+    let out = ca_set(out, "connectionPath", gra_str(GRA_CONNECTION_PATH))
+    let out = ca_set(out, "deliveryPath", gra_str(GRA_DELIVERY_PATH))
+    let out = ca_set(out, "event", gra_str(GRA_EVENT))
+    let out = ca_set(out, "taskLimit", gra_num(GRA_TASK_LIMIT.to_f64()))
+    let out = ca_set(out, "labelLimit", gra_num(GRA_LABEL_LIMIT.to_f64()))
+    let out = ca_set(out, "labelLengthLimit", gra_num(GRA_LABEL_LENGTH_LIMIT.to_f64()))
+    ca_set(out, "branchLimit", gra_num(GRA_BRANCH_LIMIT.to_f64()))
+}
+
+pub fn github_review_automation_is_read_value(document: std.json.Value) -> Option<bool> {
+    let method = match ca_field_string(document, "method") { .Some(v) => v, .None => { return .None } }
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return .None } }
+    .Some(method == "GET" && (path == GRA_RULE_PATH || path == GRA_CONNECTION_PATH))
+}
+
+pub fn github_review_automation_is_path_value(document: std.json.Value) -> Option<bool> {
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return .None } }
+    .Some(path == GRA_DELIVERY_PATH || path == GRA_RULE_PATH || path == GRA_CONNECTION_PATH)
+}
+
+priv fn gra_route_base(action: str, status: f64) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", gra_str(action))
+    let out = ca_set(out, "status", gra_num(status))
+    let out = ca_set(out, "message", gra_str(""))
+    let out = ca_set(out, "allow", gra_str(""))
+    let out = ca_set(out, "error", gra_str(""))
+    ca_set(out, "cacheControl", gra_str(""))
+}
+
+priv fn gra_route_method(action: str, status: f64, allow: str) -> std.json.Value {
+    let out = gra_route_base(action, status)
+    let out = ca_set(out, "message", gra_str(GRA_METHOD_NOT_ALLOWED))
+    ca_set(out, "allow", gra_str(allow))
+}
+
+pub fn github_review_automation_route_value(document: std.json.Value) -> Option<std.json.Value> {
+    let method = match ca_field_string(document, "method") { .Some(v) => v, .None => { return .None } }
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return .None } }
+    if path == GRA_DELIVERY_PATH {
+        if method != "POST" {
+            return .Some(gra_route_method("method_not_allowed", 405.0, "POST"))
+        }
+        return .Some(gra_route_base("deliver", 0.0))
+    }
+    if path == GRA_CONNECTION_PATH {
+        if method != "GET" {
+            return .Some(gra_route_method("method_not_allowed", 405.0, "GET"))
+        }
+        return .Some(gra_route_base("connection", 0.0))
+    }
+    if path != GRA_RULE_PATH {
+        return .Some({
+            let out = gra_route_base("not_found", 404.0)
+            let out = ca_set(out, "error", gra_str(GRA_NOT_FOUND))
+            ca_set(out, "cacheControl", gra_str(GRA_NO_STORE))
+        })
+    }
+    if method == "GET" { return .Some(gra_route_base("read", 0.0)) }
+    if method == "PUT" { return .Some(gra_route_base("save", 0.0)) }
+    .Some(gra_route_method("method_not_allowed", 405.0, "GET, PUT"))
+}
+
+pub fn github_review_automation_error_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let kind = match ca_field_string(document, "kind") { .Some(v) => v, .None => { return .None } }
+    let status: f64 = if kind == "invalid_settings" { 400.0 }
+        else if kind == "rule_unavailable" { 409.0 }
+        else if kind == "webhooks_unconfigured" { 503.0 }
+        else if kind == "provider_unconfigured" { 503.0 }
+        else if kind == "repository_changed" { 409.0 }
+        else if kind == "settings_changed" { 409.0 }
+        else if kind == "repository_unverified" { 503.0 }
+        else if kind == "save_conflict" { 409.0 }
+        else if kind == "not_found" { 404.0 }
+        else { return .None }
+    let error: str = if kind == "invalid_settings" { GRA_ERROR_INVALID_SETTINGS.clone() }
+        else if kind == "rule_unavailable" { GRA_ERROR_RULE_UNAVAILABLE.clone() }
+        else if kind == "webhooks_unconfigured" { GRA_ERROR_WEBHOOKS_UNCONFIGURED.clone() }
+        else if kind == "provider_unconfigured" { GRA_ERROR_PROVIDER_UNCONFIGURED.clone() }
+        else if kind == "repository_changed" { GRA_ERROR_REPOSITORY_CHANGED.clone() }
+        else if kind == "settings_changed" { GRA_ERROR_SETTINGS_CHANGED.clone() }
+        else if kind == "repository_unverified" { GRA_ERROR_REPOSITORY_UNVERIFIED.clone() }
+        else if kind == "save_conflict" { GRA_ERROR_SAVE_CONFLICT.clone() }
+        else { GRA_NOT_FOUND.clone() }
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", gra_num(status))
+    let out = ca_set(out, "error", gra_str(error))
+    .Some(ca_set(out, "cacheControl", gra_str(GRA_NO_STORE)))
+}
+
+// ---------------------------------------------------------------------------
+// Rule input validation and normalisation
+
+priv fn gra_rule_fail_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", gra_bool(false))
+    ca_set(out, "value", .Null)
+}
+
+priv fn gra_branch_valid(text: str) -> bool {
+    let units = utf16_length(text)
+    if units < 1 || units > GRA_BRANCH_LIMIT { return false }
+    if ap_has_control_char(text) { return false }
+    for c in text.chars() {
+        if is_js_whitespace(c) { return false }
+    }
+    true
+}
+
+pub fn github_review_automation_parse_rule_input_value(document: std.json.Value) -> Option<std.json.Value> {
+    let value = match ca_opt_field(document, "value") {
+        .Some(found) => found,
+        .None => { return .Some(gra_rule_fail_value()) }
+    }
+    if !gra_strict_keys(value, GRA_RULE_INPUT_FIELDS) { return .Some(gra_rule_fail_value()) }
+
+    let reviewer = match ca_opt_field(value, "reviewer") {
+        .Some(found) => found,
+        .None => { return .Some(gra_rule_fail_value()) }
+    }
+    if !gra_strict_keys(reviewer, GRA_REVIEWER_FIELDS) { return .Some(gra_rule_fail_value()) }
+    let reviewer_kind = match ca_opt_field(reviewer, "kind") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .Some(gra_rule_fail_value()) }
+    }
+    if reviewer_kind != "user" && reviewer_kind != "team" { return .Some(gra_rule_fail_value()) }
+    let reviewer_id = match gra_positive_int(ca_opt_field(reviewer, "id")) {
+        .Some(parsed) => parsed,
+        .None => { return .Some(gra_rule_fail_value()) }
+    }
+
+    let raw_branch = match ca_opt_field(value, "baseBranch") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .Some(gra_rule_fail_value()) }
+    }
+    if !gra_branch_valid(raw_branch) { return .Some(gra_rule_fail_value()) }
+
+    let raw_labels = match ca_opt_field(value, "requiredLabels") {
+        .Some(.List { items }) => items,
+        _ => { return .Some(gra_rule_fail_value()) }
+    }
+    if raw_labels.len() > GRA_LABEL_LIMIT { return .Some(gra_rule_fail_value()) }
+    let labels: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..raw_labels.len() {
+        let raw = match raw_labels[i].clone() {
+            .Str { value: text } => text,
+            _ => { return .Some(gra_rule_fail_value()) }
+        }
+        let trimmed = trim_js(raw)
+        let units = utf16_length(trimmed)
+        if units < 1 || units > GRA_LABEL_LENGTH_LIMIT { return .Some(gra_rule_fail_value()) }
+        labels.push(gra_str(trimmed))
+    }
+
+    let expected_revision: std.json.Value = match ca_opt_field(value, "expectedRevision") {
+        .Some(.Null) => gra_null(),
+        .Some(found) => match gra_positive_int(.Some(found)) {
+            .Some(parsed) => gra_num(parsed),
+            .None => { return .Some(gra_rule_fail_value()) }
+        },
+        .None => { return .Some(gra_rule_fail_value()) }
+    }
+
+    let expected_binding = match ca_opt_field(value, "expectedBindingID") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .Some(gra_rule_fail_value()) }
+    }
+    if !branch_uuid_text(expected_binding) { return .Some(gra_rule_fail_value()) }
+
+    let enabled = match ca_opt_field(value, "enabled") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => { return .Some(gra_rule_fail_value()) }
+    }
+
+    let raw_task = match ca_opt_field(value, "task") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .Some(gra_rule_fail_value()) }
+    }
+    let task = trim_js(raw_task)
+    let task_units = utf16_length(task)
+    if task_units < 1 || task_units > GRA_TASK_LIMIT || task.len() > GRA_TASK_LIMIT {
+        return .Some(gra_rule_fail_value())
+    }
+
+    let reviewer_out = ca_empty_object()
+    let reviewer_out = ca_set(reviewer_out, "kind", gra_str(reviewer_kind))
+    let reviewer_out = ca_set(reviewer_out, "id", gra_num(reviewer_id))
+    let parsed_value = ca_empty_object()
+    let parsed_value = ca_set(parsed_value, "reviewer", reviewer_out)
+    let parsed_value = ca_set(parsed_value, "baseBranch", gra_str(raw_branch))
+    let parsed_value = ca_set(parsed_value, "requiredLabels", .List { items: labels })
+    let parsed_value = ca_set(parsed_value, "expectedRevision", expected_revision)
+    let parsed_value = ca_set(parsed_value, "expectedBindingID", gra_str(expected_binding))
+    let parsed_value = ca_set(parsed_value, "enabled", gra_bool(enabled))
+    let parsed_value = ca_set(parsed_value, "task", gra_str(task))
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", gra_bool(true))
+    .Some(ca_set(out, "value", parsed_value))
+}
+
+// ---------------------------------------------------------------------------
+// Read projection
+
+pub fn github_review_automation_read_view_value(document: std.json.Value) -> Option<std.json.Value> {
+    let journal = match ca_opt_field(document, "journal") {
+        .Some(found) => if found.is_object() { found } else { return .None },
+        .None => { return .None }
+    }
+    let rule = gra_prop_or_undefined(journal, "rule")
+    let pending_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match ca_opt_field(journal, "pending") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let entry = items[i].clone()
+                let receipt: std.json.Value = if entry.is_object() {
+                    match ca_opt_field(entry, "receipt") {
+                        .Some(found) => found,
+                        .None => gra_undefined_value(),
+                    }
+                } else {
+                    gra_undefined_value()
+                }
+                pending_items.push(receipt)
+            }
+        },
+        _ => {}
+    }
+    let recent = gra_prop_or_undefined(journal, "recent")
+    let unconfirmed: std.json.Value = match ca_opt_field(journal, "unconfirmed") {
+        .Some(found) => if gra_is_nullish(found) { gra_null() } else { found },
+        .None => gra_null(),
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "rule", rule)
+    let out = ca_set(out, "pending", .List { items: pending_items })
+    let out = ca_set(out, "recent", recent)
+    .Some(ca_set(out, "unconfirmed", unconfirmed))
+}
+
+// ---------------------------------------------------------------------------
+// Connection gates and body
+
+pub fn github_review_automation_available_credentials_value(document: std.json.Value) -> Option<bool> {
+    .Some(gra_truthy_field(document, "master") &&
+        gra_truthy_field(document, "key") &&
+        gra_truthy_field(document, "provider"))
+}
+
+pub fn github_review_automation_available_config_value(document: std.json.Value) -> Option<bool> {
+    .Some(gra_truthy_field(document, "providerConfig"))
+}
+
+pub fn github_review_automation_connection_precheck_value(document: std.json.Value) -> Option<bool> {
+    .Some(gra_truthy_field(document, "rule") && gra_truthy_field(document, "key"))
+}
+
+pub fn github_review_automation_connection_gate_value(document: std.json.Value) -> Option<str> {
+    let rule = gra_prop(document, "rule")
+    if !gra_is_truthy(rule) { return .Some("rule_unavailable") }
+    if !gra_truthy_field(document, "key") { return .Some("rule_unavailable") }
+    let rule_scope = if rule.is_object() { gra_prop(rule, "scope") } else { gra_null() }
+    let scope = gra_prop(document, "scope")
+    if !gra_same_scope(rule_scope, scope) { return .Some("rule_unavailable") }
+    if !gra_truthy_field(document, "master") { return .Some("webhooks_unconfigured") }
+    .Some("derive")
+}
+
+pub fn github_review_automation_connection_secret_gate_value(document: std.json.Value) -> Option<bool> {
+    .Some(gra_truthy_field(document, "secret"))
+}
+
+pub fn github_review_automation_connection_reply_value(document: std.json.Value) -> Option<std.json.Value> {
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return .None } }
+    let secret = match ca_field_string(document, "secret") { .Some(v) => v, .None => { return .None } }
+    let out = ca_empty_object()
+    let out = ca_set(out, "path", gra_str(path))
+    let out = ca_set(out, "secret", gra_str(secret))
+    .Some(ca_set(out, "event", gra_str(GRA_EVENT)))
+}
+
+// ---------------------------------------------------------------------------
+// Save preparation and rule assembly
+
+pub fn github_review_automation_revision_matches_value(document: std.json.Value) -> Option<bool> {
+    let previous = gra_prop(document, "previous")
+    let current: std.json.Value = if previous.is_object() {
+        match ca_opt_field(previous, "revision") {
+            .Some(found) => if gra_is_nullish(found) { gra_null() } else { found },
+            .None => gra_null(),
+        }
+    } else {
+        gra_null()
+    }
+    let expected = ca_opt_field(document, "expectedRevision")
+    .Some(ca_strict_option_eq(.Some(current), expected))
+}
+
+pub fn github_review_automation_rule_basis_value(document: std.json.Value) -> Option<std.json.Value> {
+    let previous = gra_prop(document, "previous")
+    let scope = gra_prop(document, "scope")
+    let previous_scope = if previous.is_object() { gra_prop(previous, "scope") } else { gra_null() }
+    let existing = previous.is_object() && gra_same_scope(previous_scope, scope)
+    let rule_id: std.json.Value = if existing {
+        match ca_opt_field(previous, "ruleID") {
+            .Some(found) => if gra_is_nullish(found) { gra_null() } else { found },
+            .None => gra_null(),
+        }
+    } else {
+        gra_null()
+    }
+    let repository_id: std.json.Value = if existing {
+        match ca_opt_field(previous, "repositoryID") {
+            .Some(found) => if gra_is_nullish(found) { gra_null() } else { found },
+            .None => gra_null(),
+        }
+    } else {
+        gra_null()
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "existing", gra_bool(existing))
+    let out = ca_set(out, "ruleID", rule_id)
+    .Some(ca_set(out, "repositoryID", repository_id))
+}
+
+pub fn github_review_automation_repository_gate_value(document: std.json.Value) -> Option<bool> {
+    .Some(gra_truthy_field(document, "repositoryID"))
+}
+
+pub fn github_review_automation_build_rule_value(document: std.json.Value) -> Option<std.json.Value> {
+    let input = gra_prop(document, "input")
+    let scope = gra_prop(document, "scope")
+    let basis = gra_prop(document, "basis")
+    let repository_id = gra_prop(document, "repositoryID")
+    let basis_rule_id = if basis.is_object() { gra_prop(basis, "ruleID") } else { gra_null() }
+    let new_rule_id = gra_prop(document, "newRuleID")
+    let rule_id: std.json.Value = if gra_is_nullish(basis_rule_id) {
+        new_rule_id
+    } else {
+        basis_rule_id
+    }
+    let revision_base: f64 = match ca_opt_field(input, "expectedRevision") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed,
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+    let revision = revision_base + 1.0
+    let repository: std.json.Value = if scope.is_object() {
+        gra_prop_or_undefined(scope, "repository")
+    } else {
+        gra_undefined_value()
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ruleID", rule_id)
+    let out = ca_set(out, "revision", gra_num(revision))
+    let out = ca_set(out, "scope", scope)
+    let out = ca_set(out, "repositoryID", repository_id)
+    let out = ca_set(out, "repository", repository)
+    let out = ca_set(out, "task", gra_prop_or_undefined(input, "task"))
+    let out = ca_set(out, "enabled", gra_prop_or_undefined(input, "enabled"))
+    let out = ca_set(out, "reviewer", gra_prop_or_undefined(input, "reviewer"))
+    let out = ca_set(out, "baseBranch", gra_prop_or_undefined(input, "baseBranch"))
+    .Some(ca_set(out, "labels", gra_prop_or_undefined(input, "requiredLabels")))
+}
+
+pub fn github_review_automation_save_outcome_value(document: std.json.Value) -> Option<str> {
+    let saved = gra_truthy_field(document, "saved")
+    if saved { .Some("read") } else { .Some("conflict") }
+}
+
+pub fn github_review_automation_delivery_status_value(document: std.json.Value) -> Option<f64> {
+    let accepted = match ca_field_string(document, "accepted") { .Some(v) => v, .None => { return .None } }
+    if accepted == "ack" { .Some(204.0) } else { .Some(503.0) }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn gra_write_value(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => -2
+    }
+}
+
+priv fn gra_write_bool(value: Option<bool>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(flag) => write_text(if flag { "true" } else { "false" }, mut out),
+        .None => -2
+    }
+}
+
+priv fn gra_write_str(value: Option<str>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(text) => write_text(std.json.encode<str>(text), mut out),
+        .None => -2
+    }
+}
+
+priv fn gra_write_number(value: Option<f64>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(number) => write_text(js_number_to_string(number), mut out),
+        .None => -2
+    }
+}
+
+pub fn github_review_automation_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(github_review_automation_constants_value()), mut out)
+}
+
+pub fn github_review_automation_is_read_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_bool(github_review_automation_is_read_value(document), mut out)
+}
+
+pub fn github_review_automation_is_path_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_bool(github_review_automation_is_path_value(document), mut out)
+}
+
+pub fn github_review_automation_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_value(github_review_automation_route_value(document), mut out)
+}
+
+pub fn github_review_automation_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_value(github_review_automation_error_plan_value(document), mut out)
+}
+
+pub fn github_review_automation_parse_rule_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_value(github_review_automation_parse_rule_input_value(document), mut out)
+}
+
+pub fn github_review_automation_read_view_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_value(github_review_automation_read_view_value(document), mut out)
+}
+
+pub fn github_review_automation_available_credentials_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_bool(github_review_automation_available_credentials_value(document), mut out)
+}
+
+pub fn github_review_automation_available_config_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_bool(github_review_automation_available_config_value(document), mut out)
+}
+
+pub fn github_review_automation_connection_precheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_bool(github_review_automation_connection_precheck_value(document), mut out)
+}
+
+pub fn github_review_automation_connection_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_str(github_review_automation_connection_gate_value(document), mut out)
+}
+
+pub fn github_review_automation_connection_secret_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_bool(github_review_automation_connection_secret_gate_value(document), mut out)
+}
+
+pub fn github_review_automation_connection_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_value(github_review_automation_connection_reply_value(document), mut out)
+}
+
+pub fn github_review_automation_revision_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_bool(github_review_automation_revision_matches_value(document), mut out)
+}
+
+pub fn github_review_automation_rule_basis_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_value(github_review_automation_rule_basis_value(document), mut out)
+}
+
+pub fn github_review_automation_repository_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_bool(github_review_automation_repository_gate_value(document), mut out)
+}
+
+pub fn github_review_automation_build_rule_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_value(github_review_automation_build_rule_value(document), mut out)
+}
+
+pub fn github_review_automation_save_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_str(github_review_automation_save_outcome_value(document), mut out)
+}
+
+pub fn github_review_automation_delivery_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    gra_write_number(github_review_automation_delivery_status_value(document), mut out)
+}
+
+@export("github_review_automation_constants")
+pub fn wasm_github_review_automation_constants(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_constants_abi(input, mut out)
+}
+
+@export("github_review_automation_is_read")
+pub fn wasm_github_review_automation_is_read(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_is_read_abi(input, mut out)
+}
+
+@export("github_review_automation_is_path")
+pub fn wasm_github_review_automation_is_path(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_is_path_abi(input, mut out)
+}
+
+@export("github_review_automation_route")
+pub fn wasm_github_review_automation_route(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_route_abi(input, mut out)
+}
+
+@export("github_review_automation_error_plan")
+pub fn wasm_github_review_automation_error_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_error_plan_abi(input, mut out)
+}
+
+@export("github_review_automation_parse_rule_input")
+pub fn wasm_github_review_automation_parse_rule_input(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_parse_rule_input_abi(input, mut out)
+}
+
+@export("github_review_automation_read_view")
+pub fn wasm_github_review_automation_read_view(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_read_view_abi(input, mut out)
+}
+
+@export("github_review_automation_available_credentials")
+pub fn wasm_github_review_automation_available_credentials(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_available_credentials_abi(input, mut out)
+}
+
+@export("github_review_automation_available_config")
+pub fn wasm_github_review_automation_available_config(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_available_config_abi(input, mut out)
+}
+
+@export("github_review_automation_connection_precheck")
+pub fn wasm_github_review_automation_connection_precheck(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_connection_precheck_abi(input, mut out)
+}
+
+@export("github_review_automation_connection_gate")
+pub fn wasm_github_review_automation_connection_gate(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_connection_gate_abi(input, mut out)
+}
+
+@export("github_review_automation_connection_secret_gate")
+pub fn wasm_github_review_automation_connection_secret_gate(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_connection_secret_gate_abi(input, mut out)
+}
+
+@export("github_review_automation_connection_reply")
+pub fn wasm_github_review_automation_connection_reply(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_connection_reply_abi(input, mut out)
+}
+
+@export("github_review_automation_revision_matches")
+pub fn wasm_github_review_automation_revision_matches(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_revision_matches_abi(input, mut out)
+}
+
+@export("github_review_automation_rule_basis")
+pub fn wasm_github_review_automation_rule_basis(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_rule_basis_abi(input, mut out)
+}
+
+@export("github_review_automation_repository_gate")
+pub fn wasm_github_review_automation_repository_gate(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_repository_gate_abi(input, mut out)
+}
+
+@export("github_review_automation_build_rule")
+pub fn wasm_github_review_automation_build_rule(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_build_rule_abi(input, mut out)
+}
+
+@export("github_review_automation_save_outcome")
+pub fn wasm_github_review_automation_save_outcome(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_save_outcome_abi(input, mut out)
+}
+
+@export("github_review_automation_delivery_status")
+pub fn wasm_github_review_automation_delivery_status(input: [u8], mut out: [u8]) -> i32 {
+    github_review_automation_delivery_status_abi(input, mut out)
+}

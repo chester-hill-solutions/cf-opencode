@@ -1,0 +1,120 @@
+namespace aboiteau.backend
+
+priv fn gh_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn sample_payload() -> std.json.Value {
+    gh_value(r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget","private":true},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":123}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"draft":false,"labels":[{"name":"ready"}],"state":"open","title":"untrusted prose","body":"unbounded pull request prose that must not enter the normalized event"},"requested_reviewer":{"id":77,"login":"reviewer"}}"#)
+}
+
+priv fn gh_rule() -> GitHubReviewRule {
+    GitHubReviewRule {
+        repository: "acme/widget",
+        repositoryID: 123.0,
+        reviewer: GitHubReviewer { kind: "user", id: 77.0 },
+        baseBranch: "main",
+        labels: ["ready"],
+    }
+}
+
+priv fn state_of(event: GitHubReviewEvent) -> GitHubReviewState {
+    GitHubReviewState {
+        repository: event.repository.clone(),
+        repositoryID: event.repositoryID,
+        pullNumber: event.pullNumber,
+        headSHA: event.headSHA.clone(),
+        baseBranch: event.baseBranch.clone(),
+        draft: event.draft,
+        state: event.state.clone(),
+        labels: event.labels.clone(),
+    }
+}
+
+test "review event normalizes bounded fields and omits prose" {
+    let result = parse_review_event(sample_payload())
+    assert result.ok && result.reason == ""
+    let event = result.event
+    assert event.repository == "acme/widget" && event.repositoryID == 123.0 && event.pullNumber == 42.0
+    assert event.baseBranch == "main" && event.baseRepositoryID == 123.0
+    assert event.headSHA == "0123456789abcdef0123456789abcdef01234567"
+    assert !event.draft && event.state == "open" && event.labels.len() == 1 && event.labels[0] == "ready"
+    assert event.reviewer.kind == "user" && event.reviewer.id == 77.0
+    let matched = match_review(gh_rule(), event)
+    assert matched.matched && matched.reason == "matched"
+}
+
+test "review event rejects invalid sha and mismatched base repository" {
+    let bad_sha = parse_review_event(gh_value(r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":123}},"head":{"sha":"bad"},"draft":false,"labels":[],"state":"open"},"requested_reviewer":{"id":77}}"#))
+    assert !bad_sha.ok && bad_sha.reason == "invalid-sha"
+    let mismatch = parse_review_event(gh_value(r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":999}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"draft":false,"labels":[],"state":"open"},"requested_reviewer":{"id":77}}"#))
+    assert !mismatch.ok && mismatch.reason == "repository-mismatch"
+    let wrong_action = parse_review_event(gh_value(r#"{"action":"opened","repository":{"id":123,"full_name":"acme/widget"}}"#))
+    assert !wrong_action.ok && wrong_action.reason == "invalid-payload"
+    let team = parse_review_event(gh_value(r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":123}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"draft":false,"labels":[],"state":"open"},"requested_team":{"id":456,"slug":"reviewers"}}"#))
+    assert team.ok && team.event.reviewer.kind == "team" && team.event.reviewer.id == 456.0
+}
+
+test "review event rejects contradictory requester fields and invalid state" {
+    let both = parse_review_event(gh_value(r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":123}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"draft":false,"labels":[],"state":"open"},"requested_reviewer":{"id":77},"requested_team":{"id":456}}"#))
+    assert !both.ok
+    let null_user = parse_review_event(gh_value(r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":123}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"draft":false,"labels":[],"state":"open"},"requested_reviewer":null}"#))
+    assert !null_user.ok
+    let string_id = parse_review_event(gh_value(r#"{"action":"review_requested","repository":{"id":"123","full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":123}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"draft":false,"labels":[],"state":"open"},"requested_reviewer":{"id":77}}"#))
+    assert !string_id.ok
+    let merged = parse_review_event(gh_value(r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":123}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"draft":false,"labels":[],"state":"merged"},"requested_reviewer":{"id":77}}"#))
+    assert !merged.ok
+    let long_branch = "x".repeat(256)
+    let long_branch_json = r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"__BRANCH__","repo":{"id":123}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"draft":false,"labels":[],"state":"open"},"requested_reviewer":{"id":77}}"#.replace("__BRANCH__", long_branch)
+    assert !parse_review_event(gh_value(long_branch_json)).ok
+    let label = r#"{"name":"x"}"#
+    let labels: str = ""
+    for i in 0..101 {
+        if i > 0 { labels.push(",") }
+        labels.push(label)
+    }
+    let many_json = "${r#"{\"action\":\"review_requested\",\"repository\":{\"id\":123,\"full_name\":\"acme/widget\"},\"number\":42,\"pull_request\":{\"base\":{\"ref\":\"main\",\"repo\":{\"id\":123}},\"head\":{\"sha\":\"0123456789abcdef0123456789abcdef01234567\"},\"draft\":false,\"labels\":["#}${labels}${r#"],\"state\":\"open\"},\"requested_reviewer\":{\"id\":77}}"#}"
+    assert !parse_review_event(gh_value(many_json)).ok
+    let sha64 = parse_review_event(gh_value(r#"{"action":"review_requested","repository":{"id":123,"full_name":"acme/widget"},"number":42,"pull_request":{"base":{"ref":"main","repo":{"id":123}},"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"draft":false,"labels":[],"state":"open"},"requested_reviewer":{"id":77}}"#))
+    assert sha64.ok && sha64.event.headSHA == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+test "review match reports each deterministic filter reason" {
+    let event = parse_review_event(sample_payload()).event
+    let rule = gh_rule()
+    let wrong_repo = GitHubReviewRule { repositoryID: 999.0, ..rule.clone() }
+    assert match_review(wrong_repo, event).reason == "wrong-repository"
+    let wrong_reviewer = GitHubReviewRule { reviewer: GitHubReviewer { kind: "team", id: 77.0 }, ..rule.clone() }
+    assert match_review(wrong_reviewer, event).reason == "wrong-reviewer"
+    let wrong_branch = GitHubReviewRule { baseBranch: "release", ..rule.clone() }
+    assert match_review(wrong_branch, event).reason == "wrong-base-branch"
+    let draft_event = GitHubReviewEvent { draft: true, ..event.clone() }
+    assert match_review(rule, draft_event).reason == "draft"
+    let closed_event = GitHubReviewEvent { state: "closed", ..event.clone() }
+    assert match_review(rule, closed_event).reason == "closed"
+    let missing_rule = GitHubReviewRule { labels: ["ready", "security"], ..rule.clone() }
+    let missing = match_review(missing_rule, event)
+    assert !missing.matched && missing.reason == "missing-labels"
+    assert missing.missingLabels == .Some(["security"])
+    let upper_rule = GitHubReviewRule { repository: "ACME/Widget", ..rule.clone() }
+    assert match_review(upper_rule, event).matched
+}
+
+test "review revalidation and occurrence identity" {
+    let event = parse_review_event(sample_payload()).event
+    let rule = gh_rule()
+    let state = state_of(event)
+    assert revalidate_review(rule, event, GitHubReviewState { headSHA: "ffffffffffffffffffffffffffffffffffffffff", ..state.clone() }, true).reason == "superseded"
+    assert revalidate_review(rule, event, GitHubReviewState { pullNumber: 43.0, ..state.clone() }, true).reason == "wrong-pull-request"
+    assert revalidate_review(rule, event, GitHubReviewState { repositoryID: 999.0, ..state.clone() }, true).reason == "wrong-repository"
+    assert match_review_state(rule, state, true).matched
+
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let first = occurrence_identity("rule-1", 123.0, 42.0, sha) ?? ""
+    assert occurrence_identity("rule-1", 123.0, 42.0, std.text.ascii_upper_str(sha)) == .Some(first.clone())
+    assert first == "[\"github-review\",\"rule-1\",123,42,\"${sha}\"]"
+    assert occurrence_identity("rule-1", 123.0, 42.0, "1123456789abcdef0123456789abcdef01234567") != .Some(first.clone())
+    assert occurrence_identity("rule-2", 123.0, 42.0, sha) != .Some(first.clone())
+    assert occurrence_identity("", 123.0, 42.0, sha) == .None
+    assert occurrence_identity("rule-1", 0.0, 42.0, sha) == .None
+}

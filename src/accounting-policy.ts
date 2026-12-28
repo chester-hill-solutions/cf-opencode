@@ -1,5 +1,6 @@
 /** Runtime OpenCode settings required for trustworthy foreground usage replay. */
 import runtimePackage from "../runtime/opencode/package.json" with { type: "json" }
+import { policyBackend as backend } from "./blood/api-policy"
 
 export const ACCOUNTING_POLICY_ID = "foreground-usage-v1"
 
@@ -31,59 +32,20 @@ function record(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function policyError(message: string): Error {
-  return new AccountingPolicyError(message)
+function expectedVersion(): string {
+  return typeof EXPECTED_OPENCODE_VERSION === "string" ? EXPECTED_OPENCODE_VERSION : ""
 }
 
-/** Name the skew so a stale image reads as skew, not as an unexplained policy refusal. */
-function versionNote(serverVersion: string | undefined): string {
-  if (!serverVersion) return ""
-  return ` (the runtime reports OpenCode ${serverVersion}; this Worker was built for ${EXPECTED_OPENCODE_VERSION})`
-}
-
-function documentInfo(entry: unknown, index: number): RecordValue | undefined {
-  if (!record(entry)) throw policyError(`entry ${index} is not an object`)
-  if (entry.type === "directory") {
-    if (typeof entry.path !== "string") throw policyError(`directory entry ${index} has no path`)
-    return undefined
-  }
-  if (entry.type !== "document" || !record(entry.info)) {
-    throw policyError(`entry ${index} is not a config document or directory`)
-  }
-  return entry.info
-}
-
-function compactionBackground(info: RecordValue, index: number): boolean | undefined {
-  if (!Object.hasOwn(info, "compaction")) return undefined
-  if (!record(info.compaction)) throw policyError(`document ${index} has malformed compaction config`)
-  const enabled = info.compaction.background
-  if (enabled !== undefined && typeof enabled !== "boolean") {
-    throw policyError(`document ${index} has malformed compaction.background setting`)
-  }
-  return enabled
-}
-
-function titleAgentDisabled(info: RecordValue, index: number): boolean | undefined {
-  if (!Object.hasOwn(info, "agents")) return undefined
-  if (!record(info.agents)) throw policyError(`document ${index} has malformed agents config`)
-  if (!Object.hasOwn(info.agents, "title")) return undefined
-  const title = info.agents.title
-  if (!record(title)) throw policyError(`document ${index} has malformed title agent config`)
-  const disabled = title.disabled
-  if (disabled !== undefined && typeof disabled !== "boolean") {
-    throw policyError(`document ${index} has malformed title disabled setting`)
-  }
-  // ConfigAgentPlugin removes a disabled agent; a later title entry recreates it unless disabled too.
-  return disabled === true
+function checkPolicy(result: { ok: boolean; error: string }): void {
+  if (!result.ok) throw new AccountingPolicyError(result.error)
 }
 
 /** Refuse a conversation image that does not carry the OpenCode version this code expects. */
 export function assertOpenCodeVersion(serverVersion: unknown): void {
-  if (typeof serverVersion !== "string" || !serverVersion || !EXPECTED_OPENCODE_VERSION) return
-  if (serverVersion === EXPECTED_OPENCODE_VERSION) return
-  throw policyError(
-    `the conversation image runs OpenCode ${serverVersion}, but this Worker requires ${EXPECTED_OPENCODE_VERSION}; rebuild the image from this commit and repin its digest in wrangler.jsonc`,
-  )
+  checkPolicy(backend.assertOpenCodeVersion({
+    serverVersion: serverVersion === undefined ? null : serverVersion,
+    expectedVersion: expectedVersion(),
+  }))
 }
 
 /**
@@ -91,26 +53,11 @@ export function assertOpenCodeVersion(serverVersion: unknown): void {
  * OpenCode compaction and agent config plugins.
  */
 export function assertAccountingPolicy(entries: unknown, serverVersion?: string): void {
-  if (!Array.isArray(entries)) throw policyError("config entries are not an array")
-
-  let backgroundCompaction: boolean | undefined
-  let titleDisabled: boolean | undefined
-
-  for (const [index, entry] of entries.entries()) {
-    const info = documentInfo(entry, index)
-    if (!info) continue
-    // Compaction config is applied field by field in document order.
-    backgroundCompaction = compactionBackground(info, index) ?? backgroundCompaction
-    const titleSetting = titleAgentDisabled(info, index)
-    if (titleSetting !== undefined) titleDisabled = titleSetting
-  }
-
-  if (backgroundCompaction !== false) {
-    throw policyError("compaction.background is enabled or missing" + versionNote(serverVersion))
-  }
-  if (titleDisabled !== true) {
-    throw policyError("the title agent is enabled or missing its disable rule" + versionNote(serverVersion))
-  }
+  checkPolicy(backend.assertAccountingPolicy({
+    entries,
+    serverVersion: serverVersion ?? null,
+    expectedVersion: expectedVersion(),
+  }))
 }
 
 /** The client surface the policy gate needs; server info is best-effort. */

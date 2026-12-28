@@ -1,0 +1,564 @@
+namespace aboiteau.backend
+
+// Pure policy and request/response plans from src/github-review-preview.ts.
+//
+// Method/body/input validation and normalization, structured binding and
+// repository extraction, reviewer-request selection, trigger matching,
+// binding-change precedence, response body field order and exact error/reply
+// plans live here. TypeScript retains bounded body reading, UTF-8 decoding and
+// JSON.parse, binding/token callbacks, GitHub snapshot network I/O,
+// Response construction and async orchestration.
+//
+// Reuses abi.blood JSON/UTF-16/JS-trim helpers, conversation_admissions.blood
+// ordered object helpers, agent_policy.blood Cc control detection,
+// github_review_report.blood
+// reviewer-request selection and github_review_trigger.blood match_review_state.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a wrong
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   github_review_preview_constants {} -> constants
+//   github_review_preview_method_gate {method}
+//     -> {action:"proceed"}|{action:"respond",reply}
+//   github_review_preview_input_plan {value}
+//     -> {action:"proceed",input}|{action:"respond",reply}
+//   github_review_preview_binding_plan {binding}
+//     -> {action:"proceed",repository,bindingID}|{action:"respond",reply}
+//      | {action:"throw",error}
+//   github_review_preview_result_plan {input,repository,snapshot,bindingID,
+//     currentBinding} -> reply
+//   github_review_preview_source_error_reply {} -> reply
+
+pub const GRPV_METHOD: str = "POST"
+pub const GRPV_MAX_BODY_BYTES: f64 = 4096.0
+pub const GRPV_BODY_READ_TIMEOUT_MS: f64 = 5000.0
+pub const GRPV_NO_STORE: str = "no-store"
+pub const GRPV_METHOD_NOT_ALLOWED: str = "method not allowed"
+pub const GRPV_INVALID_INPUT_ERROR: str = "Enter a PR number, reviewer or team ID, target branch, and required labels."
+pub const GRPV_MISSING_BINDING_ERROR: str = "Select a GitHub repository in a persistent Work conversation."
+pub const GRPV_BINDING_CHANGED_ERROR: str = "The Work repository changed. Refresh it before previewing again."
+pub const GRPV_SOURCE_ERROR: str = "The pull request could not be verified with the connected GitHub access."
+pub const GRPV_INVALID_URL_ERROR: str = "Invalid URL"
+pub const GRPV_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+pub const GRPV_MAX_LABELS: u64 = 20
+pub const GRPV_MAX_LABEL_LENGTH: u64 = 50
+pub const GRPV_MAX_BRANCH_LENGTH: u64 = 200
+
+pub const GRPV_INPUT_FIELDS: [str; 4] = ["pullNumber", "reviewer", "baseBranch", "requiredLabels"]
+pub const GRPV_REVIEWER_FIELDS: [str; 2] = ["kind", "id"]
+
+// ---------------------------------------------------------------------------
+// Value helpers and reply plans
+
+priv fn grpv_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn grpv_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn grpv_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn grpv_reply(kind: str, status: f64, body: std.json.Value, allow: str, cache_control: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "kind", grpv_str(kind))
+    let out = ca_set(out, "status", grpv_num(status))
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "allow", grpv_str(allow))
+    ca_set(out, "cacheControl", grpv_str(cache_control))
+}
+
+priv fn grpv_text_reply(status: f64, message: str, allow: str) -> std.json.Value {
+    grpv_reply("text", status, grpv_str(message), allow, "")
+}
+
+priv fn grpv_json_reply(status: f64, body: std.json.Value) -> std.json.Value {
+    grpv_reply("json", status, body, "", GRPV_NO_STORE)
+}
+
+priv fn grpv_error_reply(status: f64, message: str) -> std.json.Value {
+    let body = ca_set(ca_empty_object(), "error", grpv_str(message))
+    grpv_json_reply(status, body)
+}
+
+priv fn grpv_respond(reply: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", grpv_str("respond"))
+    ca_set(out, "reply", reply)
+}
+
+priv fn grpv_proceed() -> std.json.Value {
+    ca_set(ca_empty_object(), "action", grpv_str("proceed"))
+}
+
+pub fn github_review_preview_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "method", grpv_str(GRPV_METHOD))
+    let out = ca_set(out, "maxBodyBytes", grpv_num(GRPV_MAX_BODY_BYTES))
+    let out = ca_set(out, "bodyReadTimeoutMs", grpv_num(GRPV_BODY_READ_TIMEOUT_MS))
+    let out = ca_set(out, "noStore", grpv_str(GRPV_NO_STORE))
+    let out = ca_set(out, "methodNotAllowed", grpv_str(GRPV_METHOD_NOT_ALLOWED))
+    let out = ca_set(out, "invalidInputError", grpv_str(GRPV_INVALID_INPUT_ERROR))
+    let out = ca_set(out, "missingBindingError", grpv_str(GRPV_MISSING_BINDING_ERROR))
+    let out = ca_set(out, "bindingChangedError", grpv_str(GRPV_BINDING_CHANGED_ERROR))
+    ca_set(out, "sourceError", grpv_str(GRPV_SOURCE_ERROR))
+}
+
+// ---------------------------------------------------------------------------
+// Input validation and normalization
+
+priv struct GrpvInput {
+    pullNumber: f64
+    reviewerKind: str
+    reviewerID: f64
+    baseBranch: str
+    labels: Vec<str>
+}
+
+priv fn grpv_strict_keys(value: std.json.Value, allowed: [str]) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            if keys.len() != allowed.len() { return false }
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let known: bool = for name in allowed {
+                    if key == name { break true }
+                } else { false }
+                if !known { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn grpv_positive_int(candidate: Option<std.json.Value>) -> Option<f64> {
+    match candidate {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                parsed > 0.0 && parsed <= GRPV_MAX_SAFE_INTEGER {
+                .Some(parsed)
+            } else {
+                .None
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn grpv_codepoint_length(text: str) -> u64 {
+    let count: u64 = 0u64
+    for _c in text.chars() { count += 1u64 }
+    count
+}
+
+priv fn grpv_branch_valid(text: str) -> bool {
+    let units = grpv_codepoint_length(text)
+    if units < 1u64 || units > GRPV_MAX_BRANCH_LENGTH { return false }
+    if ap_has_control_char(text) { return false }
+    for c in text.chars() {
+        if is_js_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn grpv_parse_input(value: std.json.Value) -> Option<GrpvInput> {
+    if !grpv_strict_keys(value, GRPV_INPUT_FIELDS) { return .None }
+    let pull_number = match grpv_positive_int(ca_opt_field(value, "pullNumber")) {
+        .Some(parsed) => parsed,
+        .None => { return .None }
+    }
+    let reviewer = match ca_opt_field(value, "reviewer") {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    if !grpv_strict_keys(reviewer, GRPV_REVIEWER_FIELDS) { return .None }
+    let kind = match ca_opt_field(reviewer, "kind") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    if kind != "user" && kind != "team" { return .None }
+    let reviewer_id = match grpv_positive_int(ca_opt_field(reviewer, "id")) {
+        .Some(parsed) => parsed,
+        .None => { return .None }
+    }
+    let base_branch = match ca_opt_field(value, "baseBranch") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    if !grpv_branch_valid(base_branch) { return .None }
+    let raw_labels = match ca_opt_field(value, "requiredLabels") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    if raw_labels.len() > GRPV_MAX_LABELS { return .None }
+    let labels: Vec<str> = []
+    for i in 0..raw_labels.len() {
+        let raw = match raw_labels[i].clone() {
+            .Str { value: text } => text,
+            _ => { return .None }
+        }
+        let trimmed = trim_js(raw)
+        let units = grpv_codepoint_length(trimmed)
+        if units < 1u64 || units > GRPV_MAX_LABEL_LENGTH { return .None }
+        labels.push(trimmed)
+    }
+    .Some(GrpvInput {
+        pullNumber: pull_number,
+        reviewerKind: kind,
+        reviewerID: reviewer_id,
+        baseBranch: base_branch,
+        labels,
+    })
+}
+
+priv fn grpv_reviewer_value(kind: str, id: f64) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "kind", grpv_str(kind))
+    ca_set(out, "id", grpv_num(id))
+}
+
+priv fn grpv_input_value(parsed: GrpvInput) -> std.json.Value {
+    let labels: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..parsed.labels.len() {
+        labels.push(grpv_str(parsed.labels[i].clone()))
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "pullNumber", grpv_num(parsed.pullNumber))
+    let out = ca_set(out, "reviewer", grpv_reviewer_value(parsed.reviewerKind, parsed.reviewerID))
+    let out = ca_set(out, "baseBranch", grpv_str(parsed.baseBranch))
+    ca_set(out, "requiredLabels", .List { items: labels })
+}
+
+// ---------------------------------------------------------------------------
+// Request gate and binding/repository plan
+
+pub fn github_review_preview_method_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let method = match ca_field_string(document, "method") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if method == GRPV_METHOD { return .Some(grpv_proceed()) }
+    .Some(grpv_respond(grpv_text_reply(405.0, GRPV_METHOD_NOT_ALLOWED, GRPV_METHOD)))
+}
+
+pub fn github_review_preview_input_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let value: std.json.Value = match ca_opt_field(document, "value") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+    let parsed = match grpv_parse_input(value) {
+        .Some(value) => value,
+        .None => return .Some(grpv_respond(grpv_error_reply(400.0, GRPV_INVALID_INPUT_ERROR))),
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", grpv_str("proceed"))
+    .Some(ca_set(out, "input", grpv_input_value(parsed)))
+}
+
+pub fn github_review_preview_binding_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let binding: std.json.Value = match ca_opt_field(document, "binding") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+    if !json_truthy(binding) {
+        return .Some(grpv_respond(grpv_error_reply(409.0, GRPV_MISSING_BINDING_ERROR)))
+    }
+    // WHATWG URL pathnames are ASCII. Match pathname.slice(1), including
+    // an empty path or an opaque non-hierarchical scheme.
+    let .Some(path) = ca_field_string(binding, "pathname") else {
+        let out = ca_set(ca_empty_object(), "action", grpv_str("throw"))
+        return .Some(ca_set(out, "error", grpv_str(GRPV_INVALID_URL_ERROR)))
+    }
+    let repository = if path.is_empty() { "" } else {
+        let first = std.text.decode_char(path, 0)
+        path[first.len..path.len()].clone()
+    }
+    let binding_id: std.json.Value = match ca_opt_field(binding, "bindingID") {
+        .Some(.Str { value: text }) => grpv_str(text),
+        _ => .Null,
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", grpv_str("proceed"))
+    let out = ca_set(out, "repository", grpv_str(repository))
+    .Some(ca_set(out, "bindingID", binding_id))
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot match and response plan
+
+priv struct GrpvSnapshot {
+    repository: str
+    repositoryID: f64
+    pullNumber: f64
+    headSHA: str
+    baseBranch: str
+    draft: bool
+    state: str
+    labels: Vec<str>
+}
+
+priv fn grpv_snapshot_labels(snapshot: std.json.Value) -> Option<Vec<str>> {
+    let items = match ca_opt_field(snapshot, "labels") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        match items[i].clone() {
+            .Str { value: text } => out.push(text),
+            _ => { return .None }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn grpv_parse_snapshot(value: std.json.Value) -> Option<GrpvSnapshot> {
+    if !value.is_object() { return .None }
+    let repository = match ca_opt_field(value, "repository") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    let repository_id = match ca_field_number(value, "repositoryID") {
+        .Some(parsed) => parsed,
+        .None => { return .None }
+    }
+    let pull_number = match ca_field_number(value, "pullNumber") {
+        .Some(parsed) => parsed,
+        .None => { return .None }
+    }
+    let head_sha = match ca_opt_field(value, "headSHA") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    let base_branch = match ca_opt_field(value, "baseBranch") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    let draft = match ca_field_bool(value, "draft") {
+        .Some(flag) => flag,
+        .None => { return .None }
+    }
+    let state = match ca_opt_field(value, "state") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    let labels = match grpv_snapshot_labels(value) {
+        .Some(list) => list,
+        .None => { return .None }
+    }
+    .Some(GrpvSnapshot {
+        repository,
+        repositoryID: repository_id,
+        pullNumber: pull_number,
+        headSHA: head_sha,
+        baseBranch: base_branch,
+        draft,
+        state,
+        labels,
+    })
+}
+
+priv fn grpv_snapshot_requested(snapshot: std.json.Value, kind: str, id: f64) -> bool {
+    let query = ca_empty_object()
+    let query = ca_set(query, "reviewer", grpv_reviewer_value(kind, id))
+    let query = match ca_opt_field(snapshot, "requestedUsers") {
+        .Some(found) => ca_set(query, "requestedUsers", found),
+        .None => ca_set(query, "requestedUsers", .Null),
+    }
+    let query = match ca_opt_field(snapshot, "requestedTeams") {
+        .Some(found) => ca_set(query, "requestedTeams", found),
+        .None => ca_set(query, "requestedTeams", .Null),
+    }
+    github_review_report_reviewer_requested_value(query)
+}
+
+priv fn grpv_optional_string_field(document: std.json.Value, key: str) -> Option<Option<str>> {
+    match ca_opt_field(document, key) {
+        .None => .Some(.None),
+        .Some(.Null) => .Some(.None),
+        .Some(.Str { value: text }) => .Some(.Some(text)),
+        _ => .None,
+    }
+}
+
+priv fn grpv_current_binding_id(document: std.json.Value) -> Option<Option<str>> {
+    let current: std.json.Value = match ca_opt_field(document, "currentBinding") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+    match current {
+        .Null => .Some(.None),
+        .Object { .. } => match ca_opt_field(current, "bindingID") {
+            .Some(.Str { value: text }) => .Some(.Some(text)),
+            _ => .Some(.None),
+        },
+        _ => .None,
+    }
+}
+
+pub fn github_review_preview_result_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let raw_input = match ca_opt_field(document, "input") {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    let parsed = match grpv_parse_input(raw_input) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let repository = match ca_opt_field(document, "repository") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    let snapshot_value = match ca_opt_field(document, "snapshot") {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    let snapshot = match grpv_parse_snapshot(snapshot_value) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let binding_id = match grpv_optional_string_field(document, "bindingID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let current_binding_id = match grpv_current_binding_id(document) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let unchanged = match binding_id {
+        .Some(left) => match current_binding_id {
+            .Some(right) => left == right,
+            .None => false,
+        },
+        .None => match current_binding_id {
+            .None => true,
+            .Some(_) => false,
+        },
+    }
+    if !unchanged {
+        return .Some(grpv_error_reply(409.0, GRPV_BINDING_CHANGED_ERROR))
+    }
+    let requested = grpv_snapshot_requested(snapshot_value, parsed.reviewerKind, parsed.reviewerID)
+    let rule = GitHubReviewRule {
+        repository: repository.clone(),
+        repositoryID: snapshot.repositoryID,
+        reviewer: GitHubReviewer { kind: parsed.reviewerKind.clone(), id: parsed.reviewerID },
+        baseBranch: parsed.baseBranch.clone(),
+        labels: parsed.labels.clone(),
+    }
+    let state = GitHubReviewState {
+        repository: snapshot.repository.clone(),
+        repositoryID: snapshot.repositoryID,
+        pullNumber: snapshot.pullNumber,
+        headSHA: snapshot.headSHA.clone(),
+        baseBranch: snapshot.baseBranch.clone(),
+        draft: snapshot.draft,
+        state: snapshot.state.clone(),
+        labels: snapshot.labels.clone(),
+    }
+    let matched = match_review_state(rule, state, requested)
+    let body = ca_empty_object()
+    let body = ca_set(body, "repository", grpv_str(repository))
+    let body = ca_set(body, "pullNumber", grpv_num(parsed.pullNumber))
+    let body = ca_set(body, "headSHA", grpv_str(snapshot.headSHA))
+    let body = ca_set(body, "matched", grpv_bool(matched.matched))
+    let body = ca_set(body, "reason", grpv_str(matched.reason))
+    let body = match matched.missingLabels {
+        .Some(items) => {
+            let missing: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                missing.push(grpv_str(items[i].clone()))
+            }
+            ca_set(body, "missingLabels", .List { items: missing })
+        },
+        .None => body,
+    }
+    .Some(grpv_json_reply(200.0, body))
+}
+
+pub fn github_review_preview_source_error_reply_value() -> std.json.Value {
+    grpv_error_reply(503.0, GRPV_SOURCE_ERROR)
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn github_review_preview_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(github_review_preview_constants_value()), mut out)
+}
+
+pub fn github_review_preview_method_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match github_review_preview_method_gate_value(document) {
+        .Some(encoded) => encoded,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}
+
+pub fn github_review_preview_input_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match github_review_preview_input_plan_value(document) {
+        .Some(encoded) => encoded,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}
+
+pub fn github_review_preview_binding_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match github_review_preview_binding_plan_value(document) {
+        .Some(encoded) => encoded,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}
+
+pub fn github_review_preview_result_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match github_review_preview_result_plan_value(document) {
+        .Some(encoded) => encoded,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}
+
+pub fn github_review_preview_source_error_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(github_review_preview_source_error_reply_value()), mut out)
+}
+
+@export("github_review_preview_constants")
+pub fn wasm_github_review_preview_constants(input: [u8], mut out: [u8]) -> i32 {
+    github_review_preview_constants_abi(input, mut out)
+}
+
+@export("github_review_preview_method_gate")
+pub fn wasm_github_review_preview_method_gate(input: [u8], mut out: [u8]) -> i32 {
+    github_review_preview_method_gate_abi(input, mut out)
+}
+
+@export("github_review_preview_input_plan")
+pub fn wasm_github_review_preview_input_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_preview_input_plan_abi(input, mut out)
+}
+
+@export("github_review_preview_binding_plan")
+pub fn wasm_github_review_preview_binding_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_preview_binding_plan_abi(input, mut out)
+}
+
+@export("github_review_preview_result_plan")
+pub fn wasm_github_review_preview_result_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_preview_result_plan_abi(input, mut out)
+}
+
+@export("github_review_preview_source_error_reply")
+pub fn wasm_github_review_preview_source_error_reply(input: [u8], mut out: [u8]) -> i32 {
+    github_review_preview_source_error_reply_abi(input, mut out)
+}

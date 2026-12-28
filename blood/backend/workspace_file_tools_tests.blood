@@ -1,0 +1,428 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_file_tools.blood.
+
+priv fn wftt_json(text: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(text) ?? .Null
+}
+
+priv fn wftt_field(value: std.json.Value, key: str) -> std.json.Value {
+    json_property(value, key) ?? .Null
+}
+
+priv fn wftt_text(value: std.json.Value, key: str) -> str {
+    match json_property(value, key) {
+        .Some(.Str { value: text }) => text,
+        _ => "",
+    }
+}
+
+priv fn wftt_bool(value: std.json.Value, key: str) -> bool {
+    match json_property(value, key) {
+        .Some(.Bool { value: flag }) => flag,
+        _ => false,
+    }
+}
+
+priv fn wftt_decode(out: [u8], n: i32) -> std.json.Value {
+    if n < 0 { return .Null }
+    wftt_json(std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "")
+}
+
+priv fn wftt_plugin_gate(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_plugin_gate_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_granted_paths(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_granted_paths_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_bounded_id(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_bounded_id_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_read_input(input: str, paths: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_read_input_abi(std.bytes.of_str(input), std.bytes.of_str(paths), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_read_result(input: str) -> std.json.Value {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_file_read_result_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_head_input(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_head_input_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_head_result(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_head_result_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_edit_input(input: str, paths: str) -> std.json.Value {
+    let out: [u8; 131072] = [0; 131072]
+    let n = workspace_file_edit_input_abi(std.bytes.of_str(input), std.bytes.of_str(paths), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_edit_request(input: str) -> std.json.Value {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_file_edit_request_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_proposed_intent(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_proposed_intent_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_claim_plan(input: str) -> std.json.Value {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_file_claim_plan_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_save_plan(input: str) -> std.json.Value {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_file_save_plan_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_validate_result(input: str) -> std.json.Value {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_file_validate_result_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_edit_response(input: str) -> std.json.Value {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_file_edit_response_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_inspect_result(input: str) -> std.json.Value {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_file_inspect_result_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_unknown_result(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_unknown_result_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_observe_input(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_observe_input_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_observed_response(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_observed_response_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_registration(input: str) -> std.json.Value {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_file_registration_plan_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_dispatch(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = dispatched_workspace_operation_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_handle_key(input: str) -> str {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_edit_handle_key_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wftt_ledger_material(input: str) -> str {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_tool_ledger_material_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wftt_canonical(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_file_canonical_edit_input_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wftt_receipt_key(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_receipt_key_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_receipt_intent(input: str) -> std.json.Value {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_receipt_intent_abi(std.bytes.of_str(input), mut out)
+    wftt_decode(out, n)
+}
+
+priv fn wftt_post_failure(input: str) -> str {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_post_failure_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wftt_same_intent(input: str) -> bool {
+    workspace_file_same_intent_abi(std.bytes.of_str(input)) == 1
+}
+
+priv fn wftt_result_terminal(input: str) -> bool {
+    workspace_file_result_terminal_abi(std.bytes.of_str(input)) == 1
+}
+
+priv fn wftt_intent(candidate: str, expected: str) -> str {
+    "{\"schemaVersion\":1,\"operationID\":\"op1\",\"sessionID\":\"s1\",\"messageID\":\"m1\",\"callID\":\"c1\",\"inputDigest\":\"digest\",\"candidateID\":\"${candidate}\",\"expectedRevision\":\"${expected}\"}"
+}
+
+priv fn wftt_edit_body(edits: str) -> str {
+    "{\"expectedRevision\":\"11111111-1111-4111-8111-111111111111\",\"edits\":${edits}}"
+}
+
+test "workspace file tool names, plugin gate and grants are exact" {
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_tool_names_abi(mut out)
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "") == "{\"head\":\"workspace_head\",\"read\":\"workspace_read_file\",\"edit\":\"workspace_edit_files\",\"editResult\":\"workspace_edit_result\"}"
+
+    assert wftt_text(wftt_plugin_gate("{\"present\":false,\"workspaceFetch\":true,\"ledgerTransaction\":true,\"operationID\":true}"), "error") ==
+        "workspace tool plugin requires a selected workspace, durable ledger, and operation id callback"
+    assert wftt_text(wftt_plugin_gate("{\"present\":true,\"workspaceFetch\":false,\"ledgerTransaction\":true,\"operationID\":true}"), "error") ==
+        "workspace tool plugin requires a selected workspace, durable ledger, and operation id callback"
+    assert wftt_text(wftt_plugin_gate("{\"present\":true,\"workspaceFetch\":true,\"ledgerTransaction\":false,\"operationID\":true}"), "error") ==
+        "workspace tool plugin requires a selected workspace, durable ledger, and operation id callback"
+    assert wftt_text(wftt_plugin_gate("{\"present\":true,\"workspaceFetch\":true,\"ledgerTransaction\":true,\"operationID\":false}"), "error") ==
+        "workspace tool plugin requires a selected workspace, durable ledger, and operation id callback"
+    let ok_gate = wftt_plugin_gate("{\"present\":true,\"workspaceFetch\":true,\"ledgerTransaction\":true,\"operationID\":true}")
+    assert wftt_bool(ok_gate, "ok") && wftt_text(ok_gate, "error") == ""
+
+    let bad_grant = wftt_granted_paths("{\"paths\":\"README.md\"}")
+    assert !wftt_bool(bad_grant, "ok") && wftt_text(bad_grant, "error") == "Invalid workspace file grant"
+    assert wftt_text(wftt_granted_paths("{}"), "error") == "Invalid workspace file grant"
+    let bad_path = wftt_granted_paths("{\"paths\":[\"../private\"]}")
+    assert wftt_text(bad_path, "error") == "workspace revision snapshot is invalid, unsafe, or exceeds inspection limits"
+    assert wftt_text(wftt_granted_paths("{\"paths\":[\".git/config\"]}"), "error") ==
+        "workspace revision snapshot is invalid, unsafe, or exceeds inspection limits"
+    assert wftt_text(wftt_granted_paths("{\"paths\":[\"a//b\"]}"), "error") ==
+        "workspace revision snapshot is invalid, unsafe, or exceeds inspection limits"
+    assert wftt_text(wftt_granted_paths("{\"paths\":[\"a/b/\"]}"), "error") ==
+        "workspace revision snapshot is invalid, unsafe, or exceeds inspection limits"
+    assert wftt_text(wftt_granted_paths("{\"paths\":[\".env.local\"]}"), "error") ==
+        "workspace revision snapshot is invalid, unsafe, or exceeds inspection limits"
+    assert wftt_text(wftt_granted_paths("{\"paths\":[\"node_modules/x\"]}"), "error") ==
+        "workspace revision snapshot is invalid, unsafe, or exceeds inspection limits"
+    assert wftt_text(wftt_granted_paths("{\"paths\":[\"a b\"]}"), "error") ==
+        "workspace revision snapshot is invalid, unsafe, or exceeds inspection limits"
+    let dedup = wftt_granted_paths("{\"paths\":[\"README.md\",\"src/a.ts\",\"README.md\"]}")
+    assert wftt_bool(dedup, "ok")
+    let paths = wftt_field(dedup, "paths")
+    match paths {
+        .List { items } => {
+            assert items.len() == 2
+            assert items[0].clone() == .Str { value: "README.md" }
+            assert items[1].clone() == .Str { value: "src/a.ts" }
+        },
+        _ => assert false,
+    }
+
+    let many: str = "{\"paths\":["
+    for i in 0..64 {
+        if i > 0 { many.push(",") }
+        many.push("\"f${format_number(i.to_f64())}.txt\"")
+    }
+    many.push("]}")
+    assert wftt_bool(wftt_granted_paths(many), "ok")
+    let too_many: str = "{\"paths\":["
+    for i in 0..65 {
+        if i > 0 { too_many.push(",") }
+        too_many.push("\"f${format_number(i.to_f64())}.txt\"")
+    }
+    too_many.push("]}")
+    assert wftt_text(wftt_granted_paths(too_many), "error") == "Invalid workspace file grant"
+}
+
+test "workspace file dispatch gate enforces turn, dispatch and session ownership" {
+    let missing_turn = wftt_dispatch("{\"state\":{\"sessionID\":\"current\",\"budgetReservation\":{\"reservationID\":\"op1\",\"dispatched\":true}},\"call\":{\"sessionID\":\"current\"}}")
+    assert !wftt_bool(missing_turn, "ok") && wftt_text(missing_turn, "error") ==
+        "Workspace tools require the owning session and a dispatched operation"
+    assert wftt_text(wftt_dispatch("{\"state\":{\"turnID\":\"t1\",\"sessionID\":\"current\",\"budgetReservation\":{\"reservationID\":\"op1\",\"dispatched\":false}},\"call\":{\"sessionID\":\"current\"}}"), "error") ==
+        "Workspace tools require the owning session and a dispatched operation"
+    assert wftt_text(wftt_dispatch("{\"state\":{\"turnID\":\"t1\",\"sessionID\":\"current\"},\"call\":{\"sessionID\":\"current\"}}"), "error") ==
+        "Workspace tools require the owning session and a dispatched operation"
+    assert wftt_text(wftt_dispatch("{\"state\":{\"turnID\":\"t1\",\"sessionID\":\"current\",\"budgetReservation\":{\"reservationID\":\"op1\",\"dispatched\":true}},\"call\":{\"sessionID\":\"prior\"}}"), "error") ==
+        "Workspace tools require the owning session and a dispatched operation"
+    assert wftt_text(wftt_dispatch("{\"state\":{\"turnID\":\"t1\",\"sessionID\":null,\"budgetReservation\":{\"reservationID\":\"op1\",\"dispatched\":true}},\"call\":{}}"), "error") ==
+        "Workspace tools require the owning session and a dispatched operation"
+    let ok = wftt_dispatch("{\"state\":{\"turnID\":\"t1\",\"sessionID\":\"current\",\"budgetReservation\":{\"reservationID\":\"op1\",\"dispatched\":true}},\"call\":{\"sessionID\":\"current\",\"messageID\":\"m1\",\"callID\":\"c1\"}}")
+    assert wftt_bool(ok, "ok") && wftt_text(ok, "operationID") == "op1"
+    let empty_turn = wftt_dispatch("{\"state\":{\"turnID\":\"\",\"sessionID\":\"current\",\"budgetReservation\":{\"reservationID\":\"op1\",\"dispatched\":true}},\"call\":{\"sessionID\":\"current\"}}")
+    assert !wftt_bool(empty_turn, "ok")
+}
+
+test "workspace file bounded ids and revision identifiers follow exact validation" {
+    let ok = wftt_bounded_id("{\"value\":\"operation-1\",\"label\":\"operation id\"}")
+    assert wftt_bool(ok, "ok") && wftt_text(ok, "value") == "operation-1" && wftt_text(ok, "error") == ""
+    let max = wftt_bounded_id("{\"value\":\"${"a".repeat(256)}\",\"label\":\"operation id\"}")
+    assert wftt_bool(max, "ok")
+    let too_long = wftt_bounded_id("{\"value\":\"${"a".repeat(257)}\",\"label\":\"operation id\"}")
+    assert !wftt_bool(too_long, "ok") && wftt_text(too_long, "error") == "workspace tool: invalid operation id"
+    assert wftt_text(wftt_bounded_id("{\"value\":\"bad/id\",\"label\":\"operation id\"}"), "error") == "workspace tool: invalid operation id"
+    assert wftt_text(wftt_bounded_id("{\"value\":\"\",\"label\":\"operation id\"}"), "error") == "workspace tool: invalid operation id"
+    assert wftt_text(wftt_bounded_id("{\"value\":7,\"label\":\"operation id\"}"), "error") == "workspace tool: invalid operation id"
+    assert wftt_text(wftt_bounded_id("{\"label\":\"operation id\"}"), "error") == "workspace tool: invalid operation id"
+
+    let out: [u8; 8192] = [0; 8192]
+    let n = workspace_file_checked_revision_abi(std.bytes.of_str("{\"value\":\"11111111-1111-4111-8111-111111111111\",\"label\":\"candidate revision\"}"), mut out)
+    let rev = wftt_decode(out, n)
+    assert wftt_bool(rev, "ok")
+    let n2 = workspace_file_checked_revision_abi(std.bytes.of_str("{\"value\":\"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA\",\"label\":\"candidate revision\"}"), mut out)
+    assert wftt_bool(wftt_decode(out, n2), "ok")
+    let n3 = workspace_file_checked_revision_abi(std.bytes.of_str("{\"value\":\"11111111-1111-4111-8111-11111111111\",\"label\":\"candidate revision\"}"), mut out)
+    assert wftt_text(wftt_decode(out, n3), "error") == "workspace tool: invalid candidate revision"
+    let n4 = workspace_file_checked_revision_abi(std.bytes.of_str("{\"value\":\"11111111-1111-4111-8111-11111111111g\",\"label\":\"candidate revision\"}"), mut out)
+    assert wftt_text(wftt_decode(out, n4), "error") == "workspace tool: invalid candidate revision"
+}
+
+test "workspace file read input validates keys, revision and grant path in order" {
+    let paths = "[\"README.md\"]"
+    let revision = "11111111-1111-4111-8111-111111111111"
+    let ok = wftt_read_input("{\"revisionID\":\"${revision}\",\"path\":\"README.md\"}", paths)
+    assert wftt_bool(ok, "ok")
+    assert wftt_text(ok, "revisionID") == revision && wftt_text(ok, "path") == "README.md"
+    assert wftt_text(ok, "operation") == "workspace-file"
+    assert std.json.encode<std.json.Value>(wftt_field(ok, "payload")) == "{\"revisionID\":\"${revision}\",\"path\":\"README.md\"}"
+    let upper = wftt_read_input("{\"path\":\"README.md\",\"revisionID\":\"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA\"}", paths)
+    assert wftt_bool(upper, "ok")
+
+    assert wftt_text(wftt_read_input("{\"revisionID\":\"${revision}\",\"path\":\"README.md\",\"extra\":1}", paths), "error") ==
+        "workspace tool: read requires only revisionID and path"
+    assert wftt_text(wftt_read_input("{\"path\":\"README.md\"}", paths), "error") ==
+        "workspace tool: read requires only revisionID and path"
+    assert wftt_text(wftt_read_input("[]", paths), "error") == "workspace tool: read requires only revisionID and path"
+    assert wftt_text(wftt_read_input("{\"revisionID\":\"bad\",\"path\":\"README.md\",\"extra\":1}", paths), "error") ==
+        "workspace tool: read requires only revisionID and path"
+    assert wftt_text(wftt_read_input("{\"revisionID\":\"bad\",\"path\":\"outside.txt\"}", paths), "error") ==
+        "workspace tool: invalid revisionID"
+    assert wftt_text(wftt_read_input("{\"revisionID\":\"${revision}\",\"path\":\"outside.txt\"}", paths), "error") ==
+        "workspace tool: path is outside the workspace grant"
+    assert wftt_text(wftt_read_input("{\"revisionID\":\"${revision}\",\"path\":7}", paths), "error") ==
+        "workspace tool: path is outside the workspace grant"
+    let out: [u8; 8192] = [0; 8192]
+    assert workspace_file_read_input_abi(std.bytes.of_str("{bad"), std.bytes.of_str(paths), mut out) == -2
+    assert workspace_file_read_input_abi(std.bytes.of_str("{}"), std.bytes.of_str("not-json"), mut out) == -2
+}
+
+test "workspace file head input and result projection are exact" {
+    let head = wftt_head_input("{}")
+    assert wftt_bool(head, "ok") && wftt_text(head, "operation") == "workspace-head"
+    assert std.json.encode<std.json.Value>(wftt_field(head, "payload")) == "{}"
+    assert wftt_text(wftt_head_input("{\"x\":1}"), "error") == "workspace tool: head takes no arguments"
+    assert wftt_text(wftt_head_input("[]"), "error") == "workspace tool: head takes no arguments"
+
+    let good = wftt_head_result("{\"result\":{\"revisionID\":\"11111111-1111-4111-8111-111111111111\"}}")
+    assert wftt_bool(good, "ok")
+    assert wftt_text(good, "content") == "{\"revisionID\":\"11111111-1111-4111-8111-111111111111\"}"
+    assert wftt_text(wftt_head_result("{\"result\":null}"), "error") == "workspace returned an invalid head"
+    assert wftt_text(wftt_head_result("{\"result\":{\"revisionID\":\"bad\"}}"), "error") == "workspace returned an invalid head"
+    assert wftt_text(wftt_head_result("{\"result\":{\"revisionID\":7}}"), "error") == "workspace returned an invalid head"
+}
+
+test "workspace file edit input enforces key, count, path, text and executable order" {
+    let revision = "11111111-1111-4111-8111-111111111111"
+    let paths = "[\"README.md\",\"src/a.ts\"]"
+    let ok = wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"hi\\n\"}]"), paths)
+    assert wftt_bool(ok, "ok")
+    assert wftt_text(ok, "expectedRevision") == revision
+    assert wftt_text(ok, "canonical") == "{\"expectedRevision\":\"${revision}\",\"edits\":[{\"path\":\"README.md\",\"text\":\"hi\\n\"}]}"
+    let ok_false = wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"a\",\"executable\":false}]"), paths)
+    assert wftt_bool(ok_false, "ok")
+    assert wftt_text(ok_false, "canonical") == "{\"expectedRevision\":\"${revision}\",\"edits\":[{\"path\":\"README.md\",\"text\":\"a\",\"executable\":false}]}"
+    let ok_true = wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"a\",\"executable\":true},{\"path\":\"src/a.ts\",\"text\":\"b\"}]"), paths)
+    assert wftt_bool(ok_true, "ok")
+    assert wftt_text(ok_true, "canonical") ==
+        "{\"expectedRevision\":\"${revision}\",\"edits\":[{\"path\":\"README.md\",\"text\":\"a\",\"executable\":true},{\"path\":\"src/a.ts\",\"text\":\"b\"}]}"
+    match wftt_field(ok_true, "edits") {
+        .List { items } => {
+            assert items.len() == 2
+            let first = items[0]
+            let second = items[1]
+            assert wftt_bool(first, "hasExecutable") && wftt_bool(first, "executable")
+            assert !wftt_bool(second, "hasExecutable") && !wftt_bool(second, "executable")
+        },
+        _ => assert false,
+    }
+
+    assert wftt_text(wftt_edit_input("{\"expectedRevision\":\"${revision}\",\"edits\":[]}", paths), "error") ==
+        "workspace tool: edit count is outside the tool limit"
+    assert wftt_text(wftt_edit_input("{\"edits\":[{\"path\":\"README.md\",\"text\":\"x\"}]}", paths), "error") ==
+        "workspace tool: edit requires only expectedRevision and edits"
+    assert wftt_text(wftt_edit_input("{\"expectedRevision\":\"${revision}\",\"edits\":[{\"path\":\"README.md\",\"text\":\"x\"}],\"x\":1}", paths), "error") ==
+        "workspace tool: edit requires only expectedRevision and edits"
+    assert wftt_text(wftt_edit_input("{\"expectedRevision\":\"bad\",\"edits\":[]}", paths), "error") ==
+        "workspace tool: invalid expectedRevision"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[]"), paths), "error") ==
+        "workspace tool: edit count is outside the tool limit"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("\"notarray\""), paths), "error") ==
+        "workspace tool: edit count is outside the tool limit"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[1]"), paths), "error") ==
+        "workspace tool: each edit must contain path, text, and optional executable"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"x\",\"extra\":1}]"), paths), "error") ==
+        "workspace tool: each edit must contain path, text, and optional executable"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[{\"path\":\"../private\",\"text\":\"x\"}]"), paths), "error") ==
+        "workspace tool: path is outside the workspace grant"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\"}]"), paths), "error") ==
+        "workspace tool: edits must contain bounded UTF-8 text"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":7}]"), paths), "error") ==
+        "workspace tool: edits must contain bounded UTF-8 text"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"x\",\"executable\":\"yes\"}]"), paths), "error") ==
+        "workspace tool: executable must be boolean"
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"x\",\"executable\":null}]"), paths), "error") ==
+        "workspace tool: executable must be boolean"
+    // Duplicate is checked after the second path grant, before its text.
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"x\"},{\"path\":\"README.md\",\"text\":7}]"), paths), "error") ==
+        "workspace tool: duplicate edit path"
+    // Text validation precedes executable validation.
+    assert wftt_text(wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":7,\"executable\":\"yes\"}]"), paths), "error") ==
+        "workspace tool: edits must contain bounded UTF-8 text"
+    // Combined limit is checked after text/file validation on each edit.
+    let two_full = "[{\"path\":\"README.md\",\"text\":\"${"a".repeat(8192)}\"},{\"path\":\"src/a.ts\",\"text\":\"${"b".repeat(8192)}\"}]"
+    assert wftt_bool(wftt_edit_input(wftt_edit_body(two_full), paths), "ok")
+    let too_big_units = wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"${"a".repeat(8193)}\"}]"), paths)
+    assert wftt_text(too_big_units, "error") == "workspace tool: edits must contain bounded UTF-8 text"
+    let too_big_bytes = wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"${"é".repeat(4097)}\"}]"), paths)
+    assert wftt_text(too_big_bytes, "error") == "workspace tool: file edit exceeds the input limit"
+    let exactly_bytes = wftt_edit_input(wftt_edit_body("[{\"path\":\"README.md\",\"text\":\"${"é".repeat(4096)}\"}]"), paths)
+    assert wftt_bool(exactly_bytes, "ok")
+    // Lone surrogate escapes are rejected, valid surrogate pairs accepted.
+    let lone = wftt_edit_input("{\"expectedRevision\":\"${revision}\",\"edits\":[{\"path\":\"README.md\",\"text\":\"\\ud800\"}]}", paths)
+    assert wftt_text(lone, "error") == "workspace tool: edit contains invalid Unicode"
+    let paired = wftt_edit_input("{\"expectedRevision\":\"${revision}\",\"edits\":[{\"path\":\"README.md\",\"text\":\"\\ud83e\\udde9\"}]}", paths)
+    assert wftt_bool(paired, "ok")
+    let lone_too_long = wftt_edit_input("{\"expectedRevision\":\"${revision}\",\"edits\":[{\"path\":\"README.md\",\"text\":\"${"\\ud800".repeat(8193)}\"}]}", paths)
+    assert wftt_text(lone_too_long, "error") == "workspace tool: edits must contain bounded UTF-8 text"
+}

@@ -1,4 +1,5 @@
 import { isAbsolute, resolve } from "node:path"
+import { baseBackend as backend } from "./src/blood/api-base"
 
 export type WorkspaceIdentity = Readonly<{
   version: 1
@@ -42,7 +43,7 @@ function canonicalAbsolute(value: unknown): value is string {
 }
 
 function workspaceId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value)
+  return typeof value === "string" && value.length <= 128 && backend.stowWorkspaceId(value)
 }
 
 function expectedPaths(expected: ExpectedWorkspace): { root: string; registryDir: string } {
@@ -77,15 +78,10 @@ export function parseWorkspaceIdentity(
 }
 
 function loopbackEndpoint(value: unknown): value is string {
-  if (typeof value !== "string" || value.length > 512) return false
-  // Match the authority directly so an explicit port is required even when
-  // URL would normalize a default port away. No credentials or URL suffixes.
-  const match = /^http:\/\/(127\.0\.0\.1|\[::1\]):([0-9]{1,5})(\/?)$/.exec(value)
-  if (!match) return false
-  const port = Number(match[2])
-  return Number.isInteger(port) && port >= 1 && port <= 65535
+  return typeof value === "string" && value.length <= 512 && backend.stowWorkspaceEndpoint(value)
 }
 
+// Never put credentials in the shared Wasm scratch buffer.
 function safeCredential(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !/[\u0000-\u001f\u007f]/.test(value)
 }

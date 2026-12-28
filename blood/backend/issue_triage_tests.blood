@@ -1,0 +1,120 @@
+namespace aboiteau.backend
+
+priv fn it_sample_json() -> str {
+    r#"{"summary":"Campaign status never leaves pending.","priority":"High","priorityConfidence":"medium","priorityReason":"Calls are broken.","missingInfo":[],"questions":[],"codeSections":[{"path":"app/a.ts","lines":"3-9","why":"Holds the write."}],"nextStep":"Trace the write."}"#
+}
+
+priv fn it_sample_triage() -> TriageOut {
+    TriageOut {
+        summary: "Campaign status never leaves pending after a completed call.",
+        priority: .Some("High"),
+        priorityConfidence: "medium",
+        priorityReason: "The calls flow is broken with no workaround for affected workspaces.",
+        missingInfo: ["Which campaign ids are affected?"],
+        questions: ["Does it reproduce on every call or only the first?"],
+        codeSections: [TriageSectionOut { path: "app/routes/campaigns.route.tsx", lines: .Some("12-48"), why: "Renders the status badge." }],
+        nextStep: "Reproduce with one campaign and trace the status write.",
+    }
+}
+
+test "triage validation accepts a complete triage and collapses multi-line values" {
+    let json = it_sample_json().replace("Campaign status never leaves pending.", "Two\\nlines")
+    let parsed = parse_triage_text(std.bytes.of_str(json))
+    assert parsed.ok
+    assert parsed.triage.summary == "Two lines"
+    assert parsed.triage.priority == .Some("High")
+    assert parsed.triage.codeSections.len() == 1 && parsed.triage.codeSections[0].lines == .Some("3-9")
+}
+
+test "triage validation rejects unknown keys, bad priorities, unsafe paths and oversized input" {
+    let base = it_sample_json()
+    assert !parse_triage_text(std.bytes.of_str(base.replace("\"nextStep\":", "\"extra\":true,\"nextStep\":"))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("\"High\"", "\"Critical\""))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("\"medium\"", "\"certain\""))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("app/a.ts", "/etc/passwd"))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("app/a.ts", "app/../secret"))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("Campaign status never leaves pending.", "x".repeat(401)))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("Trace the write.", "x".repeat(9000)))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("\"lines\":\"3-9\"", "\"lines\":\"abc\""))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("\"path\":\"app/a.ts\",", ""))).ok
+    assert !parse_triage_text(std.bytes.of_str(base.replace("\"path\":\"app/a.ts\"", "\"path\":\"app/a.ts\",\"other\":1"))).ok
+    assert !parse_triage_text(std.bytes.of_str("[]")).ok
+    assert !parse_triage_text(std.bytes.of_str("{")).ok
+    let big = "{\"summary\":\"${ "x".repeat(8200) }\"}"
+    assert !parse_triage_text(std.bytes.of_str(big)).ok
+}
+
+test "triage validation accepts an empty priority and a missing line range" {
+    let json = it_sample_json().replace("\"priority\":\"High\"", "\"priority\":null").replace("\"medium\"", "\"low\"").replace(",\"lines\":\"3-9\"", "")
+    let parsed = parse_triage_text(std.bytes.of_str(json))
+    assert parsed.ok
+    assert parsed.triage.priority == .None
+    assert parsed.triage.codeSections[0].lines == .None
+}
+
+test "section verification drops unknown paths and clears out-of-range lines" {
+    let sections: Vec<TriageSectionOut> = [
+        TriageSectionOut { path: "app/a.ts", lines: .Some("2-4"), why: "kept" },
+        TriageSectionOut { path: "app/a.ts", lines: .Some("2-9"), why: "range dropped" },
+        TriageSectionOut { path: "app/missing.ts", lines: .None, why: "path dropped" },
+        TriageSectionOut { path: "app/a.ts", lines: .Some("4-2"), why: "inverted dropped" },
+        TriageSectionOut { path: "app/a.ts", lines: .Some("1-5"), why: "unknown count" },
+    ]
+    let lookups: Vec<SectionLookup> = [
+        SectionLookup { exists: true, lineCount: .Some(5.0) },
+        SectionLookup { exists: true, lineCount: .Some(5.0) },
+        SectionLookup { exists: false, lineCount: .None },
+        SectionLookup { exists: true, lineCount: .Some(5.0) },
+        SectionLookup { exists: true, lineCount: .None },
+    ]
+    let result = verify_sections_value(VerifyInput { sections, lookups })
+    assert result.kept.len() == 4
+    assert result.kept[0].path == "app/a.ts" && result.kept[0].lines == .Some("2-4") && result.kept[0].why == "kept"
+    assert result.kept[1].path == "app/a.ts" && result.kept[1].lines == .None && result.kept[1].why == "range dropped"
+    assert result.kept[2].path == "app/a.ts" && result.kept[2].lines == .None && result.kept[2].why == "inverted dropped"
+    assert result.kept[3].lines == .Some("1-5")
+    assert result.dropped.len() == 1 && result.dropped[0].path == "app/missing.ts"
+}
+
+test "render triage comment matches the Action contract" {
+    let repository = "https://github.com/acme/widget"
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let body = render_triage_comment(RenderInput { triage: it_sample_triage(), repository: repository.clone(), ref: sha.clone(), priorityOutcome: "set" })
+    assert body.starts_with("<!-- issue-triage:v1 -->\n## Triage\n\n**Summary** ")
+    assert body.contains("**Priority** `High` (confidence: medium) — set on the Priority field.")
+    assert body.contains("- [`app/routes/campaigns.route.tsx:12-48`](${repository}/blob/${sha}/app/routes/campaigns.route.tsx#L12-L48)")
+    assert body.contains("### Suggested next step")
+    assert body.contains("<code>skip-triage</code>")
+    assert body.ends_with("\n")
+
+    let null_priority = render_triage_comment(RenderInput {
+        triage: TriageOut {
+            summary: "s", priority: .None, priorityConfidence: "low", priorityReason: "p",
+            missingInfo: [], questions: [], codeSections: [], nextStep: "n",
+        },
+        repository: repository.clone(), ref: sha.clone(),
+    })
+    assert null_priority.contains("**Priority** not set")
+    assert !null_priority.contains("### Missing information")
+    assert !null_priority.contains("### Relevant code")
+
+    let failed = render_triage_comment(RenderInput { triage: it_sample_triage(), repository: repository.clone(), ref: sha.clone(), priorityOutcome: "failed" })
+    assert failed.contains("the field write failed; apply it by hand")
+    let suggested = render_triage_comment(RenderInput { triage: it_sample_triage(), repository: repository.clone(), ref: sha.clone(), priorityOutcome: "suggested" })
+    assert suggested.contains("**Priority suggestion**")
+    let unset = render_triage_comment(RenderInput { triage: it_sample_triage(), repository: repository.clone(), ref: sha.clone() })
+    assert unset.contains("not written")
+}
+
+test "triage suggestion and priority variables" {
+    assert should_suggest_value(TriageOut { summary: "", priority: .Some("High"), priorityConfidence: "low", priorityReason: "", missingInfo: [], questions: [], codeSections: [], nextStep: "" })
+    assert !should_suggest_value(TriageOut { summary: "", priority: .None, priorityConfidence: "low", priorityReason: "", missingInfo: [], questions: [], codeSections: [], nextStep: "" })
+    let triage = it_sample_triage()
+    let variables = priority_variables_value(PriorityVariablesInput { issueID: "I", fieldID: "F", optionID: "O", triage: triage.clone(), suggest: true })
+    assert variables.input.issueId == "I"
+    assert variables.input.issueField.fieldId == "F"
+    assert variables.input.issueField.singleSelectOptionId == "O"
+    assert variables.input.issueField.confidence == "MEDIUM"
+    assert variables.input.issueField.rationale == triage.priorityReason
+    assert variables.input.issueField.suggest
+}

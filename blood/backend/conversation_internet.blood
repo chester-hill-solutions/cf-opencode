@@ -1,0 +1,545 @@
+namespace aboiteau.backend
+
+// Pure Internet start/change policy from src/conversation/internet.ts.
+//
+// Key classification (provider account / broker turn / workspace agent),
+// external-browser stripping gate and ordered remaining env keys, native
+// container support gate, startup branch selection (broker / unchanged /
+// restricted, off-mode detection, filtered entrypoint), filtering and broker
+// support/error precedence, broker policy-change gate, running-policy
+// inspect/hash/verify gates and label-mismatch comparison live here.
+// TypeScript keeps Durable Object exports/container/handler I/O, container
+// start option construction and object identity, settings reads,
+// internetPolicy() validation, policyHash/sha256Hex crypto, error throwing,
+// async orchestration and the public wrappers.
+//
+// Reuses tenancy.blood (parse_conversation_key_text, conversation_key_value)
+// for key parsing/provider-account identity, images.blood broker_turn_key for
+// broker-turn detection, internet_policy.blood InternetPolicy types, and
+// abi.blood JSON/UTF-8/truthiness helpers.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or an invalid top-level
+// wrapper returns -2, a too-small output buffer returns -1):
+//   conversation_internet_constants {} -> exact labels/paths/entrypoint/errors
+//   conversation_internet_key_plan {key:any}
+//     -> {workspace,broker,providerAccount,agent}
+//   conversation_internet_browser_plan
+//     {envPresent,envKeys:[str],required:any,names:[str]}
+//     -> {action:"unchanged"|"strip"|"error",error,keys:[str]}
+//   conversation_internet_support_gate
+//     {containerPresent,hosted,inspectIsFunction} -> {error}
+//   conversation_internet_startup_plan {broker,policies:any}
+//     -> {action:"broker"|"unchanged"|"restricted",hasOff,policyLabel,
+//         enableInternet,entrypoint:[str]}
+//   conversation_internet_filter_plan
+//     {handlerIsFunction,interceptAll,interceptHttps}
+//     -> {error,handler,httpsHost,effects:[str]}
+//   conversation_internet_broker_gate
+//     {token:any,policyCount,handlerIsFunction,interceptOutboundHttp}
+//     -> {error,handler,envKey,brokerLabel,enableInternet}
+//   conversation_internet_broker_verify_gate {policyCount} -> {error}
+//   conversation_internet_running_gate
+//     {containerPresent,running,inspectPresent}
+//     -> {action:"return_false"|"inspect"}
+//   conversation_internet_running_verify {currentTruthy,policyCount}
+//     -> {error,hashRequired}
+//   conversation_internet_label_mismatch
+//     {observedPresent,observed:any,expectedPresent,expected}
+//     -> {mismatch}
+
+const CI_POLICY_LABEL: str = "internet-policy"
+const CI_BROKER_LABEL: str = "provider-broker"
+const CI_CA_PATH: str = "/etc/cloudflare/certs/cloudflare-containers-ca.crt"
+const CI_FILTER_HANDLER: str = "WorkspaceEgress"
+const CI_BROKER_HANDLER: str = "BrokerEgress"
+const CI_HTTPS_HOST: str = "*"
+const CI_BROKER_ENV_KEY: str = "CONTROL_TOKEN"
+const CI_SUPPORT_ERROR: str = "Restricted Internet requires native Cloudflare Container enforcement"
+const CI_FILTER_ERROR: str = "Internet filtering unsupported on this runtime"
+const CI_BROKER_ERROR: str = "Native provider isolation unavailable"
+const CI_POLICY_CHANGED_ERROR: str = "Workspace Internet policy changed"
+const CI_BROKER_RUNNING_ERROR: str = "Running provider isolation unavailable"
+const CI_BROWSER_REQUIRED_ERROR: str = "A required Crab browser is incompatible with restricted workspace Internet"
+const CI_CANNOT_VERIFY_ERROR: str = "Cannot verify running workspace Internet policy"
+const CI_RESTART_REQUIRED_ERROR: str = "Workspace Internet changed. Restart required."
+const CI_PROVIDER_ACCOUNT_LEGACY_KEY: str = "/provider-account"
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(Copy, std.Json)
+pub struct CiConstantsIn {}
+
+@derive(std.Json)
+pub struct CiConstantsOut {
+    policyLabel: str
+    brokerLabel: str
+    caPath: str
+    filteredEntrypoint: Vec<str>
+    filterHandler: str
+    brokerHandler: str
+    httpsHost: str
+    brokerEnvKey: str
+    supportError: str
+    filterError: str
+    brokerError: str
+    policyChangedError: str
+    brokerRunningError: str
+    browserRequiredError: str
+    cannotVerifyError: str
+    restartRequiredError: str
+}
+
+@derive(std.Json)
+pub struct CiKeyPlanIn {
+    key: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct CiKeyPlanOut {
+    workspace: bool
+    broker: bool
+    providerAccount: bool
+    agent: Option<AgentRef>
+}
+
+@derive(std.Json)
+pub struct CiBrowserPlanIn {
+    envPresent: bool = false
+    envKeys: Vec<str> = []
+    required: std.json.Value = .Null
+    names: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CiBrowserPlanOut {
+    action: str
+    error: str
+    keys: Vec<str>
+}
+
+@derive(Copy, std.Json)
+pub struct CiSupportGateIn {
+    containerPresent: bool = false
+    hosted: bool = false
+    inspectIsFunction: bool = false
+}
+
+@derive(std.Json)
+pub struct CiErrorOut {
+    error: str
+}
+
+@derive(std.Json)
+pub struct CiStartupPlanIn {
+    broker: bool = false
+    policies: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct CiStartupPlanOut {
+    action: str
+    hasOff: bool
+    policyLabel: str
+    enableInternet: bool
+    entrypoint: Vec<str>
+}
+
+@derive(Copy, std.Json)
+pub struct CiFilterPlanIn {
+    handlerIsFunction: bool = false
+    interceptAll: bool = false
+    interceptHttps: bool = false
+}
+
+@derive(std.Json)
+pub struct CiFilterPlanOut {
+    error: str
+    handler: str
+    httpsHost: str
+    effects: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CiBrokerGateIn {
+    token: std.json.Value = .Null
+    policyCount: f64 = 0.0
+    handlerIsFunction: bool = false
+    interceptOutboundHttp: bool = false
+}
+
+@derive(std.Json)
+pub struct CiBrokerGateOut {
+    error: str
+    handler: str
+    envKey: str
+    brokerLabel: str
+    enableInternet: bool
+}
+
+@derive(Copy, std.Json)
+pub struct CiBrokerVerifyGateIn {
+    policyCount: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct CiRunningGateIn {
+    containerPresent: bool = false
+    running: bool = false
+    inspectPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct CiRunningGateOut {
+    action: str
+}
+
+@derive(Copy, std.Json)
+pub struct CiRunningVerifyIn {
+    currentTruthy: bool = false
+    policyCount: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CiRunningVerifyOut {
+    error: str
+    hashRequired: bool
+}
+
+@derive(std.Json)
+pub struct CiLabelMismatchIn {
+    observedPresent: bool = false
+    observed: std.json.Value = .Null
+    expectedPresent: bool = false
+    expected: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct CiLabelMismatchOut {
+    mismatch: bool
+}
+
+// ---------------------------------------------------------------------------
+// Pure decisions
+
+pub fn conversation_internet_entrypoint_value() -> Vec<str> {
+    let args: Vec<str> = ["/bin/sh", "-ec"]
+    args.push("cp ${CI_CA_PATH} /usr/local/share/ca-certificates/cloudflare-containers-ca.crt && update-ca-certificates && exec /app/entrypoint.sh")
+    args
+}
+
+pub fn conversation_internet_constants_value() -> CiConstantsOut {
+    CiConstantsOut {
+        policyLabel: CI_POLICY_LABEL.clone(),
+        brokerLabel: CI_BROKER_LABEL.clone(),
+        caPath: CI_CA_PATH.clone(),
+        filteredEntrypoint: conversation_internet_entrypoint_value(),
+        filterHandler: CI_FILTER_HANDLER.clone(),
+        brokerHandler: CI_BROKER_HANDLER.clone(),
+        httpsHost: CI_HTTPS_HOST.clone(),
+        brokerEnvKey: CI_BROKER_ENV_KEY.clone(),
+        supportError: CI_SUPPORT_ERROR.clone(),
+        filterError: CI_FILTER_ERROR.clone(),
+        brokerError: CI_BROKER_ERROR.clone(),
+        policyChangedError: CI_POLICY_CHANGED_ERROR.clone(),
+        brokerRunningError: CI_BROKER_RUNNING_ERROR.clone(),
+        browserRequiredError: CI_BROWSER_REQUIRED_ERROR.clone(),
+        cannotVerifyError: CI_CANNOT_VERIFY_ERROR.clone(),
+        restartRequiredError: CI_RESTART_REQUIRED_ERROR.clone(),
+    }
+}
+
+priv fn ci_provider_account(parsed: Option<AgentRef>, key: Option<str>) -> bool {
+    let agent = match parsed {
+        .Some(value) => value.clone(),
+        .None => { return false }
+    }
+    let key_text = match key {
+        .Some(value) => value.clone(),
+        .None => { return false }
+    }
+    let expected = conversation_key_value(.Some(agent), CI_PROVIDER_ACCOUNT_LEGACY_KEY)
+    if !expected.ok { return false }
+    key_text == expected.key
+}
+
+pub fn conversation_internet_key_plan_value(input: CiKeyPlanIn) -> CiKeyPlanOut {
+    let key_text: Option<str> = match input.key {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+    let parsed = parse_conversation_key_text(key_text)
+    let broker = broker_turn_key(key_text)
+    let provider_account = ci_provider_account(parsed, key_text)
+    let workspace_agent: Option<AgentRef> = if provider_account { .None } else { parsed }
+    CiKeyPlanOut {
+        workspace: workspace_agent.is_some(),
+        broker,
+        providerAccount: provider_account,
+        agent: workspace_agent,
+    }
+}
+
+pub fn conversation_internet_browser_plan_value(input: CiBrowserPlanIn) -> CiBrowserPlanOut {
+    if !input.envPresent {
+        return CiBrowserPlanOut { action: "unchanged", error: "", keys: [] }
+    }
+    let required_one = match input.required {
+        .Str { value } => value == "1",
+        _ => false,
+    }
+    if required_one {
+        return CiBrowserPlanOut {
+            action: "error",
+            error: CI_BROWSER_REQUIRED_ERROR.clone(),
+            keys: [],
+        }
+    }
+    let kept: Vec<str> = []
+    for i in 0..input.envKeys.len() {
+        let key = input.envKeys[i].clone()
+        if !input.names.contains(key.clone()) { kept.push(key) }
+    }
+    CiBrowserPlanOut { action: "strip", error: "", keys: kept }
+}
+
+pub fn conversation_internet_support_gate_value(input: CiSupportGateIn) -> CiErrorOut {
+    if !input.containerPresent || input.hosted || !input.inspectIsFunction {
+        return CiErrorOut { error: CI_SUPPORT_ERROR.clone() }
+    }
+    CiErrorOut { error: "" }
+}
+
+priv fn ci_policy_count(policies: std.json.Value) -> u64 {
+    match policies {
+        .List { items } => items.len(),
+        _ => 0,
+    }
+}
+
+priv fn ci_policy_has_off(policies: std.json.Value) -> bool {
+    match policies {
+        .List { items } => {
+            for i in 0..items.len() {
+                match json_get(items[i], "mode") {
+                    .Some(.Str { value }) => if value == "off" { return true },
+                    _ => {}
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn conversation_internet_startup_plan_value(input: CiStartupPlanIn) -> CiStartupPlanOut {
+    let has_off = ci_policy_has_off(input.policies)
+    let action: str = if input.broker {
+        "broker"
+    } else if ci_policy_count(input.policies) == 0 {
+        "unchanged"
+    } else {
+        "restricted"
+    }
+    CiStartupPlanOut {
+        action,
+        hasOff: has_off,
+        policyLabel: CI_POLICY_LABEL.clone(),
+        enableInternet: false,
+        entrypoint: conversation_internet_entrypoint_value(),
+    }
+}
+
+pub fn conversation_internet_filter_plan_value(input: CiFilterPlanIn) -> CiFilterPlanOut {
+    if !input.handlerIsFunction || !input.interceptAll || !input.interceptHttps {
+        return CiFilterPlanOut {
+            error: CI_FILTER_ERROR.clone(),
+            handler: "",
+            httpsHost: "",
+            effects: [],
+        }
+    }
+    let effects: Vec<str> = ["interceptor", "intercept_all", "intercept_https"]
+    CiFilterPlanOut {
+        error: "",
+        handler: CI_FILTER_HANDLER.clone(),
+        httpsHost: CI_HTTPS_HOST.clone(),
+        effects,
+    }
+}
+
+pub fn conversation_internet_broker_gate_value(input: CiBrokerGateIn) -> CiBrokerGateOut {
+    let allowed = json_truthy(input.token) &&
+        !(input.policyCount > 0.0) &&
+        input.handlerIsFunction &&
+        input.interceptOutboundHttp
+    let error: str = if allowed { "" } else { CI_BROKER_ERROR.clone() }
+    CiBrokerGateOut {
+        error,
+        handler: CI_BROKER_HANDLER.clone(),
+        envKey: CI_BROKER_ENV_KEY.clone(),
+        brokerLabel: CI_BROKER_LABEL.clone(),
+        enableInternet: false,
+    }
+}
+
+pub fn conversation_internet_broker_verify_gate_value(input: CiBrokerVerifyGateIn) -> CiErrorOut {
+    let error: str = if input.policyCount > 0.0 { CI_POLICY_CHANGED_ERROR.clone() } else { "" }
+    CiErrorOut { error }
+}
+
+pub fn conversation_internet_running_gate_value(input: CiRunningGateIn) -> CiRunningGateOut {
+    let action: str = if !input.containerPresent || !input.running || !input.inspectPresent {
+        "return_false"
+    } else {
+        "inspect"
+    }
+    CiRunningGateOut { action }
+}
+
+pub fn conversation_internet_running_verify_value(input: CiRunningVerifyIn) -> CiRunningVerifyOut {
+    if !input.currentTruthy && input.policyCount > 0.0 {
+        return CiRunningVerifyOut { error: CI_CANNOT_VERIFY_ERROR.clone(), hashRequired: false }
+    }
+    CiRunningVerifyOut {
+        error: "",
+        hashRequired: input.policyCount > 0.0,
+    }
+}
+
+pub fn conversation_internet_label_mismatch_value(input: CiLabelMismatchIn) -> CiLabelMismatchOut {
+    if !input.observedPresent {
+        return CiLabelMismatchOut { mismatch: input.expectedPresent }
+    }
+    if !input.expectedPresent {
+        return CiLabelMismatchOut { mismatch: true }
+    }
+    let mismatch = match input.observed {
+        .Str { value } => value != input.expected,
+        _ => true,
+    }
+    CiLabelMismatchOut { mismatch }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn conversation_internet_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<CiConstantsOut>(conversation_internet_constants_value()), mut out)
+}
+
+@export("conversation_internet_constants")
+pub fn wasm_conversation_internet_constants(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_constants_abi(input, mut out)
+}
+
+pub fn conversation_internet_key_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiKeyPlanIn = try { std.json.decode_bytes<CiKeyPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiKeyPlanOut>(conversation_internet_key_plan_value(parsed)), mut out)
+}
+
+@export("conversation_internet_key_plan")
+pub fn wasm_conversation_internet_key_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_key_plan_abi(input, mut out)
+}
+
+pub fn conversation_internet_browser_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiBrowserPlanIn = try { std.json.decode_bytes<CiBrowserPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiBrowserPlanOut>(conversation_internet_browser_plan_value(parsed)), mut out)
+}
+
+@export("conversation_internet_browser_plan")
+pub fn wasm_conversation_internet_browser_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_browser_plan_abi(input, mut out)
+}
+
+pub fn conversation_internet_support_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiSupportGateIn = try { std.json.decode_bytes<CiSupportGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiErrorOut>(conversation_internet_support_gate_value(parsed)), mut out)
+}
+
+@export("conversation_internet_support_gate")
+pub fn wasm_conversation_internet_support_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_support_gate_abi(input, mut out)
+}
+
+pub fn conversation_internet_startup_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiStartupPlanIn = try { std.json.decode_bytes<CiStartupPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiStartupPlanOut>(conversation_internet_startup_plan_value(parsed)), mut out)
+}
+
+@export("conversation_internet_startup_plan")
+pub fn wasm_conversation_internet_startup_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_startup_plan_abi(input, mut out)
+}
+
+pub fn conversation_internet_filter_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiFilterPlanIn = try { std.json.decode_bytes<CiFilterPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiFilterPlanOut>(conversation_internet_filter_plan_value(parsed)), mut out)
+}
+
+@export("conversation_internet_filter_plan")
+pub fn wasm_conversation_internet_filter_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_filter_plan_abi(input, mut out)
+}
+
+pub fn conversation_internet_broker_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiBrokerGateIn = try { std.json.decode_bytes<CiBrokerGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiBrokerGateOut>(conversation_internet_broker_gate_value(parsed)), mut out)
+}
+
+@export("conversation_internet_broker_gate")
+pub fn wasm_conversation_internet_broker_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_broker_gate_abi(input, mut out)
+}
+
+pub fn conversation_internet_broker_verify_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiBrokerVerifyGateIn = try { std.json.decode_bytes<CiBrokerVerifyGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiErrorOut>(conversation_internet_broker_verify_gate_value(parsed)), mut out)
+}
+
+@export("conversation_internet_broker_verify_gate")
+pub fn wasm_conversation_internet_broker_verify_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_broker_verify_gate_abi(input, mut out)
+}
+
+pub fn conversation_internet_running_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiRunningGateIn = try { std.json.decode_bytes<CiRunningGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiRunningGateOut>(conversation_internet_running_gate_value(parsed)), mut out)
+}
+
+@export("conversation_internet_running_gate")
+pub fn wasm_conversation_internet_running_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_running_gate_abi(input, mut out)
+}
+
+pub fn conversation_internet_running_verify_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiRunningVerifyIn = try { std.json.decode_bytes<CiRunningVerifyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiRunningVerifyOut>(conversation_internet_running_verify_value(parsed)), mut out)
+}
+
+@export("conversation_internet_running_verify")
+pub fn wasm_conversation_internet_running_verify(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_running_verify_abi(input, mut out)
+}
+
+pub fn conversation_internet_label_mismatch_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CiLabelMismatchIn = try { std.json.decode_bytes<CiLabelMismatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CiLabelMismatchOut>(conversation_internet_label_mismatch_value(parsed)), mut out)
+}
+
+@export("conversation_internet_label_mismatch")
+pub fn wasm_conversation_internet_label_mismatch(input: [u8], mut out: [u8]) -> i32 {
+    conversation_internet_label_mismatch_abi(input, mut out)
+}

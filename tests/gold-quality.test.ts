@@ -90,7 +90,7 @@ test('fresh repository and isolation jobs install the frozen Stow graph before u
 
 test('check requires every mandatory job and only permits an unrequested handoff to skip', () => {
   const check = job('check');
-  const required = ['core', 'workers', 'linux-probes', 'ui-objectives', 'linux-pinned',
+  const required = ['core', 'blood', 'workers', 'linux-probes', 'ui-objectives', 'linux-pinned',
     'container-smoke', 'guest-reset', 'guest-reset-arm64'];
   const dependencies = Array.isArray(check.needs) ? [...check.needs].sort() : [];
   expect(check.if).toBe('${{ always() }}');

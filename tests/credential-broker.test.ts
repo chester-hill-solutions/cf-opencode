@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { providerCredentialCatalog } from "@chester-hill-solutions/credential-catalog"
 import { CredentialUseError, useCredential, type CredentialAuditEvent, type CredentialBrokerDeps } from "../src/credential-broker"
-import { credentialOperations } from "../src/credential-operations"
+import { CREDENTIAL_OPERATIONS, credentialOperations } from "../src/credential-operations"
 
 const RESEND_KEY = "provider:resend:apiKey"
 const CLOUDFLARE_KEY = "provider:cloudflare:apiToken"
@@ -205,4 +205,27 @@ describe("credential broker", () => {
     expect(denied).toBeInstanceOf(CredentialUseError)
     expect(denied.status).toBe(403)
   })
+})
+
+test("broker checks the method before the path and never overlaps wildcard literals", async () => {
+  const { broker, reads } = deps({ [RESEND_KEY]: RESEND_SECRET }, undefined, () => [
+    { method: "PUT", get path(): string { throw new Error("unreachable") } },
+    { method: "post", path: "/a*ab*bc" },
+  ])
+  const input = { provider: "resend", method: "POST", path: "/aabc" }
+  await expect(useCredential(input, broker)).rejects.toMatchObject({ status: 403 })
+  expect(reads).toEqual([])
+  await useCredential({ ...input, path: "/aabbc" }, broker)
+  expect(reads).toEqual([RESEND_KEY])
+})
+
+test("the default broker shares its read rule and only enables the three approved providers", () => {
+  expect(Object.keys(CREDENTIAL_OPERATIONS)).toEqual(["resend", "cloudflare", "github"])
+  const read = credentialOperations("resend")[0]
+  expect(read).toEqual({ method: "GET", path: "*" })
+  expect(credentialOperations("cloudflare")[0]).toBe(read)
+  expect(credentialOperations("github")[0]).toBe(read)
+  expect(credentialOperations("github").map(rule => rule.method)).toEqual(["GET", "POST", "PUT", "PATCH"])
+  expect(credentialOperations("google-search-console")).toEqual([])
+  expect(credentialOperations("GitHub")).toEqual([])
 })

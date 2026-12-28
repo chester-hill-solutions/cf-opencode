@@ -1,0 +1,485 @@
+namespace aboiteau.backend
+
+// Pure decisions from src/workspace-project-setup.ts.
+//
+// Profile validation is reused from workspace_project_setup_report.blood
+// (wpr_parse_profile, wpr_profile_json, wpr_safe_registry) and exposed through
+// workspace_project_setup_parse_profile_cursor/profile_json/registry_valid.
+// Manifest/lockfile JSONC decoding (Bun.JSONC.parse), TextEncoder/TextDecoder
+// UTF-8 round-trip preparation and SHA-256 hashing stay in TypeScript; this
+// module owns the byte/digest gates, dependency/package/lockfile validation,
+// platform compatibility, reachable package selection and localeCompare-
+// compatible ordering.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON/UTF-8 returns -2, a too-small
+// output buffer returns -1):
+//   parse_workspace_project_setup_profile(input, out)
+//     raw profile value -> {"ok":true,"error":"","value":<canonical profile>}
+//                       | {"ok":false,"error":"...","value":null}
+//   workspace_project_setup_inputs(input, out)
+//     inputs document -> {"ok":true,"error":"","packages":[...]}
+//                      | {"ok":false,"error":"...","packages":[]}
+
+@derive(std.Json)
+pub struct WpsInputsIn {
+    registry: str = ""
+    expectedManifestSHA256: Option<str> = .None
+    expectedLockfileSHA256: Option<str> = .None
+    manifestBytes: f64 = 0.0
+    manifestUtf8Valid: bool = false
+    manifestDigest: str = ""
+    lockfileBytes: f64 = 0.0
+    lockfileUtf8Valid: bool = false
+    lockfileDigest: str = ""
+    manifest: std.json.Value = .Null
+    lockfile: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpsPackageOut {
+    name: str
+    version: str
+}
+
+@derive(std.Json)
+pub struct WpsInputsOut {
+    ok: bool
+    error: str
+    packages: Vec<WpsPackageOut>
+}
+
+struct WpsDep {
+    name: str
+    spec: str
+}
+
+struct WpsMeta {
+    dependencies: Vec<WpsDep>
+    optionalDependencies: Vec<WpsDep>
+    peerDependencies: Vec<WpsDep>
+    optionalPeers: Vec<str>
+    os: Option<std.json.Value>
+    cpu: Option<std.json.Value>
+    libc: Option<std.json.Value>
+}
+
+struct WpsRow {
+    name: str
+    version: str
+    meta: WpsMeta
+}
+
+// ---------------------------------------------------------------------------
+// Result helpers
+
+priv fn wps_inputs_failure() -> WpsInputsOut {
+    WpsInputsOut {
+        ok: false,
+        error: WORKSPACE_PROJECT_SETUP_PROFILE_ERROR.clone(),
+        packages: [],
+    }
+}
+
+priv fn wps_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn wps_str(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn wps_field_str(value: std.json.Value, key: str) -> Option<str> {
+    match wps_field(value, key) {
+        .Some(v) => wps_str(v),
+        .None => .None,
+    }
+}
+
+priv fn wps_field_f64(value: std.json.Value, key: str) -> Option<f64> {
+    match wps_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pattern checks matching the TypeScript RegExp sources
+
+priv fn wps_lower_name_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+}
+
+priv fn wps_lower_name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+/// /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
+pub fn workspace_project_setup_package_name(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let start: u64 = 0
+    if text.byte(0) == '@' {
+        let slash: i64 = -1
+        for i in 1..text.len() {
+            if text.byte(i) == '/' {
+                slash = i.to_i64()
+                break
+            }
+        }
+        if slash <= 1 { return false }
+        let slash_at = slash.to_u64()
+        if !wps_lower_name_start(text.byte(1)) { return false }
+        for i in 2..slash_at {
+            if !wps_lower_name_char(text.byte(i)) { return false }
+        }
+        start = slash_at + 1u64
+        if start + 1u64 > text.len() { return false }
+    }
+    if !wps_lower_name_start(text.byte(start)) { return false }
+    for i in start + 1u64..text.len() {
+        if !wps_lower_name_char(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn wps_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn wps_version_ident_char(c: u8) -> bool {
+    wps_is_digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-'
+}
+
+priv fn wps_exact_number_part(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() { return .None }
+    let first = text.byte(start)
+    if !wps_is_digit(first) { return .None }
+    if first == '0' {
+        if start + 1u64 < text.len() && wps_is_digit(text.byte(start + 1u64)) { return .None }
+        return .Some(start + 1u64)
+    }
+    let i = start + 1u64
+    while i < text.len() && wps_is_digit(text.byte(i)) { i += 1u64 }
+    .Some(i)
+}
+
+/// /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+pub fn workspace_project_setup_exact_version(text: str) -> bool {
+    let i = match wps_exact_number_part(text, 0u64) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if i >= text.len() || text.byte(i) != '.' { return false }
+    let i = match wps_exact_number_part(text, i + 1u64) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if i >= text.len() || text.byte(i) != '.' { return false }
+    let mut_at = match wps_exact_number_part(text, i + 1u64) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if mut_at < text.len() && text.byte(mut_at) == '-' {
+        mut_at += 1u64
+        let begin = mut_at
+        while mut_at < text.len() && wps_version_ident_char(text.byte(mut_at)) { mut_at += 1u64 }
+        if mut_at == begin { return false }
+    }
+    if mut_at < text.len() && text.byte(mut_at) == '+' {
+        mut_at += 1u64
+        let begin = mut_at
+        while mut_at < text.len() && wps_version_ident_char(text.byte(mut_at)) { mut_at += 1u64 }
+        if mut_at == begin { return false }
+    }
+    mut_at == text.len()
+}
+
+pub fn workspace_project_setup_valid_range(spec: str) -> bool {
+    if spec == "*" { return true }
+    let has_digit: bool = false
+    for i in 0..spec.len() {
+        let c = spec.byte(i)
+        if wps_is_digit(c) { has_digit = true }
+        let alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        let punct = c == '.' || c == '*' || c == '+' || c == '^' || c == '~' ||
+            c == '<' || c == '>' || c == '=' || c == '|' || c == ' ' || c == '-'
+        if !alpha && !wps_is_digit(c) && !punct { return false }
+    }
+    has_digit
+}
+
+priv fn wps_has_double_space(text: str) -> bool {
+    let previous: bool = false
+    for i in 0..text.len() {
+        if text.byte(i) == ' ' {
+            if previous { return true }
+            previous = true
+        } else {
+            previous = false
+        }
+    }
+    false
+}
+
+/// /^[a-z0-9][a-z0-9._-]*$/i
+pub fn workspace_project_setup_bin_command(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let first = text.byte(0)
+    let first_ok = wps_is_digit(first) || (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+    if !first_ok { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let ok = wps_is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn wps_safe_relative(value: str) -> bool {
+    let path: str = if value.starts_with("./") { value[2..].clone() } else { value.clone() }
+    if path.len() == 0u64 || path.byte(0) == '/' { return false }
+    let parts = path.split("/")
+    for part in parts {
+        if part.len() == 0u64 || part == "." || part == ".." { return false }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == '\\' { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Integrity (canonical standard base64 of 64 bytes)
+
+priv fn wps_integrity(value: str) -> bool {
+    if !value.starts_with("sha512-") { return false }
+    let encoded = value[7..].clone()
+    if encoded.len() != 88u64 { return false }
+    if encoded.byte(86) != '=' || encoded.byte(87) != '=' { return false }
+    workspace_check_completion_log_base64(encoded)
+}
+
+// ---------------------------------------------------------------------------
+// Dependency maps and manifest/lockfile checks
+
+priv fn wps_dependency_map(value: Option<std.json.Value>) -> Option<Vec<WpsDep>> {
+    let out: Vec<WpsDep> = []
+    match value {
+        .None => { return .Some(out) }
+        .Some(.Object { keys, values }) => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let name = keys[i].clone()
+                if !workspace_project_setup_package_name(name) { return .None }
+                let spec = match wps_str(values[i].clone()) {
+                    .Some(v) => v,
+                    .None => { return .None }
+                }
+                if trim_js(spec).len() == 0u64 || !workspace_project_setup_valid_range(spec) ||
+                    wps_has_double_space(spec) {
+                    return .None
+                }
+                out.push(WpsDep { name, spec })
+            }
+            .Some(out)
+        },
+        .Some(_) => .None,
+    }
+}
+
+priv fn wps_same_map(left: Vec<WpsDep>, right: Vec<WpsDep>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        let name = left[i].name.clone()
+        let spec = left[i].spec.clone()
+        let matched: bool = false
+        for j in 0..right.len() {
+            if right[j].name == name && right[j].spec == spec { matched = true }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn wps_string_list(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let text = match wps_str(items[i].clone()) {
+                    .Some(v) => v,
+                    .None => { return false }
+                }
+                if !workspace_project_setup_package_name(text) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wps_sorted_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out.sort_by { left, right => objective_evidence_compare(left, right) }
+    out
+}
+
+priv fn wps_trusted_dependencies(manifest: Option<std.json.Value>, locked: Option<std.json.Value>) -> Option<bool> {
+    let manifest_items: Option<Vec<str>> = .None
+    match manifest {
+        .None => {}
+        .Some(v) => {
+            if !wps_string_list(v) { return .None }
+            match v {
+                .List { items } => {
+                    let out: Vec<str> = []
+                    for i in 0..items.len() {
+                        match wps_str(items[i].clone()) {
+                            .Some(text) => out.push(text),
+                            .None => { return .None }
+                        }
+                    }
+                    manifest_items = .Some(out)
+                },
+                _ => { return .None }
+            }
+        }
+    }
+    let locked_items: Option<Vec<str>> = .None
+    match locked {
+        .None => {}
+        .Some(v) => {
+            if !wps_string_list(v) { return .None }
+            match v {
+                .List { items } => {
+                    let out: Vec<str> = []
+                    for i in 0..items.len() {
+                        match wps_str(items[i].clone()) {
+                            .Some(text) => out.push(text),
+                            .None => { return .None }
+                        }
+                    }
+                    locked_items = .Some(out)
+                },
+                _ => { return .None }
+            }
+        }
+    }
+    match manifest_items {
+        .Some(left) => match locked_items {
+            .Some(right) => {
+                let a = wps_sorted_strings(left)
+                let b = wps_sorted_strings(right)
+                if a.len() != b.len() { return .Some(false) }
+                for i in 0..a.len() {
+                    if a[i] != b[i] { return .Some(false) }
+                }
+                .Some(true)
+            },
+            .None => .Some(true),
+        },
+        .None => .Some(true),
+    }
+}
+
+priv fn wps_forbidden_manifest_key(key: str) -> bool {
+    let forbidden: [str; 12] = [
+        "workspaces", "overrides", "resolutions", "patchedDependencies", "patch",
+        "catalog", "catalogs", "os", "cpu", "libc", "bundleDependencies", "bundledDependencies",
+    ]
+    for name in forbidden {
+        if key == name { return true }
+    }
+    false
+}
+
+priv fn wps_dependency_field(key: str) -> bool {
+    return key == "dependencies" || key == "devDependencies" ||
+        key == "optionalDependencies" || key == "peerDependencies"
+}
+
+priv fn wps_manifest_forbidden(manifest: std.json.Value) -> bool {
+    match manifest {
+        .Object { keys, values: _values } => {
+            for i in 0..keys.len() {
+                if wps_forbidden_manifest_key(keys[i].clone()) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Returns the four selected dependency maps in JS dependencyFields order.
+priv fn wps_validate_manifest(
+    manifest: std.json.Value,
+    lock_root: std.json.Value,
+) -> Option<Vec<Vec<WpsDep>>> {
+    if !manifest.is_object() || !lock_root.is_object() { return .None }
+    if wps_manifest_forbidden(manifest) { return .None }
+    let fields: [str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+    let maps: Vec<Vec<WpsDep>> = []
+    for field in fields {
+        let selected = match wps_dependency_map(wps_field(manifest, field)) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let locked = match wps_dependency_map(wps_field(lock_root, field)) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !wps_same_map(selected, locked) { return .None }
+        maps.push(selected)
+    }
+    .Some(maps)
+}
+
+// ---------------------------------------------------------------------------
+// Package metadata and package rows
+
+priv fn wps_metadata_allowed(key: str) -> bool {
+    let allowed: [str; 9] = [
+        "dependencies", "optionalDependencies", "peerDependencies", "optionalPeers",
+        "os", "cpu", "libc", "bin", "hasInstallScript",
+    ]
+    for name in allowed {
+        if key == name { return true }
+    }
+    false
+}
+
+priv fn wps_metadata_keys_valid(metadata: std.json.Value) -> bool {
+    match metadata {
+        .Object { keys, values: _values } => {
+            for i in 0..keys.len() {
+                if !wps_metadata_allowed(keys[i].clone()) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wps_validate_bin(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: path } => {
+            workspace_project_setup_bin_command("bin") && wps_safe_relative(path)
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0u64 { return false }
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if !workspace_project_setup_bin_command(keys[i].clone()) { return false }
+                let path = match wps_str(values[i].clone()) {
+                    .Some(v) => v,
+                    .None => { return false }
+                }
+                if !wps_safe_relative(path) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}

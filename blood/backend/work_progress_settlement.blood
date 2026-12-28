@@ -1,0 +1,380 @@
+namespace aboiteau.backend
+
+pub fn turn_attention_value(state: std.json.Value, turn_value: std.json.Value) -> Option<str> {
+    if !state.is_object() { return .None }
+    let turn = match work_parse_turn(turn_value) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let settlement_error = match json_get(state, "settlementError") {
+        .Some(value) => work_truthy(value),
+        .None => false,
+    }
+    let budget = json_get(state, "budgetReservation");
+    let reservation = match budget.clone() {
+        .Some(value) => work_truthy(value),
+        .None => false,
+    }
+    let holds_settlement = settlement_error && reservation && match budget.clone() {
+        .Some(value) => work_reservation_id_equal(turn, value),
+        .None => false,
+    }
+    if work_is_terminal_state(turn.state) {
+        return if holds_settlement { .Some("settlement") } else { .None }
+    }
+    match work_string(state, "turnID") {
+        .Some(active) => if active == turn.id {
+            return work_conversation_attention_value(state)
+        },
+        .None => {}
+    }
+    if turn.state == "queued" && settlement_error && reservation {
+        return .Some("settlement")
+    }
+    .None
+}
+
+// --- Conversation progress ---
+
+/// Public settlement projection (without the internal present flag).
+@derive(std.Json, std.Eq, std.Show)
+pub struct SettlementStatusView {
+    state: str
+    reason: str
+    attempts: f64
+    pausedAt: Option<f64>
+    lastAttemptAt: Option<f64>
+    nextRetryAt: Option<f64>
+    hold: bool
+}
+
+/// Public retry projection (without the internal present flag).
+@derive(std.Json, std.Eq, std.Show)
+pub struct TurnRetryStatusView {
+    attempts: f64
+    limit: f64
+    nextAttemptAt: f64
+    reason: str
+    prompted: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConversationProgressOut {
+    lastProgress: Option<WorkProgressOut>
+    attention: Option<str>
+    pendingApprovals: f64
+    settlement: Option<SettlementStatusView>
+    retry: Option<TurnRetryStatusView>
+}
+
+pub fn settlement_status_view(projection: SettlementOutput) -> SettlementStatusView {
+    SettlementStatusView {
+        state: projection.state.clone(),
+        reason: projection.reason.clone(),
+        attempts: projection.attempts,
+        pausedAt: projection.pausedAt,
+        lastAttemptAt: projection.lastAttemptAt,
+        nextRetryAt: projection.nextRetryAt,
+        hold: projection.hold,
+    }
+}
+
+pub fn turn_retry_status_view(projection: TurnRetryStatusOut) -> TurnRetryStatusView {
+    TurnRetryStatusView {
+        attempts: projection.attempts,
+        limit: projection.limit,
+        nextAttemptAt: projection.nextAttemptAt,
+        reason: projection.reason.clone(),
+        prompted: projection.prompted,
+    }
+}
+
+priv fn work_settlement_input(state: std.json.Value) -> SettlementInput {
+    let reservation = match json_get(state, "budgetReservation") {
+        .Some(value) => work_truthy(value),
+        .None => false,
+    }
+    SettlementInput {
+        settlementError: work_string(state, "settlementError"),
+        settlementProgress: json_get(state, "settlementProgress") ?? .Null,
+        closedTurnPresent: work_has(state, "closedTurn"),
+        hasBudgetReservation: reservation,
+    }
+}
+
+priv fn work_retry_input(state: std.json.Value) -> TurnRetryInput {
+    let retry: Option<TurnRetryRecord> = match json_get(state, "turnRetry") {
+        .Some(raw) => if raw.is_object() {
+            .Some(TurnRetryRecord {
+                turn_id: work_string(raw, "turnID"),
+                attempts: work_number(raw, "attempts") ?? 0.0,
+                next_attempt_at: work_number(raw, "nextAttemptAt") ?? 0.0,
+                reason: work_string(raw, "reason") ?? "",
+                prompted_at: work_number(raw, "promptedAt"),
+            })
+        } else { .None },
+        .None => .None,
+    }
+    TurnRetryInput { turn_id: work_string(state, "turnID"), retry }
+}
+
+pub fn conversation_progress_value(state: std.json.Value, now: f64) -> Option<ConversationProgressOut> {
+    if !state.is_object() { return .None }
+    let pending = work_pending_approvals(state)
+    let selected = work_selected_turn(state)
+    let reconciled: Option<std.json.Value> = match selected {
+        .Some(value) => .Some(reconcile_lost_queue_turn_value(state, value)),
+        .None => .None,
+    }
+    let turn_view: Option<WorkTurnView> = match reconciled.clone() {
+        .Some(value) => work_parse_turn(value),
+        .None => .None,
+    }
+    let last_progress: Option<WorkProgressOut> = match reconciled {
+        .Some(value) => turn_progress_value(state, value),
+        .None => .None,
+    }
+    let attention = work_attention(state, pending, turn_view)
+    let settlement_projection = settlement_status_value(work_settlement_input(state), now)
+    let settlement: Option<SettlementStatusView> = if settlement_projection.present {
+        .Some(settlement_status_view(settlement_projection))
+    } else { .None }
+    let retry_projection = turn_retry_status_value(work_retry_input(state))
+    let retry: Option<TurnRetryStatusView> = if retry_projection.present {
+        .Some(turn_retry_status_view(retry_projection))
+    } else { .None }
+    .Some(ConversationProgressOut {
+        lastProgress: last_progress,
+        attention,
+        pendingApprovals: pending.to_f64(),
+        settlement,
+        retry,
+    })
+}
+
+// --- waitCanReturn ---
+
+pub fn wait_can_return_value(turn: std.json.Value) -> bool {
+    match turn {
+        .Object { .. } => {
+            let attention: std.json.Value = match json_get(turn, "attention") {
+                .Some(value) => value,
+                .None => std.json.Value.Null,
+            }
+            if work_truthy(attention) { return true }
+            match json_get(turn, "state") {
+                .Some(value) => match value {
+                    .Str { value: text } => text == "completed" || text == "failed" ||
+                        text == "cancelled" || text == "unknown",
+                    _ => false,
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+// --- Labels ---
+
+pub fn work_progress_label_for(kind: str) -> Option<str> {
+    for i in 0..WORK_PROGRESS_KINDS.len() {
+        if WORK_PROGRESS_KINDS[i] == kind { return .Some(WORK_PROGRESS_LABELS[i].clone()) }
+    }
+    .None
+}
+
+pub fn admission_failure_guidance_for(failure: str) -> Option<str> {
+    for i in 0..ADMISSION_FAILURES.len() {
+        if ADMISSION_FAILURES[i] == failure {
+            return .Some(ADMISSION_FAILURE_GUIDANCES[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn work_attention_label_for(attention: str) -> Option<str> {
+    for i in 0..WORK_ATTENTIONS.len() {
+        if WORK_ATTENTIONS[i] == attention { return .Some(WORK_ATTENTION_LABELS[i].clone()) }
+    }
+    .None
+}
+
+// --- ABI wrappers ---
+
+/// Input JSON: {"state": ConversationState, "turn": TurnRecord} -> WorkProgress.
+pub fn turn_progress_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let state = match json_get(document, "state") { .Some(v) => v, .None => { return -2 } }
+    let turn = match json_get(document, "turn") { .Some(v) => v, .None => { return -2 } }
+    if !state.is_object() || !turn.is_object() { return -2 }
+    match turn_progress_value(state, turn) {
+        .Some(result) => write_text(std.json.encode<WorkProgressOut>(result), mut out),
+        .None => -2,
+    }
+}
+
+/// Input JSON: {"state": ConversationState, "now"?: number}
+/// -> {lastProgress, attention, pendingApprovals, settlement, retry}.
+pub fn conversation_progress_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let state = match json_get(document, "state") { .Some(v) => v, .None => { return -2 } }
+    if !state.is_object() { return -2 }
+    let now: f64 = match json_get(document, "now") {
+        .Some(value) => match value {
+            .Number { value: number } => match number_as_f64(number) {
+                .Some(parsed) => parsed,
+                .None => { return -2 }
+            },
+            .Null => 0.0,
+            _ => { return -2 }
+        },
+        .None => 0.0,
+    }
+    match conversation_progress_value(state, now) {
+        .Some(result) => write_text(std.json.encode<ConversationProgressOut>(result), mut out),
+        .None => -2,
+    }
+}
+
+/// Input JSON: {"state": ConversationState, "turn": TurnRecord}
+/// -> "approval" | "settlement" | "outcome_unknown" | null.
+pub fn turn_attention_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let state = match json_get(document, "state") { .Some(v) => v, .None => { return -2 } }
+    let turn = match json_get(document, "turn") { .Some(v) => v, .None => { return -2 } }
+    if !state.is_object() || !turn.is_object() { return -2 }
+    let result = turn_attention_value(state, turn)
+    let encoded: std.json.Value = match result {
+        .Some(value) => .Str { value },
+        .None => .Null,
+    }
+    write_text(std.json.encode<std.json.Value>(encoded), mut out)
+}
+
+/// Input JSON: Turn record (or null) -> bool.
+pub fn wait_can_return_abi(input: [u8]) -> bool {
+    match read_json(input) {
+        .Some(value) => wait_can_return_value(value),
+        .None => false,
+    }
+}
+
+pub fn work_progress_labels_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..WORK_PROGRESS_KINDS.len() {
+        keys.push(WORK_PROGRESS_KINDS[i].clone())
+        values.push(.Str { value: WORK_PROGRESS_LABELS[i].clone() })
+    }
+    .Object { keys, values }
+}
+
+pub fn admission_failure_guidances_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..ADMISSION_FAILURES.len() {
+        keys.push(ADMISSION_FAILURES[i].clone())
+        values.push(.Str { value: ADMISSION_FAILURE_GUIDANCES[i].clone() })
+    }
+    .Object { keys, values }
+}
+
+pub fn work_attention_labels_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..WORK_ATTENTIONS.len() {
+        keys.push(WORK_ATTENTIONS[i].clone())
+        values.push(.Str { value: WORK_ATTENTION_LABELS[i].clone() })
+    }
+    .Object { keys, values }
+}
+
+pub fn work_progress_labels_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(work_progress_labels_value()), mut out)
+}
+
+pub fn work_progress_label_abi(input: [u8], mut out: [u8]) -> i32 {
+    let kind = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    match work_progress_label_for(kind) {
+        .Some(label) => write_text(label, mut out),
+        .None => -2,
+    }
+}
+
+pub fn admission_failure_guidances_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(admission_failure_guidances_value()), mut out)
+}
+
+pub fn admission_failure_guidance_abi(input: [u8], mut out: [u8]) -> i32 {
+    let failure = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    match admission_failure_guidance_for(failure) {
+        .Some(guidance) => write_text(guidance, mut out),
+        .None => -2,
+    }
+}
+
+pub fn work_attention_labels_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(work_attention_labels_value()), mut out)
+}
+
+pub fn work_attention_label_abi(input: [u8], mut out: [u8]) -> i32 {
+    let attention = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    match work_attention_label_for(attention) {
+        .Some(label) => write_text(label, mut out),
+        .None => -2,
+    }
+}
+
+@export("turn_progress")
+pub fn wasm_turn_progress(input: [u8], mut out: [u8]) -> i32 {
+    turn_progress_abi(input, mut out)
+}
+
+@export("conversation_progress")
+pub fn wasm_conversation_progress(input: [u8], mut out: [u8]) -> i32 {
+    conversation_progress_abi(input, mut out)
+}
+
+@export("turn_attention")
+pub fn wasm_turn_attention(input: [u8], mut out: [u8]) -> i32 {
+    turn_attention_abi(input, mut out)
+}
+
+@export("wait_can_return")
+pub fn wasm_wait_can_return(input: [u8]) -> bool {
+    wait_can_return_abi(input)
+}
+
+@export("work_progress_labels")
+pub fn wasm_work_progress_labels(mut out: [u8]) -> i32 {
+    work_progress_labels_abi(mut out)
+}
+
+@export("work_progress_label")
+pub fn wasm_work_progress_label(input: [u8], mut out: [u8]) -> i32 {
+    work_progress_label_abi(input, mut out)
+}
+
+@export("admission_failure_guidances")
+pub fn wasm_admission_failure_guidances(mut out: [u8]) -> i32 {
+    admission_failure_guidances_abi(mut out)
+}
+
+@export("admission_failure_guidance")
+pub fn wasm_admission_failure_guidance(input: [u8], mut out: [u8]) -> i32 {
+    admission_failure_guidance_abi(input, mut out)
+}
+
+@export("work_attention_labels")
+pub fn wasm_work_attention_labels(mut out: [u8]) -> i32 {
+    work_attention_labels_abi(mut out)
+}
+
+@export("work_attention_label")
+pub fn wasm_work_attention_label(input: [u8], mut out: [u8]) -> i32 {
+    work_attention_label_abi(input, mut out)
+}

@@ -1,0 +1,113 @@
+namespace aboiteau.backend
+
+priv fn parse_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+test "internet hostname normalization and refusal" {
+    assert internet_hostname("API.EXAMPLE.COM.") == .Some("api.example.com")
+    assert internet_hostname("api.example.com") == .Some("api.example.com")
+    assert internet_hostname("my-lib.example.org") == .Some("my-lib.example.org")
+    let bad: Vec<str> = ["localhost", "a.localhost", "metadata.google.internal", "169.254.169.254", "::1", "127.1", "127.0.0.0x1", "x.lan", "host:443", "a@b.com", "a..b.com", "example.com..", "", "example", "123.456", "example.com/path"]
+    for name in bad {
+        assert internet_hostname(name) == .None
+    }
+}
+
+test "pattern language matches anchored public DNS names and label ranges" {
+    let p1 = match compile_pattern(r"^api[0-9]?\.example\.com$|cdn\.example\.org") {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert pattern_matches("api.example.com", p1)
+    assert pattern_matches("api7.example.com", p1)
+    assert pattern_matches("cdn.example.org", p1)
+    assert !pattern_matches("api.example.com.org", p1)
+    assert !pattern_matches("api71.example.com", p1)
+    assert !pattern_matches("example.com", p1)
+    assert !pattern_matches("apiXexample.com", p1)
+    assert !pattern_matches("x.cdn.example.org", p1)
+
+    let p2 = match compile_pattern(r"[a-z0-9-]+\.registry\.example\.com") {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert pattern_matches("my-lib.registry.example.com", p2)
+    assert !pattern_matches("a.b.registry.example.com", p2)
+
+    let long = "a".repeat(90)
+    let long_pattern = "${long}b.*"
+    let p3 = match compile_pattern(long_pattern) {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert !pattern_matches("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org", p3)
+}
+
+test "malformed or unsafe expressions are rejected" {
+    let bad: Vec<str> = ["", "[]", "x|", "x++", "[z-a]", "a**", ".*(?=x)", "(.*)+", "example.org/path", "a
+b", r"\1", "x".repeat(201)]
+    for pattern in bad {
+        assert !pattern_compiles(pattern)
+    }
+}
+
+test "policy parsing errors match the interface messages" {
+    let p = parse_internet_policy_value(parse_value(r#"{"mode":"filtered","hosts":[]}"#))
+    assert !p.ok && p.error == PATTERNS_COUNT_ERROR
+    let too_many = parse_internet_policy_value(parse_value(r#"{"mode":"filtered","hosts":["a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a"]}"#))
+    assert !too_many.ok && too_many.error == PATTERNS_COUNT_ERROR
+    let on_with_hosts = parse_internet_policy_value(parse_value(r#"{"mode":"on","hosts":["bad"]}"#))
+    assert !on_with_hosts.ok && on_with_hosts.error == FILTERED_REQUIRED_ERROR
+    let unknown_mode = parse_internet_policy_value(parse_value(r#"{"mode":"unknown","hosts":[]}"#))
+    assert !unknown_mode.ok && unknown_mode.error == MODE_ERROR
+    let extra = parse_internet_policy_value(parse_value(r#"{"mode":"on","hosts":[],"extra":1}"#))
+    assert !extra.ok && extra.error == POLICY_SHAPE_ERROR
+    let not_object = parse_internet_policy_value(parse_value("null"))
+    assert !not_object.ok && not_object.error == POLICY_SHAPE_ERROR
+    let bad_pattern = parse_internet_policy_value(parse_value(r#"{"mode":"filtered","hosts":["[]"]}"#))
+    assert !bad_pattern.ok && bad_pattern.error == PATTERN_ERROR
+    let ok = parse_internet_policy_value(parse_value(r#"{"mode":"on","hosts":[]}"#))
+    assert ok.ok && ok.policy.mode == "on" && ok.policy.hosts.len() == 0
+    let filtered = parse_internet_policy_value(parse_value(r#"{"mode":"filtered","hosts":["A.*","a.*"]}"#))
+    assert filtered.ok && filtered.policy.mode == "filtered" && filtered.policy.hosts.len() == 1 && filtered.policy.hosts[0] == "a.*"
+}
+
+test "allowsInternetHost combines policies, blocks private and noncanonical inputs" {
+    let both = r#"[{"mode":"filtered","hosts":[".*example.com"]},{"mode":"filtered","hosts":["api.*"]}]"#
+    assert allows_internet_host(parse_value(both), "api.example.com")
+    assert !allows_internet_host(parse_value(both), "www.example.com")
+    assert !allows_internet_host(parse_value(both), "api.example.org")
+    let with_off = r#"[{"mode":"off","hosts":[]},{"mode":"filtered","hosts":[".*example.com"]},{"mode":"filtered","hosts":["api.*"]}]"#
+    assert !allows_internet_host(parse_value(with_off), "api.example.com")
+    let wildcard = r#"[{"mode":"filtered","hosts":[".*"]}]"#
+    let blocked: Vec<str> = ["localhost", "a.localhost", "metadata.google.internal", "169.254.169.254", "::1", "127.1", "127.0.0.0x1", "x.lan", "host:443", "a@b.com", "a..b.com", "example.com.."]
+    for name in blocked {
+        assert !allows_internet_host(parse_value(wildcard), name)
+    }
+    assert allows_internet_host(parse_value(r#"[{"mode":"on","hosts":[]}]"#), "api.example.com")
+    assert !allows_internet_host(parse_value(r#"[{"mode":"off","hosts":[]}]"#), "api.example.com")
+}
+
+test "internetPolicy keeps operator and owner restrictions independent" {
+    let input = parse_value(r#"{"internetBounds":{"mode":"filtered","hosts":[".*example.com"]},"internet":{"mode":"filtered","hosts":["api.*"]}}"#)
+    let bounds = parse_internet_policy_value(json_get(input, "internetBounds") ?? .Null)
+    let agent = parse_internet_policy_value(json_get(input, "internet") ?? .Null)
+    assert bounds.ok && agent.ok
+    let policies: Vec<InternetPolicy> = []
+    if bounds.policy.mode != "on" { policies.push(bounds.policy) }
+    if agent.policy.mode != "on" { policies.push(agent.policy) }
+    let encoded = std.json.encode<Vec<InternetPolicy>>(policies)
+    assert allows_internet_host(parse_value(encoded), "api.example.com")
+    assert !allows_internet_host(parse_value(encoded), "www.example.com")
+    assert json_get(parse_value(r#"{}"#), "internetBounds") == .None
+    let null_bounds = parse_internet_policy_value(parse_value("null"))
+    assert !null_bounds.ok
+}
+
+test "workspace egress requires a policy and manual redirects" {
+    let plan = workspace_egress_plan()
+    assert plan.contains(r#""minimumPolicies":1"#)
+    assert plan.contains(r#""redirect":"manual""#)
+    assert plan.contains(r#""ports":{"http:":"80","https:":"443"}"#)
+}

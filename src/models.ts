@@ -5,7 +5,10 @@
  * this is a known-good list with cost/speed tags. `model` stays free-form in
  * settings: the selector offers these, and "Custom…" accepts anything the
  * deployment's providers expose.
+ *
+ * Selection runs in blood/backend/models.blood; this module owns the curated data.
  */
+import { policyBackend as backend } from "./blood/api-policy"
 
 export interface ModelOption {
   providerID: string
@@ -87,18 +90,30 @@ export const MODEL_CATALOG: ModelOption[] = [
 ]
 
 /** Pick the catalogue entry the harness recommends. */
+const catalogJson = JSON.stringify(MODEL_CATALOG)
+
+/** Avoid re-encoding the static catalogue on every selection. */
+function encodeModels(models: ModelOption[]): string {
+  return models === MODEL_CATALOG ? catalogJson : JSON.stringify(models)
+}
+
 export function recommendModel(models: ModelOption[] = MODEL_CATALOG): ModelOption {
-  return models.find((model) => model.recommended) ?? models[0]!
+  const index = backend.recommendModel(encodeModels(models))
+  return models[index]!
 }
 
 export function groupByProvider(models: ModelOption[] = MODEL_CATALOG): Record<string, ModelOption[]> {
   const groups: Record<string, ModelOption[]> = {}
-  for (const model of models) {
-    ;(groups[model.providerID] ??= []).push(model)
+  for (const group of backend.groupModels(encodeModels(models))) {
+    groups[group.provider] = group.indices.flatMap((index) => {
+      const model = models[index]
+      return model === undefined ? [] : [model]
+    })
   }
   return groups
 }
 
 export function findModel(ref: string, models: ModelOption[] = MODEL_CATALOG): ModelOption | undefined {
-  return models.find((model) => model.ref === ref)
+  const index = backend.findModel(encodeModels(models), ref)
+  return index < 0 ? undefined : models[index]
 }

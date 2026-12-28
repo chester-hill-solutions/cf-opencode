@@ -1,3 +1,4 @@
+import { wasm } from "../src/blood/runtime"
 import { expect, test } from "bun:test"
 import { validateOpencodeKey, type OpencodeKeyValidation } from "../src/opencode-key-validation"
 
@@ -58,4 +59,17 @@ test("oversized issuer body, late uncooperative response and invalid key remain 
     expect((await validateOpencodeKey(invalid, { fetcher: async () => { calls++; return Response.json({ data: [] }) } })).ok).toBe(false)
     expect(calls).toBe(0)
   }
+})
+
+test("issuer policy preserves boundaries and isolates echoed catalogue data", async () => {
+  const marker = crypto.randomUUID()
+  const result = await validateOpencodeKey("!".repeat(4095) + "~", {
+    fetcher: async () => Response.json({ data: [{ id: marker }] }),
+  })
+  expect(result).toEqual({ ok: true })
+  expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
+  const fetcher = async () => new Response(null, { status: 403 })
+  const rejected = await validateOpencodeKey(key, { fetcher })
+  expect(rejected).toMatchObject({ status: 400 })
+  expect(await validateOpencodeKey(key, { fetcher })).not.toBe(rejected)
 })

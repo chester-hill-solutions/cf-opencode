@@ -1,0 +1,221 @@
+namespace aboiteau.backend
+
+// Pure conversation usage replay decisions from src/conversation/usage.ts.
+//
+// ABI exports:
+//   usage_execution_terminal(input, out)
+//     {"type": any, "reason": any} -> {"terminalOutcome": str} | null
+//   usage_replay_plan(input, out)
+//     {"state": ConversationState, "receipt": any, "sessionID": str}
+//     -> replay plan JSON
+//   usage_cursor_decision(input, out)
+//     {"logWatermark", "latestSeq", "previousCursor", "receiptThroughSeq",
+//      "reconstructing", "currentState", "sessionID"}
+//     -> {"cursor": number, "patch": bool}
+//   usage_terminal_proof(input, out)
+//     {"latest": ConversationState, "sessionID": str, "terminalMessageID": str}
+//     -> JSON true | false
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+priv fn cu_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn cu_string(document: std.json.Value, key: str) -> Option<str> {
+    match cu_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn cu_number(value: std.json.Value, key: str) -> Option<f64> {
+    match cu_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn cu_bool(document: std.json.Value, key: str) -> Option<bool> {
+    match cu_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn cu_max2(left: f64, right: f64) -> f64 {
+    if std.f64.is_nan(left) || std.f64.is_nan(right) { return std.f64.NAN }
+    if left > right { left } else { right }
+}
+
+pub fn usage_execution_terminal_value(type_value: std.json.Value, reason_value: std.json.Value) -> Option<str> {
+    let event_type = match type_value {
+        .Str { value } => value,
+        _ => { return .Some("null") }
+    }
+    if event_type == "session.execution.succeeded" {
+        return .Some("{\"terminalOutcome\":\"succeeded\"}")
+    }
+    if event_type == "session.execution.failed" {
+        return .Some("{\"terminalOutcome\":\"failed\"}")
+    }
+    if event_type == "session.execution.interrupted" {
+        let is_user = match reason_value {
+            .Str { value } => value == "user",
+            _ => false
+        }
+        if is_user { return .Some("{\"terminalOutcome\":\"interrupted\"}") }
+        return .Some("null")
+    }
+    .Some("null")
+}
+
+pub fn usage_replay_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match cu_field(document, "state") { .Some(v) => v, .None => { return .None } }
+    if !state.is_object() { return .None }
+    let receipt = cu_field(document, "receipt") ?? .Null
+    let session_id = match cu_string(document, "sessionID") { .Some(v) => v, .None => { return .None } }
+
+    let previous_cursor: f64 = match cu_field(state, "usageCursor") {
+        .Some(cursor) => {
+            if cursor.is_object() {
+                if cu_string(cursor, "sessionID") == .Some(session_id.clone()) {
+                    cu_number(cursor, "seq") ?? 0.0
+                } else { 0.0 }
+            } else { 0.0 }
+        },
+        .None => 0.0
+    }
+    let session_receipt: Option<std.json.Value> = if receipt.is_object() &&
+        cu_string(receipt, "sessionID") == .Some(session_id.clone()) {
+        .Some(receipt)
+    } else { .None }
+    let stored_execution: Option<std.json.Value> = match cu_field(state, "usageExecution") {
+        .Some(exec) => if exec.is_object() &&
+            cu_string(exec, "sessionID") == .Some(session_id.clone()) {
+            .Some(exec)
+        } else { .None },
+        .None => .None
+    }
+    let receipt_through_seq: f64 = match session_receipt {
+        .Some(sr) => cu_number(sr, "throughSeq") ?? 0.0,
+        .None => 0.0
+    }
+    let baseline_condition = match stored_execution {
+        .None => true,
+        .Some(_) => receipt_through_seq > previous_cursor
+    }
+    let receipt_baseline: f64 = match session_receipt {
+        .Some(_) => if baseline_condition { receipt_through_seq } else { 0.0 },
+        .None => 0.0
+    }
+    let reconstructing = stored_execution is .None || receipt_baseline > 0.0
+    let replay_after = match stored_execution {
+        .Some(_) => cu_max2(previous_cursor, receipt_through_seq),
+        .None => receipt_baseline
+    }
+    let required_watermark = cu_max2(previous_cursor, receipt_through_seq)
+    let execution_json: str = if receipt_baseline > 0.0 {
+        "{\"sessionID\":${std.json.encode<str>(session_id)},\"startedSeq\":0,\"terminalSeq\":${js_number_to_string(receipt_baseline)},\"latestStepSeq\":0}"
+    } else {
+        match stored_execution {
+            .Some(exec) => std.json.encode<std.json.Value>(exec),
+            .None => "{\"sessionID\":${std.json.encode<str>(session_id)},\"startedSeq\":0,\"terminalSeq\":0,\"latestStepSeq\":0}"
+        }
+    }
+    .Some("{\"previousCursor\":${js_number_to_string(previous_cursor)},\"receiptBaseline\":${js_number_to_string(receipt_baseline)},\"receiptThroughSeq\":${js_number_to_string(receipt_through_seq)},\"reconstructing\":${if reconstructing { "true" } else { "false" }},\"replayAfter\":${js_number_to_string(replay_after)},\"requiredWatermark\":${js_number_to_string(required_watermark)},\"execution\":${execution_json}}")
+}
+
+pub fn usage_cursor_decision_value(document: std.json.Value) -> Option<str> {
+    let log_watermark = match cu_number(document, "logWatermark") { .Some(v) => v, .None => { return .None } }
+    let latest_seq = match cu_number(document, "latestSeq") { .Some(v) => v, .None => { return .None } }
+    let previous_cursor = match cu_number(document, "previousCursor") { .Some(v) => v, .None => { return .None } }
+    let receipt_through = match cu_number(document, "receiptThroughSeq") { .Some(v) => v, .None => { return .None } }
+    let reconstructing = match cu_bool(document, "reconstructing") { .Some(v) => v, .None => { return .None } }
+    let current_state = match cu_field(document, "currentState") { .Some(v) => v, .None => { return .None } }
+    let session_id = match cu_string(document, "sessionID") { .Some(v) => v, .None => { return .None } }
+    let cursor: f64 = cu_max2(cu_max2(log_watermark, latest_seq), cu_max2(previous_cursor, receipt_through))
+    let current_cursor: f64 = match cu_field(current_state, "usageCursor") {
+        .Some(cursor_doc) => if cursor_doc.is_object() &&
+            cu_string(cursor_doc, "sessionID") == .Some(session_id.clone()) {
+            cu_number(cursor_doc, "seq") ?? 0.0
+        } else { 0.0 },
+        .None => 0.0
+    }
+    let patch = reconstructing || cursor > current_cursor
+    .Some("{\"cursor\":${js_number_to_string(cursor)},\"patch\":${if patch { "true" } else { "false" }}}")
+}
+
+pub fn usage_terminal_proof_value(document: std.json.Value) -> bool {
+    let latest_doc = match cu_field(document, "latest") { .Some(v) => v, .None => { return false } }
+    if !latest_doc.is_object() { return false }
+    let session_id = match cu_string(document, "sessionID") { .Some(v) => v, .None => { return false } }
+    let terminal_message_id = match cu_string(document, "terminalMessageID") { .Some(v) => v, .None => { return false } }
+    let terminal_doc = match cu_field(latest_doc, "usageTerminal") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let fences_doc = match cu_field(latest_doc, "usageExecution") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !terminal_doc.is_object() || !fences_doc.is_object() { return false }
+    let t_session = match cu_string(terminal_doc, "sessionID") { .Some(v) => v, .None => { return false } }
+    let t_message = match cu_string(terminal_doc, "assistantMessageID") { .Some(v) => v, .None => { return false } }
+    let t_seq = match cu_number(terminal_doc, "seq") { .Some(v) => v, .None => { return false } }
+    let f_session = match cu_string(fences_doc, "sessionID") { .Some(v) => v, .None => { return false } }
+    let f_latest = match cu_number(fences_doc, "latestStepSeq") { .Some(v) => v, .None => { return false } }
+    let f_terminal = match cu_number(fences_doc, "terminalSeq") { .Some(v) => v, .None => { return false } }
+    let f_started = match cu_number(fences_doc, "startedSeq") { .Some(v) => v, .None => { return false } }
+    if t_session != session_id || t_message != terminal_message_id || t_seq != f_latest ||
+        f_session != session_id || f_terminal <= t_seq || f_started > f_terminal { return false }
+    true
+}
+
+pub fn usage_execution_terminal_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let type_value = cu_field(document, "type") ?? .Null
+    let reason_value = cu_field(document, "reason") ?? .Null
+    let result = match usage_execution_terminal_value(type_value, reason_value) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn usage_replay_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match usage_replay_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn usage_cursor_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match usage_cursor_decision_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn usage_terminal_proof_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if usage_terminal_proof_value(document) { "true" } else { "false" }, mut out)
+}
+
+@export("usage_execution_terminal")
+pub fn wasm_usage_execution_terminal(input: [u8], mut out: [u8]) -> i32 {
+    usage_execution_terminal_abi(input, mut out)
+}
+
+@export("usage_replay_plan")
+pub fn wasm_usage_replay_plan(input: [u8], mut out: [u8]) -> i32 {
+    usage_replay_plan_abi(input, mut out)
+}
+
+@export("usage_cursor_decision")
+pub fn wasm_usage_cursor_decision(input: [u8], mut out: [u8]) -> i32 {
+    usage_cursor_decision_abi(input, mut out)
+}
+
+@export("usage_terminal_proof")
+pub fn wasm_usage_terminal_proof(input: [u8], mut out: [u8]) -> i32 {
+    usage_terminal_proof_abi(input, mut out)
+}

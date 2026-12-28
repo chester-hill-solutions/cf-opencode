@@ -22,6 +22,7 @@ import {
 } from "./tenancy-quota"
 import {
   POLICY_CONTEXT_SQL,
+  POLICY_COUNTS_SQL,
   SCOPE_COUNTS_SQL,
   type QuotaPolicyContextRow,
   type QuotaScopeCountsRow,
@@ -286,11 +287,12 @@ export type AgentPolicyContext =
 export async function readAgentPolicyContext(
   db: QuotaDatabase, tenantID: string, agentID: string, now: number,
 ): Promise<AgentPolicyContext> {
-  const context = await readContext(db, tenantID, agentID)
-  if (!context) return { ok: false, reason: "not_registered" }
+  const row = await db.prepare(POLICY_COUNTS_SQL).bind(tenantID, agentID, now)
+    .first<QuotaPolicyContextRow & QuotaScopeCountsRow>()
+  if (!row) return { ok: false, reason: "not_registered" }
+  const { tenant_cap, account_cap, agent_cap, container_minutes_daily, ...counts } = row
+  const context = { tenant_cap, account_cap, agent_cap, container_minutes_daily }
   if (context.tenant_cap === null || context.account_cap === null) return { ok: false, reason: "not_configured" }
-  const counts = await readScopeCounts(db, tenantID, agentID, now)
-  if (!counts) return { ok: false, reason: "counts_unavailable" }
   return { ok: true, context, counts, caps: contextPolicies(context, context.tenant_cap, context.account_cap) }
 }
 

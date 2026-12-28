@@ -1,0 +1,716 @@
+namespace aboiteau.backend
+
+// Tests for src/recovery.ts ported to blood/backend/recovery.blood.
+// Every test name includes "recovery" so `blood test -k recovery` runs the suite.
+
+priv fn recovery_abi_text(fn_kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if fn_kind == "action" { is_recovery_action_abi(std.bytes.of_str(input), mut out) }
+        else if fn_kind == "request" { recovery_request_abi(std.bytes.of_str(input), mut out) }
+        else if fn_kind == "queue" { recovery_queue_summary_abi(std.bytes.of_str(input), mut out) }
+        else if fn_kind == "classify" { classify_recovery_abi(std.bytes.of_str(input), mut out) }
+        else if fn_kind == "payload" { recovery_snapshot_payload_abi(std.bytes.of_str(input), mut out) }
+        else if fn_kind == "snapshot" { recovery_snapshot_id_abi(std.bytes.of_str(input), mut out) }
+        else { -99 }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn recovery_abi_code(fn_kind: str, input: str) -> i32 {
+    let out: [u8; 65536] = [0; 65536]
+    if fn_kind == "action" { return is_recovery_action_abi(std.bytes.of_str(input), mut out) }
+    if fn_kind == "request" { return recovery_request_abi(std.bytes.of_str(input), mut out) }
+    if fn_kind == "queue" { return recovery_queue_summary_abi(std.bytes.of_str(input), mut out) }
+    if fn_kind == "classify" { return classify_recovery_abi(std.bytes.of_str(input), mut out) }
+    if fn_kind == "payload" { return recovery_snapshot_payload_abi(std.bytes.of_str(input), mut out) }
+    if fn_kind == "snapshot" { return recovery_snapshot_id_abi(std.bytes.of_str(input), mut out) }
+    -99
+}
+
+priv fn action_text(input: str) -> str { recovery_abi_text("action", input) }
+priv fn request_text(input: str) -> str { recovery_abi_text("request", input) }
+priv fn queue_text(input: str) -> str { recovery_abi_text("queue", input) }
+priv fn classify_text(input: str) -> str { recovery_abi_text("classify", input) }
+priv fn payload_text(input: str) -> str { recovery_abi_text("payload", input) }
+priv fn snapshot_text(input: str) -> str { recovery_abi_text("snapshot", input) }
+
+priv fn digest_a() -> str { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+
+priv fn live_idle() -> str { r#"{"admitting":false,"pumping":false}"# }
+
+priv fn plain_authority() -> str {
+    "{\"conversationID\":\"conversation-1\",\"snapshotID\":\"${digest_a()}\",\"holds\":[],\"legacyRows\":[]}"
+}
+
+priv fn authority_json(holds: str, legacy_rows: str, blockers: str, retirement: str) -> str {
+    "{\"conversationID\":\"conversation-1\",\"snapshotID\":\"${digest_a()}\",\"holds\":${holds},\"legacyRows\":${legacy_rows},\"blockers\":${blockers},\"retirement\":${retirement}}"
+}
+
+priv fn classify_input_for(conversation_id: str, state: str, authority: Option<str>, live: str, scheduler: Option<str>, now: f64) -> str {
+    let text = "{\"conversationID\":${std.json.encode<str>(conversation_id)},\"state\":${state},\"live\":${live},\"now\":${format_number(now)}"
+    match authority {
+        .Some(value) => { text.push(",\"authority\":${value}") },
+        .None => {}
+    }
+    match scheduler {
+        .Some(value) => { text.push(",\"scheduler\":${value}") },
+        .None => {}
+    }
+    text.push("}")
+    text
+}
+
+priv fn classify_input(state: str, authority: Option<str>, live: str, scheduler: Option<str>, now: f64) -> str {
+    classify_input_for("conversation-1", state, authority, live, scheduler, now)
+}
+
+priv fn dispatched_state(now: f64, started: Option<f64>, run_started_at: Option<f64>) -> str {
+    let started_json: str = match started {
+        .Some(value) => ",\"startedAt\":${format_number(value)}",
+        .None => ""
+    };
+    let run_json: str = match run_started_at {
+        .Some(value) => ",\"runStartedAt\":${format_number(value)}",
+        .None => ""
+    };
+    "{\"phase\":\"running\",\"sessionID\":\"ses_live\",\"turnID\":\"turn-1\",\"turns\":[{\"id\":\"turn-1\",\"state\":\"running\",\"acceptedAt\":${format_number(now - 2400000.0)},\"delivery\":\"queue\",\"digest\":\"turn-digest\"${started_json}}]${run_json},\"queue\":[],\"seen\":[],\"pending\":{},\"budgetReservation\":{\"reservationID\":\"res-1\",\"dispatched\":true,\"date\":\"2026-12-08\"}}"
+}
+
+priv fn dispatched_authority() -> str {
+    r#"{"conversationID":"conv-1","snapshotID":"authority-snapshot","holds":[{"conversationID":"conv-1","reservationID":"res-1","date":"2026-12-08","kind":"reservation"}],"legacyRows":[]}"#
+}
+
+priv fn idle_state() -> str {
+    r#"{"phase":"idle","sessionID":"ses_idle","usageExecution":{"sessionID":"ses_idle","startedSeq":8,"terminalSeq":8,"latestStepSeq":8},"seen":[],"pending":{}}"#
+}
+
+priv fn sealed_authority() -> str {
+    r#"{"conversationID":"conv-1","snapshotID":"authority-snapshot","holds":[],"legacyRows":[]}"#
+}
+
+priv fn sealed_scheduler() -> str {
+    r#"{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{},"activeJobs":0,"pendingUpgrade":false}"#
+}
+
+priv fn sealed_classify_with(state: str, authority: Option<str>, live: str, scheduler: Option<str>) -> str {
+    classify_text(classify_input_for("conv-1", state, authority, live, scheduler, 1000.0))
+}
+
+priv fn sealed_classify(state: str, authority: Option<str>, scheduler: Option<str>) -> str {
+    sealed_classify_with(state, authority, live_idle(), scheduler)
+}
+
+// ---------------------------------------------------------------------------
+// Actions, requests and queue summaries
+
+test "isRecoveryAction recovery accepts only the four operator actions" {
+    assert action_text(r#""retry""#) == "true"
+    assert action_text(r#""cancel_before_dispatch""#) == "true"
+    assert action_text(r#""force_stop""#) == "true"
+    assert action_text(r#""abandon""#) == "true"
+    assert action_text(r#""restart""#) == "false"
+    assert action_text(r#""""#) == "false"
+    assert action_text(r#""Retry""#) == "false"
+    assert action_text(r#""retry ""#) == "false"
+    assert action_text("1") == "false"
+    assert action_text("null") == "false"
+    assert action_text("true") == "false"
+    assert action_text("{}") == "false"
+    assert action_text("[]") == "false"
+    assert is_recovery_action_text("retry")
+    assert !is_recovery_action_text("other")
+    for action in RECOVERY_ACTIONS {
+        assert is_recovery_action_text(action)
+    }
+}
+
+test "recoveryRequest recovery requires an action and a lowercase SHA-256 snapshot" {
+    let digest = digest_a()
+    let valid = r#"{"action":"retry","expectedSnapshotID":"__DIGEST__"}"#.replace("__DIGEST__", digest)
+    assert request_text(valid) ==
+        r#"{"ok":true,"code":"","message":"","value":{"action":"retry","expectedSnapshotID":"__DIGEST__"}}"#.replace("__DIGEST__", digest)
+    for action in RECOVERY_ACTIONS {
+        let body = r#"{"action":"__ACTION__","expectedSnapshotID":"__DIGEST__"}"#
+            .replace("__ACTION__", action)
+            .replace("__DIGEST__", digest)
+        assert request_text(body).contains(r#"{"ok":true,"code":"","message":"","value":{"action":"__ACTION__""#.replace("__ACTION__", action))
+    }
+    let invalid = r#"{"ok":false,"code":"INVALID_RECOVERY_REQUEST","message":"action and SHA-256 expectedSnapshotID are required","value":null}"#
+    assert request_text(r#"{"action":"retry","expectedSnapshotID":"__DIGEST__","force":true}"#.replace("__DIGEST__", digest)) == invalid
+    assert request_text(r#"{"action":"retry","expectedSnapshotID":"__DIGEST__","extra":null}"#.replace("__DIGEST__", digest)) == invalid
+    assert request_text(r#"{"action":"retry","extra":1,"expectedSnapshotID":"__DIGEST__"}"#.replace("__DIGEST__", digest)) == invalid
+    assert request_text(r#"{"action":"bogus","expectedSnapshotID":"__DIGEST__"}"#.replace("__DIGEST__", digest)) == invalid
+    assert request_text(r#"{"action":"retry","expectedSnapshotID":"__UPPER__"}"#.replace("__UPPER__", "A".repeat(64))) == invalid
+    assert request_text(r#"{"action":"retry","expectedSnapshotID":"__SHORT__"}"#.replace("__SHORT__", "a".repeat(63))) == invalid
+    assert request_text(r#"{"action":"retry","expectedSnapshotID":"__LONG__"}"#.replace("__LONG__", "a".repeat(65))) == invalid
+    assert request_text(r#"{"action":"retry","expectedSnapshotID":"__BAD__"}"#.replace("__BAD__", "g".repeat(64))) == invalid
+    assert request_text(r#"{"action":"retry","expectedSnapshotID":123}"#) == invalid
+    assert request_text(r#"{"action":"retry","expectedSnapshotID":null}"#) == invalid
+    assert request_text(r#"{"action":"retry"}"#) == invalid
+    assert request_text(r#"{"expectedSnapshotID":"__DIGEST__"}"#.replace("__DIGEST__", digest)) == invalid
+    assert request_text(r#"{"action":1,"expectedSnapshotID":"__DIGEST__"}"#.replace("__DIGEST__", digest)) == invalid
+    assert request_text("[]") == invalid
+    assert request_text(r#""retry""#) == invalid
+    assert request_text("null") == invalid
+    assert request_text("123") == invalid
+}
+
+test "recoveryQueueSummary recovery exposes only queue metadata" {
+    let state = r#"{"phase":"idle","seen":[],"pending":{},"queue":[{"id":"q1","enqueuedAt":12,"source":"http","text":"private prompt","attempts":2}]}"#
+    let summary = queue_text(state)
+    assert summary == r#"{"depth":1,"head":{"id":"q1","source":"http","enqueuedAt":12,"attempts":2,"nextAttemptAt":null,"lastError":null}}"#
+    assert !summary.contains("private prompt")
+    assert queue_text(r#"{"phase":"idle","queue":[]}"#) == r#"{"depth":0,"head":null}"#
+    assert queue_text("{}") == r#"{"depth":0,"head":null}"#
+    assert queue_text(r#"{"queue":null}"#) == r#"{"depth":0,"head":null}"#
+    assert queue_text(r#"{"queue":[]}"#) == r#"{"depth":0,"head":null}"#
+    let with_meta = r#"{"queue":[{"id":"q1","enqueuedAt":0,"source":"slack","text":"x","attempts":0,"nextAttemptAt":100,"lastError":"boom","slack":{"channel":"C1"}},{"id":"q2","enqueuedAt":1,"source":"http","text":"y","attempts":1}]}"#
+    assert queue_text(with_meta) == r#"{"depth":2,"head":{"id":"q1","source":"slack","enqueuedAt":0,"attempts":0,"nextAttemptAt":100,"lastError":"boom"}}"#
+    let null_head = r#"{"queue":[null]}"#
+    assert queue_text(null_head) == r#"{"depth":1,"head":null}"#
+    let empty_error = r#"{"queue":[{"id":"q","enqueuedAt":5,"source":"http","text":"x","attempts":1,"nextAttemptAt":null,"lastError":""}]}"#
+    assert queue_text(empty_error) == r#"{"depth":1,"head":{"id":"q","source":"http","enqueuedAt":5,"attempts":1,"nextAttemptAt":null,"lastError":""}}"#
+    let pure = recovery_queue_summary_cursor(std.json.Cursor.new(state))
+    assert pure.depth == 1.0
+    match pure.head {
+        .Some(head) => {
+            assert head.id == "q1"
+            assert head.source == "http"
+            assert head.enqueued_at == 12.0
+            assert head.attempts == 2.0
+            assert head.next_attempt_at is .None
+            assert head.last_error is .None
+        },
+        .None => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classification: basic, undispatched, validation
+
+test "classifyRecovery recovery basic branches" {
+    let undispatched_state = r#"{"phase":"idle","seen":[],"pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(undispatched_state, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"undispatched","blockers":[],"actions":["cancel_before_dispatch"]}"#
+    let orphan_state = r#"{"phase":"idle","seen":[],"pending":{"p1":"ses"},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(orphan_state, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"orphaned","blockers":[],"actions":["abandon"]}"#
+    let none_state = r#"{"phase":"idle","seen":[],"pending":{}}"#
+    assert classify_text(classify_input(none_state, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"none","blockers":[],"actions":[]}"#
+    let absent_phase = r#"{"seen":[],"pending":{}}"#
+    assert classify_text(classify_input(absent_phase, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"none","blockers":[],"actions":[]}"#
+    let orphan_no_reservation = r#"{"phase":"idle","seen":[],"pending":{"p1":"ses"}}"#
+    assert classify_text(classify_input(orphan_no_reservation, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"orphaned","blockers":[],"actions":["abandon"]}"#
+    let queued_without_reservation = r#"{"phase":"queued","seen":[],"pending":{}}"#
+    assert classify_text(classify_input(queued_without_reservation, .Some(plain_authority()), live_idle(), .None, 1000.0)).contains("work_without_local_reservation")
+}
+
+test "classifyRecovery recovery undispatched blockers and reservation validation" {
+    let state = r#"{"phase":"idle","seen":[],"pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false},"queue":[{"id":"q-private","enqueuedAt":1,"source":"http","text":"private prompt","attempts":0}],"sessionID":"session-1","usageExecution":{"sessionID":"session-1","startedSeq":8,"terminalSeq":4,"latestStepSeq":6}}"#
+    assert classify_text(classify_input(state, .Some(plain_authority()), r#"{"admitting":false,"pumping":true}"#, .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["live_local_operation","queued_work_present","cached_execution_unfinished"],"actions":[]}"#
+
+    let invalid_reservations: Vec<str> = [
+        r#"{"budgetReservation":null}"#,
+        r#"{"budgetReservation":[]}"#,
+        r#"{"budgetReservation":"r1"}"#,
+        r#"{"budgetReservation":{"dispatched":false}}"#,
+        r#"{"budgetReservation":{"reservationID":"","dispatched":false}}"#,
+        r#"{"budgetReservation":{"reservationID":"r1","dispatched":"false"}}"#,
+        r#"{"budgetReservation":{"reservationID":"r1","dispatched":true,"date":"2026-1-1"}}"#,
+        r#"{"budgetReservation":{"reservationID":"r1","dispatched":true,"date":null}}"#,
+        r#"{"budgetReservation":{"reservationID":"r1","dispatched":true,"date":20261111}}"#,
+    ]
+    for candidate in invalid_reservations {
+        let result = classify_text(classify_input(candidate, .Some(plain_authority()), live_idle(), .None, 1000.0))
+        assert result.contains("local_reservation_malformed")
+        assert result.contains(r#""actions":[]"#)
+    }
+
+    let regex_date = r#"{"phase":"idle","pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false,"date":"2026-02-30","extra":true}}"#
+    assert classify_text(classify_input(regex_date, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"undispatched","blockers":[],"actions":["cancel_before_dispatch"]}"#
+
+    let admitting = r#"{"phase":"admitting","pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(admitting, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"undispatched","blockers":[],"actions":["cancel_before_dispatch"]}"#
+    let running = r#"{"phase":"running","pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(running, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["phase_not_pre_dispatch"],"actions":[]}"#
+    let settling = r#"{"phase":"settling","pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(settling, .Some(plain_authority()), live_idle(), .None, 1000.0)).contains("phase_not_pre_dispatch")
+    let queued = r#"{"phase":"queued","pending":{},"queue":[{"id":"q","enqueuedAt":1,"source":"http","text":"x","attempts":0}],"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(queued, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["queued_work_present","phase_not_pre_dispatch"],"actions":[]}"#
+    let queued_idle = r#"{"phase":"idle","pending":{},"queue":[{"id":"q","enqueuedAt":1,"source":"http","text":"x","attempts":0}],"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(queued_idle, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["queued_work_present"],"actions":[]}"#
+    let pumping = r#"{"phase":"idle","pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(pumping, .Some(plain_authority()), r#"{"admitting":false,"pumping":true}"#, .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["live_local_operation"],"actions":[]}"#
+    assert classify_text(classify_input(pumping, .Some(plain_authority()), r#"{"admitting":true,"pumping":false}"#, .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["live_local_operation"],"actions":[]}"#
+    assert classify_text(classify_input(pumping, .None, live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["settings_authority_unavailable"],"actions":[]}"#
+    let mismatch_authority = r#"{"conversationID":"other","snapshotID":"a","holds":[],"legacyRows":[]}"#
+    assert classify_text(classify_input(pumping, .Some(mismatch_authority), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["settings_conversation_mismatch"],"actions":[]}"#
+    assert classify_text(classify_input(pumping, .Some("null"), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["settings_authority_unavailable"],"actions":[]}"#
+}
+
+test "classifyRecovery recovery cached execution and pending fences" {
+    let malformed = r#"{"phase":"idle","pending":{},"sessionID":"session-1","usageExecution":null,"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(malformed, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_malformed"],"actions":[]}"#
+    let bad_seq = r#"{"phase":"idle","pending":{},"sessionID":"session-1","usageExecution":{"sessionID":"session-1","startedSeq":1.5,"terminalSeq":1,"latestStepSeq":1},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(bad_seq, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_malformed"],"actions":[]}"#
+    let negative_seq = r#"{"phase":"idle","pending":{},"sessionID":"session-1","usageExecution":{"sessionID":"session-1","startedSeq":1,"terminalSeq":1,"latestStepSeq":-1},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(negative_seq, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_malformed"],"actions":[]}"#
+    let empty_session = r#"{"phase":"idle","pending":{},"sessionID":"session-1","usageExecution":{"sessionID":"","startedSeq":1,"terminalSeq":1,"latestStepSeq":1},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(empty_session, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_malformed"],"actions":[]}"#
+    let mismatch = r#"{"phase":"idle","pending":{},"sessionID":"session-1","usageExecution":{"sessionID":"session-other","startedSeq":1,"terminalSeq":1,"latestStepSeq":1},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(mismatch, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_session_mismatch"],"actions":[]}"#
+    let unfinished = r#"{"phase":"idle","pending":{},"sessionID":"session-1","usageExecution":{"sessionID":"session-1","startedSeq":8,"terminalSeq":4,"latestStepSeq":6},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(unfinished, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_unfinished"],"actions":[]}"#
+    let latest_unfinished = r#"{"phase":"idle","pending":{},"sessionID":"session-1","usageExecution":{"sessionID":"session-1","startedSeq":1,"terminalSeq":1,"latestStepSeq":2},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(latest_unfinished, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_unfinished"],"actions":[]}"#
+    let finished = r#"{"phase":"idle","pending":{},"sessionID":"session-1","usageExecution":{"sessionID":"session-1","startedSeq":1,"terminalSeq":1,"latestStepSeq":1},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(finished, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"undispatched","blockers":[],"actions":["cancel_before_dispatch"]}"#
+    let pending = r#"{"phase":"idle","pending":{"p1":"s"},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#
+    assert classify_text(classify_input(pending, .Some(plain_authority()), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"orphaned","blockers":[],"actions":["abandon"]}"#
+}
+
+test "classifyRecovery recovery central holds and retirement" {
+    let state = r#"{"phase":"idle","pending":{},"budgetReservation":{"reservationID":"r1","date":"2026-11-11","dispatched":false}}"#
+    let empty = "[]"
+    let matching = r#"[{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-11","kind":"reservation","extra":true}]"#
+    assert classify_text(classify_input(state, .Some(authority_json(matching, empty, empty, "null")), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"undispatched","blockers":[],"actions":["cancel_before_dispatch"]}"#
+    let no_date_hold = r#"[{"conversationID":"conversation-1","reservationID":"r1","kind":"reservation"}]"#
+    assert classify_text(classify_input(state, .Some(authority_json(no_date_hold, empty, empty, "null")), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["central_origin_date_mismatch"],"actions":[]}"#
+    let wrong_date_hold = r#"[{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-12","kind":"reservation"}]"#
+    assert classify_text(classify_input(state, .Some(authority_json(wrong_date_hold, empty, empty, "null")), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["central_origin_date_mismatch"],"actions":[]}"#
+    let other = r#"[{"conversationID":"conversation-1","reservationID":"other","date":"2026-11-11","kind":"reservation"}]"#
+    assert classify_text(classify_input(state, .Some(authority_json(other, empty, empty, "null")), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["central_ownership_mismatch"],"actions":[]}"#
+    let duplicate = r#"[{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-11","kind":"reservation"},{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-11","kind":"reservation"}]"#
+    assert classify_text(classify_input(state, .Some(authority_json(duplicate, empty, empty, "null")), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["duplicate_central_owner"],"actions":[]}"#
+    let legacy = r#"[{"conversationID":"conversation-1","kind":"legacy-reservation"}]"#
+    let legacy_result = classify_text(classify_input(state, .Some(authority_json(legacy, empty, empty, "null")), live_idle(), .None, 1000.0))
+    assert legacy_result.contains("legacy_hold")
+    assert legacy_result.contains("central_hold_malformed")
+    let legacy_matching = r#"[{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-11","kind":"legacy-reservation"}]"#
+    assert classify_text(classify_input(state, .Some(authority_json(legacy_matching, empty, empty, "null")), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["legacy_hold"],"actions":[]}"#
+    let invalid_fields = r#"[{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-11","kind":"reservation","invalidFields":["costUSD"]}]"#
+    assert classify_text(classify_input(state, .Some(authority_json(invalid_fields, empty, empty, "null")), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["central_hold_malformed"],"actions":[]}"#
+    let missing_owner = r#"[{"reservationID":"r1","date":"2026-11-11","kind":"reservation"}]"#
+    assert classify_text(classify_input(state, .Some(authority_json(missing_owner, empty, empty, "null")), live_idle(), .None, 1000.0)).contains("central_hold_malformed")
+
+    let owner_mismatch = r#"{"conversationID":"other","reservationID":"r1","reason":"released","retiredAt":1}"#
+    assert classify_text(classify_input(state, .Some(authority_json(empty, empty, empty, owner_mismatch)), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["retirement_owner_mismatch"],"actions":[]}"#
+    let date_mismatch = r#"{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-12","reason":"released","retiredAt":1}"#
+    assert classify_text(classify_input(state, .Some(authority_json(empty, empty, empty, date_mismatch)), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"blocked","blockers":["retirement_origin_date_mismatch"],"actions":[]}"#
+    let matching_retirement = r#"{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-11","reason":"released","retiredAt":1}"#
+    assert classify_text(classify_input(state, .Some(authority_json(empty, empty, empty, matching_retirement)), live_idle(), .None, 1000.0)) ==
+        r#"{"kind":"undispatched","blockers":[],"actions":["cancel_before_dispatch"]}"#
+    let retirement_with_hold = classify_text(classify_input(state,
+        .Some(authority_json(matching, empty, empty, matching_retirement)), live_idle(), .None, 1000.0))
+    assert retirement_with_hold == r#"{"kind":"blocked","blockers":["retirement_still_has_central_hold"],"actions":[]}"#
+}
+
+// ---------------------------------------------------------------------------
+// Classification: dispatched turns
+
+test "classifyRecovery recovery dispatched deadline and ownership" {
+    let now: f64 = 1000000000.0
+    let live = live_idle()
+    let authority = dispatched_authority()
+    let fresh = classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 300000.0), .None), .Some(authority.clone()), live, .None, now))
+    assert fresh == r#"{"kind":"dispatched","blockers":[],"actions":["retry"]}"#
+    let overdue = classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 1860000.0), .None), .Some(authority.clone()), live, .None, now))
+    assert overdue == r#"{"kind":"dispatched","blockers":[],"actions":["retry","force_stop","abandon"]}"#
+    let exact = classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 1800000.0), .None), .Some(authority.clone()), live, .None, now))
+    assert exact == r#"{"kind":"dispatched","blockers":[],"actions":["retry","force_stop","abandon"]}"#
+    let just_before = classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 1799999.0), .None), .Some(authority.clone()), live, .None, now))
+    assert just_before == r#"{"kind":"dispatched","blockers":[],"actions":["retry"]}"#
+    let run_marker_wins = classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 2400000.0), .Some(now - 60000.0)), .Some(authority.clone()), live, .None, now))
+    assert run_marker_wins == r#"{"kind":"dispatched","blockers":[],"actions":["retry"]}"#
+    let run_marker_zero_falls_back = classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 2400000.0), .Some(0.0)), .Some(authority.clone()), live, .None, now))
+    assert run_marker_zero_falls_back == r#"{"kind":"dispatched","blockers":[],"actions":["retry","force_stop","abandon"]}"#
+    let no_markers = classify_text(classify_input_for("conv-1", dispatched_state(now, .None, .None), .Some(authority.clone()), live, .None, now))
+    assert no_markers == r#"{"kind":"dispatched","blockers":[],"actions":["retry"]}"#
+
+    let queued_state = r#"{"phase":"settling","sessionID":"session-1","budgetReservation":{"reservationID":"r1","date":"2026-11-11","dispatched":true},"queue":[{"id":"q-next","enqueuedAt":1,"source":"http","text":"next prompt","attempts":0}],"usageExecution":{"sessionID":"session-1","startedSeq":8,"terminalSeq":4,"latestStepSeq":6}}"#
+    assert classify_text(classify_input(queued_state, .Some(plain_authority()), live_idle(), .None, now)) ==
+        r#"{"kind":"dispatched","blockers":[],"actions":["retry"]}"#
+
+    let no_date = r#"{"phase":"running","sessionID":"ses","pending":{},"budgetReservation":{"reservationID":"r1","dispatched":true}}"#
+    assert classify_text(classify_input(no_date, .Some(plain_authority()), live_idle(), .None, now)).contains("dispatched_reservation_origin_date_missing")
+    let no_session = r#"{"phase":"running","sessionID":"","pending":{},"budgetReservation":{"reservationID":"r1","date":"2026-11-11","dispatched":true}}"#
+    assert classify_text(classify_input(no_session, .Some(plain_authority()), live_idle(), .None, now)) ==
+        r#"{"kind":"blocked","blockers":["dispatched_session_missing"],"actions":[]}"#
+    let no_session_field = r#"{"phase":"running","pending":{},"budgetReservation":{"reservationID":"r1","date":"2026-11-11","dispatched":true}}"#
+    assert classify_text(classify_input(no_session_field, .Some(plain_authority()), live_idle(), .None, now)).contains("dispatched_session_missing")
+
+    let cancelled_authority = r#"{"conversationID":"conv-1","snapshotID":"s","holds":[],"legacyRows":[],"retirement":{"conversationID":"conv-1","reservationID":"res-1","date":"2026-12-08","reason":"cancelled_before_dispatch","retiredAt":1}}"#
+    let cancelled_result = classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 300000.0), .None), .Some(cancelled_authority), live, .None, now))
+    assert cancelled_result == r#"{"kind":"blocked","blockers":["dispatched_owner_was_cancelled"],"actions":[]}"#
+    let released_authority = r#"{"conversationID":"conv-1","snapshotID":"s","holds":[],"legacyRows":[],"retirement":{"conversationID":"conv-1","reservationID":"res-1","date":"2026-12-08","reason":"released","released":true,"retiredAt":1}}"#
+    assert classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 300000.0), .None), .Some(released_authority), live, .None, now)) ==
+        r#"{"kind":"dispatched","blockers":[],"actions":["retry"]}"#
+
+    let mismatched_authority = r#"{"conversationID":"other","snapshotID":"s","holds":[],"legacyRows":[]}"#
+    assert classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 300000.0), .None), .Some(mismatched_authority), live, .None, now)) ==
+        r#"{"kind":"blocked","blockers":["settings_conversation_mismatch"],"actions":[]}"#
+    let hold_mismatch = r#"{"conversationID":"conv-1","snapshotID":"s","holds":[{"conversationID":"conv-1","reservationID":"res-1","date":"2026-12-09","kind":"reservation"}],"legacyRows":[]}"#
+    assert classify_text(classify_input_for("conv-1", dispatched_state(now, .Some(now - 300000.0), .None), .Some(hold_mismatch), live, .None, now)) ==
+        r#"{"kind":"blocked","blockers":["central_origin_date_mismatch"],"actions":[]}"#
+}
+
+// ---------------------------------------------------------------------------
+// Classification: sealed idle and scheduler evidence
+
+test "classifyRecovery recovery sealed idle quiescent cases" {
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(sealed_scheduler())) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let brand_new = r#"{"phase":"idle","seen":[],"pending":{}}"#
+    assert sealed_classify(brand_new, .Some(sealed_authority()), .Some(sealed_scheduler())) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let checkpoint = sealed_scheduler().replace(r#""checkpointPending":false"#, r#""checkpointPending":true,"checkpointRetryAt":1000"#)
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(checkpoint)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let checkpoint_zero = sealed_scheduler().replace(r#""checkpointPending":false"#, r#""checkpointPending":true,"checkpointRetryAt":0"#)
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(checkpoint_zero)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+
+    let lease_held = sealed_scheduler().replace(",", r#","leaseIntent":{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":100,"acknowledgedUntil":200},"#)
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(lease_held)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let lease_released = r#"{"sealed":true,"epoch":4,"checkpointPending":false,"leaseIntent":{"version":1,"desired":"released","status":"pending","requestStartedAt":100},"claims":{},"activeJobs":0,"pendingUpgrade":false}"#
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(lease_released)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let lease_extra = r#"{"sealed":true,"epoch":4,"checkpointPending":false,"leaseIntent":{"version":1,"desired":"released","status":"pending","requestStartedAt":100,"extra":true},"claims":{},"activeJobs":0,"pendingUpgrade":false}"#
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(lease_extra)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+
+    let idle_intent = r#"{"sealed":true,"epoch":4,"checkpointPending":false,"idleIntent":{"version":1,"id":"idle-1","generation":"gen-1","dueAt":100,"phase":"closing"},"claims":{},"activeJobs":0,"pendingUpgrade":false}"#
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(idle_intent.clone())) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let idle_intent_waiting = idle_intent.replace(r#""phase":"closing""#, r#""phase":"waiting","createdAt":50"#)
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(idle_intent_waiting)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+
+    let expired_claims = r#"{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{"turn:observe":{"epoch":4,"claimID":"expired-current","until":999},"lease:renew":{"epoch":3,"claimID":"old-epoch","until":2000}},"activeJobs":0,"pendingUpgrade":false}"#
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(expired_claims)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let older_epoch_future = r#"{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{"lease:renew":{"epoch":3,"claimID":"old-epoch","until":2000}},"activeJobs":0,"pendingUpgrade":false}"#
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(older_epoch_future)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let extra_scheduler_field = r#"{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{},"activeJobs":0,"pendingUpgrade":false,"note":"ignored"}"#
+    assert sealed_classify(idle_state(), .Some(sealed_authority()), .Some(extra_scheduler_field)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let authority_extra = r#"{"conversationID":"conv-1","snapshotID":"authority-snapshot","holds":[],"legacyRows":[],"blockers":[],"unexpected":true}"#
+    assert sealed_classify(idle_state(), .Some(authority_extra), .Some(sealed_scheduler())) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+}
+
+test "classifyRecovery recovery sealed idle blockers" {
+    let scheduler = sealed_scheduler()
+    let authority = sealed_authority()
+    let cases_ok = sealed_classify(idle_state(), .Some(authority.clone()), .Some(scheduler.clone()))
+    assert cases_ok == r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+
+    let phase_queued = r#"{"phase":"queued","sessionID":"ses_idle","usageExecution":{"sessionID":"ses_idle","startedSeq":8,"terminalSeq":8,"latestStepSeq":8},"seen":[],"pending":{}}"#
+    assert sealed_classify(phase_queued, .Some(authority.clone()), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["work_without_local_reservation"],"actions":[]}"#
+    let with_queue = r#"{"phase":"idle","sessionID":"ses_idle","usageExecution":{"sessionID":"ses_idle","startedSeq":8,"terminalSeq":8,"latestStepSeq":8},"seen":[],"pending":{},"queue":[{"id":"q1","enqueuedAt":0,"source":"http","text":"later","attempts":0}]}"#
+    assert sealed_classify(with_queue, .Some(authority.clone()), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["work_without_local_reservation"],"actions":[]}"#
+    assert sealed_classify_with(idle_state(), .Some(authority.clone()), r#"{"admitting":true,"pumping":false}"#, .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["live_local_operation"],"actions":[]}"#
+    let pending_upgrade = scheduler.replace(r#""pendingUpgrade":false"#, r#""pendingUpgrade":true"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(pending_upgrade)) ==
+        r#"{"kind":"blocked","blockers":["runtime_upgrade_pending"],"actions":[]}"#
+    let active_job = scheduler.replace(r#""activeJobs":0"#, r#""activeJobs":1"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(active_job)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_jobs_active"],"actions":[]}"#
+    assert sealed_classify(idle_state(), .None, .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["settings_authority_unavailable","settings_authority_unavailable"],"actions":[]}"#
+    let other_authority = r#"{"conversationID":"other","snapshotID":"authority-snapshot","holds":[],"legacyRows":[]}"#
+    assert sealed_classify(idle_state(), .Some(other_authority), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["settings_conversation_mismatch","settings_conversation_mismatch"],"actions":[]}"#
+    let central_hold = r#"{"conversationID":"conv-1","snapshotID":"authority-snapshot","holds":[{"conversationID":"conv-1","reservationID":"h","kind":"reservation"}],"legacyRows":[]}"#
+    assert sealed_classify(idle_state(), .Some(central_hold), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["central_hold_without_local_owner"],"actions":[]}"#
+    let legacy_rows = r#"{"conversationID":"conv-1","snapshotID":"authority-snapshot","holds":[],"legacyRows":[{"row":1}]}"#
+    assert sealed_classify(idle_state(), .Some(legacy_rows), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["legacy_usage_rows_present"],"actions":[]}"#
+    let authority_blockers = r#"{"conversationID":"conv-1","snapshotID":"authority-snapshot","holds":[],"legacyRows":[],"blockers":["ledger_ambiguous"]}"#
+    assert sealed_classify(idle_state(), .Some(authority_blockers), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["central_authority_blocked"],"actions":[]}"#
+    let session_mismatch = r#"{"phase":"idle","sessionID":"ses_idle","usageExecution":{"sessionID":"ses_other","startedSeq":1,"terminalSeq":1,"latestStepSeq":1},"seen":[],"pending":{}}"#
+    assert sealed_classify(session_mismatch, .Some(authority.clone()), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_session_mismatch"],"actions":[]}"#
+    let unfinished = r#"{"phase":"idle","sessionID":"ses_idle","usageExecution":{"sessionID":"ses_idle","startedSeq":2,"terminalSeq":1,"latestStepSeq":1},"seen":[],"pending":{}}"#
+    assert sealed_classify(unfinished, .Some(authority.clone()), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_unfinished"],"actions":[]}"#
+    let malformed_execution = r#"{"phase":"idle","sessionID":"ses_idle","usageExecution":{"sessionID":"ses_idle","startedSeq":1},"seen":[],"pending":{}}"#
+    assert sealed_classify(malformed_execution, .Some(authority.clone()), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_malformed"],"actions":[]}"#
+    let null_execution = r#"{"phase":"idle","sessionID":"ses_idle","usageExecution":null,"seen":[],"pending":{}}"#
+    assert sealed_classify(null_execution, .Some(authority.clone()), .Some(scheduler.clone())) ==
+        r#"{"kind":"blocked","blockers":["cached_execution_malformed"],"actions":[]}"#
+}
+
+test "classifyRecovery recovery sealed scheduler evidence validation" {
+    let authority = sealed_authority()
+    let base = sealed_scheduler()
+
+    let bad_lease = base.replace(r#""claims":{}"#, r#""leaseIntent":{"desired":"held"},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(bad_lease)) ==
+        r#"{"kind":"blocked","blockers":["lease_intent_malformed"],"actions":[]}"#
+    let null_lease = base.replace(r#""claims":{}"#, r#""leaseIntent":null,"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(null_lease)) ==
+        r#"{"kind":"blocked","blockers":["lease_intent_malformed"],"actions":[]}"#
+    let lease_bad_version = base.replace(r#""claims":{}"#, r#""leaseIntent":{"version":2,"desired":"held","status":"pending","requestStartedAt":1},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(lease_bad_version)) ==
+        r#"{"kind":"blocked","blockers":["lease_intent_malformed"],"actions":[]}"#
+    let lease_held_pending = base.replace(r#""claims":{}"#, r#""leaseIntent":{"version":1,"desired":"held","status":"pending","requestStartedAt":1},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(lease_held_pending)) ==
+        r#"{"kind":"sealed_idle","blockers":[],"actions":["retry"]}"#
+    let lease_held_ack_missing_until = base.replace(r#""claims":{}"#, r#""leaseIntent":{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":1},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(lease_held_ack_missing_until)) ==
+        r#"{"kind":"blocked","blockers":["lease_intent_malformed"],"actions":[]}"#
+    let lease_bad_error = base.replace(r#""claims":{}"#, r#""leaseIntent":{"version":1,"desired":"released","status":"pending","requestStartedAt":1,"errorCode":"other"},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(lease_bad_error)) ==
+        r#"{"kind":"blocked","blockers":["lease_intent_malformed"],"actions":[]}"#
+    let lease_ack_before_start = base.replace(r#""claims":{}"#, r#""leaseIntent":{"version":1,"desired":"released","status":"acknowledged","requestStartedAt":10,"acknowledgedUntil":5},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(lease_ack_before_start)) ==
+        r#"{"kind":"blocked","blockers":["lease_intent_malformed"],"actions":[]}"#
+
+    let bad_idle = base.replace(r#""claims":{}"#, r#""idleIntent":{"phase":"closing"},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(bad_idle)) ==
+        r#"{"kind":"blocked","blockers":["idle_intent_malformed"],"actions":[]}"#
+    let null_idle = base.replace(r#""claims":{}"#, r#""idleIntent":null,"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(null_idle)) ==
+        r#"{"kind":"blocked","blockers":["idle_intent_malformed"],"actions":[]}"#
+    let idle_extra_key = base.replace(r#""claims":{}"#, r#""idleIntent":{"version":1,"id":"i","generation":"g","dueAt":1,"phase":"closing","extra":true},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(idle_extra_key)) ==
+        r#"{"kind":"blocked","blockers":["idle_intent_malformed"],"actions":[]}"#
+    let idle_bad_version = base.replace(r#""claims":{}"#, r#""idleIntent":{"version":2,"id":"i","generation":"g","dueAt":1,"phase":"closing"},"claims":{}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(idle_bad_version)) ==
+        r#"{"kind":"blocked","blockers":["idle_intent_malformed"],"actions":[]}"#
+
+    let malformed_claim_value = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":{"epoch":4,"claimID":"x","until":"later"}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_value)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let malformed_claim_unknown = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":{"epoch":4,"claimID":"x","until":2000,"extra":true}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_unknown)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let malformed_claim_empty_id = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":{"epoch":4,"claimID":"","until":2000}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_empty_id)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let malformed_claim_epoch = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":{"epoch":0,"claimID":"x","until":2000}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_epoch)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let malformed_claim_until = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":{"epoch":4,"claimID":"x","until":-1}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_until)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let malformed_claim_fraction = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":{"epoch":4,"claimID":"x","until":1.5}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_fraction)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let malformed_claim_array = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":[]}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_array)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let malformed_claim_null = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":null}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_null)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let malformed_claim_scalar = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":"x"}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(malformed_claim_scalar)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let empty_claim_name = base.replace(r#""claims":{}"#, r#""claims":{"":{"epoch":4,"claimID":"x","until":2000}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(empty_claim_name)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_malformed"],"actions":[]}"#
+    let active_claim = base.replace(r#""claims":{}"#, r#""claims":{"turn:observe":{"epoch":4,"claimID":"x","until":2000}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(active_claim)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_active"],"actions":[]}"#
+    let claims_null = base.replace(r#""claims":{}"#, r#""claims":null"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(claims_null)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claims_malformed"],"actions":[]}"#
+    let claims_array = base.replace(r#""claims":{}"#, r#""claims":[]"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(claims_array)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claims_malformed"],"actions":[]}"#
+    let claims_string = base.replace(r#""claims":{}"#, r#""claims":"none""#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(claims_string)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claims_malformed"],"actions":[]}"#
+    let mixed_claims = base.replace(r#""claims":{}"#, r#""claims":{"first":{"epoch":4,"claimID":"x","until":2000},"second":{"epoch":4,"claimID":"y","until":"bad"},"third":{"epoch":4,"claimID":"z","until":2001}}"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(mixed_claims)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_claim_active","scheduler_claim_malformed","scheduler_claim_active"],"actions":[]}"#
+
+    let sealed_not_bool = base.replace(r#""sealed":true"#, r#""sealed":"yes""#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(sealed_not_bool)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_seal_malformed"],"actions":[]}"#
+    let sealed_false = base.replace(r#""sealed":true"#, r#""sealed":false"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(sealed_false)) ==
+        r#"{"kind":"none","blockers":[],"actions":[]}"#
+    let epoch_zero = base.replace(r#""epoch":4"#, r#""epoch":0"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(epoch_zero)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_epoch_malformed"],"actions":[]}"#
+    let epoch_fraction = base.replace(r#""epoch":4"#, r#""epoch":4.5"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(epoch_fraction)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_epoch_malformed"],"actions":[]}"#
+    let epoch_string = base.replace(r#""epoch":4"#, r#""epoch":"4""#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(epoch_string)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_epoch_malformed"],"actions":[]}"#
+    let checkpoint_bad = base.replace(r#""checkpointPending":false"#, r#""checkpointPending":0"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(checkpoint_bad)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_checkpoint_state_malformed"],"actions":[]}"#
+    let checkpoint_negative = base.replace(r#""checkpointPending":false"#, r#""checkpointPending":false,"checkpointRetryAt":-1"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(checkpoint_negative)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_checkpoint_deadline_malformed"],"actions":[]}"#
+    let checkpoint_null = base.replace(r#""checkpointPending":false"#, r#""checkpointPending":false,"checkpointRetryAt":null"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(checkpoint_null)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_checkpoint_deadline_malformed"],"actions":[]}"#
+    let jobs_bad = base.replace(r#""activeJobs":0"#, r#""activeJobs":-1"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(jobs_bad)) ==
+        r#"{"kind":"blocked","blockers":["scheduler_active_job_count_malformed","scheduler_jobs_active"],"actions":[]}"#
+    let upgrade_bad = base.replace(r#""pendingUpgrade":false"#, r#""pendingUpgrade":0"#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(upgrade_bad)) ==
+        r#"{"kind":"blocked","blockers":["runtime_upgrade_state_malformed"],"actions":[]}"#
+    let upgrade_truthy = base.replace(r#""pendingUpgrade":false"#, r#""pendingUpgrade":"yes""#)
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(upgrade_truthy)) ==
+        r#"{"kind":"blocked","blockers":["runtime_upgrade_state_malformed","runtime_upgrade_pending"],"actions":[]}"#
+    let everything = r#"{"sealed":"yes","epoch":0,"checkpointPending":"no","checkpointRetryAt":-1,"activeJobs":-1,"pendingUpgrade":"no","leaseIntent":{},"idleIntent":{},"claims":[]}"#
+    assert sealed_classify(idle_state(), .Some(authority.clone()), .Some(everything.clone())) ==
+        r#"{"kind":"blocked","blockers":["scheduler_seal_malformed","scheduler_epoch_malformed","scheduler_checkpoint_state_malformed","scheduler_checkpoint_deadline_malformed","scheduler_active_job_count_malformed","runtime_upgrade_state_malformed","lease_intent_malformed","idle_intent_malformed","scheduler_claims_malformed","scheduler_jobs_active","runtime_upgrade_pending"],"actions":[]}"#
+
+    let dispatched_scheduler_ignored = r#"{"phase":"settling","sessionID":"session-1","budgetReservation":{"reservationID":"r1","date":"2026-11-11","dispatched":true}}"#
+    assert classify_text(classify_input(dispatched_scheduler_ignored, .Some(plain_authority()), live_idle(), .Some(everything.clone()), 1000.0)) ==
+        r#"{"kind":"dispatched","blockers":[],"actions":["retry"]}"#
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot payload and ID
+
+test "recovery snapshot payload matches the TypeScript shape" {
+    let input = r#"{"conversationID":"conversation-1","state":{"phase":"idle","seen":[],"pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[],"legacyRows":[]},"live":{"admitting":false,"pumping":false}}"#.replace("__DIGEST__", digest_a())
+    let expected = r#"{"conversationID":"conversation-1","local":{"phase":"idle","sessionID":null,"reservation":{"reservationID":"r1","dispatched":false},"queue":{"depth":0,"head":null},"usageCursor":null,"usageTerminal":null,"usageExecution":null,"usageError":null,"settlementError":null,"lastTurnError":null},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[],"legacyRows":[],"retirement":null},"live":{"admitting":false,"pumping":false}}"#.replace("__DIGEST__", digest_a())
+    assert payload_text(input) == expected
+    assert snapshot_text(input) == "bd805e85e5d7313b5b74ef80f240c020ea233552cf79af29dc41200b96f6e666"
+    assert recovery_snapshot_id_text("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "recovery snapshot payload includes cached state and optional scheduler" {
+    let input = r#"{"conversationID":"conversation-1","state":{"phase":"running","sessionID":"","budgetReservation":null,"queue":[{"id":"q1","enqueuedAt":12,"source":"http","text":"private prompt","attempts":2,"nextAttemptAt":50,"lastError":"oops"}],"usageCursor":3,"usageTerminal":null,"usageExecution":{"sessionID":"s","startedSeq":1,"terminalSeq":1,"latestStepSeq":1},"usageError":"uerr","settlementError":"serr","lastTurnError":"lerr","extra":"ignored"},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[],"legacyRows":[],"blockers":["ambiguous_history"],"unexpected":true},"live":{"admitting":true,"pumping":false},"scheduler":{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{},"activeJobs":0,"pendingUpgrade":false}}"#.replace("__DIGEST__", digest_a())
+    let expected = r#"{"conversationID":"conversation-1","local":{"phase":"running","sessionID":"","reservation":null,"queue":{"depth":1,"head":{"id":"q1","source":"http","enqueuedAt":12,"attempts":2,"nextAttemptAt":50,"lastError":"oops"}},"usageCursor":3,"usageTerminal":null,"usageExecution":{"sessionID":"s","startedSeq":1,"terminalSeq":1,"latestStepSeq":1},"usageError":"uerr","settlementError":"serr","lastTurnError":"lerr"},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[],"legacyRows":[],"blockers":["ambiguous_history"],"retirement":null},"live":{"admitting":true,"pumping":false},"scheduler":{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{},"activeJobs":0,"pendingUpgrade":false}}"#.replace("__DIGEST__", digest_a())
+    let payload = payload_text(input)
+    assert payload == expected
+    assert !payload.contains("private prompt")
+    let base_without_scheduler = r#"{"conversationID":"conversation-1","state":{"phase":"idle","seen":[],"pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[],"legacyRows":[]},"live":{"admitting":false,"pumping":false}}"#.replace("__DIGEST__", digest_a())
+    let base_payload = payload_text(base_without_scheduler)
+    assert !base_payload.contains("scheduler")
+    let scheduler_null = r#"{"conversationID":"conversation-1","state":{"phase":"idle","seen":[],"pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[],"legacyRows":[]},"live":{"admitting":false,"pumping":false},"scheduler":null}"#.replace("__DIGEST__", digest_a())
+    assert payload_text(scheduler_null).contains(r#","scheduler":null}"#)
+    let extra_top = r#"{"conversationID":"conversation-1","state":{"phase":"idle","seen":[],"pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[],"legacyRows":[]},"live":{"admitting":false,"pumping":false},"extra":123}"#.replace("__DIGEST__", digest_a())
+    assert payload_text(extra_top) == base_payload
+    let changed_authority = r#"{"conversationID":"conversation-1","state":{"phase":"idle","seen":[],"pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[{"conversationID":"conversation-1","reservationID":"r1","date":"2026-11-11","kind":"reservation"}],"legacyRows":[]},"live":{"admitting":false,"pumping":false}}"#.replace("__DIGEST__", digest_a())
+    assert payload_text(changed_authority) != base_payload
+    let omitted_defaults = r#"{"conversationID":"conversation-1","state":{},"live":{"admitting":false,"pumping":false}}"#
+    assert payload_text(omitted_defaults) == r#"{"conversationID":"conversation-1","local":{"phase":"idle","sessionID":null,"reservation":null,"queue":{"depth":0,"head":null},"usageCursor":null,"usageTerminal":null,"usageExecution":null,"usageError":null,"settlementError":null,"lastTurnError":null},"authority":null,"live":{"admitting":false,"pumping":false}}"#
+    let null_phase = r#"{"conversationID":"conversation-1","state":{"phase":null},"live":{"admitting":false,"pumping":false}}"#
+    assert payload_text(null_phase).contains(r#""phase":"idle""#)
+    let empty_authority = r#"{"conversationID":"conversation-1","state":{},"authority":{},"live":{"admitting":false,"pumping":false}}"#
+    assert payload_text(empty_authority).contains(r#""authority":{"retirement":null}"#)
+}
+
+test "recovery snapshot binds scheduler and authority blockers" {
+    let template = r#"{"conversationID":"conversation-1","state":{"phase":"idle","sessionID":"ses_idle","usageExecution":{"sessionID":"ses_idle","startedSeq":8,"terminalSeq":8,"latestStepSeq":8},"seen":[],"pending":{}},"authority":{"conversationID":"conversation-1","snapshotID":"__DIGEST__","holds":[],"legacyRows":[]},"live":{"admitting":false,"pumping":false}__SCHEDULER__}"#.replace("__DIGEST__", digest_a())
+    let without = template.replace("__SCHEDULER__", "")
+    let base_id = snapshot_text(without)
+    assert snapshot_text(without) == base_id
+    let scheduled = template.replace("__SCHEDULER__", r#","scheduler":{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{},"activeJobs":0,"pendingUpgrade":false}"#)
+    assert snapshot_text(scheduled) != base_id
+    let with_blockers = without.replace(r#""legacyRows":[]"#, r#""legacyRows":[],"blockers":["ambiguous_history"]"#)
+    assert snapshot_text(with_blockers) != base_id
+    let schedulers: Vec<str> = [
+        r#"{"sealed":true,"epoch":5,"checkpointPending":false,"claims":{},"activeJobs":0,"pendingUpgrade":false}"#,
+        r#"{"sealed":true,"epoch":4,"checkpointPending":true,"claims":{},"activeJobs":0,"pendingUpgrade":false}"#,
+        r#"{"sealed":true,"epoch":4,"checkpointPending":false,"leaseIntent":{"version":1,"desired":"held","status":"pending","requestStartedAt":1},"claims":{},"activeJobs":0,"pendingUpgrade":false}"#,
+        r#"{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{"turn:observe":{"epoch":3,"claimID":"expired","until":1}},"activeJobs":0,"pendingUpgrade":false}"#,
+        r#"{"sealed":true,"epoch":4,"checkpointPending":false,"claims":{},"activeJobs":1,"pendingUpgrade":false}"#,
+        r#"{"sealed":true,"epoch":4,"checkpointPending":false,"idleIntent":{"version":1,"id":"idle-1","generation":"gen-1","dueAt":100,"phase":"closing"},"claims":{},"activeJobs":0,"pendingUpgrade":false}"#,
+    ];
+    for scheduler in schedulers {
+        let with_scheduler = template.replace("__SCHEDULER__", ",\"scheduler\":${scheduler}")
+        assert snapshot_text(with_scheduler) != base_id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI refusals, boundaries and extra fields
+
+test "recovery ABI refuses malformed input and small buffers" {
+    let malformed: Vec<str> = ["{", "", "[1,", r#""unterminated"#, r#"{"a":1} trailing"#, "not json"]
+    for text in malformed {
+        assert recovery_abi_code("action", text) == -2
+        assert recovery_abi_code("request", text) == -2
+        assert recovery_abi_code("queue", text) == -2
+        assert recovery_abi_code("classify", text) == -2
+        assert recovery_abi_code("payload", text) == -2
+        assert recovery_abi_code("snapshot", text) == -2
+    }
+    let bad: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 128] = [0; 128]
+    assert is_recovery_action_abi(bad, mut out) == -2
+    assert recovery_request_abi(bad, mut out) == -2
+    assert recovery_queue_summary_abi(bad, mut out) == -2
+    assert classify_recovery_abi(bad, mut out) == -2
+    assert recovery_snapshot_payload_abi(bad, mut out) == -2
+    assert recovery_snapshot_id_abi(bad, mut out) == -2
+
+    let tiny3: [u8; 3] = [0; 3]
+    assert is_recovery_action_abi(std.bytes.of_str(r#""retry""#), mut tiny3) == -1
+    let exact4: [u8; 4] = [0; 4]
+    assert is_recovery_action_abi(std.bytes.of_str(r#""retry""#), mut exact4) == 4
+    assert (std.text.from_utf8_slice(exact4) ?? "") == "true"
+    let tiny4: [u8; 4] = [0; 4]
+    assert recovery_request_abi(std.bytes.of_str(r#"{"action":"retry","expectedSnapshotID":"__DIGEST__"}"#.replace("__DIGEST__", digest_a())), mut tiny4) == -1
+    assert recovery_queue_summary_abi(std.bytes.of_str("{}"), mut tiny4) == -1
+    let classify_body = classify_input(r#"{"phase":"idle","pending":{}}"#, .Some(plain_authority()), live_idle(), .None, 1000.0)
+    assert classify_recovery_abi(std.bytes.of_str(classify_body), mut tiny4) == -1
+    let payload_body = r#"{"conversationID":"conversation-1","state":{},"live":{"admitting":false,"pumping":false}}"#
+    assert recovery_snapshot_payload_abi(std.bytes.of_str(payload_body), mut tiny4) == -1
+    assert recovery_snapshot_id_abi(std.bytes.of_str(payload_body), mut tiny4) == -1
+
+    assert recovery_abi_text("request", r#"{"action":"retry","expectedSnapshotID":"__DIGEST__"}"#.replace("__DIGEST__", digest_a())) ==
+        r#"{"ok":true,"code":"","message":"","value":{"action":"retry","expectedSnapshotID":"__DIGEST__"}}"#.replace("__DIGEST__", digest_a())
+    assert classify_text("[]") == r#"{"kind":"blocked","blockers":["settings_authority_unavailable"],"actions":[]}"#
+}
+
+test "recovery classify ignores extra top-level and state fields" {
+    let clean = classify_text(classify_input(r#"{"phase":"idle","pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}}"#, .Some(plain_authority()), live_idle(), .None, 1000.0))
+    let with_extra = classify_text(classify_input(r#"{"phase":"idle","pending":{},"extra":"ignored","budgetReservation":{"reservationID":"r1","dispatched":false,"note":"x"}}"#, .Some(plain_authority()), live_idle(), .None, 1000.0))
+    assert clean == with_extra
+    assert clean == r#"{"kind":"undispatched","blockers":[],"actions":["cancel_before_dispatch"]}"#
+    let extra_input = r#"{"conversationID":"conversation-1","extra":1,"now":1000,"state":{"phase":"idle","pending":{},"budgetReservation":{"reservationID":"r1","dispatched":false}},"authority":__AUTHORITY__,"live":{"admitting":false,"pumping":false},"another":"x"}"#.replace("__AUTHORITY__", plain_authority())
+    assert classify_text(extra_input) == clean
+}

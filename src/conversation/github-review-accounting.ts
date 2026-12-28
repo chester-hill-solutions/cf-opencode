@@ -1,3 +1,4 @@
+import { workBackend as backend } from "../blood/api-work"
 import {
   parseSpendCatalog,
   reservationUSDForBound,
@@ -29,45 +30,8 @@ export const gitHubReviewInputTokenLimit = 140_000
 export const gitHubReviewOutputTokenLimit = 4_096
 const PRICE_VERSION_PREFIX = "github-review-env-2026-12-18"
 
-const MAX_CONFIG_LENGTH = 512
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-const CONFIG_KEYS = new Set(["model", "inputUSDPerMillion", "cachedInputUSDPerMillion", "outputUSDPerMillion"])
-
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function validRate(value: unknown, allowZero = false): value is number {
-  return typeof value === "number" && Number.isFinite(value) &&
-    value <= 1000 && (allowZero ? value >= 0 : value > 0)
-}
-
-function validCachedRate(value: unknown, inputRate: number): value is number | undefined {
-  return value === undefined || (validRate(value, true) && value <= inputRate)
-}
-
-function parseConfigValue(value: unknown): GitHubReviewProviderConfig | undefined {
-  if (!record(value)) return undefined
-  if (Object.keys(value).some((key) => !CONFIG_KEYS.has(key))) return undefined
-  if (typeof value.model !== "string" || !MODEL_ID.test(value.model)) return undefined
-  if (!validRate(value.inputUSDPerMillion) || !validRate(value.outputUSDPerMillion)) return undefined
-  const cachedRate = value.cachedInputUSDPerMillion
-  if (!validCachedRate(cachedRate, value.inputUSDPerMillion)) return undefined
-  return {
-    model: value.model,
-    inputUSDPerMillion: value.inputUSDPerMillion,
-    ...(cachedRate === undefined ? {} : { cachedInputUSDPerMillion: cachedRate }),
-    outputUSDPerMillion: value.outputUSDPerMillion,
-  }
-}
-
 export function parseGitHubReviewProviderConfig(raw: string | undefined): GitHubReviewProviderConfig | undefined {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_CONFIG_LENGTH) return undefined
-  try {
-    return parseConfigValue(JSON.parse(raw))
-  } catch {
-    return undefined
-  }
+  return backend.parseGitHubReviewProviderConfig<GitHubReviewProviderConfig>(raw === undefined ? null : raw) ?? undefined
 }
 
 function reviewCatalogValue(config: GitHubReviewProviderConfig) {
@@ -139,22 +103,12 @@ export function gitHubReviewUsageCost(
   config: GitHubReviewProviderConfig,
   usage: GitHubReviewUsage,
 ): { costUSD: number; input: number; output: number } {
-  const input = usage.prompt_tokens
-  const output = usage.completion_tokens
-  const cachedInput = usage.prompt_tokens_details?.cached_tokens ?? 0
-  if (![input, output, cachedInput].every((count) => Number.isSafeInteger(count) && count >= 0) ||
-    cachedInput > input || input > gitHubReviewInputTokenLimit || output > gitHubReviewOutputTokenLimit) {
+  if (usage.prompt_tokens > gitHubReviewInputTokenLimit || usage.completion_tokens > gitHubReviewOutputTokenLimit) {
     throw new RangeError("GitHub review token usage is invalid")
   }
-  const uncachedInput = input - cachedInput
-  const cachedRate = config.cachedInputUSDPerMillion ?? config.inputUSDPerMillion
-  const costUSD = (
-    uncachedInput * config.inputUSDPerMillion +
-    cachedInput * cachedRate +
-    output * config.outputUSDPerMillion
-  ) / 1_000_000
-  if (!Number.isFinite(costUSD)) throw new RangeError("GitHub review usage cost is invalid")
-  return { costUSD, input, output }
+  const result = backend.githubReviewUsageCost<{ costUSD: number; input: number; output: number }>(config, usage)
+  if (!result.ok || result.value === null || result.value === undefined) throw new RangeError(result.error ?? "GitHub review usage cost is invalid")
+  return result.value
 }
 
 /** Settings ledger adapter scoped to a single synthetic GitHub review conversation. */

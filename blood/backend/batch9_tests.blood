@@ -1,0 +1,137 @@
+namespace aboiteau.backend
+
+test "email builders" {
+    let env = EmailEnvInput { EMAIL_FROM: .Some("  no-reply@example.test  "), EMAIL_FROM_NAME: .None, APP_ORIGIN: .Some("https://app.example.test///") }
+    let from = email_from_value(env)
+    assert from.ok && from.address == "no-reply@example.test" && from.name == "Aboiteau"
+    let named = email_from_value(EmailEnvInput { EMAIL_FROM: .Some("a@b.test"), EMAIL_FROM_NAME: .Some("Aboiteau Test"), APP_ORIGIN: .None })
+    assert named.ok && named.name == "Aboiteau Test"
+    let missing = email_from_value(EmailEnvInput { EMAIL_FROM: .None })
+    assert !missing.ok && missing.error == "EMAIL_FROM is required to send email"
+    assert app_origin_value(env) == .Some("https://app.example.test")
+    assert app_origin_value(EmailEnvInput { APP_ORIGIN: .Some("   ") }) == .None
+
+    let link = email_link_value(EmailLinkInput { from: env.clone(), path: "/verify-email", token: "a b/c" })
+    assert link.ok && link.url == "https://app.example.test/verify-email?token=a%20b%2Fc"
+    let no_origin = email_link_value(EmailLinkInput { from: EmailEnvInput {}, path: "/verify-email", token: "t" })
+    assert !no_origin.ok && no_origin.error == "APP_ORIGIN is required to build email links"
+
+    let verify = verification_email_value(EmailMessageInput { from: env.clone(), to: "person@example.test", token: "token-abc123", name: .Some("Person") })
+    assert verify.ok && verify.to == "person@example.test" && verify.subject == "Verify your email address"
+    assert verify.text == "Verify your email address\n\nHi Person, confirm this address to finish setting up your account.\n\nVerify email: https://app.example.test/verify-email?token=token-abc123\n\nIf you did not request this, you can ignore this message."
+    assert verify.html.contains("href=\"https://app.example.test/verify-email?token=token-abc123\"")
+    assert verify.html.contains("<p>Hi Person, confirm this address to finish setting up your account.</p>")
+
+    let no_name = verification_email_value(EmailMessageInput { from: env.clone(), to: "person@example.test", token: "token-abc123" })
+    assert no_name.text.contains("Confirm this address to finish setting up your account.")
+    let escaped = verification_email_value(EmailMessageInput { from: env.clone(), to: "p@example.test", token: "t", name: .Some("<Person & Co>") })
+    assert escaped.html.contains("Hi &lt;Person &amp; Co&gt;")
+
+    let reset = password_reset_email_value(EmailMessageInput { from: env.clone(), to: "person@example.test", token: "token-abc123" })
+    assert reset.ok && reset.subject == "Reset your password"
+    assert reset.text.contains("https://app.example.test/reset-password?token=token-abc123")
+    assert reset.text.contains("Use the link below to choose a new password.")
+    assert reset.text.contains("your password stays the same.")
+    let reset_named = password_reset_email_value(EmailMessageInput { from: env.clone(), to: "person@example.test", token: "t", name: .Some("Person") })
+    assert reset_named.text.contains("Hi Person, use the link below to choose a new password.")
+
+    let bad = verification_email_value(EmailMessageInput { from: EmailEnvInput {}, to: "p@example.test", token: "t" })
+    assert !bad.ok && bad.error == "APP_ORIGIN is required to build email links"
+}
+
+test "harness feedback report validation" {
+    let root = r#"{"category":"bug","title":"  A bug  ","description":"line1\r\nline2\rline3"}"#
+    let result = feedback_report_value(std.bytes.of_str(root))
+    assert result.present && result.category == "bug" && result.title == "A bug"
+    assert result.description == "line1\nline2\nline3"
+    let text = r#"{"category":"feature","title":"T","description":"a  b\tc"}"#
+    let spaced = feedback_report_value(std.bytes.of_str(text))
+    assert spaced.present && spaced.description == "a  b\tc"
+    let bad_category = feedback_report_value(std.bytes.of_str(r#"{"category":"other","title":"T","description":"D"}"#))
+    assert !bad_category.present
+    let extra = feedback_report_value(std.bytes.of_str(r#"{"category":"bug","title":"T","description":"D","extra":1}"#))
+    assert !extra.present
+    let missing = feedback_report_value(std.bytes.of_str(r#"{"category":"bug","title":"T"}"#))
+    assert !missing.present
+    let long_title = feedback_report_value(std.bytes.of_str("{\"category\":\"bug\",\"title\":\"__T__\",\"description\":\"D\"}".replace("__T__", "x".repeat(101))))
+    assert !long_title.present
+    let long_description = feedback_report_value(std.bytes.of_str("{\"category\":\"bug\",\"title\":\"T\",\"description\":\"__D__\"}".replace("__D__", "x".repeat(2001))))
+    assert !long_description.present
+    let title_control = feedback_report_value(std.bytes.of_str(r#"{"category":"bug","title":"a\u0001b","description":"D"}"#))
+    assert !title_control.present
+    let title_format = feedback_report_value(std.bytes.of_str(r#"{"category":"bug","title":"a\u200bb","description":"D"}"#))
+    assert !title_format.present
+    let description_control = feedback_report_value(std.bytes.of_str(r#"{"category":"bug","title":"T","description":"a\u0007b"}"#))
+    assert !description_control.present
+    let description_format = feedback_report_value(std.bytes.of_str(r#"{"category":"bug","title":"T","description":"a\u200bb"}"#))
+    assert !description_format.present
+    let not_object = feedback_report_value(b"[]")
+    assert !not_object.present
+}
+
+test "slack escape, context formatting and interaction body parsing" {
+    assert mrkdwn_escape("a & <b>") == "a &amp; &lt;b&gt;"
+    assert mrkdwn_escape("") == ""
+    let context = format_slack_context_value(r#"{"messages":[{"user":"U1","text":"earlier","ts":"1"},{"bot_id":"B1","text":"bot","ts":"2"},{"user":"U2","text":"current","ts":"3"}],"botUserId":"UBOT","excludeTs":"3"}"#)
+    assert context == "<@U1>: earlier"
+    let more = format_slack_context_value(r#"{"messages":[{"user":"U1","text":"  hello   world  "},{"bot_id":"","subtype":"","text":"botline"},{"subtype":"channel_join","text":"joined"},{"text":"anon"},{"user":"UBOT","text":"self"},{"user":"U2","text":"second"}],"botUserId":"UBOT"}"#)
+    assert more == "<@U1>: hello world\nsomeone: botline\nsomeone: anon\n<@U2>: second"
+    let bounded = format_slack_context_value(r#"{"messages":[{"user":"U1","text":"aaaaaaaaaa"},{"user":"U2","text":"bbbbbbbbbb"},{"user":"U3","text":"cccccccccc"}],"botUserId":"UBOT","maxChars":40}"#)
+    assert bounded == "<@U2>: bbbbbbbbbb\n<@U3>: cccccccccc"
+    let tight = format_slack_context_value(r#"{"messages":[{"user":"U1","text":"aaaaaaaaaa"},{"user":"U2","text":"bbbbbbbbbb"},{"user":"U3","text":"cccccccccc"}],"botUserId":"UBOT","maxChars":24}"#)
+    assert tight == "<@U3>: cccccccccc"
+    let excluded = format_slack_context_value(r#"{"messages":[{"user":"U1","text":"a","ts":"9"}],"botUserId":"UBOT","excludeTs":"9"}"#)
+    assert excluded == ""
+    let long_text = format_slack_context_value("{\"messages\":[{\"user\":\"U1\",\"text\":\"__T__\"}],\"botUserId\":\"UBOT\"}".replace("__T__", "x".repeat(600)))
+    assert utf16_length(long_text) == 7 + 500
+
+    let payload = "{\"type\":\"block_actions\",\"user\":{\"id\":\"U1\"}}"
+    let body = "other=1&payload=${encode_uri_component(payload)}"
+    assert interaction_payload_text(body) == .Some(payload)
+    assert interaction_payload_text("payload=${encode_uri_component("{\"a\":\"x y\"}")}") == .Some("{\"a\":\"x y\"}")
+    assert interaction_payload_text("payload={\"a\":\"x+y\"}") == .Some("{\"a\":\"x y\"}")
+    assert interaction_payload_text("other=1") == .None
+    assert interaction_payload_text("payload=") == .None
+    assert interaction_payload_text("payload=%7Bbad") == .None
+    assert interaction_payload_text("payload=%7B%7D&payload=%7B%22b%22%3A1%7D") == .Some("{}")
+}
+
+test "decision envelope parsing and memory verdicts" {
+    let body = r#"{"model":"jev-1.13","usage":{"input_tokens":812,"output_tokens":0},"answers":{"memory":{"noul":0.94},"scope":{"choice":"team","confidence":0.5,"probabilities":{"user":0.3,"team":0.6,"neither":0.1}},"high":{"noul":1.7},"low":{"noul":-0.2},"partial":{"noul":"yes"},"noChoice":{"confidence":0.9},"unknown":{"refusal":{"message":"no"}}}}"#
+    let document: std.json.Value = std.json.Value.parse(body) ?? .Null
+    let parsed = parse_system_one_value(document)
+    assert parsed.ok && parsed.model == .Some("jev-1.13") && parsed.inputTokens == .Some(812.0)
+    assert parsed.answers.len() == 4
+    assert parsed.answers[0].id == "memory" && parsed.answers[0].type == "noul" && parsed.answers[0].probability == 0.94
+    assert parsed.answers[1].id == "scope" && parsed.answers[1].type == "choice" && parsed.answers[1].choice == "team" && parsed.answers[1].confidence == 0.5
+    assert parsed.answers[1].probabilities.len() == 3 && parsed.answers[1].probabilities[1].key == "team" && parsed.answers[1].probabilities[1].value == 0.6
+    assert parsed.answers[2].id == "high" && parsed.answers[2].probability == 1.0
+    assert parsed.answers[3].id == "low" && parsed.answers[3].probability == 0.0
+    let empty_model = parse_system_one_value(std.json.Value.parse(r#"{"model":"","usage":{"input_tokens":"812"},"answers":{}}"#) ?? .Null)
+    assert empty_model.ok && empty_model.model == .None && empty_model.inputTokens == .None && empty_model.answers.len() == 0
+    let invalid_array = parse_system_one_value(std.json.Value.parse("[]") ?? .Null)
+    assert !invalid_array.ok && invalid_array.error == "decision response was not an object"
+    let invalid_string = parse_system_one_value(.Str { value: "answers" })
+    assert !invalid_string.ok
+
+    let accept = memory_verdict_value(std.json.Value.parse(r#"{"answers":{"memory":{"type":"noul","probability":0.9},"scope":{"type":"choice","choice":"team","confidence":0.4}}}"#) ?? .Null)
+    assert accept.present && accept.decision == "accept" && accept.probability == 0.9 && accept.hasScope && accept.scope == "team" && accept.scopeConfidence == 0.4
+    let reject = memory_verdict_value(std.json.Value.parse(r#"{"answers":{"memory":{"type":"noul","probability":0.89}}}"#) ?? .Null)
+    assert reject.present && reject.decision == "reject" && !reject.hasScope
+    let absent = memory_verdict_value(std.json.Value.parse(r#"{"answers":{}}"#) ?? .Null)
+    assert !absent.present && absent.decision == "absent"
+
+    assert has_memory_marker("remember that we use bun, never npm")
+    assert has_memory_marker("don't forget the convention")
+    assert has_memory_marker("dont forget this")
+    assert has_memory_marker("we use bun")
+    assert has_memory_marker("ALWAYS prefer this")
+    assert !has_memory_marker("what time is the standup?")
+    assert !has_memory_marker("re-member this")
+    assert !has_memory_marker("remembered")
+    assert decision_trim("short") == "short"
+    let trimmed = decision_trim("x".repeat(4001))
+    assert utf16_length(trimmed) == 4001 && trimmed.ends_with("…")
+    let exact = decision_trim("x".repeat(4000))
+    assert utf16_length(exact) == 4000 && !exact.ends_with("…")
+}

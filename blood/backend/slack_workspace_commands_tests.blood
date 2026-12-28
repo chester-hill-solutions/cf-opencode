@@ -1,0 +1,530 @@
+namespace aboiteau.backend
+
+// Blood tests for blood/backend/slack_workspace_commands.blood
+// (src/slack-workspace-commands.ts).
+
+priv fn sc_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn sc_str(value: std.json.Value, key: str) -> str {
+    match json_get(value, key) {
+        .Some(field) => match field {
+            .Str { value: text } => text,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn sc_bool(value: std.json.Value, key: str) -> bool {
+    match json_get(value, key) {
+        .Some(field) => match field {
+            .Bool { value: flag } => flag,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn sc_field(value: std.json.Value, key: str) -> std.json.Value {
+    json_get(value, key) ?? .Null
+}
+
+priv fn sc_call(op: str, input: [u8], mut out: [u8]) -> i32 {
+    if op == "decode" { return slack_decode_entities_abi(input, mut out) }
+    if op == "entry" { return slack_command_entry_abi(input, mut out) }
+    if op == "request_input" { return slack_command_request_input_abi(input, mut out) }
+    if op == "request_id" { return slack_command_request_id_abi(input, mut out) }
+    if op == "discard_id" { return slack_discard_request_id_abi(input, mut out) }
+    if op == "publish_id" { return slack_publish_request_id_abi(input, mut out) }
+    if op == "profile" { return slack_describe_profile_abi(input, mut out) }
+    if op == "status_reply" { return slack_status_reply_abi(input, mut out) }
+    if op == "retention_reply" { return slack_retention_reply_abi(input, mut out) }
+    if op == "parse_ws" { return slack_parse_workspace_abi(input, mut out) }
+    if op == "publish_kind" { return slack_publish_control_kind_abi(input, mut out) }
+    if op == "discard_reply" { return slack_discard_reply_abi(input, mut out) }
+    if op == "parse_repo" { return slack_parse_repo_abi(input, mut out) }
+    if op == "repo_reply" { return slack_repo_reply_abi(input, mut out) }
+    if op == "parse_check" { return slack_parse_check_abi(input, mut out) }
+    if op == "parse_pub" { return slack_parse_publication_abi(input, mut out) }
+    if op == "pub_reply" { return slack_publication_reply_abi(input, mut out) }
+    if op == "pub_status" { return slack_publish_status_reply_abi(input, mut out) }
+    if op == "preview" { return slack_publish_preview_reply_abi(input, mut out) }
+    if op == "publish_now" { return slack_publish_now_reply_abi(input, mut out) }
+    if op == "profile_response" { return slack_profile_response_abi(input, mut out) }
+    if op == "message" { return slack_message_abi(input, mut out) }
+    -99
+}
+
+priv fn sc_out(op: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = sc_call(op, std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sc_bytes_out(op: str, input: [u8]) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = sc_call(op, input, mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sc_code(op: str, input: str) -> i32 {
+    let out: [u8; 32768] = [0; 32768]
+    sc_call(op, std.bytes.of_str(input), mut out)
+}
+
+priv fn sc_tiny_code(op: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    sc_call(op, std.bytes.of_str(input), mut out)
+}
+
+priv fn sc_profile(retention: str, name_json: str, status: str) -> str {
+    r#"{"schemaVersion":1,"profileID":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","revision":1,"retention":__RETENTION__,"name":__NAME__,"status":__STATUS__}"#
+        .replace("__RETENTION__", std.json.encode<str>(retention))
+        .replace("__NAME__", name_json)
+        .replace("__STATUS__", std.json.encode<str>(status))
+}
+
+priv fn sc_default_profile() -> str {
+    sc_profile("persistent", "null", "active")
+}
+
+priv fn sc_check_out(name: str, raw: str) -> std.json.Value {
+    let input = r#"{"name":__NAME__,"rawArgs":__RAW__}"#
+        .replace("__NAME__", std.json.encode<str>(name))
+        .replace("__RAW__", std.json.encode<str>(raw))
+    let out = sc_value(sc_out("parse_check", input))
+    sc_field(out, "value")
+}
+
+priv fn sc_repo_out(raw: str) -> std.json.Value {
+    let out = sc_value(sc_out("parse_repo", std.json.encode<str>(raw)))
+    sc_field(out, "value")
+}
+
+priv fn sc_ws_out(raw: str) -> std.json.Value {
+    let out = sc_value(sc_out("parse_ws", std.json.encode<str>(raw)))
+    sc_field(out, "value")
+}
+
+priv fn sc_repo_reply_input(status: f64, ok: bool, has: bool, binding_json: str, selection_json: str) -> str {
+    r#"{"status":__STATUS__,"ok":__OK__,"hasWorkspaceRepository":__HAS__,"workspaceRepository":__BINDING__,"selection":__SELECTION__}"#
+        .replace("__STATUS__", format_number(status))
+        .replace("__OK__", if ok { "true" } else { "false" })
+        .replace("__HAS__", if has { "true" } else { "false" })
+        .replace("__BINDING__", binding_json)
+        .replace("__SELECTION__", selection_json)
+}
+
+priv fn sc_binding(status: str, base_commit_json: str) -> str {
+    r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":__STATUS__,"baseCommit":__BASE__}"#
+        .replace("__STATUS__", std.json.encode<str>(status))
+        .replace("__BASE__", base_commit_json)
+}
+
+priv fn sc_selection(repository: str, base: str, working: str) -> str {
+    r#"{"repository":__REPO__,"baseBranch":__BASE__,"workingBranch":__WORKING__}"#
+        .replace("__REPO__", std.json.encode<str>(repository))
+        .replace("__BASE__", std.json.encode<str>(base))
+        .replace("__WORKING__", std.json.encode<str>(working))
+}
+
+priv fn sc_preview_input(
+    available: bool,
+    read_ok: bool,
+    review_json: str,
+) -> str {
+    r#"{"reviewAvailable":__AVAILABLE__,"reviewReadOk":__READ__,"review":__REVIEW__}"#
+        .replace("__AVAILABLE__", if available { "true" } else { "false" })
+        .replace("__READ__", if read_ok { "true" } else { "false" })
+        .replace("__REVIEW__", review_json)
+}
+
+priv fn sc_preview_json(
+    repository_json: str,
+    head_json: str,
+    checks_json: str,
+    coverage_json: str,
+    publication_json: str,
+) -> str {
+    r#"{"review":__REVIEW__,"publication":__PUB__}"#
+        .replace("__REVIEW__", r#"{"repository":__REPO__,"head":__HEAD__,"checks":__CHECKS__,"coverage":__COVERAGE__}"#
+            .replace("__REPO__", repository_json)
+            .replace("__HEAD__", head_json)
+            .replace("__CHECKS__", checks_json)
+            .replace("__COVERAGE__", coverage_json))
+        .replace("__PUB__", publication_json)
+}
+
+// --- entity decoding ---
+
+test "slack_workspace_commands slack entities decode exactly &amp; &lt; &gt; once and leave everything else literal" {
+    assert decode_slack_command_entities_text("") == ""
+    assert decode_slack_command_entities_text("&amp;") == "&"
+    assert decode_slack_command_entities_text("&lt;") == "<"
+    assert decode_slack_command_entities_text("&gt;") == ">"
+    assert decode_slack_command_entities_text("&amp;lt;") == "&lt;"
+    assert decode_slack_command_entities_text("&amp;amp;") == "&amp;"
+    assert decode_slack_command_entities_text("&lt;x&gt;") == "<x>"
+    assert decode_slack_command_entities_text("a &amp; b &lt;c&gt; d") == "a & b <c> d"
+    assert decode_slack_command_entities_text("&amp;&lt;&gt;&amp;") == "&<>&"
+    assert decode_slack_command_entities_text("&quot;") == "&quot;"
+    assert decode_slack_command_entities_text("&amp") == "&amp"
+    assert decode_slack_command_entities_text("&AMP;") == "&AMP;"
+    assert decode_slack_command_entities_text("&lt;&amp;") == "<&"
+    assert decode_slack_command_entities_text("café &amp; 🧪") == "café & 🧪"
+    assert decode_slack_command_entities_text("literal;$(command)") == "literal;$(command)"
+    assert sc_out("decode", r#""a &amp; b &lt;c&gt;""#) == r#""a & b <c>""#
+    assert sc_out("decode", r#""&amp;amp;""#) == r#""&amp;""#
+    assert sc_code("decode", "5") == -2
+    assert sc_code("decode", "not json") == -2
+    assert sc_tiny_code("decode", r#""&amp;""#) == -1
+}
+
+// --- command entry ---
+
+test "slack_workspace_commands slack workspace command entry recognizes exactly the five commands and reports unavailability" {
+    let names: [str; 5] = ["workspace", "repo", "check", "checks", "publish"]
+    for name in names {
+        let out = sc_value(sc_out("entry", r#"{"name":__NAME__,"servicesAvailable":true}"#.replace("__NAME__", std.json.encode<str>(name))))
+        assert sc_bool(out, "ok")
+        let value = sc_field(out, "value")
+        assert sc_str(value, "command") == name
+        assert sc_bool(value, "handled")
+        assert sc_str(value, "reply") == ""
+    }
+    let unavailable = sc_value(sc_out("entry", r#"{"name":"repo","servicesAvailable":false}"#))
+    assert sc_bool(sc_field(unavailable, "value"), "handled")
+    assert sc_str(sc_field(unavailable, "value"), "reply") == "Workspace controls are unavailable here. No repository, check or prompt was started."
+    let unknown = sc_value(sc_out("entry", r#"{"name":"model","servicesAvailable":true}"#))
+    assert !sc_bool(sc_field(unknown, "value"), "handled")
+    assert sc_str(sc_field(unknown, "value"), "command") == ""
+    assert sc_str(sc_field(unknown, "value"), "reply") == ""
+    let upper = sc_value(sc_out("entry", r#"{"name":"Repo","servicesAvailable":true}"#))
+    assert !sc_bool(sc_field(upper, "value"), "handled")
+    assert sc_code("entry", "{}") == -2
+    assert sc_code("entry", r#"{"name":5,"servicesAvailable":true}"#) == -2
+    assert sc_code("entry", r#"{"name":"repo","servicesAvailable":"yes"}"#) == -2
+    assert sc_tiny_code("entry", r#"{"name":"repo","servicesAvailable":false}"#) == -1
+}
+
+// --- request identity ---
+
+test "slack_workspace_commands slack workspace request IDs are deterministic conversation-scoped UUIDv8 values with known digests" {
+    let discard_a = sc_value(sc_out("discard_id", r#"{"conversationKey":"C1:100.1","eventID":"Ev1"}"#))
+    assert sc_bool(discard_a, "ok")
+    assert sc_str(discard_a, "error") == ""
+    assert sc_str(discard_a, "value") == "e754c44d-96ca-8841-b01e-9d9abea4ad59"
+    let discard_again = sc_value(sc_out("discard_id", r#"{"conversationKey":"C1:100.1","eventID":"Ev1"}"#))
+    assert sc_str(discard_again, "value") == "e754c44d-96ca-8841-b01e-9d9abea4ad59"
+    let discard_b = sc_value(sc_out("discard_id", r#"{"conversationKey":"C1:100.1","eventID":"Ev2"}"#))
+    assert sc_str(discard_b, "value") == "8dce6e00-4432-8c76-bcb1-a6cb83df74fd"
+    let discard_c = sc_value(sc_out("discard_id", r#"{"conversationKey":"C2:100.1","eventID":"Ev1"}"#))
+    assert sc_str(discard_c, "value") == "e28aea52-2583-8791-a6f5-f5549d521f4c"
+    assert sc_str(discard_a, "value") != sc_str(discard_b, "value")
+    assert sc_str(discard_a, "value") != sc_str(discard_c, "value")
+    let publish_a = sc_value(sc_out("publish_id", r#"{"conversationKey":"C1:100.1","eventID":"Ev1"}"#))
+    assert sc_str(publish_a, "value") == "9c1058d4-1ce4-8c53-86eb-3dbc8c8c838e"
+    let publish_generic = sc_value(sc_out("request_id", r#"{"command":"publish","conversationKey":"C1:100.1","eventID":"Ev1"}"#))
+    assert sc_str(publish_generic, "value") == "9c1058d4-1ce4-8c53-86eb-3dbc8c8c838e"
+    let discard_generic = sc_value(sc_out("request_id", r#"{"command":"discard","conversationKey":"C1:100.1","eventID":"Ev1"}"#))
+    assert sc_str(discard_generic, "value") == "e754c44d-96ca-8841-b01e-9d9abea4ad59"
+}
+
+test "slack_workspace_commands slack workspace request ID canonical input matches JSON.stringify and validation refuses bad inputs" {
+    let canonical = sc_value(sc_out("request_input", r#"{"command":"discard","conversationKey":"C1:100.1","eventID":"Ev1"}"#))
+    assert sc_bool(canonical, "ok")
+    assert sc_str(canonical, "value") == r#"["aboiteau.slack.workspace.discard.v1","C1:100.1","Ev1"]"#
+    let escaped = sc_value(sc_out("request_input", r#"{"command":"publish","conversationKey":"a\"b","eventID":"é"}"#))
+    assert sc_str(escaped, "value") == r#"["aboiteau.slack.workspace.publish.v1","a\"b","é"]"#
+
+    let invalid_inputs: [str; 6] = [
+        r#"{"command":"other","conversationKey":"C1","eventID":"Ev1"}"#,
+        r#"{"command":"discard","conversationKey":"","eventID":"Ev1"}"#,
+        r#"{"command":"discard","conversationKey":"C1","eventID":""}"#,
+        r#"{"command":"discard","conversationKey":"__K__","eventID":"Ev1"}"#.replace("__K__", "x".repeat(513)),
+        r#"{"command":"discard","conversationKey":"C1","eventID":"__E__"}"#.replace("__E__", "x".repeat(513)),
+        r#"{"command":"publish","conversationKey":"__K__","eventID":"__E__"}"#
+            .replace("__K__", "x".repeat(513))
+            .replace("__E__", "x".repeat(513)),
+    ]
+    for input in invalid_inputs {
+        let out = sc_value(sc_out("request_id", input))
+        assert !sc_bool(out, "ok")
+        assert sc_str(out, "error") == "Stable workspace command identity unavailable"
+        assert sc_str(out, "value") == ""
+    }
+    let max_ok = sc_value(sc_out("request_id", r#"{"command":"discard","conversationKey":"__K__","eventID":"__E__"}"#
+        .replace("__K__", "x".repeat(512)).replace("__E__", "x".repeat(512))))
+    assert sc_bool(max_ok, "ok")
+    assert sc_str(max_ok, "value").len() == 36
+
+    // String.length is UTF-16: 256 emoji are 512 code units (accepted), 257 are 514 (refused).
+    let emoji_ok = sc_value(sc_out("request_id", r#"{"command":"discard","conversationKey":"__K__","eventID":"Ev1"}"#.replace("__K__", "😀".repeat(256))))
+    assert sc_bool(emoji_ok, "ok")
+    let emoji_bad = sc_value(sc_out("request_id", r#"{"command":"discard","conversationKey":"__K__","eventID":"Ev1"}"#.replace("__K__", "😀".repeat(257))))
+    assert !sc_bool(emoji_bad, "ok")
+    assert sc_str(emoji_bad, "error") == "Stable workspace command identity unavailable"
+
+    assert sc_code("request_id", r#"{"command":"discard","conversationKey":"C1"}"#) == -2
+    assert sc_code("request_id", r#"{"command":1,"conversationKey":"C1","eventID":"E"}"#) == -2
+    assert sc_tiny_code("request_id", r#"{"command":"discard","conversationKey":"C1","eventID":"Ev1"}"#) == -1
+}
+
+// --- profile description and replies ---
+
+test "slack_workspace_commands describe_workspace_profile renders all retention/status/name variants with mrkdwn escaping" {
+    let persistent = describe_workspace_profile_text(WorkspaceProfileOut {
+        schemaVersion: 1.0, profileID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: 1.0,
+        retention: "persistent", name: .None, status: "active",
+    })
+    assert persistent == "Workspace: unnamed\nRetention: persistent (the default).\nFiles and sessions are retained when work finishes or goes idle. Promotion to persistent preserves existing work.\nDurable projects, scripts, analysis, documents and prototypes may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote."
+    assert persistent.contains("remain repository-free permanently")
+    assert persistent.contains("no git initialization, commit or remote")
+
+    let disposable = describe_workspace_profile_text(WorkspaceProfileOut {
+        schemaVersion: 1.0, profileID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: 2.0,
+        retention: "disposable", name: .Some("A & <B>"), status: "active",
+    })
+    assert disposable.contains("Workspace: A &amp; &lt;B&gt;")
+    assert disposable.contains("Retention: disposable.")
+    assert !disposable.contains("(the default)")
+    assert disposable.contains("Recovery checkpoints remain in use until explicit `!workspace discard`. Finishing work or going idle does not discard it.")
+
+    let discarding = describe_workspace_profile_text(WorkspaceProfileOut {
+        schemaVersion: 1.0, profileID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: 3.0,
+        retention: "persistent", name: .Some("Named"), status: "discarding",
+    })
+    assert discarding.contains("Workspace: Named")
+    assert discarding.contains("Retention: persistent (the default).")
+    assert discarding.contains("An explicit discard is pending; cleanup is not yet confirmed.")
+    assert !discarding.contains("Files and sessions are retained")
+
+    let discarding_disposable = describe_workspace_profile_text(WorkspaceProfileOut {
+        schemaVersion: 1.0, profileID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: 4.0,
+        retention: "disposable", name: .Some(""), status: "discarding",
+    })
+    assert discarding_disposable.contains("Workspace: unnamed")
+    assert discarding_disposable.contains("An explicit discard is pending; cleanup is not yet confirmed.")
+    assert !discarding_disposable.contains("Recovery checkpoints")
+
+    let exported = sc_value(sc_out("profile", sc_profile("disposable", r#""Name & <x>""#, "active")))
+    assert sc_bool(exported, "ok")
+    assert sc_str(exported, "value").contains("Workspace: Name &amp; &lt;x&gt;")
+    let status_reply = sc_value(sc_out("status_reply", sc_profile("persistent", "null", "active")))
+    assert sc_bool(status_reply, "ok")
+    assert sc_str(status_reply, "value").ends_with("\nUse `!workspace` for status, `!workspace persistent [name]` to keep work, `!workspace disposable [name]` for an explicitly disposable workspace, or `!workspace discard` to discard a disposable workspace.")
+    let retention_reply = sc_value(sc_out("retention_reply", sc_profile("disposable", r#""Scratch""#, "active")))
+    assert sc_bool(retention_reply, "ok")
+    assert sc_str(retention_reply, "value").ends_with("\nExisting files and session state were preserved. No runtime or model was started by this command.")
+
+    let invalid_profile = sc_value(sc_out("profile", sc_profile("persistent", "null", "active").replace("\"retention\":\"persistent\"", "\"retention\":\"forever\"")))
+    assert !sc_bool(invalid_profile, "ok")
+    assert sc_str(invalid_profile, "error") == "Invalid workspace profile"
+    let metadata_error = sc_value(sc_out("profile", "{}"))
+    assert !sc_bool(metadata_error, "ok")
+    assert sc_str(metadata_error, "error") == "Invalid workspace metadata"
+    assert sc_code("profile", "5") == -2
+    assert sc_tiny_code("profile", sc_profile("persistent", "null", "active")) == -1
+}
+
+// --- readSlackWorkspaceProfile envelope ---
+
+test "slack_workspace_commands slack_workspace_profile_response validates the body envelope and profile exactly" {
+    let valid_body = r#"{"ok":true,"body":{"workspace":__PROFILE__}}"#.replace("__PROFILE__", sc_profile("disposable", r#""Scratch""#, "active"))
+    let valid = sc_value(sc_out("profile_response", valid_body))
+    assert sc_bool(valid, "ok")
+    assert sc_str(valid, "error") == ""
+    let profile = sc_field(valid, "value")
+    assert sc_str(profile, "profileID") == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    assert sc_str(profile, "retention") == "disposable"
+    assert sc_str(profile, "name") == "Scratch"
+    assert sc_str(profile, "status") == "active"
+
+    let unavailable = sc_value(sc_out("profile_response", r#"{"ok":false,"body":{"workspace":null}}"#))
+    assert !sc_bool(unavailable, "ok")
+    assert sc_str(unavailable, "error") == "Workspace status unavailable"
+    for body in ["null", "[]", "true", "1", "\"text\""] {
+        let out = sc_value(sc_out("profile_response", r#"{"ok":true,"body":__BODY__}"#.replace("__BODY__", body)))
+        assert !sc_bool(out, "ok")
+        assert sc_str(out, "error") == "Workspace status unavailable"
+    }
+    for body in ["{}", r#"{"workspace":null}"#, r#"{"workspace":{}}"#] {
+        let out = sc_value(sc_out("profile_response", r#"{"ok":true,"body":__BODY__}"#.replace("__BODY__", body)))
+        assert !sc_bool(out, "ok")
+        assert sc_str(out, "error") == "Invalid workspace metadata"
+    }
+    let invalid_profile = sc_value(sc_out("profile_response", r#"{"ok":true,"body":{"workspace":__P__}}"#.replace("__P__", sc_profile("persistent", "null", "active").replace("\"profileID\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"", "\"profileID\":\"bad\""))))
+    assert !sc_bool(invalid_profile, "ok")
+    assert sc_str(invalid_profile, "error") == "Invalid workspace profile"
+    assert sc_code("profile_response", "[]") == -2
+    assert sc_tiny_code("profile_response", valid_body) == -1
+}
+
+// --- workspace control argument parsing and discard replies ---
+
+test "slack_workspace_commands parse_slack_workspace_command covers status, discard and persistence forms" {
+    let status = sc_ws_out("")
+    assert sc_str(status, "kind") == "status"
+    assert sc_str(sc_ws_out("   "), "kind") == "status"
+    assert sc_str(sc_ws_out("status"), "kind") == "status"
+    assert sc_str(sc_ws_out(" status "), "kind") == "status"
+    assert sc_str(sc_ws_out("discard"), "kind") == "discard"
+    assert sc_str(sc_ws_out("  discard  "), "kind") == "discard"
+
+    let persistent = sc_ws_out("persistent")
+    assert sc_str(persistent, "kind") == "retention"
+    assert sc_str(persistent, "retention") == "persistent"
+    assert json_get(persistent, "name") is .Some(.Null)
+    let disposable = sc_ws_out("disposable One-off analysis")
+    assert sc_str(disposable, "kind") == "retention"
+    assert sc_str(disposable, "retention") == "disposable"
+    assert sc_str(disposable, "name") == "One-off analysis"
+    let named = sc_ws_out("persistent\tResearch  notes")
+    assert sc_str(named, "name") == "Research  notes"
+    let encoded = sc_ws_out("disposable A &amp; B")
+    assert sc_str(encoded, "name") == "A & B"
+    let max_name = sc_ws_out("persistent ${"x".repeat(80)}")
+    assert sc_str(max_name, "kind") == "retention"
+    assert sc_str(max_name, "name").len() == 80
+
+    let usage = sc_ws_out("temporary")
+    assert sc_str(usage, "kind") == "usage"
+    assert sc_str(usage, "message").starts_with("Use `!workspace` for status")
+    assert sc_str(sc_ws_out("discard now"), "kind") == "usage"
+    assert sc_str(sc_ws_out("delete"), "kind") == "usage"
+    assert sc_str(sc_ws_out("persistently"), "kind") == "usage"
+
+    let invalid_name = sc_ws_out("persistent ${"x".repeat(81)}")
+    assert sc_str(invalid_name, "kind") == "invalid_name"
+    assert sc_str(invalid_name, "message").starts_with("Workspace names must be 1–80 characters without control characters.")
+    let newline = sc_ws_out("disposable bad\nname")
+    assert sc_str(newline, "kind") == "invalid_name"
+    let control = sc_ws_out("disposable bad\u{0001}name")
+    assert sc_str(control, "kind") == "invalid_name"
+    let del_char = sc_ws_out("disposable bad\u{007f}name")
+    assert sc_str(del_char, "kind") == "invalid_name"
+    let blank = sc_ws_out("persistent ${"   "}")
+    assert sc_str(blank, "kind") == "status" || sc_str(blank, "kind") == "retention"
+
+    assert sc_code("parse_ws", "true") == -2
+    assert sc_tiny_code("parse_ws", r#""persistent""#) == -1
+}
+
+test "slack_workspace_commands slack_workspace_discard_reply maps every discard outcome and the persistent refusal branch" {
+    let cases: [str; 8] = [
+        "identity_invalid", "prior_unavailable", "prior_complete", "pending_unavailable",
+        "not_confirmed", "complete", "pending", "not_confirmed",
+    ]
+    let expected: [str; 8] = [
+        "Discard requires a stable command identity. No discard was requested.",
+        "Discard status could not be verified. No new discard was requested; inspect `!workspace`.",
+        "Previously completed discard acknowledged. No new workspace was discarded. Slack conversation and financial records are retained.",
+        "Pending discard could not be verified. No new discard was requested; inspect `!workspace`.",
+        "Discard was not confirmed. This workspace is persistent: explicitly mark it disposable first with `!workspace disposable`, then use `!workspace discard`.",
+        "Disposable workspace discarded. Slack conversation and financial records are retained.",
+        "Discard is pending; cleanup is not yet confirmed. Inspect `!workspace` for status.",
+        "Discard was not confirmed. The workspace may have changed or have unfinished work; inspect `!workspace` and `!status` before retrying.",
+    ]
+    for i in 0..cases.len() {
+        let input = if cases[i] == "not_confirmed" {
+            if i == 4 {
+                r#"{"outcome":"not_confirmed","priorPresent":false,"profileRetention":"persistent"}"#
+            } else {
+                r#"{"outcome":"not_confirmed","priorPresent":false,"profileRetention":"disposable"}"#
+            }
+        } else {
+            r#"{"outcome":"__OUTCOME__"}"#.replace("__OUTCOME__", cases[i])
+        }
+        let out = sc_value(sc_out("discard_reply", input))
+        assert sc_bool(out, "ok")
+        assert sc_str(out, "value") == expected[i]
+    }
+    let prior_persistent = sc_value(sc_out("discard_reply", r#"{"outcome":"not_confirmed","priorPresent":true,"profileRetention":"persistent"}"#))
+    assert sc_str(prior_persistent, "value") == "Discard was not confirmed. The workspace may have changed or have unfinished work; inspect `!workspace` and `!status` before retrying."
+    let missing_prior = sc_value(sc_out("discard_reply", r#"{"outcome":"not_confirmed","profileRetention":"persistent"}"#))
+    assert sc_str(missing_prior, "value").contains("This workspace is persistent")
+    let none_retention = sc_value(sc_out("discard_reply", r#"{"outcome":"not_confirmed","priorPresent":false,"profileRetention":null}"#))
+    assert sc_str(none_retention, "value").contains("The workspace may have changed")
+    let unknown = sc_value(sc_out("discard_reply", r#"{"outcome":"nope"}"#))
+    assert !sc_bool(unknown, "ok")
+    assert sc_str(unknown, "error") == "Unknown discard outcome."
+    assert sc_code("discard_reply", "{}") == -2
+    assert sc_tiny_code("discard_reply", r#"{"outcome":"complete"}"#) == -1
+}
+
+// --- repo command ---
+
+test "slack_workspace_commands parse_slack_repo_command handles inspect, plain URLs and Slack autolinks" {
+    let inspect = sc_repo_out("")
+    assert sc_str(inspect, "kind") == "inspect"
+    assert sc_str(sc_repo_out("   "), "kind") == "inspect"
+    assert sc_str(sc_repo_out("status"), "kind") == "inspect"
+    assert sc_str(sc_repo_out(" status "), "kind") == "inspect"
+
+    let plain = sc_repo_out("https://github.com/Example/Project.git main aboiteau/task")
+    assert sc_str(plain, "kind") == "selection"
+    assert sc_str(plain, "repository") == "https://github.com/example/project"
+    assert sc_str(plain, "baseBranch") == "main"
+    assert sc_str(plain, "workingBranch") == "aboiteau/task"
+    assert sc_str(plain, "message") == ""
+
+    let auto = sc_repo_out("<https://GitHub.com/Owner/Repo.git|My repository> main aboiteau/task")
+    assert sc_str(auto, "kind") == "selection"
+    assert sc_str(auto, "repository") == "https://github.com/owner/repo"
+    assert sc_str(auto, "baseBranch") == "main"
+    assert sc_str(auto, "workingBranch") == "aboiteau/task"
+    let bare_auto = sc_repo_out("<https://github.com/o/r> main task")
+    assert sc_str(bare_auto, "kind") == "selection"
+    assert sc_str(bare_auto, "repository") == "https://github.com/o/r"
+    let encoded_label = sc_repo_out("<https://github.com/o/r|A &amp; B> main task")
+    assert sc_str(encoded_label, "kind") == "selection"
+}
+
+test "slack_workspace_commands parse_slack_repo_command separates regex usage from unsupported selections and never echoes secrets" {
+    let usage_inputs: [str; 10] = [
+        "https://github.com/o/r main",
+        "https://github.com/o/r",
+        "main task",
+        "<https://github.com/o/r|label> main task extra",
+        "<https://> main task",
+        "<https://github.com/o/r|${"x".repeat(201)}> main task",
+        "https://github.com/o/r main task extra",
+        "<https://github.com/o/r|label> main",
+        "HTTP://github.com/o/r main task",
+        "https://github.com/o/r main <task>",
+    ]
+    for raw in usage_inputs {
+        let out = sc_repo_out(raw)
+        assert sc_str(out, "kind") == "usage"
+        assert sc_str(out, "message") == "To register an optional root repository before work starts, use `!repo https://github.com/owner/repo main aboiteau/task-123`. Use `!repo` to inspect this workspace."
+        assert sc_str(out, "repository") == ""
+    }
+
+    let unsupported_inputs: [str; 8] = [
+        "https://user:SECRET@github.com/o/r main task",
+        "https://github.com/o/r --upload-pack=evil task",
+        "https://github.com/o/r main main",
+        "https://github.com/o/r.git.git main task",
+        "https://github.com/o/r main refs/heads/task",
+        "https://github.com/o/r main .hidden",
+        "https://github.com/o/r main bad..branch",
+        "<https://user:SECRET@github.com/o/r|label> main task",
+    ]
+    for raw in unsupported_inputs {
+        let out = sc_repo_out(raw)
+        assert sc_str(out, "kind") == "unsupported"
+        assert sc_str(out, "message") == "Repository or branch is unsupported. Use a GitHub HTTPS URL without credentials and distinct plain branch names. To register an optional root repository before work starts, use `!repo https://github.com/owner/repo main aboiteau/task-123`. Use `!repo` to inspect this workspace."
+        assert !sc_str(out, "message").contains("SECRET")
+        assert !sc_str(out, "repository").contains("SECRET")
+    }
+
+    // Exactly 200 UTF-16 units is accepted in a label; 201 is usage.
+    let label200 = sc_repo_out("<https://github.com/o/r|${"x".repeat(200)}> main task")
+    assert sc_str(label200, "kind") == "selection"
+    let label201 = sc_repo_out("<https://github.com/o/r|${"x".repeat(201)}> main task")
+    assert sc_str(label201, "kind") == "usage"
+}

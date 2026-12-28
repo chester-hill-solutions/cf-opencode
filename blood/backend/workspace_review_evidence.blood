@@ -1,0 +1,435 @@
+namespace aboiteau.backend
+
+// Portable review-evidence logic from src/workspace-review-evidence.ts.
+//
+// Each exported wrapper receives one JSON document and writes a JSON result
+// envelope into the caller's output buffer:
+//   review_evidence_marker:
+//     input  { "requestID": str, "commit": str }
+//     output { "ok": bool, "error": str, "value": str }
+//   parse_review_evidence_record:
+//     input  ReviewEvidenceRecord candidate (any JSON value)
+//     output { "ok": bool, "error": str, "value": ReviewEvidenceRecord }
+//   compose_review_evidence:
+//     input  { "requestID": str, "repository": str, "branch": str,
+//              "baseBranch": str, "base": str, "commit": str, "tree": str,
+//              "pullRequest": { "number": number, "url": str, "draft": bool },
+//              "publishedAt": number, "checksState": str, "checks": [Check],
+//              "now": number }
+//     output { "ok": bool, "error": str, "value": ReviewEvidenceRecord }
+//   summarize_review_evidence:
+//     input  ReviewEvidenceRecord
+//     output { "ok": bool, "error": str,
+//              "value": { "state": str, "commit": str, "tree": str,
+//                         "commentURL": str | null } }
+//   format_review_evidence_comment:
+//     input  ReviewEvidenceRecord
+//     output { "ok": bool, "error": str, "value": str }
+//
+// Malformed UTF-8 or JSON returns -2. A too-small output buffer returns -1.
+// Every semantic validation failure (the equivalent of WorkspacePublicationError
+// with code INVALID_PUBLICATION) returns a JSON envelope with ok=false and
+// error="Publication metadata is invalid.". On failure, value is "" or the
+// empty record/summary with all fields present.
+
+pub const REVIEW_EVIDENCE_INVALID_ERROR: str = "Publication metadata is invalid."
+pub const REVIEW_EVIDENCE_MAX_CHECKS: u64 = 64
+pub const REVIEW_EVIDENCE_MAX_SHOWN_CHECKS: u64 = 20
+pub const REVIEW_EVIDENCE_MAX_BODY: u64 = 12000
+pub const REVIEW_EVIDENCE_MAX_ARGV_CELL: u64 = 240
+pub const REVIEW_EVIDENCE_MAX_ARGV_LENGTH: u64 = 64
+pub const REVIEW_EVIDENCE_MAX_ARG_LENGTH: u64 = 2048
+pub const REVIEW_EVIDENCE_MAX_ARGV_BYTES: u64 = 8192
+pub const REVIEW_EVIDENCE_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+pub const REVIEW_EVIDENCE_MIN_EXIT_CODE: f64 = -2_147_483_648.0
+pub const REVIEW_EVIDENCE_MAX_EXIT_CODE: f64 = 2_147_483_647.0
+
+pub const REVIEW_EVIDENCE_STATUSES: [str; 5] = ["requested", "exported", "queued", "claimed", "completed"]
+pub const REVIEW_EVIDENCE_OUTCOMES: [str; 7] =
+    ["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"]
+pub const REVIEW_EVIDENCE_CLEANUPS: [str; 3] = ["confirmed", "reconciled", "unconfirmed"]
+pub const REVIEW_EVIDENCE_DELIVERIES: [str; 3] = ["pending", "delivered", "failed"]
+pub const REVIEW_EVIDENCE_CHECKS_STATES: [str; 2] = ["available", "unavailable"]
+
+pub const REVIEW_EVIDENCE_MARKER_FIELDS: [str; 2] = ["requestID", "commit"]
+pub const REVIEW_EVIDENCE_PULL_FIELDS: [str; 3] = ["number", "url", "draft"]
+pub const REVIEW_EVIDENCE_CHECK_FIELDS: [str; 8] = [
+    "requestID", "argv", "status", "outcome", "exitCode", "finishedAt", "provenance", "cleanup",
+]
+pub const REVIEW_EVIDENCE_RECORD_FIELDS: [str; 17] = [
+    "schemaVersion", "requestID", "repository", "branch", "baseBranch", "base", "commit",
+    "tree", "pullRequest", "publishedAt", "checksState", "checks", "delivery", "commentID",
+    "commentURL", "attempts", "updatedAt",
+]
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewEvidencePullRequestOut {
+    number: f64
+    url: str
+    draft: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewEvidenceCheckOut {
+    requestID: str
+    argv: Vec<str>
+    status: str
+    outcome: Option<str>
+    exitCode: Option<f64>
+    finishedAt: Option<f64>
+    provenance: Option<str>
+    cleanup: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewEvidenceRecordOut {
+    schemaVersion: f64
+    requestID: str
+    repository: str
+    branch: str
+    baseBranch: str
+    base: str
+    commit: str
+    tree: str
+    pullRequest: ReviewEvidencePullRequestOut
+    publishedAt: f64
+    checksState: str
+    checks: Vec<ReviewEvidenceCheckOut>
+    delivery: str
+    commentID: Option<f64>
+    commentURL: Option<str>
+    attempts: f64
+    updatedAt: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewEvidenceSummaryOut {
+    state: str
+    commit: str
+    tree: str
+    commentURL: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewEvidenceTextResult {
+    ok: bool
+    error: str
+    value: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewEvidenceSummaryResult {
+    ok: bool
+    error: str
+    value: ReviewEvidenceSummaryOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewEvidenceRecordResult {
+    ok: bool
+    error: str
+    value: ReviewEvidenceRecordOut
+}
+
+priv struct EvidenceNullableText {
+    is_null: bool
+    value: str
+}
+
+@derive(Copy)
+priv struct EvidenceNullableNumber {
+    is_null: bool
+    value: f64
+}
+
+priv fn review_evidence_empty_pull() -> ReviewEvidencePullRequestOut {
+    ReviewEvidencePullRequestOut { number: 0.0, url: "", draft: false }
+}
+
+priv fn review_evidence_empty_record() -> ReviewEvidenceRecordOut {
+    ReviewEvidenceRecordOut {
+        schemaVersion: 1.0,
+        requestID: "",
+        repository: "",
+        branch: "",
+        baseBranch: "",
+        base: "",
+        commit: "",
+        tree: "",
+        pullRequest: review_evidence_empty_pull(),
+        publishedAt: 0.0,
+        checksState: "",
+        checks: [],
+        delivery: "",
+        commentID: .None,
+        commentURL: .None,
+        attempts: 0.0,
+        updatedAt: 0.0,
+    }
+}
+
+priv fn review_evidence_empty_summary() -> ReviewEvidenceSummaryOut {
+    ReviewEvidenceSummaryOut { state: "", commit: "", tree: "", commentURL: .None }
+}
+
+priv fn review_evidence_text_failure() -> ReviewEvidenceTextResult {
+    ReviewEvidenceTextResult { ok: false, error: REVIEW_EVIDENCE_INVALID_ERROR.clone(), value: "" }
+}
+
+priv fn review_evidence_record_failure() -> ReviewEvidenceRecordResult {
+    ReviewEvidenceRecordResult {
+        ok: false,
+        error: REVIEW_EVIDENCE_INVALID_ERROR.clone(),
+        value: review_evidence_empty_record(),
+    }
+}
+
+priv fn review_evidence_summary_failure() -> ReviewEvidenceSummaryResult {
+    ReviewEvidenceSummaryResult {
+        ok: false,
+        error: REVIEW_EVIDENCE_INVALID_ERROR.clone(),
+        value: review_evidence_empty_summary(),
+    }
+}
+
+priv fn review_evidence_in_list(value: str, allowed: [str]) -> bool {
+    for item in allowed {
+        if value == item { return true }
+    }
+    false
+}
+
+/// True only for a JSON object with exactly the allowed keys.
+priv fn review_evidence_has_exact_fields(cursor: std.json.Cursor, allowed: [str]) -> bool {
+    if (cursor.kind() ?? .Null) != .Object { return false }
+    if !cursor_only_fields(cursor, allowed) { return false }
+    cursor_field_count(cursor) == allowed.len()
+}
+
+/// Exact ^https://github\.com/\S+$ (JS \S excludes every JS whitespace code point).
+pub fn review_evidence_pull_url(text: str) -> bool {
+    if !is_publication_pull_url(text) { return false }
+    for c in text.chars() {
+        if is_js_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn review_evidence_pattern_text(text: str, pattern: i32) -> bool {
+    if pattern == 3 { return review_evidence_pull_url(text) }
+    publication_string_text(text, pattern)
+}
+
+priv fn review_evidence_required_string(root: std.json.Cursor, key: str, pattern: i32) -> Option<str> {
+    let text = match cursor_string(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !review_evidence_pattern_text(text, pattern) { return .None }
+    .Some(text)
+}
+
+priv fn review_evidence_required_bounded(root: std.json.Cursor, key: str, max: u64) -> Option<str> {
+    let text = match cursor_string(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if utf16_length(text) > max { return .None }
+    .Some(text)
+}
+
+priv fn review_evidence_required_enum(root: std.json.Cursor, key: str, allowed: [str]) -> Option<str> {
+    let text = match cursor_string(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !review_evidence_in_list(text, allowed) { return .None }
+    .Some(text)
+}
+
+priv fn review_evidence_nullable_enum(root: std.json.Cursor, key: str, allowed: [str]) -> Option<EvidenceNullableText> {
+    let field = match cursor_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match field.kind() ?? .Null {
+        .Null => .Some(EvidenceNullableText { is_null: true, value: "" }),
+        .Str => {
+            let text = try { field.as_str()? } catch { std.json.Bad { .. } => { return .None } }
+            if !review_evidence_in_list(text, allowed) { return .None }
+            .Some(EvidenceNullableText { is_null: false, value: text })
+        },
+        _ => .None,
+    }
+}
+
+priv fn review_evidence_nullable_bounded(root: std.json.Cursor, key: str, max: u64) -> Option<EvidenceNullableText> {
+    let field = match cursor_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match field.kind() ?? .Null {
+        .Null => .Some(EvidenceNullableText { is_null: true, value: "" }),
+        .Str => {
+            let text = try { field.as_str()? } catch { std.json.Bad { .. } => { return .None } }
+            if utf16_length(text) > max { return .None }
+            .Some(EvidenceNullableText { is_null: false, value: text })
+        },
+        _ => .None,
+    }
+}
+
+priv fn review_evidence_nullable_pattern(root: std.json.Cursor, key: str, pattern: i32) -> Option<EvidenceNullableText> {
+    let field = match cursor_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match field.kind() ?? .Null {
+        .Null => .Some(EvidenceNullableText { is_null: true, value: "" }),
+        .Str => {
+            let text = try { field.as_str()? } catch { std.json.Bad { .. } => { return .None } }
+            if !review_evidence_pattern_text(text, pattern) { return .None }
+            .Some(EvidenceNullableText { is_null: false, value: text })
+        },
+        _ => .None,
+    }
+}
+
+priv fn review_evidence_nullable_integer(
+    root: std.json.Cursor,
+    key: str,
+    minimum: f64,
+    maximum: f64,
+) -> Option<EvidenceNullableNumber> {
+    let field = match cursor_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match field.kind() ?? .Null {
+        .Null => .Some(EvidenceNullableNumber { is_null: true, value: 0.0 }),
+        .Number => {
+            let number = match cursor_safe_integer(field) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if number < minimum || number > maximum { return .None }
+            .Some(EvidenceNullableNumber { is_null: false, value: number })
+        },
+        _ => .None,
+    }
+}
+
+/// /[\u0000-\u001f\u007f]/ test on one string.
+pub fn review_evidence_has_forbidden_control(text: str) -> bool {
+    for c in text.chars() {
+        if c <= 0x1F || c == 0x7F { return true }
+    }
+    false
+}
+
+/// Port of parseWorkspaceCheckArgv(value) from src/workspace-check.ts.
+pub fn review_evidence_parse_argv_cursor(cursor: std.json.Cursor) -> Option<Vec<str>> {
+    if (cursor.kind() ?? .Null) != .Array { return .None }
+    let argv: Vec<str> = []
+    let total_bytes: u64 = 0
+    let iter: std.json.Cursor = cursor
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if argv.len() >= REVIEW_EVIDENCE_MAX_ARGV_LENGTH { return .None }
+        let text = match item.kind() ?? .Null {
+            .Str => try { item.as_str()? } catch { std.json.Bad { .. } => { return .None } },
+            _ => { return .None }
+        }
+        if utf16_length(text) > REVIEW_EVIDENCE_MAX_ARG_LENGTH { return .None }
+        if review_evidence_has_forbidden_control(text) { return .None }
+        total_bytes += text.len()
+        if total_bytes > REVIEW_EVIDENCE_MAX_ARGV_BYTES { return .None }
+        argv.push(text)
+    }
+    if argv.len() == 0 { return .None }
+    if argv[0].len() == 0 { return .None }
+    if argv[0].byte(0) == '-' { return .None }
+    .Some(argv)
+}
+
+priv fn review_evidence_parse_pull_cursor(cursor: std.json.Cursor) -> Option<ReviewEvidencePullRequestOut> {
+    if !review_evidence_has_exact_fields(cursor, REVIEW_EVIDENCE_PULL_FIELDS) { return .None }
+    let number_field = match cursor_field(cursor, "number") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let number = match cursor_safe_integer(number_field) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    if number < 1.0 { return .None }
+    let url = match review_evidence_required_string(cursor, "url", 3) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let draft = match cursor_bool(cursor, "draft") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    .Some(ReviewEvidencePullRequestOut { number, url, draft })
+}
+
+priv fn review_evidence_parse_check_cursor(cursor: std.json.Cursor) -> Option<ReviewEvidenceCheckOut> {
+    if !review_evidence_has_exact_fields(cursor, REVIEW_EVIDENCE_CHECK_FIELDS) { return .None }
+    let request_id = match review_evidence_required_string(cursor, "requestID", 1) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let argv_cursor = match cursor_field(cursor, "argv") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let argv = match review_evidence_parse_argv_cursor(argv_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let status = match review_evidence_required_enum(cursor, "status", REVIEW_EVIDENCE_STATUSES) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let outcome_read = match review_evidence_nullable_enum(cursor, "outcome", REVIEW_EVIDENCE_OUTCOMES) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let outcome: Option<str> = if outcome_read.is_null { .None } else { .Some(outcome_read.value.clone()) };
+    let exit_read = match review_evidence_nullable_integer(
+        cursor, "exitCode", REVIEW_EVIDENCE_MIN_EXIT_CODE, REVIEW_EVIDENCE_MAX_EXIT_CODE) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let exit_code: Option<f64> = if exit_read.is_null { .None } else { .Some(exit_read.value) };
+    let finished_read = match review_evidence_nullable_integer(
+        cursor, "finishedAt", 0.0, REVIEW_EVIDENCE_MAX_SAFE_INTEGER) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let finished_at: Option<f64> = if finished_read.is_null { .None } else { .Some(finished_read.value) };
+    let provenance_read = match review_evidence_nullable_bounded(cursor, "provenance", 64u64) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let provenance: Option<str> = if provenance_read.is_null { .None } else { .Some(provenance_read.value.clone()) };
+    let cleanup_read = match review_evidence_nullable_enum(cursor, "cleanup", REVIEW_EVIDENCE_CLEANUPS) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let cleanup: Option<str> = if cleanup_read.is_null { .None } else { .Some(cleanup_read.value.clone()) };
+    .Some(ReviewEvidenceCheckOut {
+        requestID: request_id,
+        argv,
+        status,
+        outcome,
+        exitCode: exit_code,
+        finishedAt: finished_at,
+        provenance,
+        cleanup,
+    })
+}

@@ -1,0 +1,423 @@
+namespace aboiteau.backend
+
+priv fn publication_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn publication_request_parse(text: str) -> PublicationRequestOut {
+    parse_publication_request_bytes(std.bytes.of_str(text))
+}
+
+priv fn publication_request_export_code(text: str) -> i32 {
+    let out: [u8; 16384] = [0; 16384]
+    publication_parse_request_abi(std.bytes.of_str(text), mut out)
+}
+
+priv fn publication_request_export(text: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = publication_parse_request_abi(std.bytes.of_str(text), mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn publication_repository_export(text: str) -> str {
+    let out: [u8; 1024] = [0; 1024]
+    let n = publication_repository_identity_abi(std.bytes.of_str(text), mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn publication_matching_export_code(text: str) -> i32 {
+    let out: [u8; 4096] = [0; 4096]
+    publication_matching_branch_abi(std.bytes.of_str(text), mut out)
+}
+
+priv fn publication_matching_export(text: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = publication_matching_branch_abi(std.bytes.of_str(text), mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn publication_pull_export_code(text: str) -> i32 {
+    let out: [u8; 4096] = [0; 4096]
+    publication_github_pull_abi(std.bytes.of_str(text), mut out)
+}
+
+priv fn publication_pull_export(text: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = publication_github_pull_abi(std.bytes.of_str(text), mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "publication request parses minimal and full payloads" {
+    let request_id = "11111111-1111-4111-8111-111111111111"
+    let binding_id = "22222222-2222-4222-8222-222222222222"
+    let base = "a".repeat(40)
+    let commit = "b".repeat(40)
+    let tree = "c".repeat(40)
+    let remote = "d".repeat(40)
+
+    let minimal_input = r#"{"requestID":"__ID__"}"#.replace("__ID__", request_id)
+    let minimal = publication_request_parse(minimal_input)
+    assert minimal.ok && minimal.code == "" && minimal.message == "" && minimal.requestID == request_id
+    assert minimal.revision == .None && minimal.title == .None && minimal.body == .None
+    let minimal_json = r#"{"ok":true,"code":"","message":"","requestID":"__ID__"}"#.replace("__ID__", request_id)
+    assert publication_request_export(minimal_input) == minimal_json
+
+    let null_revision = r#"{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","remoteHead":null}"#
+        .replace("__BINDING__", binding_id).replace("__BASE__", base)
+        .replace("__COMMIT__", commit).replace("__TREE__", tree)
+    let full_input = r#"{"requestID":"__ID__","revision":__REVISION__,"title":"Title","body":"Body"}"#
+        .replace("__ID__", request_id).replace("__REVISION__", null_revision)
+    let full = publication_request_parse(full_input)
+    assert full.ok && full.requestID == request_id && full.title == .Some("Title") && full.body == .Some("Body")
+    assert full.revision == .Some(PublicationRevisionOut {
+        bindingID: binding_id.clone(), base: base.clone(), commit: commit.clone(), tree: tree.clone(), remoteHead: .None,
+    })
+    let full_json = r#"{"ok":true,"code":"","message":"","requestID":"__ID__","revision":{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","remoteHead":null},"title":"Title","body":"Body"}"#
+        .replace("__ID__", request_id).replace("__BINDING__", binding_id)
+        .replace("__BASE__", base).replace("__COMMIT__", commit).replace("__TREE__", tree)
+    assert publication_request_export(full_input) == full_json
+
+    let remote_revision = r#"{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","remoteHead":"__REMOTE__"}"#
+        .replace("__BINDING__", binding_id).replace("__BASE__", base)
+        .replace("__COMMIT__", commit).replace("__TREE__", tree).replace("__REMOTE__", remote)
+    let remote_input = r#"{"requestID":"__ID__","revision":__REVISION__}"#
+        .replace("__ID__", request_id).replace("__REVISION__", remote_revision)
+    let remote_parsed = publication_request_parse(remote_input)
+    assert remote_parsed.ok && remote_parsed.revision == .Some(PublicationRevisionOut {
+        bindingID: binding_id.clone(), base: base.clone(), commit: commit.clone(), tree: tree.clone(), remoteHead: .Some(remote.clone()),
+    })
+    let remote_json = r#"{"ok":true,"code":"","message":"","requestID":"__ID__","revision":{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","remoteHead":"__REMOTE__"}}"#
+        .replace("__ID__", request_id).replace("__BINDING__", binding_id)
+        .replace("__BASE__", base).replace("__COMMIT__", commit)
+        .replace("__TREE__", tree).replace("__REMOTE__", remote)
+    assert publication_request_export(remote_input) == remote_json
+}
+
+test "publication request rejects malformed shapes and unknown fields" {
+    let base = "a".repeat(40)
+    let commit = "b".repeat(40)
+    let tree = "c".repeat(40)
+    let binding_id = "22222222-2222-4222-8222-222222222222"
+    let generic = "Publication metadata is invalid."
+    let invalid_inputs: [str; 20] = [
+        "null",
+        "[]",
+        "true",
+        "1",
+        r#""text""#,
+        "{}",
+        r#"{"requestID":null}"#,
+        r#"{"requestID":123}"#,
+        r#"{"requestID":"not-a-uuid"}"#,
+        r#"{"requestID":"11111111-1111-4111-8111-11111111111A"}"#,
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","extra":true}"#,
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","extra":null}"#,
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","revision":null}"#,
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","revision":{}}"#,
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","revision":{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","remoteHead":""}}"#
+            .replace("__BINDING__", binding_id).replace("__BASE__", base).replace("__COMMIT__", commit).replace("__TREE__", tree),
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","revision":{"bindingID":"unknown","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","remoteHead":null}}"#
+            .replace("__BASE__", base).replace("__COMMIT__", commit).replace("__TREE__", tree),
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","revision":{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"short","remoteHead":null}}"#
+            .replace("__BINDING__", binding_id).replace("__BASE__", base).replace("__COMMIT__", commit),
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","revision":{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","remoteHead":null,"selectedAt":1}}"#
+            .replace("__BINDING__", binding_id).replace("__BASE__", base).replace("__COMMIT__", commit).replace("__TREE__", tree),
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","revision":{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__"}}"#
+            .replace("__BINDING__", binding_id).replace("__BASE__", base).replace("__COMMIT__", commit).replace("__TREE__", tree),
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","revision":{"bindingID":"__BINDING__","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","remoteHead":null,"title":"no"}}"#
+            .replace("__BINDING__", binding_id).replace("__BASE__", base).replace("__COMMIT__", commit).replace("__TREE__", tree),
+    ]
+    for input in invalid_inputs {
+        let parsed = publication_request_parse(input)
+        assert !parsed.ok && parsed.code == "INVALID_PUBLICATION" && parsed.message == generic
+        assert parsed.requestID == "" && parsed.revision == .None && parsed.title == .None && parsed.body == .None
+    }
+    let expected = r#"{"ok":false,"code":"INVALID_PUBLICATION","message":"Publication metadata is invalid."}"#
+    assert publication_request_export("null") == expected
+    assert publication_request_export(r#"{"requestID":"not-a-uuid"}"#) == expected
+
+    assert publication_request_export_code("{") == -2
+    assert publication_request_export_code("") == -2
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    let small: [u8; 4] = [0; 4]
+    assert publication_parse_request_abi(bad_utf8, mut small) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert publication_parse_request_abi(std.bytes.of_str(r#"{"requestID":"11111111-1111-4111-8111-111111111111"}"#), mut tiny) == -1
+}
+
+test "publication request text bounds and presence use UTF-16 units" {
+    let request_id = "11111111-1111-4111-8111-111111111111"
+    let title_message = "title must be 1–200 characters."
+    let body_message = "body must be 1–4000 characters."
+
+    let bad_titles: [str; 7] = [
+        r#"{"requestID":"__ID__","title":""}"#,
+        r#"{"requestID":"__ID__","title":"__LONG__"}"#,
+        r#"{"requestID":"__ID__","title":null}"#,
+        r#"{"requestID":"__ID__","title":1}"#,
+        r#"{"requestID":"__ID__","title":true}"#,
+        r#"{"requestID":"__ID__","title":[]}"#,
+        r#"{"requestID":"__ID__","title":{}}"#,
+    ]
+    for template in bad_titles {
+        let input = template.replace("__ID__", request_id).replace("__LONG__", "x".repeat(201))
+        let parsed = publication_request_parse(input)
+        assert !parsed.ok && parsed.code == "INVALID_PUBLICATION" && parsed.message == title_message
+    }
+    let bad_bodies: [str; 7] = [
+        r#"{"requestID":"__ID__","body":""}"#,
+        r#"{"requestID":"__ID__","body":"__LONG__"}"#,
+        r#"{"requestID":"__ID__","body":null}"#,
+        r#"{"requestID":"__ID__","body":1}"#,
+        r#"{"requestID":"__ID__","body":false}"#,
+        r#"{"requestID":"__ID__","body":[]}"#,
+        r#"{"requestID":"__ID__","body":{}}"#,
+    ]
+    for template in bad_bodies {
+        let input = template.replace("__ID__", request_id).replace("__LONG__", "x".repeat(4001))
+        let parsed = publication_request_parse(input)
+        assert !parsed.ok && parsed.code == "INVALID_PUBLICATION" && parsed.message == body_message
+    }
+    let title_only = publication_request_parse(r#"{"requestID":"__ID__","title":null}"#.replace("__ID__", request_id))
+    assert title_only.message == title_message
+    let body_only = publication_request_parse(r#"{"requestID":"__ID__","body":null}"#.replace("__ID__", request_id))
+    assert body_only.message == body_message
+    assert publication_request_export(r#"{"requestID":"__ID__","body":""}"#.replace("__ID__", request_id)) ==
+        r#"{"ok":false,"code":"INVALID_PUBLICATION","message":"body must be 1–4000 characters."}"#
+
+    // Present-but-empty title fails before an invalid body, and a bad revision fails before both.
+    let both = publication_request_parse(r#"{"requestID":"__ID__","title":"","body":""}"#.replace("__ID__", request_id))
+    assert both.message == title_message
+    let revision_first = publication_request_parse(r#"{"requestID":"__ID__","revision":null,"title":"","body":""}"#.replace("__ID__", request_id))
+    assert revision_first.message == "Publication metadata is invalid."
+
+    // Missing fields are omitted; explicit null is present and invalid.
+    let missing = publication_request_parse(r#"{"requestID":"__ID__"}"#.replace("__ID__", request_id))
+    assert missing.ok && missing.title == .None && missing.body == .None
+    let title_max = "x".repeat(200)
+    let body_max = "x".repeat(4000)
+    let at_limit = publication_request_parse(
+        r#"{"requestID":"__ID__","title":"__TITLE__","body":"__BODY__"}"#
+            .replace("__ID__", request_id).replace("__TITLE__", title_max).replace("__BODY__", body_max))
+    assert at_limit.ok && at_limit.title == .Some(title_max) && at_limit.body == .Some(body_max)
+
+    // Emoji are two UTF-16 code units: 100 fit in title, 2000 in body.
+    let emoji_title = "🙂".repeat(100)
+    let emoji_body = "🙂".repeat(2000)
+    let emoji_ok = publication_request_parse(
+        r#"{"requestID":"__ID__","title":"__TITLE__","body":"__BODY__"}"#
+            .replace("__ID__", request_id).replace("__TITLE__", emoji_title).replace("__BODY__", emoji_body))
+    assert emoji_ok.ok && emoji_ok.title == .Some(emoji_title) && emoji_ok.body == .Some(emoji_body)
+    let emoji_title_bad = publication_request_parse(
+        r#"{"requestID":"__ID__","title":"__TITLE__"}"#.replace("__ID__", request_id).replace("__TITLE__", "🙂".repeat(101)))
+    assert !emoji_title_bad.ok && emoji_title_bad.message == title_message
+    let emoji_body_bad = publication_request_parse(
+        r#"{"requestID":"__ID__","body":"__BODY__"}"#.replace("__ID__", request_id).replace("__BODY__", "🙂".repeat(2001)))
+    assert !emoji_body_bad.ok && emoji_body_bad.message == body_message
+}
+
+test "publication repository identity uses the exact GitHub URL pattern" {
+    let ok = repository_identity_text("https://github.com/chester-hill-solutions/callcaster")
+    assert ok.ok && ok.code == "" && ok.message == "" && ok.owner == "chester-hill-solutions" && ok.repo == "callcaster"
+    let dotted = repository_identity_text("https://github.com/a-b.c/d_e.1")
+    assert dotted.ok && dotted.owner == "a-b.c" && dotted.repo == "d_e.1"
+    let unicode = repository_identity_text("https://github.com/ü/€")
+    assert unicode.ok && unicode.owner == "ü" && unicode.repo == "€"
+    // JavaScript [^/]+ includes line terminators and punctuation; only '/' separates.
+    let newline_repo = repository_identity_text("https://github.com/a/b\n")
+    assert newline_repo.ok && newline_repo.owner == "a" && newline_repo.repo == "b\n"
+    let newline_owner = repository_identity_text("https://github.com/a\n/b")
+    assert newline_owner.ok && newline_owner.owner == "a\n" && newline_owner.repo == "b"
+    let query_repo = repository_identity_text("https://github.com/a/b?x=1#y")
+    assert query_repo.ok && query_repo.owner == "a" && query_repo.repo == "b?x=1#y"
+
+    let invalid: [str; 13] = [
+        "",
+        "https://github.com",
+        "https://github.com/",
+        "https://github.com/owner",
+        "https://github.com/owner/",
+        "https://github.com//repo",
+        "https://github.com/a/b/c",
+        "https://github.com/a/b/",
+        "https://github.com/a//b",
+        "http://github.com/a/b",
+        "https://GitHub.com/a/b",
+        "https://github.com:443/a/b",
+        " https://github.com/a/b",
+    ]
+    for repository in invalid {
+        let failed = repository_identity_text(repository)
+        assert !failed.ok && failed.code == "INVALID_PUBLICATION"
+        assert failed.message == "The bound repository is not a GitHub repository."
+        assert failed.owner == "" && failed.repo == ""
+    }
+
+    let quoted = "\"https://github.com/o/r\""
+    assert publication_repository_export(quoted) ==
+        r#"{"ok":true,"code":"","message":"","owner":"o","repo":"r"}"#
+    assert publication_repository_export("\"https://github.com/o\"") ==
+        r#"{"ok":false,"code":"INVALID_PUBLICATION","message":"The bound repository is not a GitHub repository.","owner":"","repo":""}"#
+    assert publication_repository_export_code("{") == -2
+    assert publication_repository_export_code("123") == -2
+    assert publication_repository_export_code("https://github.com/o/r") == -2
+}
+
+priv fn publication_repository_export_code(text: str) -> i32 {
+    let out: [u8; 1024] = [0; 1024]
+    publication_repository_identity_abi(std.bytes.of_str(text), mut out)
+}
+
+test "publication matching branch enforces reference grammar and exact prefix" {
+    let sha = "a".repeat(40)
+    let other = "b".repeat(40)
+    let sha64 = "c".repeat(64)
+    let branch = "aboiteau/task"
+    let exact = "refs/heads/aboiteau/task"
+    let reference = r#"{"ref":"__REF__","object":{"type":"commit","sha":"__SHA__"}}"#
+        .replace("__REF__", exact).replace("__SHA__", sha)
+    let longer = r#"{"ref":"__REF__","object":{"type":"commit","sha":"__SHA__"}}"#
+        .replace("__REF__", "${exact}-later").replace("__SHA__", other)
+    let reference64 = r#"{"ref":"__REF__","object":{"type":"commit","sha":"__SHA__"}}"#
+        .replace("__REF__", exact).replace("__SHA__", sha64)
+
+    let found = matching_branch_value(publication_value("[__REF__]".replace("__REF__", reference)), branch)
+    assert found.ok && found.code == "" && found.message == "" && found.present && found.sha == sha
+    let skipped = matching_branch_value(publication_value("[__LONGER__,__REF__]"
+        .replace("__LONGER__", longer).replace("__REF__", reference)), branch)
+    assert skipped.ok && skipped.present && skipped.sha == sha
+    let found64 = matching_branch_value(publication_value("[__REF__]".replace("__REF__", reference64)), branch)
+    assert found64.ok && found64.present && found64.sha == sha64
+    let only_longer = matching_branch_value(publication_value("[__LONGER__]".replace("__LONGER__", longer)), branch)
+    assert only_longer.ok && !only_longer.present && only_longer.sha == ""
+    let empty = matching_branch_value(publication_value("[]"), branch)
+    assert empty.ok && !empty.present && empty.sha == ""
+
+    let non_array: [str; 4] = ["null", "{}", r#""x""#, "1"]
+    for value in non_array {
+        let failed = matching_branch_value(publication_value(value), branch)
+        assert !failed.ok && failed.code == "GITHUB_UNAVAILABLE" && !failed.present
+        assert failed.message == "GitHub returned an unexpected branch reference result."
+    }
+
+    let malformed_entries: [str; 13] = [
+        "null",
+        "[]",
+        r#""x""#,
+        r#"{"ref":"refs/heads/aboiteau/task"}"#,
+        r#"{"ref":1,"object":{"type":"commit","sha":"__SHA__"}}"#,
+        r#"{"ref":"refs/heads/other","object":{"type":"commit","sha":"__SHA__"}}"#,
+        r#"{"ref":"refs/tags/aboiteau/task","object":{"type":"commit","sha":"__SHA__"}}"#,
+        r#"{"ref":"refs/heads/aboiteau/task-later","object":null}"#,
+        r#"{"ref":"refs/heads/aboiteau/task-later","object":[]}"#,
+        r#"{"ref":"refs/heads/aboiteau/task-later","object":{"type":"tag","sha":"__SHA__"}}"#,
+        r#"{"ref":"refs/heads/aboiteau/task-later","object":{"type":"commit"}}"#,
+        r#"{"ref":"refs/heads/aboiteau/task-later","object":{"type":"commit","sha":"short"}}"#,
+        r#"{"ref":"refs/heads/aboiteau/task-later","object":{"type":"commit","sha":"__UPPER__"}}"#,
+    ]
+    for entry in malformed_entries {
+        let expanded = entry.replace("__SHA__", sha).replace("__UPPER__", "A".repeat(40))
+        let failed = matching_branch_value(publication_value("[__ENTRY__]".replace("__ENTRY__", expanded)), branch)
+        assert !failed.ok && failed.code == "GITHUB_UNAVAILABLE" && failed.message == "GitHub returned an unexpected branch reference result."
+    }
+
+    let duplicate = matching_branch_value(publication_value("[__REF__,__REF__]".replace("__REF__", reference)), branch)
+    assert !duplicate.ok && duplicate.code == "GITHUB_UNAVAILABLE" && duplicate.message == "GitHub returned an unexpected branch reference result."
+
+    let export_input = r#"{"matches":[__LONGER__,__REF__],"branch":"aboiteau/task"}"#
+        .replace("__LONGER__", longer).replace("__REF__", reference)
+    let export_expected = r#"{"ok":true,"code":"","message":"","present":true,"sha":"__SHA__"}"#.replace("__SHA__", sha)
+    assert publication_matching_export(export_input) == export_expected
+    let absent_input = r#"{"matches":[__LONGER__],"branch":"aboiteau/task"}"#.replace("__LONGER__", longer)
+    assert publication_matching_export(absent_input) == r#"{"ok":true,"code":"","message":"","present":false,"sha":""}"#
+    assert publication_matching_export_code("{") == -2
+    assert publication_matching_export_code(r#"{"matches":[]}"#) == -2
+    assert publication_matching_export_code(r#"{"matches":[],"branch":1}"#) == -2
+    assert publication_matching_export_code(r#"{"matches":null,"branch":"x"}"#) > 0
+    assert publication_matching_export(r#"{"matches":null,"branch":"x"}"#) ==
+        r#"{"ok":false,"code":"GITHUB_UNAVAILABLE","message":"GitHub returned an unexpected branch reference result.","present":false,"sha":""}"#
+}
+
+test "publication github pull validates fields and reviewed identity" {
+    let pull_plain = r#"{"number":7,"html_url":"https://github.com/o/r/pull/7","draft":true}"#
+    let plain = github_pull_value(publication_value(pull_plain), "o", "r", "branch", .None)
+    assert plain.ok && plain.code == "" && plain.message == "" && plain.number == 7.0
+    assert plain.url == "https://github.com/o/r/pull/7" && plain.draft
+    let draft_false = github_pull_value(
+        publication_value(r#"{"number":1,"html_url":"https://github.com/o/r/pull/1","draft":false}"#), "o", "r", "branch", .None)
+    assert draft_false.ok && draft_false.number == 1.0 && !draft_false.draft
+    let invalid_identity_ignored = github_pull_value(
+        publication_value(r#"{"number":2,"html_url":"https://github.com/o/r/pull/2","draft":true,"head":null,"base":123}"#),
+        "o", "r", "branch", .None)
+    assert invalid_identity_ignored.ok
+
+    let failed_value = "GitHub returned an unexpected pull request."
+    let bad_pulls: [str; 17] = [
+        "null",
+        "[]",
+        r#""x""#,
+        "{}",
+        r#"{"html_url":"https://github.com/o/r/pull/7","draft":true}"#,
+        r#"{"number":0,"html_url":"https://github.com/o/r/pull/7","draft":true}"#,
+        r#"{"number":-1,"html_url":"https://github.com/o/r/pull/7","draft":true}"#,
+        r#"{"number":1.5,"html_url":"https://github.com/o/r/pull/7","draft":true}"#,
+        r#"{"number":"7","html_url":"https://github.com/o/r/pull/7","draft":true}"#,
+        r#"{"number":null,"html_url":"https://github.com/o/r/pull/7","draft":true}"#,
+        r#"{"number":7,"html_url":"http://github.com/o/r/pull/7","draft":true}"#,
+        r#"{"number":7,"html_url":"https://github.com/","draft":true}"#,
+        r#"{"number":7,"html_url":"https://github.com/o/r/pull/7 ","draft":true}"#,
+        r#"{"number":7,"draft":true}"#,
+        r#"{"number":7,"html_url":"https://github.com/o/r/pull/7"}"#,
+        r#"{"number":7,"html_url":"https://github.com/o/r/pull/7","draft":"true"}"#,
+        r#"{"number":7,"html_url":"https://github.com/o/r/pull/7","draft":null}"#,
+    ]
+    for text in bad_pulls {
+        let failed = github_pull_value(publication_value(text), "o", "r", "branch", .None)
+        assert !failed.ok && failed.code == "GITHUB_UNAVAILABLE" && failed.message == failed_value
+        assert failed.number == 0.0 && failed.url == "" && !failed.draft
+    }
+
+    let owner = "Chester-Hill-Solutions"
+    let repo = "CallCaster"
+    let branch = "aboiteau/task"
+    let base_branch = "master"
+    let commit = "b".repeat(40)
+    let pull_reviewed = r#"{"number":7,"html_url":"https://github.com/Chester-Hill-Solutions/CallCaster/pull/7","draft":true,"head":{"sha":"__COMMIT__","ref":"aboiteau/task","repo":{"full_name":"Chester-Hill-Solutions/CallCaster"}},"base":{"ref":"master","repo":{"full_name":"chestER-hill-solutions/callcaster"}}}"#
+        .replace("__COMMIT__", commit)
+    let expected: Option<ExpectedPullIdentity> = .Some(ExpectedPullIdentity { commit: commit.clone(), baseBranch: base_branch })
+    let reviewed = github_pull_value(publication_value(pull_reviewed), owner, repo, branch, expected)
+    assert reviewed.ok && reviewed.number == 7.0 && reviewed.url == "https://github.com/Chester-Hill-Solutions/CallCaster/pull/7" && reviewed.draft
+
+    let wrong_pulls: [str; 11] = [
+        pull_reviewed.replace(commit, "a".repeat(40)),
+        pull_reviewed.replace(r#""ref":"aboiteau/task""#, r#""ref":"another-branch""#),
+        pull_reviewed.replace(r#""ref":"master""#, r#""ref":"another-branch""#),
+        pull_reviewed.replace(r#""full_name":"Chester-Hill-Solutions/CallCaster""#, r#""full_name":"another/repository""#),
+        pull_reviewed.replace(r#""full_name":"chestER-hill-solutions/callcaster""#, r#""full_name":"another/repository""#),
+        pull_reviewed.replace(r#""repo":{"full_name":"Chester-Hill-Solutions/CallCaster"}"#, r#""repo":null"#),
+        pull_reviewed.replace(r#""repo":{"full_name":"chestER-hill-solutions/callcaster"}"#, r#""repo":[]"#),
+        pull_reviewed.replace(r#""head":{"sha":""#, r#""head":{"extra":"#),
+        pull_reviewed.replace(r#""full_name":"Chester-Hill-Solutions/CallCaster""#, r#""full_name":1"#),
+        pull_reviewed.replace("/CallCaster/pull/7", "/CallCaster/pull/8"),
+        pull_reviewed.replace(r#""html_url":"https://github.com/Chester-Hill-Solutions/CallCaster/pull/7""#, r#""html_url":"https://github.com/other/repo/pull/7""#),
+    ]
+    for text in wrong_pulls {
+        let failed = github_pull_value(publication_value(text), owner, repo, branch, expected)
+        assert !failed.ok && failed.code == "GITHUB_UNAVAILABLE" && failed.message == failed_value
+    }
+
+    let export_input = r#"{"pull":__PULL__,"owner":"o","repo":"r","branch":"branch","expected":null}"#
+        .replace("__PULL__", pull_plain)
+    assert publication_pull_export(export_input) ==
+        r#"{"ok":true,"code":"","message":"","number":7.0,"url":"https://github.com/o/r/pull/7","draft":true}"#
+    let export_expected_input = r#"{"pull":__PULL__,"owner":"Chester-Hill-Solutions","repo":"CallCaster","branch":"aboiteau/task","expected":{"commit":"__COMMIT__","baseBranch":"master"}}"#
+        .replace("__PULL__", pull_reviewed).replace("__COMMIT__", commit)
+    assert publication_pull_export(export_expected_input) ==
+        r#"{"ok":true,"code":"","message":"","number":7.0,"url":"https://github.com/Chester-Hill-Solutions/CallCaster/pull/7","draft":true}"#
+    assert publication_pull_export_code("{") == -2
+    assert publication_pull_export_code(r#"{"pull":null}"#) == -2
+}

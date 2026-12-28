@@ -1,0 +1,22 @@
+namespace aboiteau.backend
+
+priv fn sc_test(input: str) -> str {
+    let .Some(doc) = ca_input_object(std.bytes.of_str(input)) else { return "" }
+    sc_plan(doc)
+}
+
+test "canary cutover compares widths and adjacent micros exactly" {
+    assert sc_test(r#"{"step":"lookup","owned":false,"mayClaim":true,"newThreads":"true","threadTs":"999999999.999999","startTS":"1000000000.000000"}"#) == SC_LEGACY
+    assert sc_test(r#"{"step":"lookup","owned":false,"mayClaim":true,"newThreads":"true","threadTs":"9999999999999.999998","startTS":"9999999999999.999999"}"#) == SC_LEGACY
+    assert sc_test(r#"{"step":"lookup","owned":false,"mayClaim":true,"newThreads":"true","threadTs":"9999999999999.999999","startTS":"9999999999999.999999"}"#).contains("claim")
+    assert sc_test(r#"{"step":"lookup","owned":true}"#) == SC_OK
+    assert sc_test(r#"{"step":"lookup","owned":1}"#) == SC_FAIL
+    assert sc_test(r#"{"step":"claim","owned":false}"#) == SC_FAIL
+}
+
+test "canary validates thread before channel selection and never adopts replies" {
+    assert sc_test(r#"{"step":"events","type":"event_callback","eventType":"message","channel":"G1","target":"C1","ts":"123456789.000001","thread":null}"#) == SC_BAD
+    assert sc_test(r#"{"step":"events","type":"event_callback","eventType":"app_mention","channel":"G1","target":"G1","ts":"123456789.000001","thread":"123456789.000001"}"#).contains("\"mayClaim\":false")
+    assert sc_key_thread("tenant:a:agent:b:C1:123456789.000001", "C1") == "123456789.000001"
+    assert sc_key_thread("tenant:a:agent:b:C1:012345678.000001", "C1") == ""
+}

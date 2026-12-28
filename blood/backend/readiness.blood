@@ -1,0 +1,483 @@
+namespace aboiteau.backend
+
+// Pure readiness policy from src/conversation/readiness.ts.
+//
+// Container configuration/restore/start decisions, prerequisite and upgrade
+// gates, busy/settings-restart/fast-path planning, provider settings/isolation
+// and credential-sync plans, source-restore failure classification, and exact
+// log/error projections live here. Durable Object storage and store access,
+// container control HTTP and OpenCode network I/O, archive crypto/hashing,
+// clocks (Date.now), error classes/throws and async orchestration stay in
+// TypeScript. Existing Blood modules are reused for conversation keys/tenancy
+// (tenancy.blood), JSON/bool helpers (conversation_admissions.blood) and
+// JavaScript-order sorting (objective_evidence.blood).
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   readiness_constants
+//   readiness_workspace_restore_query
+//   readiness_source_restore_transport_code
+//   readiness_source_restore_failure_detail
+//   readiness_source_checkpoint_failure_code
+//   readiness_source_failure_plan
+//   readiness_source_reconcile_result_plan
+//   readiness_restore_failure_plan
+//   readiness_restore_success_log
+//   readiness_account_renew_plan
+//   readiness_account_refresh_gate
+//   readiness_account_refresh_result
+//   readiness_provider_settings_plan
+//   readiness_provider_container_gate
+//   readiness_isolated_settings_gate
+//   readiness_isolated_settings_result
+//   readiness_configuration_gate
+//   readiness_configuration_broker_gate
+//   readiness_isolation_gate
+//   readiness_provider_sync_plan
+//   readiness_provider_sync_settings_gate
+//   readiness_provider_sync_revision_gate
+//   readiness_provider_sync_failure
+//   readiness_provider_setup_failure
+//   readiness_provider_setup_source_gate
+//   readiness_provider_setup_create_plan
+//   readiness_prepare_container_gate
+//   readiness_prepare_image_gate
+//   readiness_busy
+//   readiness_changes_plan
+//   readiness_identity_gate
+//   readiness_container_bound_gate
+//   readiness_settings_restart_plan
+//   readiness_settings_restart_error
+//   readiness_fast_path_gate
+//   readiness_running_internet_gate
+//   readiness_configure_plan
+//   readiness_configure_body
+//   readiness_start_failure_plan
+//   readiness_container_start_error
+//   readiness_start_proof_plan
+//   readiness_upgrade_image_gate
+//   readiness_upgrade_quiescence_gate
+//   readiness_upgrade_transaction_plan
+//   readiness_provider_sync_setup
+//   readiness_provider_sync_after_start
+//   readiness_restore_fetch_plan
+//   readiness_restore_branch_plan
+//   readiness_seed_body_plan
+//   readiness_seed_failure_plan
+//   readiness_settings_version_patch
+//   readiness_container_ready_log
+
+const RD_ONBOARDING_KEY: str = "onboarding"
+pub const RD_OPENCODE_PORT: f64 = 4000.0
+pub const RD_CONTROL_PORT: f64 = 4001.0
+const RD_CONTAINER_START_TIMEOUT_MS: f64 = 1_500_000.0
+const RD_WORKSPACE_RESTORE_TIMEOUT_MS: f64 = 600_000.0
+const RD_STATE_RESTORE_TIMEOUT_MS: f64 = 60_000.0
+const RD_SEED_TIMEOUT_MS: f64 = 60_000.0
+const RD_SOURCE_RESTORE_TIMEOUT_MS: f64 = 30_000.0
+const RD_STATUS_TIMEOUT_MS: f64 = 10_000.0
+const RD_CONFIGURE_TIMEOUT_MS: f64 = 10_000.0
+const RD_RUNTIME_UPGRADE_PENDING_KEY: str = "runtimeUpgradePending"
+const RD_RUNTIME_UPGRADE_COMPLETION_KEY: str = "runtimeUpgradeCompletion"
+
+const RD_ERROR_IDENTITY: str = "conversation identity unavailable; runtime preparation is blocked"
+const RD_ERROR_UPGRADE_PENDING: str = "runtime upgrade is pending; an operator must resume verification before this conversation can run"
+const RD_ERROR_UPGRADE_OWNER: str = "runtime upgrade intent belongs to another conversation"
+const RD_ERROR_UPGRADE_IMAGE: str = "configured evented image does not match the pending upgrade"
+const RD_ERROR_INTERNET_UPGRADE: str = "Internet policy changed during upgrade. Restart the workspace before resuming."
+pub const RD_ERROR_NO_CONTAINER: str = "no container bound"
+const RD_ERROR_SETTINGS_CAPTURE: str = "settings changed but checkpoint failed; keeping the current container"
+const RD_ERROR_SETTINGS_STOP: str = "container stop was not confirmed; keeping the current runtime"
+const RD_ERROR_SETTINGS_LEASE: str = "container lease release is pending; keeping restart blocked"
+const RD_ERROR_RUNNING_INTERNET: str = "Running workspace Internet policy was not verified"
+const RD_ERROR_CONFIGURATION_REFUSED: str = "container configuration was refused"
+const RD_ERROR_BROKER_UNSUPPORTED: str = "Container image does not support isolated credentials"
+const RD_ERROR_ISOLATION_FRESH: str = "Isolated jobs require a fresh workspace"
+const RD_ERROR_ACCOUNT_REFRESH: str = "Account refresh unavailable"
+const RD_ERROR_PROVIDER_ISOLATION: str = "Unsupported provider isolation"
+const RD_ERROR_PROVIDER_CHANGED: str = "Provider configuration changed"
+const RD_ERROR_PROVIDER_CONTAINER: str = "agent providers need an isolated container"
+const RD_ERROR_PROVIDER_SYNC: str = "Agent provider synchronization failed. Check Settings and retry."
+const RD_ERROR_PROVIDER_SETUP: str = "provider setup sync failed; reconnect providers with !setup"
+const RD_ERROR_AGENT_SETTINGS: str = "agent settings unavailable"
+const RD_ERROR_PROVIDERS_CHANGED: str = "providers changed during startup"
+const RD_ERROR_SOURCE_UNAVAILABLE: str = "source unavailable"
+const RD_ERROR_SOURCE_INVALID: str = "invalid source"
+const RD_ERROR_PROVIDER_CREDENTIALS: str = "invalid provider credentials"
+const RD_ERROR_PROOF_INVALID: str = "container start returned no valid accounting runtime proof"
+const RD_ERROR_EVENT_PERSISTENCE: str = "evented canary runtime did not confirm persistent events"
+const RD_ERROR_RESTORE_IMAGE: str = "restored runtime image does not match the pending upgrade"
+const RD_ERROR_RESTORE_QUIESCENCE: str = "restored runtime quiescence does not match the saved upgrade intent"
+const RD_ERROR_UPGRADE_CHANGED: str = "runtime upgrade intent changed during restore verification"
+const RD_ERROR_CHECKPOINT_UNAVAILABLE: str = "checkpoint_unavailable"
+const RD_ERROR_INVALID_PROOF: str = "invalid_proof"
+const RD_ERROR_SOURCE_HEAD_MISMATCH: str = "head_mismatch"
+const RD_STATUS_UNAVAILABLE: str = "unavailable"
+const RD_STATUS_CONFLICT: str = "conflict"
+
+// ---------------------------------------------------------------------------
+// Input shapes
+
+@derive(Copy, std.Json)
+pub struct RdConstantsIn {}
+
+@derive(std.Json)
+pub struct RdWorkspaceRestoreQueryIn {
+    checkpoint: std.json.Value = .Null
+    requiresSource: bool = false
+}
+
+@derive(std.Json)
+pub struct RdTransportCodeIn {
+    isError: bool = false
+    name: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdFailureDetailIn {
+    proof: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdSourceCheckpointCodeIn {
+    isReadError: bool = false
+    code: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdSourceFailurePlanIn {
+    phase: str = ""
+    status: Option<f64> = .None
+    transportCode: Option<str> = .None
+    durationMs: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdSourceReconcileIn {
+    proof: std.json.Value = .Null
+    status: f64 = 0.0
+    durationMs: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdRestoreFailureIn {
+    part: str = ""
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdRestoreSuccessLogIn {
+    part: str = ""
+    durationMs: f64 = 0.0
+    proof: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RdAccountRenewIn {
+    agentPresent: bool = false
+    expiresPresent: bool = false
+    expires: Option<f64> = .None
+    now: Option<f64> = .None
+    refreshMargin: f64 = 0.0
+    isProviderAccount: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdAccountRefreshGateIn {
+    ok: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdAccountRefreshResultIn {
+    expires: f64 = 0.0
+    now: f64 = 0.0
+    revisionPresent: bool = false
+    revision: Option<f64> = .None
+    settingsRevisionPresent: bool = false
+    settingsRevision: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct RdProviderSettingsIn {
+    account: bool = false
+    agentPresent: bool = false
+    defaults: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderContainerGateIn {
+    needed: bool = false
+    containerUrlPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdIsolatedGateIn {
+    eligible: bool = false
+    transportEnabled: bool = false
+}
+
+@derive(std.Json)
+pub struct RdIsolatedResultIn {
+    settings: std.json.Value = .Null
+    brokerModel: str = ""
+    proofRevisionPresent: bool = false
+    proofRevision: Option<f64> = .None
+    settingsRevisionPresent: bool = false
+    settingsRevision: Option<f64> = .None
+    brokerToken: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdConfigurationGateIn {
+    ok: bool = false
+    bound: bool = false
+    brokerTokenPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct RdConfigurationBrokerGateIn {
+    broker: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RdIsolationGateIn {
+    tokenPresent: bool = false
+    conflictPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderSyncPlanIn {
+    agentPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderSyncSettingsGateIn {
+    settingsAvailable: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderSyncRevisionGateIn {
+    revisionPresent: bool = false
+    revision: Option<f64> = .None
+    expectedPresent: bool = false
+    expected: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdEmptyIn {}
+
+@derive(std.Json)
+pub struct RdProviderSetupSourceGateIn {
+    sourceOk: bool = false
+    source: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdProviderSetupCreateIn {
+    source: std.json.Value = .Null
+    local: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdPrepareContainerGateIn {
+    pendingPresent: bool = false
+    resuming: bool = false
+    pendingConversationID: Option<str> = .None
+    identityID: str = ""
+}
+
+@derive(std.Json)
+pub struct RdPrepareImageGateIn {
+    pendingPresent: bool = false
+    image: Option<str> = .None
+    targetImage: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdBusyIn {
+    key: str = ""
+    state: std.json.Value = .Null
+    networkChanged: bool = false
+    pumping: bool = false
+    onboardingOperations: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdChangesIn {
+    key: str = ""
+    state: std.json.Value = .Null
+    changed: bool = false
+    upgrading: bool = false
+    pumping: bool = false
+    onboardingOperations: f64 = 0.0
+    stateSettingsVersionPresent: bool = false
+    stateSettingsVersion: std.json.Value = .Null
+    settingsVersion: f64 = 0.0
+    isProviderAccount: bool = false
+}
+
+@derive(std.Json)
+pub struct RdIdentityGateIn {
+    key: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdContainerBoundGateIn {
+    containerPresent: bool = false
+    containerUrlPresent: bool = false
+    transportEnabled: bool = false
+}
+
+@derive(std.Json)
+pub struct RdSettingsRestartPlanIn {
+    containerPresent: bool = false
+    versionChanged: bool = false
+    containerRunning: bool = false
+    busy: bool = false
+    upgradePendingPresent: bool = false
+    runtimeReady: bool = false
+    apiPortPresent: bool = false
+    generationPresent: bool = false
+    repository: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdSettingsRestartErrorIn {
+    step: str = ""
+}
+
+@derive(std.Json)
+pub struct RdFastPathIn {
+    upgradePendingPresent: bool = false
+    runtimeReady: bool = false
+    apiPortPresent: bool = false
+    generationPresent: bool = false
+    containerPresent: bool = false
+    containerRunning: bool = false
+    versionChanged: bool = false
+    providerSyncNeeded: bool = false
+    busy: bool = false
+    repository: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RdRunningInternetGateIn {
+    changed: bool = false
+}
+
+@derive(std.Json)
+pub struct RdConfigurePlanIn {
+    upgradePendingPresent: bool = false
+    initialized: std.json.Value = .Null
+    versionChanged: bool = false
+    deferSettingsRestart: bool = false
+    repository: std.json.Value = .Null
+    busy: bool = false
+}
+
+@derive(std.Json)
+pub struct RdConfigureBodyIn {
+    brokerToken: Option<str> = .None
+    settings: std.json.Value = .Null
+    repository: std.json.Value = .Null
+    bindingOnly: bool = false
+    githubToken: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdStartFailurePlanIn {
+    ok: bool = false
+    repository: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdContainerStartErrorIn {
+    text: str = ""
+}
+
+@derive(std.Json)
+pub struct RdStartProofIn {
+    repository: std.json.Value = .Null
+    proof: std.json.Value = .Null
+    accountingPolicyId: str = ""
+    imageVariant: Option<str> = .None
+    conversationID: str = ""
+    configuredEventedImagePresent: bool = false
+    configuredEventedImage: std.json.Value = .Null
+    currentGeneration: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdUpgradeImageGateIn {
+    targetImage: Option<str> = .None
+    pendingTargetImage: Option<str> = .None
+    imageVariant: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdUpgradeQuiescenceGateIn {
+    runtimeGeneration: Option<str> = .None
+    contextDigest: Option<str> = .None
+    proofGeneration: Option<str> = .None
+    pendingContextDigest: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdUpgradeTransactionIn {
+    currentPlanID: Option<str> = .None
+    expectedPlanID: Option<str> = .None
+    currentConversationID: Option<str> = .None
+    conversationID: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdProviderSyncSetupIn {
+    providerSyncAt: Option<f64> = .None
+    key: str = ""
+    skipCredentials: bool = false
+    previous: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderSyncAfterIn {
+    eligible: bool = false
+    providerSyncAt: Option<f64> = .None
+    busy: bool = false
+    runtimeChanged: bool = false
+    needed: bool = false
+}
+
+@derive(std.Json)
+pub struct RdRestoreFetchIn {
+    initialized: std.json.Value = .Null
+    upgradePendingPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdRestoreBranchIn {
+    checkpointPresent: bool = false
+    upgradePendingPresent: bool = false
+    skipCredentials: bool = false
+}
+
+@derive(std.Json)
+pub struct RdSeedBodyIn {
+    seedPresent: bool = false
+    bodyPresent: bool = false
+    encrypted: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdSeedFailureIn {
+    ok: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdSettingsVersionPatchIn {
+    upgradePendingPresent: bool = false
+    stateSettingsVersionPresent: bool = false
+    stateSettingsVersion: std.json.Value = .Null
+    settingsVersion: f64 = 0.0
+    deferSettingsRestart: bool = false
+}

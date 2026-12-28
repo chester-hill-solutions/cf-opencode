@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+priv fn mcp_test_plan(text: str) -> str {
+    let out: [u8; 256] = [0; 256]
+    let size = mcp_plan_abi(std.bytes.of_str(text), mut out)
+    if size < 0 { return "error ${size}" }
+    std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+}
+
+test "MCP gate checks opt-in and configuration before reading authorization" {
+    assert mcp_test_plan(r#"{"stage":"gate"}"#).contains("disabled")
+    assert mcp_test_plan(r#"{"stage":"gate","enabled":true,"matches":true}"#).contains("503")
+    assert mcp_test_plan(r#"{"stage":"gate","enabled":true,"configured":true}"#).contains("compare")
+    assert mcp_test_plan(r#"{"stage":"gate","enabled":true,"configured":true,"matches":false}"#).contains("401")
+    assert mcp_test_plan(r#"{"stage":"gate","enabled":true,"configured":true,"matches":true}"#).contains("/mcp")
+}
+
+test "MCP answer order, deadline and terminal precedence" {
+    assert mcp_test_plan(r#"{"stage":"tool","tool":"answer","decision":"reject","hasMessage":true}"#).contains(r#"["decision","message","turnID"]"#)
+    assert mcp_test_plan(r#"{"stage":"tool","tool":"answer","decision":"once","hasMessage":true}"#).contains(r#"["decision","turnID"]"#)
+    assert mcp_test_plan(r#"{"stage":"tool","tool":"answer"}"#).contains(r#"["answer","turnID"]"#)
+    assert mcp_test_plan(r#"{"stage":"tool","tool":"wait"}"#).contains("45000")
+    assert mcp_test_plan(r#"{"stage":"tool","tool":"wait","timeoutSeconds":2}"#).contains("2000")
+    assert mcp_test_plan(r#"{"stage":"poll","state":"completed","expired":true}"#) == r#"{"timedOut":false}"#
+    assert mcp_test_plan(r#"{"stage":"poll","attention":true}"#).contains("timedOut")
+    assert mcp_test_plan(r#"{"stage":"poll"}"#).contains("clock")
+    assert mcp_test_plan(r#"{"stage":"poll","expired":true}"#) == r#"{"timedOut":true}"#
+    assert mcp_test_plan(r#"{"stage":"poll","expired":false}"#) == r#"{"delayMs":1000}"#
+}
+
+test "MCP result precedence and ABI refusals" {
+    assert mcp_test_plan(r#"{"stage":"result"}"#).contains("request_failed")
+    assert mcp_test_plan(r#"{"stage":"result","ok":true,"submitURL":true}"#).contains("default")
+    assert mcp_test_plan(r#"{"stage":"result","ok":true,"defined":true,"submitURL":true}"#).contains("receipt")
+    assert mcp_test_plan(r#"{"stage":"result","ok":true,"defined":true}"#).contains("raw")
+    assert mcp_test_plan(r#"{"stage":"result","ok":true,"poll":true}"#).contains("raw")
+    assert mcp_test_plan("!") == "error -2"
+    assert mcp_test_plan(r#"{"stage":"tool","tool":"other"}"#) == "error -2"
+    let tiny: [u8; 1] = [0; 1]
+    assert mcp_plan_abi(std.bytes.of_str(r#"{"stage":"gate"}"#), mut tiny) == -1
+}
+
+test "MCP submit links require string turn ID and state" {
+    assert mcp_test_plan(r#"{"stage":"receipt","id":true,"state":true}"#) == r#"{"omit":"__proto__"}"#
+    assert mcp_test_plan(r#"{"stage":"receipt","id":true}"#) == "null"
+    assert mcp_test_plan(r#"{"stage":"receipt","state":true}"#) == "null"
+    assert mcp_test_plan(r#"{"stage":"receipt"}"#) == "null"
+}

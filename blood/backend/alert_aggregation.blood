@@ -1,0 +1,587 @@
+namespace aboiteau.backend
+
+// Pure alert source-aggregation policy from src/alert-aggregation.ts.
+//
+// Source caps, concurrency clamping, exact failure texts, per-source metric and
+// amount validation (metricsRecord/amount), legacy global-DO fallback
+// projection, strict agent-read aggregation and residual recording live here.
+// TypeScript retains Durable Object fetch/json I/O, bounded async fan-out,
+// clocks, tenancy enumeration, AlertSourceLimitError construction, Error
+// message coercion, throw mapping and orchestration.
+//
+// Reuses alerts.blood format_number for count/status text, abi.blood
+// JSON/UTF helpers and conversation_admissions.blood ordered-object helpers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   alert_aggregation_constants (no input)
+//     -> {sourceLimit, sourceConcurrency, legacySettingsName}
+//   alert_source_limit {agentCount}
+//     -> {ok, error}
+//   alert_source_limit_message {agentCount}
+//     -> {error}
+//   alert_source_response_error {path, status}
+//     -> {error}
+//   alert_source_values {metrics, usage, settings}
+//     -> {ok, error, throwTarget, metrics, spendUSD, budgetUSD}
+//   alert_source_legacy_sources {metrics, usage, settings}
+//     -> {ok, error, throwTarget, metrics, spendUSD, budgetUSD,
+//         sources, failures, rejectedAgents, residual}
+//   alert_source_concurrency {concurrency?}
+//     -> {value}
+//   alert_source_aggregate {reads, rejectedAgents}
+//     -> AlertSources
+
+pub const AA_SOURCE_LIMIT: f64 = 100.0
+pub const AA_SOURCE_CONCURRENCY: f64 = 8.0
+pub const AA_LEGACY_SETTINGS_NAME: str = "global"
+pub const AA_METRICS_ERROR: str = "metrics payload is not an object"
+pub const AA_COST_FIELD: str = "costUSD"
+pub const AA_BUDGET_FIELD: str = "dailyBudgetUSD"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AaConstantsOut {
+    sourceLimit: f64
+    sourceConcurrency: f64
+    legacySettingsName: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AaLimitOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AaMessageOut {
+    error: str
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct AaConcurrencyOut {
+    value: f64
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+priv fn aa_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn aa_bool(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn aa_number(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn aa_empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items }
+}
+
+priv fn aa_string_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(aa_str(items[i])) }
+    .List { items: out }
+}
+
+/// Last property with this key, matching JSON.parse duplicate-key last-wins.
+priv fn aa_last_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = n
+            while i > 0 {
+                i -= 1
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
+priv fn aa_has_field(value: std.json.Value, key: str) -> bool {
+    match aa_last_field(value, key) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn aa_field_number(value: std.json.Value, key: str) -> Option<f64> {
+    match aa_last_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None
+    }
+}
+
+priv fn aa_field_string(value: std.json.Value, key: str) -> Option<str> {
+    match aa_last_field(value, key) {
+        .Some(.Str { value: text }) => .Some(text),
+        _ => .None
+    }
+}
+
+priv fn aa_is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages and constants
+
+pub fn alert_aggregation_constants_value() -> AaConstantsOut {
+    AaConstantsOut {
+        sourceLimit: AA_SOURCE_LIMIT,
+        sourceConcurrency: AA_SOURCE_CONCURRENCY,
+        legacySettingsName: AA_LEGACY_SETTINGS_NAME.clone(),
+    }
+}
+
+pub fn alert_source_limit_message_value(agent_count: f64) -> AaMessageOut {
+    AaMessageOut {
+        error: "alert fan-out is capped at ${format_number(AA_SOURCE_LIMIT)} agents; ${format_number(agent_count)} are registered",
+    }
+}
+
+pub fn alert_source_limit_value(agent_count: f64) -> AaLimitOut {
+    if agent_count > AA_SOURCE_LIMIT {
+        AaLimitOut { ok: false, error: alert_source_limit_message_value(agent_count).error }
+    } else {
+        AaLimitOut { ok: true, error: "" }
+    }
+}
+
+pub fn alert_source_response_error_value(path: str, status: f64) -> AaMessageOut {
+    AaMessageOut { error: "${path} responded ${format_number(status)}" }
+}
+
+pub fn alert_source_concurrency_value(concurrency: Option<f64>) -> AaConcurrencyOut {
+    let raw = match concurrency {
+        .Some(value) => value,
+        .None => AA_SOURCE_CONCURRENCY,
+    }
+    let floored = std.f64.floor(raw)
+    let clamped = if floored > 1.0 { floored } else { 1.0 }
+    AaConcurrencyOut { value: clamped }
+}
+
+// ---------------------------------------------------------------------------
+// Property access, metricsRecord and amount
+
+enum AaAccess {
+    ThrowNull,
+    ThrowUndefined,
+    Missing,
+    Present { value: std.json.Value },
+}
+
+/// JavaScript property read on a payload field. Missing wrapper field is an
+/// undefined payload; null/undefined payload access throws a TypeError in TS.
+priv fn aa_payload_property(document: std.json.Value, payload_key: str, property: str) -> AaAccess {
+    let payload = match aa_last_field(document, payload_key) {
+        .Some(value) => value,
+        .None => { return .ThrowUndefined }
+    }
+    match payload {
+        .Null => .ThrowNull,
+        .Object { .. } => match aa_last_field(payload, property) {
+            .Some(value) => .Present { value },
+            .None => .Missing,
+        },
+        _ => .Missing,
+    }
+}
+
+enum AaMetricsResult {
+    Ok { value: std.json.Value },
+    Error { message: str },
+}
+
+/// metricsRecord: undefined -> {}, non-object/null/array -> error, every value
+/// must be a finite nonnegative number. Entries stay in insertion order.
+pub fn alert_source_metrics_value(candidate: Option<std.json.Value>) -> AaMetricsResult {
+    let value = match candidate {
+        .Some(found) => found,
+        .None => { return .Ok { value: ca_empty_object() } }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    match value {
+        .Object { keys: object_keys, values: object_values } => {
+            let n = std.num.min<u64>(object_keys.len(), object_values.len())
+            for i in 0..n {
+                keys.push(object_keys[i].clone())
+                values.push(object_values[i].clone())
+            }
+        },
+        _ => { return .Error { message: AA_METRICS_ERROR.clone() } }
+    }
+    let out = ca_empty_object()
+    for i in 0..keys.len() {
+        let parsed: Option<f64> = match values[i] {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None
+        }
+        let counter = match parsed {
+            .Some(value) => if std.f64.is_finite(value) && value >= 0.0 {
+                value
+            } else {
+                return .Error { message: "metric ${keys[i]} is not a finite nonnegative number" }
+            },
+            .None => { return .Error { message: "metric ${keys[i]} is not a finite nonnegative number" } }
+        }
+        out = ca_set(out, keys[i].clone(), aa_number(counter))
+    }
+    .Ok { value: out }
+}
+
+enum AaAmountResult {
+    Ok { value: f64 },
+    Error { message: str },
+}
+
+/// amount: undefined/null -> 0, otherwise a finite nonnegative number.
+pub fn alert_source_amount_value(candidate: std.json.Value, field: str) -> AaAmountResult {
+    match candidate {
+        .Null => .Ok { value: 0.0 },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) && parsed >= 0.0 {
+                .Ok { value: parsed }
+            } else {
+                .Error { message: "${field} is not a finite nonnegative number" }
+            },
+            .None => .Error { message: "${field} is not a finite nonnegative number" }
+        },
+        _ => .Error { message: "${field} is not a finite nonnegative number" }
+    }
+}
+
+priv fn aa_throw_plan(target: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", aa_bool(false))
+    let out = ca_set(out, "error", aa_str(""))
+    ca_set(out, "throwTarget", aa_str(target))
+}
+
+priv fn aa_error_plan(message: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", aa_bool(false))
+    let out = ca_set(out, "error", aa_str(message))
+    ca_set(out, "throwTarget", aa_str(""))
+}
+
+priv fn aa_plan_base(base: std.json.Value) -> std.json.Value {
+    let out = ca_set(base, "ok", aa_bool(true))
+    let out = ca_set(out, "error", aa_str(""))
+    ca_set(out, "throwTarget", aa_str(""))
+}
+
+// ---------------------------------------------------------------------------
+// Source values and legacy projection
+
+pub fn alert_source_values_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !aa_is_object(document) { return .None }
+    // metrics.metrics is evaluated first; its validation precedes usage/settings reads.
+    let metrics_access = aa_payload_property(document, "metrics", "metrics")
+    let metrics_out = match metrics_access {
+        .ThrowNull | .ThrowUndefined => { return .Some(aa_throw_plan("metrics")) },
+        .Missing => match alert_source_metrics_value(.None) {
+            .Ok { value } => value,
+            .Error { message } => { return .Some(aa_error_plan(message)) },
+        },
+        .Present { value } => match alert_source_metrics_value(.Some(value)) {
+            .Ok { value: parsed } => parsed,
+            .Error { message } => { return .Some(aa_error_plan(message)) },
+        },
+    }
+    let spend = match aa_payload_property(document, "usage", AA_COST_FIELD) {
+        .ThrowNull | .ThrowUndefined => { return .Some(aa_throw_plan("usage")) },
+        .Missing => 0.0,
+        .Present { value } => match alert_source_amount_value(value, AA_COST_FIELD) {
+            .Ok { value: parsed } => parsed,
+            .Error { message } => { return .Some(aa_error_plan(message)) },
+        },
+    }
+    let budget = match aa_payload_property(document, "settings", AA_BUDGET_FIELD) {
+        .ThrowNull | .ThrowUndefined => { return .Some(aa_throw_plan("settings")) },
+        .Missing => 0.0,
+        .Present { value } => match alert_source_amount_value(value, AA_BUDGET_FIELD) {
+            .Ok { value: parsed } => parsed,
+            .Error { message } => { return .Some(aa_error_plan(message)) },
+        },
+    }
+    let out = aa_plan_base(ca_empty_object())
+    let out = ca_set(out, "metrics", metrics_out)
+    let out = ca_set(out, "spendUSD", aa_number(spend))
+    let out = ca_set(out, "budgetUSD", aa_number(budget))
+    .Some(out)
+}
+
+/// Default nullish field of a legacy body: missing/null -> fallback, else raw.
+priv fn aa_legacy_field(document: std.json.Value, payload_key: str, property: str, fallback: std.json.Value) -> Option<std.json.Value> {
+    match aa_payload_property(document, payload_key, property) {
+        .ThrowNull | .ThrowUndefined => .None,
+        .Missing => .Some(fallback.clone()),
+        .Present { value } => match value {
+            .Null => .Some(fallback.clone()),
+            other => .Some(other),
+        },
+    }
+}
+
+pub fn alert_source_legacy_sources_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !aa_is_object(document) { return .None }
+    // Throw targets preserve the original object-literal property access order.
+    let metrics_access = aa_payload_property(document, "metrics", "metrics")
+    if metrics_access is .ThrowNull || metrics_access is .ThrowUndefined {
+        return .Some(aa_throw_plan("metrics"))
+    }
+    let metrics = match aa_legacy_field(document, "metrics", "metrics", ca_empty_object()) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let usage_access = aa_payload_property(document, "usage", AA_COST_FIELD)
+    if usage_access is .ThrowNull || usage_access is .ThrowUndefined {
+        return .Some(aa_throw_plan("usage"))
+    }
+    let spend = match aa_legacy_field(document, "usage", AA_COST_FIELD, aa_number(0.0)) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let settings_access = aa_payload_property(document, "settings", AA_BUDGET_FIELD)
+    if settings_access is .ThrowNull || settings_access is .ThrowUndefined {
+        return .Some(aa_throw_plan("settings"))
+    }
+    let budget = match aa_legacy_field(document, "settings", AA_BUDGET_FIELD, aa_number(0.0)) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", aa_bool(true))
+    let out = ca_set(out, "error", aa_str(""))
+    let out = ca_set(out, "throwTarget", aa_str(""))
+    let out = ca_set(out, "metrics", metrics)
+    let out = ca_set(out, "spendUSD", spend)
+    let out = ca_set(out, "budgetUSD", budget)
+    let source_names: Vec<str> = []
+    source_names.push(AA_LEGACY_SETTINGS_NAME.clone())
+    let out = ca_set(out, "sources", aa_string_list(source_names))
+    let out = ca_set(out, "failures", aa_empty_list())
+    let out = ca_set(out, "rejectedAgents", aa_number(0.0))
+    let out = ca_set(out, "residual", aa_empty_list())
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Strict aggregation
+
+priv fn aa_agent_out(value: std.json.Value) -> Option<std.json.Value> {
+    if !aa_is_object(value) { return .None }
+    let tenant_id = match aa_field_string(value, "tenantID") { .Some(v) => v, .None => { return .None } }
+    let agent_id = match aa_field_string(value, "agentID") { .Some(v) => v, .None => { return .None } }
+    let out = ca_empty_object()
+    let out = ca_set(out, "tenantID", aa_str(tenant_id))
+    let out = ca_set(out, "agentID", aa_str(agent_id))
+    .Some(out)
+}
+
+pub fn alert_source_aggregate_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !aa_is_object(document) { return .None }
+    let rejected = match aa_field_number(document, "rejectedAgents") {
+        .Some(value) => if std.f64.is_finite(value) { value } else { return .None },
+        .None => { return .None }
+    }
+    let reads = match aa_last_field(document, "reads") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let metrics = ca_empty_object()
+    let spend_total: f64 = 0.0
+    let budget_total: f64 = 0.0
+    let source_names: Vec<str> = []
+    let failures: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..reads.len() {
+        let read = reads[i].clone()
+        if !aa_is_object(read) { return .None }
+        let agent_value = match aa_last_field(read, "agent") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let agent = match aa_agent_out(agent_value) {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let settings = match aa_field_string(read, "settings") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        if aa_has_field(read, "error") {
+            let error = match aa_field_string(read, "error") {
+                .Some(value) => value,
+                .None => { return .None }
+            }
+            let failure = ca_empty_object()
+            let failure = ca_set(failure, "agent", agent)
+            let failure = ca_set(failure, "settings", aa_str(settings))
+            let failure = ca_set(failure, "error", aa_str(error))
+            failures.push(failure)
+            continue
+        }
+        let values = match aa_last_field(read, "values") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        if !aa_is_object(values) { return .None }
+        let read_metrics = match aa_last_field(values, "metrics") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let read_spend = match aa_field_number(values, "spendUSD") { .Some(v) => v, .None => { return .None } }
+        let read_budget = match aa_field_number(values, "budgetUSD") { .Some(v) => v, .None => { return .None } }
+        match read_metrics {
+            .Object { keys, values: counters } => {
+                let n = std.num.min<u64>(keys.len(), counters.len())
+                for j in 0..n {
+                    let counter = match counters[j] {
+                        .Number { value: number } => match number_as_f64(number) {
+                            .Some(parsed) => parsed,
+                            .None => { return .None }
+                        },
+                        _ => { return .None }
+                    }
+                    let current = aa_field_number(metrics, keys[j]) ?? 0.0
+                    metrics = ca_set(metrics, keys[j].clone(), aa_number(current + counter))
+                }
+            },
+            _ => { return .None }
+        }
+        spend_total += read_spend
+        budget_total += read_budget
+        source_names.push(settings)
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "metrics", metrics)
+    let out = ca_set(out, "spendUSD", aa_number(spend_total))
+    let out = ca_set(out, "budgetUSD", aa_number(budget_total))
+    let out = ca_set(out, "sources", aa_string_list(source_names))
+    let out = ca_set(out, "failures", .List { items: failures })
+    let out = ca_set(out, "rejectedAgents", aa_number(rejected))
+    let residual_names: Vec<str> = []
+    residual_names.push(AA_LEGACY_SETTINGS_NAME.clone())
+    let out = ca_set(out, "residual", aa_string_list(residual_names))
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn alert_aggregation_constants_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<AaConstantsOut>(alert_aggregation_constants_value()), mut out)
+}
+
+pub fn alert_source_limit_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !aa_is_object(document) { return -2 }
+    let count = match aa_field_number(document, "agentCount") { .Some(value) => value, .None => { return -2 } }
+    write_text(std.json.encode<AaLimitOut>(alert_source_limit_value(count)), mut out)
+}
+
+pub fn alert_source_limit_message_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !aa_is_object(document) { return -2 }
+    let count = match aa_field_number(document, "agentCount") { .Some(value) => value, .None => { return -2 } }
+    write_text(std.json.encode<AaMessageOut>(alert_source_limit_message_value(count)), mut out)
+}
+
+pub fn alert_source_response_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !aa_is_object(document) { return -2 }
+    let path = match aa_field_string(document, "path") { .Some(value) => value, .None => { return -2 } }
+    let status = match aa_field_number(document, "status") { .Some(value) => value, .None => { return -2 } }
+    write_text(std.json.encode<AaMessageOut>(alert_source_response_error_value(path, status)), mut out)
+}
+
+pub fn alert_source_concurrency_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !aa_is_object(document) { return -2 }
+    let concurrency: Option<f64> = match aa_last_field(document, "concurrency") {
+        .Some(.Null) => .None,
+        .None => .None,
+        .Some(.Number { value }) => match number_as_f64(value) {
+            .Some(parsed) => if std.f64.is_finite(parsed) { .Some(parsed) } else { return -2 },
+            .None => { return -2 }
+        },
+        _ => { return -2 }
+    }
+    write_text(std.json.encode<AaConcurrencyOut>(alert_source_concurrency_value(concurrency)), mut out)
+}
+
+pub fn alert_source_values_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match alert_source_values_value(document) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+pub fn alert_source_legacy_sources_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match alert_source_legacy_sources_value(document) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+pub fn alert_source_aggregate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match alert_source_aggregate_value(document) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("alert_aggregation_constants")
+pub fn wasm_alert_aggregation_constants(mut out: [u8]) -> i32 {
+    alert_aggregation_constants_abi(mut out)
+}
+
+@export("alert_source_limit")
+pub fn wasm_alert_source_limit(input: [u8], mut out: [u8]) -> i32 {
+    alert_source_limit_abi(input, mut out)
+}
+
+@export("alert_source_limit_message")
+pub fn wasm_alert_source_limit_message(input: [u8], mut out: [u8]) -> i32 {
+    alert_source_limit_message_abi(input, mut out)
+}
+
+@export("alert_source_response_error")
+pub fn wasm_alert_source_response_error(input: [u8], mut out: [u8]) -> i32 {
+    alert_source_response_error_abi(input, mut out)
+}
+
+@export("alert_source_values")
+pub fn wasm_alert_source_values(input: [u8], mut out: [u8]) -> i32 {
+    alert_source_values_abi(input, mut out)
+}
+
+@export("alert_source_legacy_sources")
+pub fn wasm_alert_source_legacy_sources(input: [u8], mut out: [u8]) -> i32 {
+    alert_source_legacy_sources_abi(input, mut out)
+}
+
+@export("alert_source_concurrency")
+pub fn wasm_alert_source_concurrency(input: [u8], mut out: [u8]) -> i32 {
+    alert_source_concurrency_abi(input, mut out)
+}
+
+@export("alert_source_aggregate")
+pub fn wasm_alert_source_aggregate(input: [u8], mut out: [u8]) -> i32 {
+    alert_source_aggregate_abi(input, mut out)
+}

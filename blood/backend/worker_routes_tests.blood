@@ -1,0 +1,129 @@
+namespace aboiteau.backend
+
+test "worker turn reads delay ID handling and record only details" {
+    assert worker_step("turn", "turns", 0) == r#""length""#
+    assert worker_step("turnTarget", "", 4) == "null"
+    assert worker_step("replyLength", "", 3) == r#""turnAction""#
+    assert worker_step("turnAction", "reply", 0) == r#""reply""#
+    assert worker_step("reply", "", 0) == r#"{"status":400,"error":"invalid turn id"}"#
+    assert worker_step("detail", "a/b", 0) == r#"{"effect":"recordFetch","url":"https://conversation/turns/a%2Fb"}"#
+    assert worker_step("reply", "a/b", 0) == r#"{"effect":"fetch","url":"https://conversation/turns/a%2Fb/reply"}"#
+}
+
+test "worker interactions and proxy segments have distinct escape rules" {
+    assert worker_step("prefix", "api/conversations", 0) == "false"
+    assert worker_step("interaction", "POST", 0) == r#""decode""#
+    assert worker_step("post", "turns", 1) == r#""cancelSize""#
+    assert worker_step("cancelSize", "", 3) == r#""action""#
+    assert worker_step("cancelAction", "reply", 0) == "null"
+    assert worker_step("cancel", "a/b", 0) == r#"{"effect":"recordForward","url":"https://conversation/turns/a%2Fb/cancel"}"#
+    assert worker_step("answer", "", 0) == "null"
+    assert worker_step("segment", "", 0) == "true"
+    assert worker_step("segment", "%2F", 0) == "true"
+    for part in [".", "..", "a/b", "a\\b"] {
+        assert worker_step("segment", part, 0) == "false"
+    }
+}
+
+test "worker settings presence, alert methods and bearer outcomes" {
+    assert worker_step("settings", "", 1) == r#"{"method":"POST","body":true}"#
+    assert worker_step("settings", "", 2) == r#"{"method":"explicit","body":false}"#
+    assert worker_step("alertRead", "DELETE", 0) == r#""method""#
+    assert worker_step("alertClear", "DELETE", 0) == r#"{"path":"/alerts","method":"DELETE"}"#
+    assert worker_step("token", "", 0) == r#"{"status":503,"error":"API_TOKEN is not configured"}"#
+    assert worker_step("token", "", 1) == r#""verify""#
+    assert worker_step("verified", "", 0) == r#"{"status":401,"error":"unauthorized"}"#
+    assert worker_step("verified", "", 1) == "null"
+    let out: [u8; 1] = [0; 1]
+    assert worker_route_step(std.bytes.of_str("token"), [], 0, mut out) == -1
+    assert worker_route_step(std.bytes.of_str("unknown"), [], 0, mut out) == -2
+}
+
+test "public auth routing respects exact segment boundaries" {
+    assert worker_step("authProvider", "/api/auth", 0) == r#""email""#
+    assert worker_step("authProvider", "/api/auth/slack", 0) == r#""slack""#
+    assert worker_step("authProvider", "/api/auth/slack/callback", 0) == r#""slack""#
+    assert worker_step("authProvider", "/api/auth/slackish", 0) == r#""email""#
+    assert worker_step("authProvider", "/api/author", 0) == "null"
+}
+
+test "permission denial length is checked after the decision" {
+    assert worker_step("permission", "no", 501) == r#"{"error":"decision is required"}"#
+    assert worker_step("permission", "once", 0) == r#""decision""#
+    assert worker_step("permission", "always", 500) == r#""note""#
+    assert worker_step("permission", "reject", 501) == r#"{"error":"message must be at most 500 characters"}"#
+}
+
+test "worker ingress distinguishes exact overrides and manual admission paths" {
+    assert worker_step("manualAdmission", "/messages/replay", 1) == "true"
+    assert worker_step("manualAdmission", "/messages-old", 1) == "false"
+    assert worker_step("manualAdmission", WR_GITHUB_CI_PATH, 0) == "false"
+    assert worker_step("operatorPath", WORKSPACE_PROJECT_SETUP_INTENT_PATH, 1) == "true"
+    assert worker_step("reviewAuthority", "bearer", 0) == "false"
+    assert worker_step("reviewAuthority", "session", 0) == "true"
+    assert worker_step("workspaceHeaders", "HEAD", 3) == r#"{"x-work-review-github-ci":"1"}"#
+    assert worker_step("ticketConversation", "../bad", 0) == r#""ticket-intake""#
+}
+
+test "scoped worker routes preserve method refusals and recording" {
+    assert worker_step("scoped", WAR_MIGRATE_PATH, 0) == "null"
+    assert worker_step("scoped", NCR_REVOKE_PATH, 0).contains("405")
+    assert worker_step("scoped", "/messages/replay", 1) == r#"{"action":"replay"}"#
+    assert worker_step("revokeBody", "string", 1) == "null"
+    assert worker_step("revokeBody", "string", 2).contains("turnID")
+    assert worker_step("workspaceProxy", "/workspace/profile", 3).contains("GET, PUT")
+    assert worker_step("workspaceProxy", "/providers/repair", 3).contains("true")
+    assert worker_step("readRoute", "/debug/providers", 0).contains("false")
+    assert worker_step("writeRoute", "/recycle", 0).contains("true")
+}
+
+test "worker operator route flags distinguish passive reads and writes" {
+    assert worker_step("operatorRoute", "/workspace/preflight", 2).contains("405")
+    assert worker_step("operatorRoute", "/accounting/reconciliation", 1).contains("preview")
+    assert worker_step("operatorRoute", "/runtime/upgrade", 3).contains(r#""json":true,"record":true"#)
+    assert worker_step("operatorRoute", "/accounting/cutover", 3).contains(r#""json":false,"record":true"#)
+    assert worker_step("operatorRoute", "/recovery", 3).contains(r#""json":false,"record":false"#)
+    assert worker_step("planID", "bad", 0) == "false"
+    assert worker_step("previewKind", "acknowledged_unknown", 0) == "true"
+}
+
+test "worker readiness excludes optional GitHub and guards administrative requests" {
+    assert worker_step("health", "", 0).contains(r#""required":["apiToken","vault","checkpoints","settings","identity"]"#)
+    assert worker_step("setupAuthority", "", 0).contains("403")
+    assert worker_step("interactionAuthority", "", 1).contains("401")
+    assert worker_step("restrictedDelete", AM_AUTOMATION_PATH, 0) == "true"
+    assert worker_step("conversationKey", "", 0).contains("404")
+    assert worker_step("conversationKey", "../", 1).contains("400")
+    assert worker_step("conversationKey", "a:b", 1) == "null"
+    assert worker_step("settingsTarget", "PUT", 0).contains("POST")
+    assert worker_step("apiResource", "conversations", 2).contains("fetch")
+    assert worker_step("apiResource", "conversations", 1) == "null"
+}
+
+test "worker forwarding plan includes event cursors and success-only recording" {
+    let plan = worker_step("forwarding", "", 0)
+    assert plan.contains(r#""cursor":"last-event-id""#)
+    assert plan.contains(r#""recordOnSuccess":"PUT""#)
+    assert plan.contains(r#""cleanup":"/conversations/delete""#)
+}
+
+test "worker access orders account probes before MCP and tenancy" {
+    let plan = worker_step("access", "", 0)
+    assert plan.contains(r#""mcp":["config","auth","transfer","mcp","tenancy"]"#)
+    assert plan.contains(WORKSPACE_PROJECT_SETUP_INTENT_PATH)
+    assert plan.contains(AM_AUTOMATION_PATH)
+    assert plan.contains(r#""gates":["setup","restricted"]"#)
+    assert plan.contains(r#""session":{"path":"/api/session","method":"GET"}"#)
+    assert plan.contains(std.json.encode<Vec<str>>(public_agent_tool_paths()))
+}
+
+test "worker readiness keeps detail observations independent of availability" {
+    assert worker_step("readiness", "", 31) == r#"{"ok":true,"status":200,"vault":"vault","github":"github","checkpoints":null,"settings":null}"#
+    assert worker_step("readiness", "", 125) == r#"{"ok":false,"status":503,"vault":null,"github":null,"checkpoints":null,"settings":null}"#
+    assert worker_step("readiness", "", 0).contains(r#""checkpoints":"checkpoints","settings":"settings""#)
+    assert worker_step("readiness", "", 151).contains(r#""settings":"statusPrefix""#)
+}
+
+test "worker span labels preserve only the first suffix segment" {
+    assert worker_step("suffixLabel", "", 0) == r#"{"empty":"state","keep":1,"redacted":"/{value}"}"#
+}

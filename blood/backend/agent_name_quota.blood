@@ -1,0 +1,159 @@
+namespace aboiteau.backend
+
+// Pure agent-name quota decisions from src/agent-name-quota.ts.
+//
+// ABI exports:
+//   agent_name_quota_view(input, out)
+//     {day,count,version,model,limit} -> {version,model,limit,used,resetAt}
+//   agent_name_quota_mutate(input, out)
+//     {"stored": State, "input": Edit, "approved": bool}
+//     -> {"status": number, "body": Policy|null, "next_state": State|null}
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+pub const AGENT_NAME_DAY_MS: f64 = 86_400_000.0
+
+// Only catalog indices and numeric observations cross the boundary. The host
+// supplies NaN for non-numbers and retains original values (including -0).
+priv fn anq_counter(value: f64) -> bool {
+    value >= 0.0 && review_summary_is_safe_integer(value)
+}
+
+priv fn anq_limit(value: f64) -> bool {
+    anq_counter(value) && value <= 10.0
+}
+
+priv fn anq_fields(model: i32, version: f64) -> bool {
+    (model == 0 || model == 1) && anq_counter(version)
+}
+
+@export("agent_name_quota_day")
+pub fn agent_name_quota_day(now: f64) -> f64 {
+    std.f64.floor(now / AGENT_NAME_DAY_MS)
+}
+
+// 0 reads, 1 consumes a body, 405 refuses before body access.
+@export("agent_name_quota_action")
+pub fn agent_name_quota_action(get: i32, post: i32, put: i32) -> i32 {
+    if get == 1 { return 0 }
+    if post == 1 || put == 1 { return 1 }
+    405
+}
+
+@export("agent_name_quota_edit")
+pub fn agent_name_quota_edit(policy: i32, model: i32, version: f64, limit: f64) -> i32 {
+    if !anq_fields(model, version) { return 0 }
+    if policy == 0 || (policy == 1 && anq_limit(limit)) { 1 } else { 0 }
+}
+
+// Validate stale rows before rolling over. A policy reduction may leave
+// today's count above its current limit.
+@export("agent_name_quota_state")
+pub fn agent_name_quota_state(today: f64, day: f64, count: f64, version: f64, model: i32, limit: f64) -> i32 {
+    if !anq_counter(day) || day > today || !anq_limit(count) ||
+        !anq_fields(model, version) || !anq_limit(limit) { return 503 }
+    if day == today { 0 } else { 1 }
+}
+
+priv fn anq_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn anq_string(document: std.json.Value, key: str) -> Option<str> {
+    match anq_field(document, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn anq_number(value: std.json.Value, key: str) -> Option<f64> {
+    match anq_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+pub fn agent_name_quota_view_value(stored: std.json.Value) -> Option<str> {
+    let day = match anq_number(stored, "day") { .Some(v) => v, .None => { return .None } }
+    let count = match anq_number(stored, "count") { .Some(v) => v, .None => { return .None } }
+    let version = match anq_number(stored, "version") { .Some(v) => v, .None => { return .None } }
+    let model = match anq_string(stored, "model") { .Some(v) => v, .None => { return .None } }
+    let limit = match anq_number(stored, "limit") { .Some(v) => v, .None => { return .None } }
+    let reset_at = (day + 1.0) * AGENT_NAME_DAY_MS
+    .Some("{\"version\":${js_number_to_string(version)},\"model\":${std.json.encode<str>(model)},\"limit\":${js_number_to_string(limit)},\"used\":${js_number_to_string(count)},\"resetAt\":${js_number_to_string(reset_at)}}")
+}
+
+priv fn anq_failure() -> str {
+    "{\"status\":503,\"body\":null,\"next_state\":null}"
+}
+
+priv fn anq_response(status: i32, body: str, next_state: str) -> str {
+    "{\"status\":${status},\"body\":${body},\"next_state\":${next_state}}"
+}
+
+priv fn anq_state_json(day: f64, count: f64, version: f64, model: str, limit: f64) -> str {
+    "{\"day\":${js_number_to_string(day)},\"count\":${js_number_to_string(count)},\"version\":${js_number_to_string(version)},\"model\":${std.json.encode<str>(model)},\"limit\":${js_number_to_string(limit)}}"
+}
+
+pub fn agent_name_quota_mutate_value(document: std.json.Value) -> str {
+    let stored = match anq_field(document, "stored") { .Some(v) => v, .None => { return anq_failure() } }
+    let input = match anq_field(document, "input") { .Some(v) => v, .None => { return anq_failure() } }
+    let approved = match anq_field(document, "approved") { .Some(.Bool { value }) => value, _ => { return anq_failure() } }
+    let day = match anq_number(stored, "day") { .Some(v) => v, .None => { return anq_failure() } }
+    let count = match anq_number(stored, "count") { .Some(v) => v, .None => { return anq_failure() } }
+    let version = match anq_number(stored, "version") { .Some(v) => v, .None => { return anq_failure() } }
+    let stored_model = match anq_string(stored, "model") { .Some(v) => v, .None => { return anq_failure() } }
+    let stored_limit = match anq_number(stored, "limit") { .Some(v) => v, .None => { return anq_failure() } }
+    let input_model = match anq_string(input, "model") { .Some(v) => v, .None => { return anq_failure() } }
+    let expected_version = match anq_number(input, "expectedVersion") { .Some(v) => v, .None => { return anq_failure() } }
+    if version != expected_version {
+        return anq_response(409, "null", "null")
+    }
+    let limit_field = anq_field(input, "limit")
+    match limit_field {
+        .Some(.Number { value: number }) => {
+            let input_limit = match number_as_f64(number) { .Some(v) => v, .None => { return anq_failure() } }
+            if !approved && (stored_model != input_model || input_limit > stored_limit) {
+                return anq_response(503, "null", "null")
+            }
+            let next_version = version + 1.0
+            let next_json = anq_state_json(day, count, next_version, input_model, input_limit)
+            let view = "{\"version\":${js_number_to_string(next_version)},\"model\":${std.json.encode<str>(input_model)},\"limit\":${js_number_to_string(input_limit)},\"used\":${js_number_to_string(count)},\"resetAt\":${js_number_to_string((day + 1.0) * AGENT_NAME_DAY_MS)}}"
+            return anq_response(200, view, next_json)
+        },
+        .Some(_) => { return anq_failure() }
+        .None => {}
+    }
+    if !approved || stored_model != input_model {
+        return anq_response(409, "null", "null")
+    }
+    if count >= stored_limit {
+        return anq_response(429, "null", "null")
+    }
+    let next_count = count + 1.0
+    let next_json = anq_state_json(day, next_count, version, stored_model, stored_limit)
+    anq_response(204, "null", next_json)
+}
+
+pub fn agent_name_quota_view_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let view = match agent_name_quota_view_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(view, mut out)
+}
+
+pub fn agent_name_quota_mutate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(agent_name_quota_mutate_value(document), mut out)
+}
+
+@export("agent_name_quota_view")
+pub fn wasm_agent_name_quota_view(input: [u8], mut out: [u8]) -> i32 {
+    agent_name_quota_view_abi(input, mut out)
+}
+
+@export("agent_name_quota_mutate")
+pub fn wasm_agent_name_quota_mutate(input: [u8], mut out: [u8]) -> i32 {
+    agent_name_quota_mutate_abi(input, mut out)
+}

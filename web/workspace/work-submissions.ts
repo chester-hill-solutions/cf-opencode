@@ -1,5 +1,7 @@
-import { KEY_PATTERN } from "../../src/conversation-key"
-import { agentKeyPrefix, parseConversationKey, type AgentRef } from "../../src/tenancy"
+import { sha256Hex } from "../../src/sha256"
+import { KEY_PATTERN } from "../../src/conversation-key-pattern"
+import type { AgentRef } from "../../src/tenancy"
+import { agentKeyPrefix, parseConversationKey } from "../shared/contracts/tenancy"
 import { TURN_KEY_WINDOW_MS } from "../../src/turn-policy"
 import type { WorkOrderInput } from "../../src/work-order"
 
@@ -20,10 +22,8 @@ type FinishedSubmission = SubmissionIdentity & { kind: "receipt"; turnID: string
 type RefusedSubmission = SubmissionIdentity & { kind: "conflict" | "expired" | "missing" }
 export type WorkSubmission = PendingSubmission | FinishedSubmission | RefusedSubmission
 
-async function fingerprint(value: string[]): Promise<string> {
-  const bytes = new TextEncoder().encode(JSON.stringify(value))
-  const digest = await crypto.subtle.digest("SHA-256", bytes)
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("")
+function fingerprint(value: string[]): Promise<string> {
+  return sha256Hex(JSON.stringify(value))
 }
 
 export async function workSubmissionScope(token: string): Promise<string | null> {

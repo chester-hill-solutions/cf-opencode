@@ -1,0 +1,193 @@
+namespace aboiteau.backend
+
+// Work order parsing from src/work-order.ts.
+
+pub const DETAIL_LIMIT: u64 = 1200
+pub const GOAL_LIMIT: u64 = 2000
+
+@derive(std.Json)
+pub struct WorkOrderInput {
+    present: bool
+    value: std.json.Value = .Null
+    goal: str
+}
+
+@derive(std.Json)
+pub struct MessageWorkOrderInput {
+    present: bool
+    value: std.json.Value = .Null
+    goal: str
+    delivery: std.json.Value = .Null
+    has_revision: bool = false
+    has_grant: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkOrderOutput {
+    error: Option<str>
+    has_order: bool
+    goal: Option<str>
+    context: Option<str>
+    constraints: Option<str>
+    acceptance_criteria: Option<str>
+}
+
+priv fn empty_order() -> WorkOrderOutput {
+    WorkOrderOutput { error: .None, has_order: false, goal: .None, context: .None, constraints: .None, acceptance_criteria: .None }
+}
+
+priv fn invalid_order() -> WorkOrderOutput {
+    WorkOrderOutput { error: .Some("invalid_work_order"), has_order: false, goal: .None, context: .None, constraints: .None, acceptance_criteria: .None }
+}
+
+priv fn goal_too_long() -> WorkOrderOutput {
+    WorkOrderOutput { error: .Some("work_order_goal_too_long"), has_order: false, goal: .None, context: .None, constraints: .None, acceptance_criteria: .None }
+}
+
+priv fn bool_field(source: std.json.Value, key: str) -> Option<bool> {
+    match json_get(source, key) {
+        .Some(v) => match v {
+            .Bool { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Only caller-selected text enters the handoff. No field carries a capability.
+pub fn parse_work_order_value(input: WorkOrderInput) -> WorkOrderOutput {
+    if !input.present { return empty_order() }
+    let value = input.value
+    let key_count = match value {
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()),
+        _ => { return invalid_order() }
+    }
+    let retain = key_count == 1 && bool_field(value, "retainGoal") == .Some(true)
+    let context: Option<str> = .None
+    let constraints: Option<str> = .None
+    let acceptance: Option<str> = .None
+    let detail_count: u64 = 0
+    if !retain {
+        match value {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key = keys[i]
+                    let recognized = key == "context" || key == "constraints" || key == "acceptanceCriteria"
+                    if !recognized { return invalid_order() }
+                    let detail: str = match values[i] {
+                        .Str { value } => value.clone(),
+                        _ => { return invalid_order() }
+                    }
+                    let trimmed = detail.trim()
+                    if utf16_length(trimmed) > DETAIL_LIMIT { return invalid_order() }
+                    if trimmed.len() > 0 {
+                        if key == "context" { context = .Some(trimmed.clone()) }
+                        else if key == "constraints" { constraints = .Some(trimmed.clone()) }
+                        else { acceptance = .Some(trimmed.clone()) }
+                        detail_count += 1
+                    }
+                }
+            },
+            _ => { return invalid_order() }
+        }
+    }
+    if !retain && detail_count == 0 { return empty_order() }
+    let normalized_goal = input.goal.trim()
+    if utf16_length(normalized_goal) > GOAL_LIMIT { return goal_too_long() }
+    WorkOrderOutput {
+        error: .None,
+        has_order: true,
+        goal: .Some(normalized_goal.clone()),
+        context,
+        constraints,
+        acceptance_criteria: acceptance,
+    }
+}
+
+/// Reject a tagged delivery or control fields attached to an actual work order.
+pub fn parse_message_work_order_value(input: MessageWorkOrderInput) -> WorkOrderOutput {
+    let result = parse_work_order_value(WorkOrderInput {
+        present: input.present,
+        value: input.value.clone(),
+        goal: input.goal.clone(),
+    })
+    if result.has_order {
+        let delivery_ok = match input.delivery {
+            .Str { value } => value == "queue",
+            _ => false
+        }
+        if !delivery_ok || input.has_revision || input.has_grant {
+            return invalid_order()
+        }
+    }
+    result
+}
+
+/// Extra prompt instructions for a saved work order, in the fixed section order.
+pub fn work_order_prompt(goal: str, order: std.json.Value) -> str {
+    let sections: Vec<str> = []
+    if goal.len() > 0 { sections.push(goal.clone()) }
+    let context: str = match json_get(order, "context") {
+        .Some(v) => match v {
+            .Str { value } if value.len() > 0 => "Selected context and source:\n${value}",
+            _ => ""
+        },
+        .None => ""
+    }
+    if context.len() > 0 { sections.push(context) }
+    let constraints: str = match json_get(order, "constraints") {
+        .Some(v) => match v {
+            .Str { value } if value.len() > 0 => "Constraints:\n${value}",
+            _ => ""
+        },
+        .None => ""
+    }
+    if constraints.len() > 0 { sections.push(constraints) }
+    let acceptance: str = match json_get(order, "acceptanceCriteria") {
+        .Some(v) => match v {
+            .Str { value } if value.len() > 0 => "Acceptance criteria:\n${value}",
+            _ => ""
+        },
+        .None => ""
+    }
+    if acceptance.len() > 0 { sections.push(acceptance) }
+    let result: str = ""
+    for i in 0..sections.len() {
+        if i > 0 { result.push("\n\n") }
+        result.push(sections[i])
+    }
+    result
+}
+
+@export("work_order_detail_limit")
+pub fn wasm_work_order_detail_limit() -> f64 { DETAIL_LIMIT.to_f64() }
+
+@export("work_order_goal_limit")
+pub fn wasm_work_order_goal_limit() -> f64 { GOAL_LIMIT.to_f64() }
+
+@export("parse_work_order")
+pub fn wasm_parse_work_order(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WorkOrderInput = try { std.json.decode_bytes<WorkOrderInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = parse_work_order_value(parsed)
+    write_text(std.json.encode<WorkOrderOutput>(result), mut out)
+}
+
+@export("parse_message_work_order")
+pub fn wasm_parse_message_work_order(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: MessageWorkOrderInput = try { std.json.decode_bytes<MessageWorkOrderInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = parse_message_work_order_value(parsed)
+    write_text(std.json.encode<WorkOrderOutput>(result), mut out)
+}
+
+@export("work_order_prompt")
+pub fn wasm_work_order_prompt(goal: [u8], order: [u8], mut out: [u8]) -> i32 {
+    let goal_text = match read_text(goal) { .Some(t) => t, .None => { return -2 } }
+    let order_json = match read_json(order) { .Some(v) => v, .None => { return -3 } }
+    let prompt = work_order_prompt(goal_text, order_json)
+    write_text(prompt, mut out)
+}

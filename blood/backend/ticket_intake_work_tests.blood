@@ -1,0 +1,213 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/ticket_intake_work.blood.
+
+priv fn tiw_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "request" { ticket_intake_request_plan_abi(data, mut out) }
+    else if kind == "storageKey" { ticket_intake_storage_key_abi(data, mut out) }
+    else if kind == "invalid" { ticket_intake_invalid_record_plan_abi(data, mut out) }
+    else if kind == "lookup" { ticket_intake_lookup_plan_abi(data, mut out) }
+    else if kind == "prior" { ticket_intake_prior_plan_abi(data, mut out) }
+    else if kind == "binding" { ticket_intake_binding_gate_abi(data, mut out) }
+    else if kind == "enqueue" { ticket_intake_enqueue_plan_abi(data, mut out) }
+    else if kind == "receipt" { ticket_intake_receipt_plan_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn tiw_path(path: str) -> i32 {
+    let input = "{\"path\":${std.json.encode<str>(path)}}"
+    let data = std.bytes.of_str(input)
+    ticket_intake_path_abi(data)
+}
+
+priv fn tiw_tiny(kind: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    let data = std.bytes.of_str(input)
+    if kind == "request" { ticket_intake_request_plan_abi(data, mut out) }
+    else if kind == "storageKey" { ticket_intake_storage_key_abi(data, mut out) }
+    else if kind == "invalid" { ticket_intake_invalid_record_plan_abi(data, mut out) }
+    else if kind == "lookup" { ticket_intake_lookup_plan_abi(data, mut out) }
+    else if kind == "prior" { ticket_intake_prior_plan_abi(data, mut out) }
+    else if kind == "binding" { ticket_intake_binding_gate_abi(data, mut out) }
+    else if kind == "enqueue" { ticket_intake_enqueue_plan_abi(data, mut out) }
+    else if kind == "receipt" { ticket_intake_receipt_plan_abi(data, mut out) }
+    else { -99 }
+}
+
+const TIW_REPO: str = "https://github.com/chester-hill-solutions/callcaster"
+
+priv fn tiw_binding_input(state_json: str, repository: str) -> str {
+    "{\"state\":${state_json},\"repository\":${std.json.encode<str>(repository)}}"
+}
+
+test "ticket intake path matches only its admission route" {
+    assert tiw_path("/ticket-intake/admit") == 1
+    assert tiw_path("/ticket-intake/admit/") == 0
+    assert tiw_path("/ticket-intake") == 0
+    assert tiw_path("/workspace/publish") == 0
+    assert tiw_path("") == 0
+    assert tiw_path("/Ticket-Intake/Admit") == 0
+    assert ticket_intake_path_abi(std.bytes.of_str("{")) == 0
+    assert ticket_intake_path_abi(std.bytes.of_str("[]")) == 0
+    assert ticket_intake_path_abi(std.bytes.of_str("null")) == 0
+    assert ticket_intake_path_abi(std.bytes.of_str(r#"{"path":5}"#)) == 0
+}
+
+test "ticket intake request plan resolves GET query, POST parse and 405" {
+    let bad = r#"{"action":"reply","issue":0.0,"response":{"status":400.0,"json":false,"body":null,"allow":null}}"#
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":null}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":""}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"0"}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"-0"}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"-1"}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"1.5"}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"abc"}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"Infinity"}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"9007199254740992"}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"9007199254740991.5"}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":3811}"#) == bad
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"3811"}"#) ==
+        r#"{"action":"lookup","issue":3811.0,"response":null}"#
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":" 0x10 "}"#) ==
+        r#"{"action":"lookup","issue":16.0,"response":null}"#
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"1e3"}"#) ==
+        r#"{"action":"lookup","issue":1000.0,"response":null}"#
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"3811.0"}"#) ==
+        r#"{"action":"lookup","issue":3811.0,"response":null}"#
+    assert tiw_out("request", r#"{"method":"GET","issueQuery":"9007199254740991"}"#) ==
+        r#"{"action":"lookup","issue":9007199254740991.0,"response":null}"#
+    assert tiw_out("request", r#"{"method":"POST","issueQuery":"bad"}"#) ==
+        r#"{"action":"parse","issue":0.0,"response":null}"#
+    assert tiw_out("request", r#"{"method":"DELETE"}"#) ==
+        r#"{"action":"reply","issue":0.0,"response":{"status":405.0,"json":false,"body":null,"allow":"GET, POST"}}"#
+    assert tiw_out("request", r#"{"method":"get","issueQuery":"3811"}"#) ==
+        r#"{"action":"reply","issue":0.0,"response":{"status":405.0,"json":false,"body":null,"allow":"GET, POST"}}"#
+    assert tiw_out("request", "{}") ==
+        r#"{"action":"reply","issue":0.0,"response":{"status":405.0,"json":false,"body":null,"allow":"GET, POST"}}"#
+    for bad_input in ["{", "", "[]", "null", r#"{"method":5}"#] {
+        assert tiw_out("request", bad_input) == "REFUSED:-2"
+    }
+}
+
+test "ticket intake storage keys and invalid-record response" {
+    assert tiw_out("storageKey", r#"{"receiptKey":"ticket-intake:3811"}"#) ==
+        r#"{"key":"ticketIntakeTurn:ticket-intake:3811"}"#
+    assert tiw_out("storageKey", r#"{"receiptKey":""}"#) == r#"{"key":"ticketIntakeTurn:"}"#
+    assert tiw_out("storageKey", r#"{"receiptKey":"a\"b"}"#) ==
+        r#"{"key":"ticketIntakeTurn:a\"b"}"#
+    assert tiw_out("storageKey", "{}") == r#"{"key":"ticketIntakeTurn:"}"#
+    for bad_input in ["{", "", "[]", "null", r#"{"receiptKey":5}"#] {
+        assert tiw_out("storageKey", bad_input) == "REFUSED:-2"
+    }
+    let invalid = r#"{"status":400.0,"json":false,"body":null,"allow":null}"#
+    assert tiw_out("invalid", "{}") == invalid
+    assert tiw_out("invalid", r#"{"extra":true}"#) == invalid
+    assert tiw_out("invalid", "{") == "REFUSED:-2"
+}
+
+test "ticket intake receipt bodies preserve order, omission and replay marker" {
+    assert tiw_out("receipt", r#"{"turnID":"turn-1","keyPresent":true,"key":"ticket-intake","replayed":false}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"conversationKey":"ticket-intake","turnID":"turn-1"},"allow":null}"#
+    assert tiw_out("receipt", r#"{"turnID":"turn-1","keyPresent":true,"key":"ticket-intake","replayed":true}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"conversationKey":"ticket-intake","turnID":"turn-1","replayed":true},"allow":null}"#
+    assert tiw_out("receipt", r#"{"turnID":"turn-1","keyPresent":false,"key":"ignored","replayed":false}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"turnID":"turn-1"},"allow":null}"#
+    assert tiw_out("receipt", r#"{"turnID":"turn-1","keyPresent":true,"key":null,"replayed":false}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"conversationKey":null,"turnID":"turn-1"},"allow":null}"#
+    assert tiw_out("receipt", r#"{"turnID":"","keyPresent":true,"key":"k","replayed":false}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"conversationKey":"k","turnID":""},"allow":null}"#
+    assert tiw_out("receipt", r#"{"turnID":5,"keyPresent":true,"key":"k","replayed":false}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"conversationKey":"k","turnID":5},"allow":null}"#
+    for bad_input in ["{", "", "[]", "null", r#"{"turnID":"t","keyPresent":"yes"}"#] {
+        assert tiw_out("receipt", bad_input) == "REFUSED:-2"
+    }
+}
+
+test "ticket intake lookup returns replayed receipt or 404 on JS falsy turn IDs" {
+    let replay = r#"{"status":202.0,"json":true,"body":{"conversationKey":"ticket-intake","turnID":"turn-1","replayed":true},"allow":null}"#
+    assert tiw_out("lookup", r#"{"turnID":"turn-1","keyPresent":true,"key":"ticket-intake"}"#) == replay
+    assert tiw_out("lookup", r#"{"turnID":"turn-1","keyPresent":false,"key":null}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"turnID":"turn-1","replayed":true},"allow":null}"#
+    assert tiw_out("lookup", r#"{"turnID":5,"keyPresent":true,"key":"k"}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"conversationKey":"k","turnID":5,"replayed":true},"allow":null}"#
+    let not_found = r#"{"status":404.0,"json":false,"body":null,"allow":null}"#
+    assert tiw_out("lookup", r#"{"turnID":null,"keyPresent":true,"key":"k"}"#) == not_found
+    assert tiw_out("lookup", r#"{"turnID":"","keyPresent":true,"key":"k"}"#) == not_found
+    assert tiw_out("lookup", r#"{"turnID":0,"keyPresent":true,"key":"k"}"#) == not_found
+    assert tiw_out("lookup", r#"{"turnID":false,"keyPresent":true,"key":"k"}"#) == not_found
+    assert tiw_out("lookup", "{}") == not_found
+    for bad_input in ["{", "", "[]", "null", r#"{"turnID":"t","keyPresent":"yes"}"#] {
+        assert tiw_out("lookup", bad_input) == "REFUSED:-2"
+    }
+}
+
+test "ticket intake prior plan replays truthy receipt or continues" {
+    assert tiw_out("prior", r#"{"prior":"turn-1","keyPresent":true,"key":"ticket-intake"}"#) ==
+        r#"{"action":"reply","response":{"status":202.0,"json":true,"body":{"conversationKey":"ticket-intake","turnID":"turn-1","replayed":true},"allow":null}}"#
+    assert tiw_out("prior", r#"{"prior":5,"keyPresent":false,"key":null}"#) ==
+        r#"{"action":"reply","response":{"status":202.0,"json":true,"body":{"turnID":5,"replayed":true},"allow":null}}"#
+    let proceed = r#"{"action":"continue","response":null}"#
+    assert tiw_out("prior", r#"{"prior":null,"keyPresent":true,"key":"k"}"#) == proceed
+    assert tiw_out("prior", r#"{"prior":"","keyPresent":true,"key":"k"}"#) == proceed
+    assert tiw_out("prior", r#"{"prior":0,"keyPresent":true,"key":"k"}"#) == proceed
+    assert tiw_out("prior", r#"{"prior":false,"keyPresent":true,"key":"k"}"#) == proceed
+    assert tiw_out("prior", "{}") == proceed
+    for bad_input in ["{", "", "[]", "null", r#"{"prior":"t","keyPresent":"yes"}"#] {
+        assert tiw_out("prior", bad_input) == "REFUSED:-2"
+    }
+}
+
+test "ticket intake binding gate refuses slack and mismatched repositories" {
+    let continue_out = r#"{"action":"continue","response":null}"#
+    let conflict = r#"{"action":"reply","response":{"status":409.0,"json":false,"body":null,"allow":null}}"#
+    let repo_json = std.json.encode<str>(TIW_REPO)
+    let workspace = "{\"repository\":${repo_json},\"workingBranch\":\"aboiteau/work\"}"
+    let matching = tiw_binding_input("{\"workspaceRepository\":${workspace}}", TIW_REPO)
+    assert tiw_out("binding", matching) == continue_out
+    assert tiw_out("binding", tiw_binding_input("{\"slack\":false,\"slackEngaged\":false,\"transport\":\"http\",\"workspaceRepository\":${workspace}}", TIW_REPO)) == continue_out
+    assert tiw_out("binding", tiw_binding_input("{\"slack\":0,\"slackEngaged\":\"\",\"transport\":null,\"workspaceRepository\":${workspace}}", TIW_REPO)) == continue_out
+    assert tiw_out("binding", tiw_binding_input("{\"transport\":\"Slack\",\"workspaceRepository\":${workspace}}", TIW_REPO)) == continue_out
+    assert tiw_out("binding", tiw_binding_input("{\"slack\":true,\"workspaceRepository\":${workspace}}", TIW_REPO)) == conflict
+    assert tiw_out("binding", tiw_binding_input("{\"slack\":\"yes\",\"workspaceRepository\":${workspace}}", TIW_REPO)) == conflict
+    assert tiw_out("binding", tiw_binding_input("{\"slackEngaged\":1,\"workspaceRepository\":${workspace}}", TIW_REPO)) == conflict
+    assert tiw_out("binding", tiw_binding_input("{\"transport\":\"slack\",\"workspaceRepository\":${workspace}}", TIW_REPO)) == conflict
+    assert tiw_out("binding", tiw_binding_input(r#"{"workspaceRepository":{"repository":"https://github.com/acme/other"}}"#, TIW_REPO)) == conflict
+    assert tiw_out("binding", tiw_binding_input(r#"{"workspaceRepository":{"repository":"https://github.com/chester-hill-solutions/Callcaster"}}"#, TIW_REPO)) == conflict
+    assert tiw_out("binding", tiw_binding_input("{}", TIW_REPO)) == conflict
+    assert tiw_out("binding", r#"{"state":{"workspaceRepository":null},"repository":"x"}"#) == conflict
+    assert tiw_out("binding", r#"{"state":{"workspaceRepository":{"repository":5}},"repository":"x"}"#) == conflict
+    assert tiw_out("binding", r#"{"state":null,"repository":"x"}"#) == conflict
+    assert tiw_out("binding", "{}") == conflict
+    for bad_input in ["{", "", "[]", "null", r#"{"state":{},"repository":5}"#] {
+        assert tiw_out("binding", bad_input) == "REFUSED:-2"
+    }
+}
+
+test "ticket intake enqueue plan accepts only enqueued" {
+    assert tiw_out("enqueue", r#"{"outcomeKind":"enqueued"}"#) ==
+        r#"{"action":"continue","response":null}"#
+    let unavailable = r#"{"action":"reply","response":{"status":503.0,"json":false,"body":null,"allow":null}}"#
+    assert tiw_out("enqueue", r#"{"outcomeKind":"full"}"#) == unavailable
+    assert tiw_out("enqueue", r#"{"outcomeKind":""}"#) == unavailable
+    assert tiw_out("enqueue", r#"{"outcomeKind":"Enqueued"}"#) == unavailable
+    assert tiw_out("enqueue", r#"{"outcomeKind":"replayed"}"#) == unavailable
+    assert tiw_out("enqueue", "{}") == unavailable
+    for bad_input in ["{", "", "[]", "null", r#"{"outcomeKind":5}"#] {
+        assert tiw_out("enqueue", bad_input) == "REFUSED:-2"
+    }
+}
+
+test "ticket intake ABI reports tiny output buffers" {
+    assert tiw_tiny("request", r#"{"method":"POST"}"#) == -1
+    assert tiw_tiny("storageKey", r#"{"receiptKey":"x"}"#) == -1
+    assert tiw_tiny("invalid", "{}") == -1
+    assert tiw_tiny("lookup", r#"{"turnID":"t"}"#) == -1
+    assert tiw_tiny("prior", r#"{"prior":"t"}"#) == -1
+    assert tiw_tiny("binding", r#"{"state":{},"repository":"x"}"#) == -1
+    assert tiw_tiny("enqueue", r#"{"outcomeKind":"enqueued"}"#) == -1
+    assert tiw_tiny("receipt", r#"{"turnID":"t"}"#) == -1
+}

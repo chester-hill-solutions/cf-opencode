@@ -1,0 +1,126 @@
+namespace aboiteau.backend
+
+priv fn b5_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+test "settlement status projection" {
+    let empty = settlement_status_value(SettlementInput {}, 0.0)
+    assert !empty.present
+    let blank = settlement_status_value(SettlementInput { settlementError: .Some("") }, 0.0)
+    assert !blank.present
+
+    let paused_at = 1_000_000.0
+    let input = SettlementInput {
+        settlementError: .Some("usage report failed: terminal assistant usage is not acknowledged in the durable log"),
+        settlementProgress: b5_value(r#"{"pausedAt":1000000,"lastAttemptAt":1004000,"attempts":3,"nextRetryAt":1006000}"#),
+        hasBudgetReservation: true,
+    }
+    let progressing = settlement_status_value(input, paused_at + 60_000.0)
+    assert progressing.present && progressing.state == "progressing"
+    assert progressing.attempts == 3.0 && progressing.pausedAt == .Some(paused_at)
+    assert progressing.lastAttemptAt == .Some(paused_at + 4_000.0) && progressing.nextRetryAt == .Some(paused_at + 6_000.0)
+    assert progressing.hold
+
+    let retrying = settlement_status_value(input, paused_at + BACKOFF_AFTER_MS)
+    assert retrying.present && retrying.state == "retrying" && retrying.hold
+
+    let exhausted_input = SettlementInput {
+        settlementError: .Some("failed"),
+        settlementProgress: b5_value(r#"{"pausedAt":1000000,"attempts":3,"exhausted":true}"#),
+        hasBudgetReservation: true,
+    }
+    let exhausted = settlement_status_value(exhausted_input, paused_at + 1_000.0)
+    assert exhausted.state == "needs_operator" && exhausted.nextRetryAt == .None && exhausted.hold
+
+    let closed = settlement_status_value(SettlementInput {
+        settlementError: .Some("failed"),
+        settlementProgress: b5_value(r#"{"pausedAt":1000000}"#),
+        closedTurnPresent: true,
+        hasBudgetReservation: true,
+    }, paused_at + 3_600_000.0)
+    assert closed.state == "needs_operator" && closed.hold
+
+    let legacy = settlement_status_value(SettlementInput {
+        settlementError: .Some("failed"),
+        settlementProgress: .Null,
+    }, paused_at + 1_000.0)
+    assert legacy.present && legacy.state == "retrying" && legacy.attempts == 0.0
+    assert legacy.pausedAt == .None && legacy.lastAttemptAt == .None && legacy.nextRetryAt == .None
+
+    let released = settlement_status_value(SettlementInput {
+        settlementError: .Some("failed"),
+        settlementProgress: b5_value(r#"{"pausedAt":1000000,"lastAttemptAt":1004000,"attempts":3,"nextRetryAt":1006000}"#),
+        hasBudgetReservation: false,
+    }, paused_at + 1_000.0)
+    assert released.state == "progressing" && !released.hold
+
+    let zero_paused = settlement_status_value(SettlementInput {
+        settlementError: .Some("failed"),
+        settlementProgress: b5_value(r#"{"pausedAt":0}"#),
+    }, paused_at)
+    assert zero_paused.pausedAt == .None && zero_paused.state == "retrying"
+}
+
+test "conversation key decoding" {
+    assert safe_decode_text("plain") == .Some("plain")
+    assert safe_decode_text("") == .Some("")
+    assert safe_decode_text("a%20b") == .Some("a b")
+    assert safe_decode_text("%E2%9C%93") == .Some("✓")
+    assert safe_decode_text("%") == .None
+    assert safe_decode_text("%2") == .None
+    assert safe_decode_text("%ZZ") == .None
+    assert safe_decode_text("%E2%9C") == .None
+    assert safe_decode_text("%FF") == .None
+    assert is_branch_conversation_text(true, "tenant:t1:agent:a1:branch:x")
+    assert is_branch_conversation_text(true, "TENANT:T1:AGENT:A1:BRANCH:scope:slot")
+    assert !is_branch_conversation_text(true, "tenant:t1:agent:a1:work-1")
+    assert !is_branch_conversation_text(false, "tenant:t1:agent:a1:branch:x")
+}
+
+test "publication receipt validation" {
+    let valid = r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","repository":"https://github.com/chester-hill-solutions/callcaster","branch":"aboiteau/task","baseBranch":"master","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pullRequest":{"number":12,"url":"https://github.com/o/r/pull/12","draft":true},"publishedAt":1}"#
+    let good = parse_receipt_value(b5_value(valid))
+    assert good.ok
+    assert good.receipt.schemaVersion == 1.0 && good.receipt.requestID == "11111111-1111-4111-8111-111111111111"
+    assert good.receipt.repository == "https://github.com/chester-hill-solutions/callcaster"
+    assert good.receipt.branch == "aboiteau/task" && good.receipt.baseBranch == "master"
+    assert good.receipt.commit == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert good.receipt.pullRequest.number == 12.0 && good.receipt.pullRequest.url == "https://github.com/o/r/pull/12"
+    assert good.receipt.pullRequest.draft && good.receipt.publishedAt == 1.0
+
+    assert !parse_receipt_value(b5_value(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","repository":"r","branch":"b","baseBranch":"m","commit":"short","pullRequest":{"number":12,"url":"https://github.com/o/r/pull/12","draft":true},"publishedAt":1}"#)).ok
+    assert !parse_receipt_value(b5_value(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","repository":"r","branch":"b","baseBranch":"m","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pullRequest":{"number":12,"url":"http://example.com","draft":true},"publishedAt":1}"#)).ok
+    assert !parse_receipt_value(b5_value(r#"{"schemaVersion":2,"requestID":"11111111-1111-4111-8111-111111111111","repository":"r","branch":"b","baseBranch":"m","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pullRequest":{"number":12,"url":"https://github.com/o/r/pull/12","draft":true},"publishedAt":1}"#)).ok
+    assert !parse_receipt_value(b5_value(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-c111-111111111111","repository":"r","branch":"b","baseBranch":"m","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pullRequest":{"number":12,"url":"https://github.com/o/r/pull/12","draft":true},"publishedAt":1}"#)).ok
+    assert !parse_receipt_value(b5_value(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","repository":"r","branch":"b","baseBranch":"m","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pullRequest":{"number":0,"url":"https://github.com/o/r/pull/12","draft":true},"publishedAt":1}"#)).ok
+    assert !parse_receipt_value(b5_value(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","repository":"r","branch":"b","baseBranch":"m","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pullRequest":{"number":12,"url":"https://github.com/o/r/pull/12","draft":"yes"},"publishedAt":1}"#)).ok
+    assert !parse_receipt_value(b5_value(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","repository":"r","branch":"b","baseBranch":"m","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pullRequest":{"number":12,"url":"https://github.com/o/r/pull/12","draft":true},"publishedAt":-1}"#)).ok
+    assert !parse_receipt_value(b5_value("null")).ok
+    assert !parse_receipt_value(b5_value("[]")).ok
+}
+
+test "publication helpers and block reasons" {
+    assert publication_block_reason_value(b5_value(r#""WORKSPACE_BUSY""#)) == "Wait for work and settlement to finish, then refresh Review before publishing."
+    assert publication_block_reason_value(b5_value(r#""GITHUB_CREDENTIAL_UNAVAILABLE""#)) == "GitHub publishing is unavailable for this agent. Ask your operator about GitHub access, then refresh Review."
+    assert publication_block_reason_value(b5_value(r#""SOMETHING_ELSE""#)) == "Publishing is unavailable. Refresh Review to check the current status."
+    assert publication_block_reason_value(b5_value("42")) == "Publishing is unavailable. Refresh Review to check the current status."
+    assert publication_block_reason_value(b5_value(r#"true"#)) == "Publishing is unavailable. Refresh Review to check the current status."
+    assert is_publication_uuid("11111111-1111-4111-8111-111111111111")
+    assert !is_publication_uuid("11111111-1111-4111-c111-111111111111")
+    assert !is_publication_uuid("11111111-1111-4111-8111-11111111111g")
+    assert is_publication_commit("a".repeat(40))
+    assert is_publication_commit("a".repeat(64))
+    assert !is_publication_commit("a".repeat(39))
+    assert !is_publication_commit("A".repeat(40))
+    assert is_publication_pull_url("https://github.com/o/r/pull/12")
+    assert !is_publication_pull_url("http://github.com/o/r/pull/12")
+    assert !is_publication_pull_url("https://github.com/")
+    assert !is_publication_pull_url("https://github.com/a b")
+    assert publication_string_text("github.token", 0)
+    assert !publication_string_text("github.token", 1)
+    assert publication_integer_value(b5_value("12"), 1.0) == .Some(12.0)
+    assert publication_integer_value(b5_value("1.5"), 0.0) == .None
+    assert publication_integer_value(b5_value(r#""12""#), 0.0) == .None
+    assert publication_integer_value(b5_value("0"), 1.0) == .None
+}

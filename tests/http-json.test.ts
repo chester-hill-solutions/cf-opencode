@@ -29,6 +29,19 @@ describe("bounded JSON responses", () => {
   })
 })
 
+test("bounded responses distinguish missing bodies, exact capacity and declared overflow", async () => {
+  await expect(readBoundedJsonResponse(new Response(null, { headers: { "content-length": "99" } }), 2, 500))
+    .rejects.toThrow("Response has no body")
+  for (const length of ["2", "NaN", "-1"]) {
+    expect(await readBoundedJsonResponse(new Response("{}", { headers: { "content-length": length } }), 2, 500)).toEqual({})
+  }
+  let cancelled = false
+  const stream = new ReadableStream<Uint8Array>({ cancel() { cancelled = true } })
+  await expect(readBoundedJsonResponse(new Response(stream, { headers: { "content-length": "Infinity" } }), 2, 500))
+    .rejects.toThrow("Response exceeds its size limit")
+  expect(cancelled).toBe(true)
+})
+
 function chunked(...chunks: Uint8Array[]) {
   return new Response(new ReadableStream<Uint8Array>({
     start(controller) {

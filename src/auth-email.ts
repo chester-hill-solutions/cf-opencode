@@ -24,36 +24,10 @@ import { logEvent } from "./log"
 import { enforceRateLimit } from "./rate-limit"
 import { ensureTenantForUser, logProvisioningFailure, provisionSessionTenant } from "./tenant-provisioning"
 import { changedRows, type TenancyDatabase } from "./tenancy"
+import { Claim, emailLayout, emailPolicy, Probe, Redirect } from "./blood/api-auth-email"
 
-/** Fields Better Auth may redirect to after a flow. */
-const REDIRECT_FIELDS = ["callbackURL", "redirectTo", "errorCallbackURL", "newUserCallbackURL"] as const
-
-const SIGN_UP_PATH = "/api/auth/sign-up/email"
-const VERIFY_EMAIL_PATH = "/api/auth/verify-email"
-
-/** Endpoints that mint a credential or send mail; these get the durable limit. */
-const LIMITED_AUTH_PATHS: ReadonlySet<string> = new Set([
-  SIGN_UP_PATH,
-  "/api/auth/sign-in/email",
-  "/api/auth/request-password-reset",
-  "/api/auth/reset-password",
-  "/api/auth/send-verification-email",
-])
-
-/**
- * Same-origin path for a redirect field, or null when the value is unsafe
- * (absolute URL, protocol-relative, backslash, or one of the blocked
- * sign-in pages). Null removes the field so Better Auth uses its default.
- */
-function safeRedirect(request: Request, value: unknown): string | null {
-  return typeof value === "string"
-    ? safePostLoginRedirectPath(request, value, { blockedPaths: ["/api/auth", "/login"] })
-    : null
-}
-
-function skipsSanitizing(request: Request): boolean {
-  if (request.method === "GET" || request.method === "HEAD") return true
-  return !(request.headers.get("content-type") ?? "").includes("application/json")
+function isJson(message: Request | Response): boolean {
+  return (message.headers.get("content-type") ?? "").includes("application/json")
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | undefined {
@@ -73,14 +47,15 @@ function sanitizeRedirectFields(
 ): { record: Record<string, unknown>; changed: boolean } {
   const record: Record<string, unknown> = { ...body }
   let changed = false
-  for (const field of REDIRECT_FIELDS) {
+  for (const field of emailLayout().redirects) {
     const value = record[field]
     if (typeof value !== "string") continue
-    const target = safeRedirect(request, value)
-    if (target === null) {
+    const target = safePostLoginRedirectPath(request, value, { blockedPaths: emailLayout().blocked })
+    const action = emailPolicy.redirect(target === null, target === value)
+    if (action === Redirect.Delete) {
       delete record[field]
       changed = true
-    } else if (target !== value) {
+    } else if (action === Redirect.Replace) {
       record[field] = target
       changed = true
     }
@@ -94,7 +69,7 @@ function sanitizeRedirectFields(
  * trusted-origin validation.
  */
 async function sanitizeRedirects(request: Request): Promise<Request> {
-  if (skipsSanitizing(request)) return request
+  if (!emailPolicy.sanitize(request.method, isJson(request))) return request
   const text = await request.text()
   const body = parseJsonObject(text)
   if (!body) return rebuild(request, text)
@@ -108,11 +83,8 @@ function rebuild(request: Request, body: string): Request {
   return new Request(request.url, { method: request.method, headers, body })
 }
 
-function unavailableAuth(): Response {
-  return Response.json(
-    { error: "authentication is temporarily unavailable" },
-    { status: 503, headers: { "cache-control": "no-store" } },
-  )
+function reply({ body, ...init }: ReturnType<typeof emailLayout>["spent"]): Response {
+  return Response.json(body, init)
 }
 
 /** Convert only known auth configuration failures into a controlled response. */
@@ -120,7 +92,8 @@ function configuredAuth(env: Env, hooks: AuthHooks): ReturnType<typeof createAut
   try {
     return createAuth(env, authHooks(env, hooks))
   } catch (error) {
-    if (error instanceof AuthConfigError) return unavailableAuth()
+    const status = emailPolicy.configuration(error instanceof AuthConfigError)
+    if (status) return reply({ ...emailLayout().configuration, status })
     throw error
   }
 }
@@ -134,20 +107,13 @@ function configuredAuth(env: Env, hooks: AuthHooks): ReturnType<typeof createAut
  * two answers byte-identical instead of merely the same shape.
  */
 function pendingSignup(response: Response): Response {
-  if (response.status !== 200) return response
+  const { body, status } = emailLayout().pending
   const headers = new Headers(response.headers)
   headers.delete("content-length")
-  return Response.json({ pendingVerification: true }, { status: 200, headers })
+  return Response.json(body, { status, headers })
 }
 
 // ── Single-use verification links ─────────────────────────────────
-
-/**
- * Marker prefix in the auth `verification` table. The token itself is never
- * stored or logged: only its SHA-256 fingerprint names the row.
- */
-const VERIFY_CLAIM_PREFIX = "auth-verify-claim:"
-const VERIFY_CLAIM_TTL_MS = 24 * 60 * 60 * 1000
 
 async function tokenFingerprint(token: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))
@@ -156,14 +122,14 @@ async function tokenFingerprint(token: string): Promise<string> {
 
 /** Claim a token for one request; null means another request already spent it. */
 async function claimVerificationToken(db: TenancyDatabase, token: string): Promise<string | null> {
-  const id = `${VERIFY_CLAIM_PREFIX}${await tokenFingerprint(token)}`
+  const id = `${emailLayout().claimPrefix}${await tokenFingerprint(token)}`
   const result = await db
     .prepare(
       `INSERT INTO verification (id, identifier, value, expires_at)
        VALUES (?1, ?1, 'claimed', ?2)
        ON CONFLICT(id) DO NOTHING`,
     )
-    .bind(id, Date.now() + VERIFY_CLAIM_TTL_MS)
+    .bind(id, Date.now() + emailLayout().ttl)
     .run()
   return changedRows(result) > 0 ? id : null
 }
@@ -172,30 +138,19 @@ async function releaseVerificationClaim(db: TenancyDatabase, id: string): Promis
   await db.prepare("DELETE FROM verification WHERE id = ?1").bind(id).run()
 }
 
-/**
- * Whether the forwarded verification failed. Success is a JSON status:true or
- * a redirect without an error parameter; anything else releases the claim so
- * an expired or malformed token is not burned for a later valid attempt.
- */
-async function verificationFailed(response: Response): Promise<boolean> {
-  if (response.status >= 400) return true
-  const location = response.headers.get("location")
-  if (location) {
-    try {
-      return new URL(location, "https://placeholder.invalid").searchParams.has("error")
-    } catch {
-      return false
+async function verificationSignal(response: Response, probe: Probe): Promise<boolean | undefined> {
+  try {
+    if (probe === Probe.Location) {
+      return new URL(response.headers.get("location") ?? "", "https://placeholder.invalid").searchParams.has("error")
     }
-  }
-  if ((response.headers.get("content-type") ?? "").includes("application/json")) {
-    try {
+    if (probe === Probe.Json) {
       const body = (await response.clone().json()) as { status?: unknown }
-      return body.status !== true
-    } catch {
-      return false
+      return body.status === true
     }
+  } catch {
+    // Malformed responses provide no evidence for releasing the claim.
   }
-  return false
+  return undefined
 }
 
 async function verifyEmailOnce(request: Request, env: Env, hooks: AuthHooks): Promise<Response> {
@@ -203,28 +158,46 @@ async function verifyEmailOnce(request: Request, env: Env, hooks: AuthHooks): Pr
   const db = env.TENANCY
   const auth = configuredAuth(env, hooks)
   if (auth instanceof Response) return auth
-  if (!db || !token) return auth.handler(request)
+  if (!emailPolicy.claim(!!db, !!token)) return auth.handler(request)
+  if (!db || !token) throw new Error("Missing verification claim inputs")
   let claimID: string | null
   try {
     claimID = await claimVerificationToken(db, token)
   } catch {
-    return Response.json({ error: "verification is unavailable" }, { status: 503 })
+    return claimFailure(emailPolicy.insert(true, false))
   }
-  if (!claimID) {
-    return Response.json({ error: "verification link has already been used" }, { status: 400 })
-  }
+  const result = emailPolicy.insert(false, !!claimID)
+  if (result !== Claim.Forward) return claimFailure(result)
+  if (!claimID) throw new Error("Missing verification claim")
+  return forwardClaimed(request, auth, db, claimID)
+}
+
+async function forwardClaimed(
+  request: Request,
+  auth: ReturnType<typeof createAuth>,
+  db: TenancyDatabase,
+  claimID: string,
+): Promise<Response> {
   let response: Response
   try {
     response = await auth.handler(request)
   } catch (error) {
-    // A thrown verification must not burn the link.
-    await releaseVerificationClaim(db, claimID).catch(() => undefined)
+    if (emailPolicy.release(emailPolicy.probe(true, 0, false, false))) {
+      await releaseVerificationClaim(db, claimID).catch(() => undefined)
+    }
     throw error
   }
-  if (await verificationFailed(response)) {
+  const probe = emailPolicy.probe(false, response.status, !!response.headers.get("location"), isJson(response))
+  if (emailPolicy.release(probe, await verificationSignal(response, probe))) {
     await releaseVerificationClaim(db, claimID).catch(() => undefined)
   }
   return response
+}
+
+function claimFailure(result: Claim): Response {
+  if (result === Claim.Spent) return reply(emailLayout().spent)
+  if (result === Claim.Unavailable) return reply(emailLayout().unavailable)
+  throw new Error("Invalid verification failure")
 }
 
 // ── Hooks ────────────────────────────────────────────────────────
@@ -238,7 +211,7 @@ function authHooks(env: Env, hooks: AuthHooks): AuthHooks {
   return {
     ...(hooks.emailSender ? { emailSender: hooks.emailSender } : {}),
     onUserCreated: async (user) => {
-      if (!env.TENANCY) return
+      if (!emailPolicy.userCreated(!!env.TENANCY) || !env.TENANCY) return
       try {
         await ensureTenantForUser(env.TENANCY, user)
       } catch {
@@ -246,18 +219,18 @@ function authHooks(env: Env, hooks: AuthHooks): AuthHooks {
       }
     },
     onSessionCreated: async (session) => {
-      try {
-        await provisionSessionTenant(env, session)
-      } catch {
-        logProvisioningFailure()
+      const run = async (step: "provision" | "bind") => {
+        try {
+          if (step === "provision") await provisionSessionTenant(env, session)
+          else await ensureSessionBinding(env, session)
+        } catch {
+          if (step === "provision") logProvisioningFailure()
+          else logEvent(emailLayout().bindingFailure)
+        }
       }
-      // A failed binding leaves the session usable for non-tenant routes but
-      // tenant routes stay closed; it must not fail the sign-in itself.
-      try {
-        await ensureSessionBinding(env, session)
-      } catch {
-        logEvent("auth.binding.failed")
-      }
+      const [first, second] = emailLayout().session
+      await run(first)
+      await run(second)
     },
   }
 }
@@ -267,14 +240,37 @@ export async function handleEmailAuthRoute(
   env: Env,
   hooks: AuthHooks = {},
 ): Promise<Response> {
-  const url = new URL(request.url)
-  if (request.method === "POST" && LIMITED_AUTH_PATHS.has(url.pathname)) {
-    const limited = await enforceRateLimit(env.AUTH_RATE_LIMIT, request, `auth:${url.pathname}`)
-    if (limited) return limited
+  const path = new URL(request.url).pathname
+  const { route, steps } = emailPolicy.route(request.method, path)
+  let auth: ReturnType<typeof createAuth> | undefined
+  let forwarded = request
+
+  // A limiter or configuration response ends the plan before any body read.
+  async function execute(index: number): Promise<Response> {
+    switch (steps[index]) {
+      case "limit": {
+        const limited = await enforceRateLimit(env.AUTH_RATE_LIMIT, request, `${emailLayout().ratePrefix}${path}`)
+        return limited ?? execute(index + 1)
+      }
+      case "verify":
+        return verifyEmailOnce(request, env, hooks)
+      case "configure": {
+        const configured = configuredAuth(env, hooks)
+        if (configured instanceof Response) return configured
+        auth = configured
+        return execute(index + 1)
+      }
+      case "sanitize":
+        forwarded = await sanitizeRedirects(request)
+        return execute(index + 1)
+      case "forward": {
+        if (!auth) throw new Error("Missing configured auth")
+        const response = await auth.handler(forwarded)
+        return emailPolicy.pending(route, response.status) ? pendingSignup(response) : response
+      }
+      default:
+        throw new Error("Invalid email auth plan")
+    }
   }
-  if (url.pathname === VERIFY_EMAIL_PATH) return verifyEmailOnce(request, env, hooks)
-  const auth = configuredAuth(env, hooks)
-  if (auth instanceof Response) return auth
-  const response = await auth.handler(await sanitizeRedirects(request))
-  return url.pathname === SIGN_UP_PATH ? pendingSignup(response) : response
+  return execute(0)
 }

@@ -1,0 +1,86 @@
+namespace aboiteau.backend
+
+// Cancel: reject, remove, remove head, inspect queue ID, locate entry, check claim.
+@export("state_queue_cancel")
+pub fn state_queue_cancel(stage: i32, yes: bool) -> i32 {
+    if stage == 0 && yes { return 3 }
+    if stage == 3 && yes { return 4 }
+    if stage == 4 && yes { return 5 }
+    if stage == 5 { return if yes { 6 } else { 1 } }
+    if stage == 6 && !yes { return 2 }
+    0
+}
+
+// Request: active -> present -> terminal -> already requested.
+// Observe: active -> requested -> already verified -> interruption evidence.
+// Settle: active -> present. Only observation requires fresh evidence.
+@export("state_queue_turn")
+pub fn state_queue_turn(op: i32, fact: i32, yes: bool) -> i32 {
+    if fact == 2 && yes { return if op == 2 { 5 } else { 3 } }
+    if fact == 3 && yes { return if op == 3 { 1 } else { 4 } }
+    if fact == 4 && !yes { return 5 }
+    if fact == 5 {
+        if op == 1 && !yes { return 1 }
+        if op == 2 && yes { return 6 }
+        // Settlement revisits requested after the host samples the clock.
+        if op == 3 && yes { return 1 }
+    }
+    if fact == 6 && !yes { return 7 }
+    if fact == 7 && yes { return 1 }
+    0
+}
+
+// A verified observation wins even if the run also failed.
+@export("state_queue_settle")
+pub fn state_queue_settle(stage: i32, yes: bool) -> i32 {
+    if stage == 0 && yes { return 3 }
+    if stage == 3 && yes { return 2 }
+    if stage == 4 { return if yes { 1 } else { 0 } }
+    4
+}
+
+// Head edits require ownership. Failure also requires the admission claim.
+// Removal checks the original phase only after slicing the last entry.
+@export("state_queue_head")
+pub fn state_queue_head(stage: i32, yes: bool) -> i32 {
+    if stage == 2 && yes { return 1 }
+    if stage == 3 && yes { return 4 }
+    if stage == 4 && yes { return 1 }
+    if stage == 5 && yes { return 6 }
+    if stage == 6 && yes { return 1 }
+    // A failed admission may have no linked turn.
+    if stage == 7 && yes { return 1 }
+    0
+}
+
+@export("state_queue_failure")
+pub fn state_queue_failure(has_tail: bool) -> i32 {
+    if has_tail { 1 } else { 0 }
+}
+
+// Replace checks ownership instead of capacity. Only accepted writes read
+// the old phase again to decide whether to wake an idle queue.
+@export("state_queue_insert")
+priv fn state_queue_insert(replace: bool, blocked: bool) -> i32 {
+    if replace { return if blocked { 3 } else { 1 } }
+    if blocked { 2 } else { 0 }
+}
+
+// Tool observations read the active state before looking up the turn.
+// Each transition consumes the next lazy identity or lifecycle observation.
+@export("state_tool_step")
+pub fn state_tool_step(stage: i32, yes: bool) -> i32 {
+    if stage == 6 && !yes { return 7 }
+    if !yes { return 0 }
+    if stage == 6 || stage == 7 { return 8 }
+    if stage >= 1 && stage <= 5 { return stage + 1 }
+    0
+}
+
+@export("state_tool_time")
+pub fn state_tool_time(stage: i32, observed: f64, boundary: f64) -> bool {
+    if stage == 0 { return std.f64.is_finite(observed) && observed > 0.0 }
+    // Malformed legacy boundaries may be NaN. Preserve JS rejection order.
+    if stage == 1 { return !(observed < boundary) }
+    !(observed <= boundary)
+}

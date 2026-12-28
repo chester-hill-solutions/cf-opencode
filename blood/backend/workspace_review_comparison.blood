@@ -1,0 +1,268 @@
+namespace aboiteau.backend
+
+// Retained check comparison from src/conversation/workspace-review-comparison.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ComparisonProfileOut {
+    ok: bool
+    profile: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BaselineComparisonOut {
+    baseRequestID: str
+    headRequestID: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CompareRetainedOut {
+    baselineChecks: str
+    baselineComparisons: Vec<BaselineComparisonOut>
+}
+
+@derive(std.Json)
+pub struct CompareInput {
+    rows: std.json.Value = .Null
+    baseCommit: str = ""
+    head: std.json.Value = .Null
+}
+
+pub struct ProfileMap {
+    profiles: Vec<str>
+    request_ids: Vec<str>
+    finished: Vec<f64>
+}
+
+priv fn failure() -> ComparisonProfileOut {
+    ComparisonProfileOut { ok: false, profile: "" }
+}
+
+/// cleanupConfirmed && freshness before/after matched && (passed => exit 0) || (failed => exit > 0)
+pub fn comparable_result(receipt: std.json.Cursor) -> bool {
+    let cleanup = match cursor_field(receipt, "cleanupConfirmed") {
+        .Some(v) => cursor_truthy(v),
+        .None => false,
+    }
+    if !cleanup { return false }
+    let freshness = match cursor_field(receipt, "freshness") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let before = cursor_string(freshness, "before") ?? ""
+    let after = cursor_string(freshness, "after") ?? ""
+    if before != "matched" || after != "matched" { return false }
+    let outcome = cursor_string(receipt, "outcome") ?? ""
+    let exit_code: Option<f64> = match cursor_field(receipt, "exitCode") {
+        .Some(v) => cursor_as_number(v),
+        .None => .None,
+    }
+    if outcome == "passed" { return exit_code == .Some(0.0) }
+    match exit_code {
+        .Some(value) => outcome == "failed" && value > 0.0,
+        .None => false,
+    }
+}
+
+/// The exact checker inputs and runtime identity, or failure when not comparable.
+pub fn comparison_profile_value(input: [u8]) -> ComparisonProfileOut {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return failure() }
+    if (cursor_string(root, "status") ?? "") != "completed" { return failure() }
+    let receipt = match cursor_field(root, "receipt") {
+        .Some(v) => v,
+        .None => { return failure() }
+    }
+    if (receipt.kind() ?? .Null) != .Object { return failure() }
+    let attempt = match cursor_field(root, "attempt") {
+        .Some(v) => v,
+        .None => { return failure() }
+    }
+    if (attempt.kind() ?? .Null) != .Object { return failure() }
+
+    let pinned: Option<str> = match cursor_field(root, "machineIdentitySHA256") {
+        .Some(v) => match v.kind() ?? .Null {
+            .Str => try { .Some(v.as_str()?) } catch { std.json.Bad { .. } => .None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let machine: Option<std.json.Cursor> = match cursor_field(receipt, "machineExecution") {
+        .Some(v) => if (v.kind() ?? .Null) == .Object { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let measured: Option<str> = match machine {
+        .Some(m) => cursor_string(m, "machineIdentitySHA256"),
+        .None => .None,
+    }
+    match machine {
+        .Some(m) => if (cursor_string(m, "state") ?? "") == "not_started" { return failure() },
+        .None => {}
+    }
+    if measured != pinned { return failure() }
+    if !comparable_result(receipt) { return failure() }
+    let request = match cursor_field(receipt, "request") {
+        .Some(v) => v,
+        .None => { return failure() }
+    }
+    let machine_text: str = match measured {
+        .Some(value) => std.json.encode<str>(value),
+        .None => "null",
+    }
+    let profile: str = "["
+    profile.push(raw_field_or_null(request, "argv"))
+    profile.push(",")
+    profile.push(raw_field_or_null(request, "imageID"))
+    profile.push(",")
+    profile.push(raw_field_or_null(request, "timeoutMs"))
+    profile.push(",")
+    profile.push(raw_field_or_null(receipt, "mode"))
+    profile.push(",")
+    profile.push(raw_field_or_null(receipt, "provenance"))
+    profile.push(",")
+    profile.push(raw_field_or_null(receipt, "platform"))
+    profile.push(",")
+    profile.push(raw_field_or_null(attempt, "collectorID"))
+    profile.push(",")
+    profile.push(machine_text)
+    profile.push("]")
+    ComparisonProfileOut { ok: true, profile }
+}
+
+priv fn base_row_matches(check: std.json.Cursor, base_commit: str) -> bool {
+    let commit = cursor_string(check, "commit") ?? ""
+    if commit != base_commit { return false }
+    let tree_non_null: bool = match cursor_field(check, "tree") {
+        .Some(v) => !((v.kind() ?? .Null) is .Null),
+        .None => true,
+    }
+    if !tree_non_null { return false }
+    match cursor_field(check, "result") {
+        .Some(v) => !((v.kind() ?? .Null) is .Null),
+        .None => true,
+    }
+}
+
+priv fn latest_comparable(rows: std.json.Cursor, base_commit: str, base_mode: bool) -> ProfileMap {
+    let result = ProfileMap { profiles: [], request_ids: [], finished: [] }
+    let iter: std.json.Cursor = rows
+    loop {
+        let row = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if (row.kind() ?? .Null) != .Object { continue }
+        let check = match cursor_field(row, "check") {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if (check.kind() ?? .Null) != .Object { continue }
+        if base_mode {
+            if !base_row_matches(check, base_commit) { continue }
+        } else {
+            if (cursor_string(check, "comparison") ?? "") != "matches" { continue }
+        }
+        let profile = match cursor_string(row, "profile") {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if profile.len() == 0 { continue }
+        let check_result = match cursor_field(check, "result") {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if !cursor_truthy(check_result) { continue }
+        let finished = cursor_number(check_result, "finishedAt") ?? 0.0
+        let request_id = cursor_string(check, "requestID") ?? ""
+        let found: i64 = -1
+        for i in 0..result.profiles.len() {
+            if result.profiles[i] == profile {
+                found = i.to_i64()
+                break
+            }
+        }
+        if found < 0 {
+            result.profiles.push(profile)
+            result.request_ids.push(request_id)
+            result.finished.push(finished)
+        } else {
+            let index = found.to_u64()
+            if result.finished[index] < finished {
+                result.request_ids[index] = request_id
+                result.finished[index] = finished
+            }
+        }
+    }
+    result
+}
+
+pub fn compare_retained_checks_value(input: CompareInput) -> CompareRetainedOut {
+    let rows = std.json.Cursor.new(std.bytes.of_str(std.json.encode<std.json.Value>(input.rows.clone())))
+    let mut_rows: std.json.Cursor = rows
+    let base_count: u64 = 0
+    loop {
+        let row = match (mut_rows.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if (row.kind() ?? .Null) != .Object { continue }
+        if cursor_field(row, "check") is .Some(check) {
+            if (check.kind() ?? .Null) == .Object && base_row_matches(check, input.baseCommit) {
+                base_count += 1
+            }
+        }
+    }
+    let baseline_checks = if base_count > 0 { "recorded" } else { "not_run" }
+    let head_present: bool = match input.head.clone() {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !head_present {
+        return CompareRetainedOut { baselineChecks: baseline_checks, baselineComparisons: [] }
+    }
+    let head_commit: str = match input.head.clone() {
+        .Object { .. } => cursor_string(std.json.Cursor.new(std.bytes.of_str(std.json.encode<std.json.Value>(input.head.clone()))), "commit") ?? "",
+        _ => "",
+    }
+    if head_commit == input.baseCommit {
+        return CompareRetainedOut { baselineChecks: baseline_checks, baselineComparisons: [] }
+    }
+    let base_map = latest_comparable(rows, input.baseCommit, true)
+    let current_map = latest_comparable(rows, input.baseCommit, false)
+    let comparisons: Vec<BaselineComparisonOut> = []
+    for i in 0..current_map.profiles.len() {
+        let profile = current_map.profiles[i].clone()
+        let base_id: Option<str> = .None
+        for j in 0..base_map.profiles.len() {
+            if base_map.profiles[j] == profile {
+                base_id = .Some(base_map.request_ids[j].clone())
+                break
+            }
+        }
+        if base_id is .Some(found) {
+            comparisons.push(BaselineComparisonOut {
+                baseRequestID: found.clone(),
+                headRequestID: current_map.request_ids[i].clone(),
+            })
+        }
+    }
+    CompareRetainedOut { baselineChecks: baseline_checks, baselineComparisons: comparisons }
+}
+
+pub fn compare_retained_checks_text(input: [u8]) -> CompareRetainedOut {
+    let parsed: CompareInput = try { std.json.decode_bytes<CompareInput>(input)? } catch {
+            std.json.Bad { .. } => { return CompareRetainedOut { baselineChecks: "not_run", baselineComparisons: [] } }
+        }
+    compare_retained_checks_value(parsed)
+}
+
+@export("comparison_profile")
+pub fn wasm_comparison_profile(input: [u8], mut out: [u8]) -> i32 {
+    let result = comparison_profile_value(input)
+    write_text(std.json.encode<ComparisonProfileOut>(result), mut out)
+}
+
+@export("compare_retained_checks")
+pub fn wasm_compare_retained_checks(input: [u8], mut out: [u8]) -> i32 {
+    let result = compare_retained_checks_text(input)
+    write_text(std.json.encode<CompareRetainedOut>(result), mut out)
+}

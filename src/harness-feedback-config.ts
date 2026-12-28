@@ -1,11 +1,12 @@
-import { agentToolEnvironment, workspaceStatusEnvironment } from "./agent-tool-config"
-import { browserContainerEnvironment, type BrowserContainerSource } from "./browser-mcp"
-import { isBranchConversation, KEY_PATTERN } from "./conversation-key"
-import type { Env } from "./env"
-import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "./harness-feedback-contract"
-import { g1cSyntheticContainerEnvironment } from "./g1c-synthetic"
-import { parseWorkspaceRepositorySelection } from "./workspace-repository"
-import type { WorkspacePreflightFeedback } from "./workspace-preflight"
+import { g1cSyntheticContainerEnvironment } from "./g1c-synthetic.js"
+import { feedbackConfig } from "./blood/api-feedback-config.js"
+import { agentToolEnvironment, workspaceStatusEnvironment } from "./agent-tool-config.js"
+import { browserContainerEnvironment, type BrowserContainerSource } from "./browser-mcp.js"
+import { isBranchConversation, KEY_PATTERN } from "./conversation-key.js"
+import type { Env } from "./env.js"
+import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "./harness-feedback-contract.js"
+import { parseWorkspaceRepositorySelection } from "./workspace-repository.js"
+import type { WorkspacePreflightFeedback } from "./workspace-preflight.js"
 
 type FeedbackEnv = Pick<Env, "HARNESS_FEEDBACK_REPOSITORY" | "HARNESS_FEEDBACK_BASE_BRANCH" |
   "HARNESS_FEEDBACK_GITHUB_TOKEN" | "HARNESS_FEEDBACK_REPORT_TOKEN" | "HARNESS_FEEDBACK_WEBHOOK_SECRET" |
@@ -14,7 +15,10 @@ type FeedbackEnv = Pick<Env, "HARNESS_FEEDBACK_REPOSITORY" | "HARNESS_FEEDBACK_B
 
 export function feedbackRepository(env: FeedbackEnv) {
   const slug = env.HARNESS_FEEDBACK_REPOSITORY
-  if (!slug || !/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(slug) || /\.git$/i.test(slug)) return
+  if (!slug) return
+  if (typeof slug === "string") {
+    if (!feedbackConfig.slug(slug)) return
+  } else if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(slug) || /\.git$/i.test(slug)) return
   try {
     const { repository, baseBranch } = parseWorkspaceRepositorySelection({
       repository: `https://github.com/${slug}`, baseBranch: env.HARNESS_FEEDBACK_BASE_BRANCH ?? "main", workingBranch: "aboiteau/feedback-validation",
@@ -25,34 +29,45 @@ export function feedbackRepository(env: FeedbackEnv) {
 
 export function feedbackReportToken(env: FeedbackEnv): string | undefined {
   const token = env.HARNESS_FEEDBACK_REPORT_TOKEN
-  if (!token || !/^[A-Za-z0-9_-]{32,256}$/.test(token)) return
-  if ([env.OPERATOR_TOKEN, env.CHECK_COLLECTOR_TOKEN,
-    env.HARNESS_FEEDBACK_GITHUB_TOKEN, env.HARNESS_FEEDBACK_WEBHOOK_SECRET].includes(token)) return
-  return token
+  if (!token) return
+  // Match RegExp coercion, but never copy the credential into Wasm scratch memory.
+  const text = `${token}`
+  const alphabet = /^[A-Za-z0-9_-]+$/.test(text)
+  if (!feedbackConfig.token(text.length, alphabet, false)) return
+  const collision = [env.OPERATOR_TOKEN, env.CHECK_COLLECTOR_TOKEN,
+    env.HARNESS_FEEDBACK_GITHUB_TOKEN, env.HARNESS_FEEDBACK_WEBHOOK_SECRET].includes(token)
+  return feedbackConfig.token(text.length, alphabet, collision) ? token : undefined
 }
 
 export function feedbackVerificationConfig(env: FeedbackEnv) {
   const token = env.HARNESS_FEEDBACK_GITHUB_TOKEN
   const config = feedbackRepository(env)
-  if (config && (token || env.HARNESS_FEEDBACK_PUBLIC_ISSUE_READ === "1")) return { ...config, token }
+  if (config && feedbackConfig.verification(Boolean(token), !token && env.HARNESS_FEEDBACK_PUBLIC_ISSUE_READ === "1")) return { ...config, token }
   return undefined
 }
 
 function feedbackOrigin(value: string | undefined): string | undefined {
   try {
     const url = new URL(value ?? "")
-    if (url.protocol === "https:" && url.href === `${url.origin}/`) return url.origin
+    if (feedbackConfig.origin(url.protocol === "https:", url.href === `${url.origin}/`)) return url.origin
   } catch { return undefined }
   return undefined
 }
 
-function reporterAllowed(key: string | undefined, allowlist: string | undefined): boolean {
-  if (!key || isBranchConversation(key) || !KEY_PATTERN.test(key) || key === HARNESS_FEEDBACK_INTAKE_KEY || key.startsWith(HARNESS_FEEDBACK_WORK_PREFIX)) return false
+// Non-string inputs may have observable coercion, startsWith or split methods.
+function malformedReporter(key: string, allowlist: string | undefined): boolean {
+  if (isBranchConversation(key) || !KEY_PATTERN.test(key) || key === HARNESS_FEEDBACK_INTAKE_KEY || key.startsWith(HARNESS_FEEDBACK_WORK_PREFIX)) return false
   return Boolean(allowlist?.split(",").some(item => item.trim() === key))
 }
 
+function reporterAllowed(key: string | undefined, allowlist: string | undefined): boolean {
+  if (!key) return false
+  if (typeof key !== "string" || (allowlist !== null && allowlist !== undefined && typeof allowlist !== "string")) return malformedReporter(key, allowlist)
+  return feedbackConfig.reporter(key) && feedbackConfig.listed(key, allowlist ?? "")
+}
+
 export function feedbackRuntimeEnvironment(env: FeedbackEnv, key: string | undefined): Record<string, string> {
-  if (key && /^harness-feedback:[1-9]\d*:[1-9]\d*$/.test(key) && feedbackRepository(env)) {
+  if (key && feedbackConfig.agent(key) && feedbackRepository(env)) {
     return { HARNESS_FEEDBACK_AGENT: "1" }
   }
   return feedbackToolEnvironment(env, key)
@@ -71,25 +86,28 @@ export function containerStartupEnvironment(env: FeedbackEnv & BrowserContainerS
 }
 
 function feedbackToolEnvironment(env: FeedbackEnv, key: string | undefined): Record<string, string> {
-  if (!reporterAllowed(key, env.HARNESS_FEEDBACK_REPORTERS) || !feedbackRepository(env) || !env.HARNESS_FEEDBACK_GITHUB_TOKEN) return {}
-  const token = feedbackReportToken(env), origin = feedbackOrigin(env.HARNESS_FEEDBACK_ORIGIN)
-  if (!token || !origin) return {}
+  if (!reporterAllowed(key, env.HARNESS_FEEDBACK_REPORTERS)) return {}
+  const repository = Boolean(feedbackRepository(env))
+  const github = repository && Boolean(env.HARNESS_FEEDBACK_GITHUB_TOKEN)
+  const token = github ? feedbackReportToken(env) ?? "" : ""
+  const origin = github ? feedbackOrigin(env.HARNESS_FEEDBACK_ORIGIN) ?? "" : ""
+  if (!feedbackConfig.ready(repository, github, Boolean(token), Boolean(origin))) return {}
   return { HARNESS_FEEDBACK_ORIGIN: origin, HARNESS_FEEDBACK_REPORT_TOKEN: token }
 }
 
 /** Configuration names the opt-in would still need; never values. */
 function missingFeedbackConfig(env: FeedbackEnv): string[] {
-  const missing: string[] = []
-  if (!feedbackRepository(env)) missing.push("HARNESS_FEEDBACK_REPOSITORY")
-  if (!env.HARNESS_FEEDBACK_GITHUB_TOKEN) missing.push("HARNESS_FEEDBACK_GITHUB_TOKEN")
-  if (!feedbackReportToken(env)) missing.push("HARNESS_FEEDBACK_REPORT_TOKEN")
-  if (!feedbackOrigin(env.HARNESS_FEEDBACK_ORIGIN)) missing.push("HARNESS_FEEDBACK_ORIGIN")
-  return missing
+  return feedbackConfig.missing(
+    Boolean(feedbackRepository(env)), Boolean(env.HARNESS_FEEDBACK_GITHUB_TOKEN),
+    Boolean(feedbackReportToken(env)), Boolean(feedbackOrigin(env.HARNESS_FEEDBACK_ORIGIN)),
+  )
 }
 
 /** The supervisor path a reporter can use without the agent-side tool. */
 function supervisorFallback(env: FeedbackEnv): WorkspacePreflightFeedback["supervisor"] {
-  if (!feedbackRepository(env) || !env.HARNESS_FEEDBACK_GITHUB_TOKEN || !feedbackReportToken(env)) return null
+  const repository = Boolean(feedbackRepository(env))
+  const github = repository && Boolean(env.HARNESS_FEEDBACK_GITHUB_TOKEN)
+  if (!feedbackConfig.ready(repository, github, github && Boolean(feedbackReportToken(env)))) return null
   return { path: HARNESS_FEEDBACK_REPORT_PATH, receipts: { created: "issue.url", unconfirmed: "reference" } }
 }
 
@@ -103,7 +121,7 @@ export function feedbackPreflightCapability(env: FeedbackEnv, key: string | unde
   const optedIn = reporterAllowed(key, env.HARNESS_FEEDBACK_REPORTERS)
   return {
     reporting: "unavailable",
-    reason: !optedIn && missing.length === 0 ? "not_opted_in" : "configuration_incomplete",
+    reason: feedbackConfig.notOptedIn(optedIn, missing.length === 0) ? "not_opted_in" : "configuration_incomplete",
     supervisor: supervisorFallback(env),
     optIn: key ? { variable: "HARNESS_FEEDBACK_REPORTERS", conversationKey: key, missing } : null,
   }

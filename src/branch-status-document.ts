@@ -1,7 +1,8 @@
+import { turnsBackend as backend } from "./blood/api-turns"
+
 /** Only the server's canonical HTTPS origin is substituted. The host supplies all receipt data after initialization. */
 export function statusDocument(endpoint: URL) {
-  const origin = /^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(endpoint.origin) ? endpoint.origin : ""
-  return template.replace("__WORK_ORIGIN__", origin)
+  return template.replace("__WORK_ORIGIN__", backend.branchStatusOrigin(endpoint.origin))
 }
 
 const template = String.raw`<!doctype html>

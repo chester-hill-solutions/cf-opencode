@@ -2,7 +2,7 @@
 /** One disposable loopback deployment. Production Worker, local D1 and SQLite
  * Durable Objects. Capture synthetic verification mail and reject every egress. */
 import assert from "node:assert/strict"
-import { builtinModules } from "node:module"
+import { workerModules } from "./lib/worker-modules"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -28,15 +28,11 @@ export default { fetch(request, env, ctx) {
   return worker.fetch(new Request(env.APP_ORIGIN + url.pathname + url.search, request), { ...env, EMAIL }, ctx)
 } }`
 
-async function bundle(directory: string) {
+async function bundle() {
   const wrangler = dirname(Bun.resolveSync("wrangler", root))
   const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, wrangler)).href)
-  const { build } = await load("esbuild")
-  const path = join(directory, "worker.mjs")
-  await build({ stdin: { contents: entry, resolveDir: root }, outfile: path, bundle: true, format: "esm",
-    platform: "neutral", target: "es2022", external: ["cloudflare:*", "node:*", ...builtinModules],
-    mainFields: ["browser", "module", "main"], conditions: ["workerd", "worker", "browser"], logLevel: "silent" })
-  return { path, runtime: await load("miniflare") }
+  const modules = await workerModules({ stdin: { contents: entry, resolveDir: root } })
+  return { modules, runtime: await load("miniflare") }
 }
 
 function staticFile(path: string) {
@@ -48,7 +44,7 @@ function staticFile(path: string) {
 }
 
 async function fixture(directory: string) {
-  const { path, runtime } = await bundle(directory)
+  const { modules, runtime } = await bundle()
   const { Miniflare, convertV4MiniflareOptions, Response: LocalResponse } = runtime
   const outbox = mailbox()
   const egress: string[] = []
@@ -79,7 +75,7 @@ async function fixture(directory: string) {
   function open() {
     return new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", port: 0,
       resourcePersistencePath: join(directory, "storage"), workers: [{
-        name: "objective-contract", rootPath: directory, scriptPath: path, modules: true,
+        name: "objective-contract", rootPath: directory, modules,
         compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
         durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } },
         d1Databases: ["TENANCY"], r2Buckets: ["CHECKPOINTS"], outboundService,

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useReducer, useRef } from "react"
 import { AGENT_PREFERENCES_PATH, type AgentPreferences } from "../../src/agent-preferences"
-import { parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "../../src/workspace-repository"
+import { parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "../shared/contracts/workspace-repository"
 import { ApiError } from "../shared/api"
 import { agentApi } from "./agent-api"
 import { internetError, internetPatch, validInternet } from "./internet-draft"

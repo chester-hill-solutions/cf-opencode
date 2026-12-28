@@ -5,11 +5,11 @@ import {
   type LifecycleJobContext,
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
+import { conversationJobsBackend as backend } from "../blood/api-conversation-jobs"
 import {
-  coalescedConversationJobTime,
   conversationJobDescriptor,
-  conversationJobKindForFunction,
   parseConversationJobPayload,
+  withUnknownRetries,
   type ConversationJobKind,
   type ConversationJobPayload,
 } from "./job-descriptors"
@@ -35,39 +35,39 @@ export interface ConversationJobHandlers {
   onMemoryLimit(context: MemoryLimitContext): Promise<void>
 }
 
+type PayloadJobHandler = Exclude<keyof ConversationJobHandlers, "legacyBootstrap" | "onStart" | "onJobError" | "onMemoryLimit">
+
 /** Lifecycle's durable SQLite queue carries wake/deadline intents, never prompts. */
 export class ConversationJobs extends LifecycleCapability {
   constructor(private readonly handlers: ConversationJobHandlers) {
     super("conversation-jobs")
   }
 
-  async onStart(): Promise<void> {
+  override async onStart(): Promise<void> {
     // Initializes the SDK-owned SQLite queue schema before any transactional push.
     this.lifecycle.jobs.list()
     await this.lifecycle.runInHostContext(() => this.handlers.onStart())
   }
 
   async schedule(kind: ConversationJobKind, time: number, payload: ConversationJobPayload = {}): Promise<void> {
-    const job = conversationJobDescriptor(kind)
-    if (!Number.isSafeInteger(time) || time < 0) throw new Error("conversation job time must be an epoch millisecond")
+    const validation = backend.conversationJobsScheduleValidate(kind, time)
+    if (!validation.ok) throw new Error(validation.error)
     // Ensure the SDK-owned queue schema exists before publishing an explicit
     // durable intent, including from a transactional legacy bootstrap.
     this.lifecycle.jobs.list()
-    const prior = this.lifecycle.jobs.get(job.id)
+    const prior = this.lifecycle.jobs.get(validation.id)
     // A handler may publish its next deadline while its due row is executing.
     // Never let that already-due row replace the new backoff (which would
     // create a tight retry loop); only preserve a still-future external wake.
-    const effectiveTime = coalescedConversationJobTime(prior, { fn: job.fn, time, payload }, Date.now())
-    await this.lifecycle.jobs.push({
-      id: job.id,
-      fn: job.fn,
-      // A wake from one source must not delay an already-needed earlier wake.
-      time: effectiveTime,
-      payload: { ...payload, dueAt: effectiveTime },
-      singleflight: true,
-      recoveryLoop: true,
-      retry: { maxAttempts: 1, baseDelayMs: 100, maxDelayMs: 1000 },
+    const plan = backend.conversationJobsSchedulePlan({
+      kind,
+      time,
+      payload,
+      prior,
+      now: Date.now(),
     })
+    if (!plan.ok) throw new Error(plan.error)
+    await this.lifecycle.jobs.push(plan.job)
   }
 
   async cancel(kind: ConversationJobKind): Promise<void> {
@@ -101,22 +101,22 @@ export class ConversationJobs extends LifecycleCapability {
   }
 
   async onJob(context: LifecycleJobContext): Promise<LifecycleJobOutcome> {
-    const kind = conversationJobKindForFunction(context.job.fn)
-    if (!kind) return undefined
-    if (kind === "legacy:bootstrap") {
+    const plan = backend.conversationJobsDispatchPlan(context.job.fn, context.job.payload)
+    if (!plan.matched) return undefined
+    if (plan.kind === "legacy:bootstrap") {
       return await this.lifecycle.runInHostContext(() => this.handlers.legacyBootstrap(context.job)) as LifecycleJobOutcome
     }
-    const payload = parseConversationJobPayload(context.job.payload)
-    const handler = conversationJobDescriptor(kind).fn
+    const handler = plan.handler as PayloadJobHandler
+    const payload = withUnknownRetries(plan.payload as ConversationJobPayload, context.job.payload)
     return await this.lifecycle.runInHostContext(() => this.handlers[handler]?.(payload)) as LifecycleJobOutcome
   }
 
   async onJobError(context: LifecycleJobContext, error: unknown): Promise<LifecycleJobOutcome> {
-    const kind = conversationJobKindForFunction(context.job.fn)
-    if (!kind) return undefined
-    if (kind === "legacy:bootstrap" && !this.currentBootstrap(context.job)) return undefined
-    const payload = parseConversationJobPayload(context.job.payload)
-    return await this.lifecycle.runInHostContext(() => this.handlers.onJobError(kind, payload, error)) as LifecycleJobOutcome
+    const plan = backend.conversationJobsDispatchPlan(context.job.fn, context.job.payload)
+    if (!plan.matched) return undefined
+    if (plan.kind === "legacy:bootstrap" && !this.currentBootstrap(context.job)) return undefined
+    const payload = withUnknownRetries(plan.payload as ConversationJobPayload, context.job.payload)
+    return await this.lifecycle.runInHostContext(() => this.handlers.onJobError(plan.kind, payload, error)) as LifecycleJobOutcome
   }
 
   async onMemoryLimit(context: MemoryLimitContext): Promise<void> {

@@ -1,0 +1,702 @@
+namespace aboiteau.backend
+
+// Tenant -> agent -> channel identity from src/tenancy.ts.
+//
+// Blood owns the pure decision, validation, parsing and naming logic:
+//   changedRows, validTenantID, validAgentRef, agentKeyPrefix, conversationKey,
+//   parseConversationKey, accountStateKey, tenancyMode, selectAgents,
+//   TENANT_ROLE_RANK, and the pure parts of resolveChannelAgent,
+//   requireTenantRole, enumerateAgents and listAgents.
+//
+// D1 statements, environment binding reads, Durable Object / R2 handles,
+// logging and Response objects stay in TypeScript.
+
+pub const TENANT_PREFIX: str = "tenant:"
+pub const AGENT_SEGMENT: str = ":agent:"
+pub const LEGACY_ACCOUNT_STATE_KEY: str = "account/state.tar.gz"
+pub const TENANT_ROLE_OWNER_RANK: f64 = 1.0
+pub const INVALID_AGENT_ID_ERROR: str = "invalid tenant/agent id"
+pub const MISSING_TENANCY_ERROR: str = "TENANCY binding is missing in strict mode"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentRef {
+    tenantID: str
+    agentID: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentSelection {
+    agents: Vec<AgentRef>
+    rejected: f64
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ChangedRowsOut {
+    changes: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentKeyPrefixOut {
+    prefix: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConversationKeyOut {
+    ok: bool
+    key: str
+    error: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ParseConversationKeyOut {
+    agent: Option<AgentRef>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AccountStateKeyOut {
+    key: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TenancyModeOut {
+    mode: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TenantRoleRankOut {
+    role: str
+    rank: Option<f64>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChannelResolutionOut {
+    state: str
+    agent: Option<AgentRef>
+    reason: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TenantRoleDecisionOut {
+    allowed: bool
+    status: f64
+    error: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentRegistryOut {
+    ok: bool
+    error: str
+    agents: Vec<AgentRef>
+    rejected: f64
+}
+
+/// ASCII alphanumeric, the only alphabet validTenantID() accepts.
+priv fn tenancy_ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// Exact port of: typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(value)
+/// Case-insensitive means A-Z is accepted; no non-ASCII code point can match.
+pub fn valid_tenant_id_text(value: str) -> bool {
+    if value.len() < 1 || value.len() > 64 { return false }
+    if !tenancy_ascii_alnum(value.byte(0)) { return false }
+    for i in 1..value.len() {
+        let c = value.byte(i)
+        if !tenancy_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+/// Exact port of: Boolean(agent && validTenantID(agent.tenantID) && validTenantID(agent.agentID))
+pub fn valid_agent_ref(agent: Option<AgentRef>) -> bool {
+    match agent {
+        .Some(value) => valid_tenant_id_text(value.tenantID) && valid_tenant_id_text(value.agentID),
+        .None => false,
+    }
+}
+
+/// Prefix that identifies every conversation belonging to one agent.
+pub fn agent_key_prefix_text(agent: AgentRef) -> str {
+    "${TENANT_PREFIX}${agent.tenantID}${AGENT_SEGMENT}${agent.agentID}:"
+}
+
+/// Port of conversationKey(agent, legacyKey). None/invalid agent is the
+/// "invalid tenant/agent id" throw represented as ok=false plus that message.
+pub fn conversation_key_value(agent: Option<AgentRef>, legacy_key: str) -> ConversationKeyOut {
+    match agent {
+        .Some(value) => if valid_agent_ref(.Some(value.clone())) {
+            ConversationKeyOut {
+                ok: true,
+                key: "${agent_key_prefix_text(value)}${legacy_key}",
+                error: "",
+            }
+        } else {
+            ConversationKeyOut { ok: false, key: "", error: INVALID_AGENT_ID_ERROR.clone() }
+        },
+        .None => ConversationKeyOut { ok: false, key: "", error: INVALID_AGENT_ID_ERROR.clone() },
+    }
+}
+
+/// Port of parseConversationKey(key). Recovers the agent from a namespaced
+/// conversation key, using the first `:agent:` marker and the first `:` after it.
+pub fn parse_conversation_key_text(key: Option<str>) -> Option<AgentRef> {
+    let text = match key {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !text.starts_with(TENANT_PREFIX) { return .None }
+    let rest = text[TENANT_PREFIX.len()..text.len()].clone()
+    let found_marker: Option<u64> = try {
+        .Some(rest.find_from(AGENT_SEGMENT, 0)?)
+    } catch { NotFound {} => .None }
+    let marker_at = match found_marker {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if marker_at == 0 { return .None }
+    let tenant_id = rest[0..marker_at].clone()
+    let after = rest[marker_at + AGENT_SEGMENT.len()..rest.len()].clone()
+    let found_end: Option<u64> = try {
+        .Some(after.find_from(":", 0)?)
+    } catch { NotFound {} => .None }
+    let end = match found_end {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if end == 0 { return .None }
+    let agent = AgentRef { tenantID: tenant_id, agentID: after[0..end].clone() }
+    if valid_agent_ref(.Some(agent.clone())) { .Some(agent) } else { .None }
+}
+
+/// Account seed key for an agent; invalid or missing agent uses the legacy key.
+pub fn account_state_key_text(agent: Option<AgentRef>) -> str {
+    match agent {
+        .Some(value) => if valid_agent_ref(.Some(value.clone())) {
+            "tenants/${value.tenantID}/agents/${value.agentID}/account/state.tar.gz"
+        } else {
+            LEGACY_ACCOUNT_STATE_KEY.clone()
+        },
+        .None => LEGACY_ACCOUNT_STATE_KEY.clone(),
+    }
+}
+
+/// Port of tenancyMode(env): explicit "legacy" is the only legacy switch; any
+/// other configured value is strict. Without TENANCY_MODE, D1 presence decides.
+pub fn tenancy_mode_text(tenancy_present: bool, configured_mode: Option<str>) -> str {
+    let mode = match configured_mode {
+        .Some(value) => value,
+        .None => if tenancy_present { "strict" } else { "legacy" },
+    }
+    if mode == "legacy" { "legacy" } else { "strict" }
+}
+
+/// Port of TENANT_ROLE_RANK = { owner: 1 }. Unknown roles are absent (None).
+pub fn tenant_role_rank_text(role: str) -> Option<f64> {
+    if role == "owner" { .Some(TENANT_ROLE_OWNER_RANK) } else { .None }
+}
+
+/// JavaScript truthiness for a decoded JSON value.
+priv fn tenancy_json_truthy(value: std.json.Value) -> bool {
+    json_truthy(value)
+}
+
+priv fn tenancy_object_string(value: std.json.Value, key: str) -> Option<str> {
+    if !value.is_object() { return .None }
+    match json_property(value, key) {
+        .Some(field) => match field {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn tenancy_object_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_property(value, key)
+}
+
+priv fn tenancy_object_truthy(value: std.json.Value, key: str) -> bool {
+    match tenancy_object_field(value, key) {
+        .Some(field) => tenancy_json_truthy(field),
+        .None => false,
+    }
+}
+
+/// Shape of an AgentRef object: both fields must be strings. No pattern check
+/// here because agentKeyPrefix() does not validate; callers validate separately.
+pub fn tenancy_agent_from_value(value: std.json.Value) -> Option<AgentRef> {
+    if !value.is_object() { return .None }
+    let tenant_id = match tenancy_object_string(value, "tenantID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let agent_id = match tenancy_object_string(value, "agentID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(AgentRef { tenantID: tenant_id, agentID: agent_id })
+}
+
+/// changedRows(result): result?.meta?.changes when it is a number, else 0.
+pub fn changed_rows_value(result: std.json.Value) -> f64 {
+    let meta = match tenancy_object_field(result, "meta") {
+        .Some(v) => v,
+        .None => { return 0.0 }
+    }
+    let changes = match tenancy_object_field(meta, "changes") {
+        .Some(v) => v,
+        .None => { return 0.0 }
+    }
+    match changes {
+        .Number { value } => match number_as_f64(value) {
+            .Some(n) => n,
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// Validate and deduplicate typed agent refs, keeping first-seen order.
+pub fn select_agents(agents: [AgentRef]) -> AgentSelection {
+    let seen: Vec<str> = []
+    let selected: Vec<AgentRef> = []
+    let rejected: f64 = 0.0
+    for agent in agents {
+        if !valid_agent_ref(.Some(agent.clone())) {
+            rejected += 1.0
+            continue
+        }
+        let identity = "${agent.tenantID}:${agent.agentID}"
+        if seen.contains(identity.clone()) { continue }
+        seen.push(identity)
+        selected.push(AgentRef { tenantID: agent.tenantID.clone(), agentID: agent.agentID.clone() })
+    }
+    AgentSelection { agents: selected, rejected }
+}
+
+/// Validate and deduplicate raw JSON agent candidates. Non-object elements and
+/// elements with missing/non-string fields count as rejected rows.
+pub fn select_agents_value(input: std.json.Value) -> Option<AgentSelection> {
+    let items = match input {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let candidates: Vec<AgentRef> = []
+    let malformed: f64 = 0.0
+    for i in 0..items.len() {
+        match tenancy_agent_from_value(items[i].clone()) {
+            .Some(candidate) => candidates.push(candidate),
+            .None => malformed += 1.0,
+        }
+    }
+    let selection = select_agents(candidates)
+    .Some(AgentSelection { agents: selection.agents, rejected: selection.rejected + malformed })
+}
+
+/// Pure decision part of resolveChannelAgent() after the D1 lookup.
+/// row is the first() result (object or null). It mirrors the exact
+/// fail-closed order: missing binding in strict mode -> unbound -> invalid.
+pub fn resolve_channel_agent_value(
+    tenancy_present: bool,
+    configured_mode: Option<str>,
+    team_id: Option<str>,
+    channel_id: Option<str>,
+    row: std.json.Value,
+) -> ChannelResolutionOut {
+    if !tenancy_present {
+        if tenancy_mode_text(false, configured_mode) == "strict" {
+            return ChannelResolutionOut {
+                state: "unavailable",
+                agent: .None,
+                reason: MISSING_TENANCY_ERROR.clone(),
+            }
+        }
+        return ChannelResolutionOut { state: "legacy", agent: .None, reason: "" }
+    }
+    let team_ok = match team_id { .Some(v) => v.len() > 0, .None => false }
+    let channel_ok = match channel_id { .Some(v) => v.len() > 0, .None => false }
+    if !team_ok || !channel_ok {
+        return ChannelResolutionOut { state: "unbound", agent: .None, reason: "" }
+    }
+    if !tenancy_json_truthy(row) {
+        return ChannelResolutionOut { state: "unbound", agent: .None, reason: "" }
+    }
+    if !tenancy_object_truthy(row, "agent_id") || !tenancy_object_truthy(row, "tenant_id") {
+        return ChannelResolutionOut {
+            state: "invalid",
+            agent: .None,
+            reason: "binding references a missing agent or tenant",
+        }
+    }
+    let tenant_id = match tenancy_object_string(row, "tenant_id") { .Some(v) => v, .None => "" }
+    let agent_id = match tenancy_object_string(row, "agent_id") { .Some(v) => v, .None => "" }
+    let agent = AgentRef { tenantID: tenant_id, agentID: agent_id }
+    if valid_agent_ref(.Some(agent.clone())) {
+        return ChannelResolutionOut { state: "resolved", agent: .Some(agent), reason: "" }
+    }
+    ChannelResolutionOut { state: "invalid", agent: .None, reason: "unsafe tenant or agent id" }
+}
+
+/// Pure decision part of requireTenantRole() after (or instead of) the D1 row
+/// lookup. Reproduces the exact status, error text and check order, including
+/// bearer returning allowed before the role-rank check.
+priv fn require_tenant_role_value(
+    tenant_id: Option<str>,
+    tenancy_present: bool,
+    db_unavailable: bool,
+    row_present: bool,
+    owner_user_id: Option<str>,
+    actor_kind: str,
+    actor_user_id: Option<str>,
+    required_role: Option<str>,
+) -> TenantRoleDecisionOut {
+    let tenant_text = match tenant_id { .Some(v) => v, .None => "" }
+    if !valid_tenant_id_text(tenant_text) {
+        return TenantRoleDecisionOut { allowed: false, status: 400.0, error: "invalid tenant id" }
+    }
+    if !tenancy_present {
+        return TenantRoleDecisionOut {
+            allowed: false,
+            status: 503.0,
+            error: "tenancy database is not configured",
+        }
+    }
+    if db_unavailable {
+        return TenantRoleDecisionOut {
+            allowed: false,
+            status: 503.0,
+            error: "tenancy database is unavailable",
+        }
+    }
+    if actor_kind == "bearer" {
+        if !row_present {
+            return TenantRoleDecisionOut { allowed: false, status: 404.0, error: "not found" }
+        }
+        return TenantRoleDecisionOut { allowed: true, status: 0.0, error: "" }
+    }
+    if !row_present {
+        return TenantRoleDecisionOut { allowed: false, status: 403.0, error: "tenant access denied" }
+    }
+    let owner_matches = match owner_user_id {
+        .Some(owner) => match actor_user_id {
+            .Some(user) => owner == user,
+            .None => false,
+        },
+        .None => match actor_user_id {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+    if !owner_matches {
+        return TenantRoleDecisionOut { allowed: false, status: 403.0, error: "tenant access denied" }
+    }
+    let role = match required_role {
+        .Some(v) => v,
+        .None => "owner",
+    }
+    match tenant_role_rank_text(role) {
+        .Some(rank) => if TENANT_ROLE_OWNER_RANK < rank {
+            return TenantRoleDecisionOut {
+                allowed: false,
+                status: 403.0,
+                error: "insufficient tenant role",
+            }
+        },
+        .None => {}
+    }
+    TenantRoleDecisionOut { allowed: true, status: 0.0, error: "" }
+}
+
+/// Pure part of enumerateAgents()/listAgents(): strict mode without a binding
+/// is an explicit error, legacy mode is the empty selection, and bound agents
+/// go through selectAgents().
+pub fn agent_registry_value(
+    tenancy_present: bool,
+    configured_mode: Option<str>,
+    agents: std.json.Value,
+) -> Option<AgentRegistryOut> {
+    if !tenancy_present {
+        if tenancy_mode_text(false, configured_mode) == "strict" {
+            return .Some(AgentRegistryOut {
+                ok: false,
+                error: MISSING_TENANCY_ERROR.clone(),
+                agents: [],
+                rejected: 0.0,
+            })
+        }
+        return .Some(AgentRegistryOut { ok: true, error: "", agents: [], rejected: 0.0 })
+    }
+    let selection = match select_agents_value(agents) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(AgentRegistryOut {
+        ok: true,
+        error: "",
+        agents: selection.agents,
+        rejected: selection.rejected,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+//
+// Output exports write UTF-8 JSON unless noted, returning the byte count,
+// -1 when the output buffer is too small, and -2 when the input is malformed
+// UTF-8/JSON or violates the documented input shape.
+
+pub fn tenancy_changed_rows_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let result = ChangedRowsOut { changes: changed_rows_value(document) }
+    write_text(std.json.encode<ChangedRowsOut>(result), mut out)
+}
+
+pub fn tenancy_valid_tenant_id_abi(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    match document {
+        .Str { value } => valid_tenant_id_text(value),
+        _ => false,
+    }
+}
+
+pub fn tenancy_valid_agent_ref_abi(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    match tenancy_agent_from_value(document) {
+        .Some(agent) => valid_agent_ref(.Some(agent)),
+        .None => false,
+    }
+}
+
+pub fn tenancy_agent_key_prefix_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let agent = match tenancy_agent_from_value(document) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let result = AgentKeyPrefixOut { prefix: agent_key_prefix_text(agent) }
+    write_text(std.json.encode<AgentKeyPrefixOut>(result), mut out)
+}
+
+pub fn tenancy_conversation_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let legacy_key = match tenancy_object_string(document, "legacyKey") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let agent: Option<AgentRef> = match tenancy_object_field(document, "agent") {
+        .Some(field) => tenancy_agent_from_value(field),
+        .None => .None,
+    }
+    let result = conversation_key_value(agent, legacy_key)
+    write_text(std.json.encode<ConversationKeyOut>(result), mut out)
+}
+
+pub fn tenancy_parse_conversation_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let key: Option<str> = match document {
+        .Str { value } => .Some(value),
+        _ => .None,
+    }
+    let result = ParseConversationKeyOut { agent: parse_conversation_key_text(key) }
+    write_text(std.json.encode<ParseConversationKeyOut>(result), mut out)
+}
+
+pub fn tenancy_account_state_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let agent = tenancy_agent_from_value(document)
+    let result = AccountStateKeyOut { key: account_state_key_text(agent) }
+    write_text(std.json.encode<AccountStateKeyOut>(result), mut out)
+}
+
+pub fn tenancy_tenancy_mode_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let tenancy_present = tenancy_object_truthy(document, "tenancyPresent")
+    let configured: Option<str> = match tenancy_object_field(document, "tenancyMode") {
+        .Some(field) => match field {
+            .Str { value } => .Some(value),
+            .Null => .None,
+            _ => .Some(""),
+        },
+        .None => .None,
+    }
+    let mode = tenancy_mode_text(tenancy_present, configured)
+    let result = TenancyModeOut { mode }
+    write_text(std.json.encode<TenancyModeOut>(result), mut out)
+}
+
+pub fn tenancy_select_agents_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match select_agents_value(document) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<AgentSelection>(result), mut out)
+}
+
+pub fn tenancy_resolve_channel_agent_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let tenancy_present = tenancy_object_truthy(document, "tenancyPresent")
+    let configured: Option<str> = match tenancy_object_field(document, "tenancyMode") {
+        .Some(field) => match field {
+            .Str { value } => .Some(value),
+            .Null => .None,
+            _ => .Some(""),
+        },
+        .None => .None,
+    }
+    let team_id = tenancy_object_string(document, "teamId")
+    let channel_id = tenancy_object_string(document, "channelId")
+    let row = tenancy_object_field(document, "row") ?? std.json.Value.Null
+    let result = resolve_channel_agent_value(
+        tenancy_present,
+        configured,
+        team_id,
+        channel_id,
+        row,
+    )
+    write_text(std.json.encode<ChannelResolutionOut>(result), mut out)
+}
+
+pub fn tenancy_require_tenant_role_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let tenant_id = tenancy_object_string(document, "tenantID")
+    let tenancy_present = tenancy_object_truthy(document, "tenancyPresent")
+    let db_unavailable = tenancy_object_truthy(document, "dbUnavailable")
+    let row = tenancy_object_field(document, "row") ?? std.json.Value.Null
+    let row_present = tenancy_json_truthy(row)
+    let owner_user_id = tenancy_object_string(row, "owner_user_id")
+    let actor = tenancy_object_field(document, "actor") ?? std.json.Value.Null
+    let actor_kind = tenancy_object_string(actor, "kind") ?? ""
+    let actor_user_id = tenancy_object_string(actor, "userID")
+    let required_role = tenancy_object_string(document, "requiredRole")
+    let result = require_tenant_role_value(
+        tenant_id,
+        tenancy_present,
+        db_unavailable,
+        row_present,
+        owner_user_id,
+        actor_kind,
+        actor_user_id,
+        required_role,
+    )
+    write_text(std.json.encode<TenantRoleDecisionOut>(result), mut out)
+}
+
+pub fn tenancy_agent_registry_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let tenancy_present = tenancy_object_truthy(document, "tenancyPresent")
+    let configured: Option<str> = match tenancy_object_field(document, "tenancyMode") {
+        .Some(field) => match field {
+            .Str { value } => .Some(value),
+            .Null => .None,
+            _ => .Some(""),
+        },
+        .None => .None,
+    }
+    let agents = tenancy_object_field(document, "agents") ?? std.json.Value.Null
+    let result = match agent_registry_value(tenancy_present, configured, agents) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<AgentRegistryOut>(result), mut out)
+}
+
+pub fn tenancy_tenant_role_rank_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let role = match document {
+        .Str { value } => value,
+        _ => "",
+    }
+    let rank = tenant_role_rank_text(role)
+    let result = TenantRoleRankOut { role, rank }
+    write_text(std.json.encode<TenantRoleRankOut>(result), mut out)
+}
+
+pub fn tenancy_legacy_account_state_key_abi(mut out: [u8]) -> i32 {
+    write_text(LEGACY_ACCOUNT_STATE_KEY, mut out)
+}
+
+pub fn tenancy_tenant_role_owner_rank_abi() -> f64 {
+    TENANT_ROLE_OWNER_RANK
+}
+
+@export("changed_rows")
+pub fn wasm_changed_rows(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_changed_rows_abi(input, mut out)
+}
+
+@export("valid_tenant_id")
+pub fn wasm_valid_tenant_id(input: [u8]) -> bool {
+    tenancy_valid_tenant_id_abi(input)
+}
+
+@export("valid_agent_ref")
+pub fn wasm_valid_agent_ref(input: [u8]) -> bool {
+    tenancy_valid_agent_ref_abi(input)
+}
+
+@export("agent_key_prefix")
+pub fn wasm_agent_key_prefix(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_agent_key_prefix_abi(input, mut out)
+}
+
+@export("conversation_key")
+pub fn wasm_conversation_key(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_conversation_key_abi(input, mut out)
+}
+
+@export("parse_conversation_key")
+pub fn wasm_parse_conversation_key(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_parse_conversation_key_abi(input, mut out)
+}
+
+@export("account_state_key")
+pub fn wasm_account_state_key(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_account_state_key_abi(input, mut out)
+}
+
+@export("tenancy_mode")
+pub fn wasm_tenancy_mode(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_tenancy_mode_abi(input, mut out)
+}
+
+@export("select_agents")
+pub fn wasm_select_agents(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_select_agents_abi(input, mut out)
+}
+
+@export("resolve_channel_agent_decision")
+pub fn wasm_resolve_channel_agent_decision(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_resolve_channel_agent_decision_abi(input, mut out)
+}
+
+@export("require_tenant_role_decision")
+pub fn wasm_require_tenant_role_decision(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_require_tenant_role_decision_abi(input, mut out)
+}
+
+@export("agent_registry_decision")
+pub fn wasm_agent_registry_decision(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_agent_registry_decision_abi(input, mut out)
+}
+
+@export("tenant_role_rank")
+pub fn wasm_tenant_role_rank(input: [u8], mut out: [u8]) -> i32 {
+    tenancy_tenant_role_rank_abi(input, mut out)
+}
+
+@export("legacy_account_state_key")
+pub fn wasm_legacy_account_state_key(mut out: [u8]) -> i32 {
+    tenancy_legacy_account_state_key_abi(mut out)
+}
+
+@export("tenant_role_owner_rank")
+pub fn wasm_tenant_role_owner_rank() -> f64 {
+    tenancy_tenant_role_owner_rank_abi()
+}

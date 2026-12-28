@@ -1,0 +1,21 @@
+namespace aboiteau.backend
+
+// The host retains the vault and fills response slots with native values.
+@export("vault_access_open")
+pub fn wasm_vault_access_open(present: i32, mut out: [u8]) -> i32 {
+    if present == 1 { return write_text("null", mut out) }
+    write_text(r#"{"status":503,"body":{"error":"VAULT_MASTER_KEY is not configured; set it before connecting accounts"}}"#, mut out)
+}
+
+// A null message slot selects the original Error.message, even when empty.
+@export("vault_access_failure")
+pub fn wasm_vault_access_failure(read: i32, native: i32, mut out: [u8]) -> i32 {
+    let message = if native == 1 { "null" } else { r#""vault unavailable""# }
+    let fields = if read == 1 { r#"{"code":"VAULT_UNREADABLE"}"# } else { "{}" }
+    write_text("{\"status\":500,\"message\":$message,\"fields\":$fields}", mut out)
+}
+
+@export("vault_access_projection")
+pub fn wasm_vault_access_projection(list: i32, mut out: [u8]) -> i32 {
+    write_text(if list == 1 { "keys" } else { "value" }, mut out)
+}

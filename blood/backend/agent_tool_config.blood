@@ -1,0 +1,157 @@
+namespace aboiteau.backend
+
+// Environment gating for the agent's publish tools (src/agent-tool-config.ts).
+
+@derive(std.Json)
+pub struct AgentToolInput {
+    origin: str
+    allowed: str
+    key: str
+}
+
+@derive(std.Json)
+pub struct WorkspaceStatusInput {
+    origin: str
+    key: str
+}
+
+/// Matches ^https://[A-Za-z0-9.-]+(?::\d+)?$
+pub fn valid_tool_origin(origin: str) -> bool {
+    let prefix = "https://"
+    if origin.len() <= prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if origin.byte(i) != prefix.byte(i) { return false }
+    }
+    let host_start: u64 = prefix.len()
+    let i: u64 = host_start
+    while i < origin.len() {
+        let c = origin.byte(i)
+        let host_char = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if host_char {
+            i += 1
+            continue
+        }
+        if c == ':' {
+            if i == host_start { return false }
+            let port_start = i + 1
+            if port_start >= origin.len() { return false }
+            for j in port_start..origin.len() {
+                let d = origin.byte(j)
+                if d < '0' || d > '9' { return false }
+            }
+            return true
+        }
+        return false
+    }
+    i > host_start
+}
+
+priv fn is_branch_key_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn starts_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for i in 0..needle.len() {
+        if text.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// Matches ^tenant:[a-z0-9_-]+:agent:[a-z0-9_-]+:branch: case-insensitively.
+pub fn branch_conversation_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    if !lower.starts_with("tenant:") { return false }
+    let tenant_start: u64 = 7
+    let tenant_end: u64 = tenant_start
+    while tenant_end < lower.len() && is_branch_key_char(lower.byte(tenant_end)) {
+        tenant_end += 1
+    }
+    if tenant_end == tenant_start { return false }
+    if !starts_at(lower, tenant_end, ":agent:") { return false }
+    let agent_cursor = tenant_end + 7
+    let agent_start = agent_cursor
+    let agent_end: u64 = agent_cursor
+    while agent_end < lower.len() && is_branch_key_char(lower.byte(agent_end)) {
+        agent_end += 1
+    }
+    if agent_end == agent_start { return false }
+    starts_at(lower, agent_end, ":branch:")
+}
+
+priv fn is_upper_alnum(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn status_suffix_ok(suffix: str) -> bool {
+    if suffix == "dm" { return true }
+    let i: u64 = 0
+    while i < suffix.len() && is_digit(suffix.byte(i)) { i += 1 }
+    if i == 0 || i >= suffix.len() || suffix.byte(i) != '.' { return false }
+    let frac_start = i + 1
+    if frac_start >= suffix.len() { return false }
+    for j in frac_start..suffix.len() {
+        if !is_digit(suffix.byte(j)) { return false }
+    }
+    true
+}
+
+/// Matches (?:^|:)[CDG][A-Z0-9]{1,63}:(?:dm|\d+\.\d+)$
+pub fn status_key_allowed(key: str) -> bool {
+    for start in 0..key.len() {
+        if start > 0 && key.byte(start - 1) != ':' { continue }
+        let lead = key.byte(start)
+        if lead != 'C' && lead != 'D' && lead != 'G' { continue }
+        let cursor: u64 = start + 1
+        while cursor < key.len() && is_upper_alnum(key.byte(cursor)) { cursor += 1 }
+        let count = cursor - (start + 1)
+        if count < 1 || count > 63 { continue }
+        if cursor >= key.len() || key.byte(cursor) != ':' { continue }
+        let suffix = key[cursor + 1..key.len()]
+        if status_suffix_ok(suffix) { return true }
+    }
+    false
+}
+
+pub fn allowed_conversations(csv: str) -> Vec<str> {
+    let entries: Vec<str> = []
+    for raw in csv.split(",") {
+        let item = raw.trim()
+        if item.len() > 0 { entries.push(item.clone()) }
+    }
+    entries
+}
+
+pub fn agent_tool_allowed(origin: str, allowed_csv: str, key: str) -> bool {
+    if key.len() == 0 { return false }
+    if !valid_tool_origin(origin) { return false }
+    if branch_conversation_key(key) { return false }
+    let allowed = allowed_conversations(allowed_csv)
+    allowed.contains(key.clone())
+}
+
+pub fn workspace_status_allowed(origin: str, key: str) -> bool {
+    if key.len() == 0 { return false }
+    if !valid_tool_origin(origin) { return false }
+    status_key_allowed(key)
+}
+
+@export("agent_tool_allowed")
+pub fn wasm_agent_tool_allowed(input: [u8]) -> bool {
+    let parsed: AgentToolInput = try { std.json.decode_bytes<AgentToolInput>(input)? } catch {
+        std.json.Bad { .. } => { return false }
+    }
+    agent_tool_allowed(parsed.origin, parsed.allowed, parsed.key)
+}
+
+@export("workspace_status_allowed")
+pub fn wasm_workspace_status_allowed(input: [u8]) -> bool {
+    let parsed: WorkspaceStatusInput = try { std.json.decode_bytes<WorkspaceStatusInput>(input)? } catch {
+        std.json.Bad { .. } => { return false }
+    }
+    workspace_status_allowed(parsed.origin, parsed.key)
+}

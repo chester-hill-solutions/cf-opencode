@@ -1,0 +1,68 @@
+namespace aboiteau.backend
+
+priv fn work_test_route(method: str, path: str, role: str, same: bool) -> str {
+    browser_work_route(BrowserWorkRequest {
+        method: method.clone(), path: path.clone(), role: role.clone(), sameTenant: same,
+        agent: .Some(AgentRef { tenantID: "t", agentID: "a" }),
+    })
+}
+
+test "browser work selection and delegation precede allowlists" {
+    let empty = BrowserWorkRequest { method: "GET", path: "/api/models", role: "", agent: .None, sameTenant: false }
+    assert browser_work_route(empty) == "pass"
+    empty.path = "/api/usage"
+    assert browser_work_route(empty) == "deny"
+    assert work_test_route("POST", "/api/agent/slack-access", "member", false) == "slack"
+    assert work_test_route("GET", "/api/workspace/", "member", false) == "team"
+    assert work_test_route("GET", "/api/agent/name", "admin", false) == "admin"
+    assert work_test_route("GET", "/api/agent/name/", "admin", false) == "deny"
+    assert work_test_route("GET", "/api/agent/models/a", "member", true) == "deny"
+    assert work_test_route("GET", "/api/agent/modelsX", "", true) == "deny"
+    assert work_test_route("POST", "/api/agent/preferences", "", true) == "deny"
+    assert work_test_route("PUT", "/api/agent/preferences", "", true) == "save"
+}
+
+test "browser work keys decode exactly once and event streams require same tenant" {
+    let root = "/api/conversations/"
+    for key in ["tenant:t:agent:a:", "tenant:t:agent:ab:x", "tenant:T:agent:a:x", "tenant:t:agent:a:%2F",
+        "tenant:t:agent:a:%", "tenant:t:agent:a:%FF", "tenant%253At:agent:a:x", "tenant:t:agent:a:${"x".repeat(240)}"] {
+        assert work_test_route("GET", "$root$key", "", true) == "deny"
+    }
+    let path = "${root}tenant%3At%3Aagent:a:%5C"
+    assert work_test_route("GET", "$path//events/", "", false) == "snapshot"
+    assert work_test_route("GET", "$path/events", "", true) == "pass"
+    assert work_test_route("GET", "$path/turns/id/reply", "", false) == "pass"
+    assert work_test_route("GET", "$path/turns/id/reply/more", "", false) == "deny"
+    assert work_test_route("POST", "$path/turns/id/cancel", "", false) == "pass"
+    assert work_test_route("POST", "$path/workspace//automation/run", "member", false) == "deny"
+    assert work_test_route("POST", "$path/workspace/automation/run", "admin", false) == "pass"
+    assert work_test_route("DELETE", "$path/workspace/automation", "", true) == "pass"
+    assert work_test_route("DELETE", "$path/workspace/automation/run", "", true) == "deny"
+    assert work_test_route("PUT", "$path/workspace/sync", "", true) == "pass"
+    assert work_test_route("PATCH", "$path/workspace/sync", "", true) == "deny"
+}
+
+test "browser webhook uses exact path and requires both header matches" {
+    let path = "/api/conversations/raw/workspace/automation/webhook"
+    assert work_test_route("POST", path, "", false) == "webhook"
+    assert work_test_route("POST", path, "member", false) == "deny"
+    assert work_test_route("POST", "$path/", "", false) == "deny"
+    assert !wasm_browser_webhook_selection(0, 1)
+    assert !wasm_browser_webhook_selection(1, 0)
+    assert wasm_browser_webhook_selection(1, 1)
+}
+
+test "browser registry keeps finite scoped rows and projects optional branch" {
+    let key = std.bytes.of_str("tenant:t:agent:a:x")
+    let t = std.bytes.of_str("t")
+    let a = std.bytes.of_str("a")
+    assert wasm_browser_registry_item(key, t, a, 1, 0) == 1
+    assert wasm_browser_registry_item(key, t, a, 1, 1) == 2
+    assert wasm_browser_registry_item(key, t, a, 0, 1) == 0
+    assert wasm_browser_registry_item(key, a, t, 1, 1) == 0
+    assert !wasm_browser_work_index(1, 0)
+    assert !wasm_browser_work_index(0, 1)
+    assert wasm_browser_work_index(1, 1)
+    assert !wasm_browser_work_preferences(1, 1)
+    assert wasm_browser_work_preferences(1, 0)
+}

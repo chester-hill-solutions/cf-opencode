@@ -5,9 +5,11 @@ import { brokerAccess } from "./broker"
 import { infer as inferProvider, reserveModel, settleModel } from "./model"
 import { normalizeProviderRequest, serializeProviderReply } from "./protocol"
 import { channelModel, type ProviderInput } from "./types"
+import { providerBroker } from "../blood/api-provider-broker"
 import { runScopedProviderCall, type ScopedProviderCall } from "./scoped-provider-call"
 
-const denied = (status = 403) => new Response(null, { status })
+const plan = providerBroker.egress
+const denied = (status = providerBroker.denied) => new Response(null, { status })
 
 type BrokerAccess = Awaited<ReturnType<typeof brokerAccess>>
 
@@ -26,7 +28,7 @@ async function dispatch(env: Env, key: string, input: ProviderInput, initial: Br
     admit: scope => authorize(scope, "consume"),
     async reserve(scope) {
       const hold = await reserveModel(env, scope.principal, scope.operationID)
-      return typeof hold === "number" ? { kind: "refused", status: hold === 429 ? 429 : 503 } : { kind: "reserved", hold }
+      return typeof hold === "number" ? { kind: "refused", status: providerBroker.refusal(hold) } : { kind: "reserved", hold }
     },
     beforeSend: scope => authorize(scope, "recheck"),
     infer(scope, beforeSend) {
@@ -37,11 +39,11 @@ async function dispatch(env: Env, key: string, input: ProviderInput, initial: Br
       await settleModel(env, scope.principal, hold, charge)
     },
   })
-  if (attempt.outcome === "unknown") return denied(502) // retain uncertain hold
-  if (attempt.outcome !== "reported") return denied(attempt.outcome === "refused" ? attempt.status : 502)
+  if (attempt.outcome === "unknown") return denied(plan.failure) // retain uncertain hold
+  if (attempt.outcome !== "reported") return denied(attempt.outcome === "refused" ? attempt.status : plan.failure)
   return serializeProviderReply({
-    kind: "chat", id: "chatcmpl-" + id, alias: channelModel, created: Math.floor(Date.now() / 1000),
-    status: "completed", store: false, background: false, includeUsage: true, result: attempt.result,
+    kind: plan.kind, id: plan.prefix + id, alias: channelModel, created: Math.floor(Date.now() / 1000),
+    status: plan.status, store: plan.store, background: plan.background, includeUsage: plan.includeUsage, result: attempt.result,
   }, input.stream)
 }
 
@@ -50,7 +52,7 @@ export async function brokerRequest(env: Env, key: string, request: Request) {
     const access = await brokerAccess(env, key)
     const body = await authorizeProviderRequest(request, access.scope)
     if (body instanceof Response) return body
-    const input = normalizeProviderRequest("chat", body, { mode: "model", alias: channelModel })
+    const input = normalizeProviderRequest(plan.kind, body, { mode: plan.mode, alias: channelModel })
     if (input instanceof Response) return input
     return await dispatch(env, key, input, access)
   } catch { return denied() }

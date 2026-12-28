@@ -1,0 +1,52 @@
+namespace aboiteau.backend
+
+// Read once per isolate. The host installs callbacks on fresh options.
+@export("auth_factory_defaults")
+pub fn wasm_auth_factory_defaults(mut out: [u8]) -> i32 {
+    write_text(r#"{
+        "appName":"Aboiteau",
+        "provider":"sqlite",
+        "ipHeader":"cf-connecting-ip",
+        "cookie":"aboiteau_session",
+        "secureCookie":"__Secure-aboiteau_session",
+        "absolute":28800,
+        "session":{"expiresIn":1800,"updateAge":0,"freshAge":1800,"cookieCache":{"enabled":false}},
+        "password":{"enabled":true,"minPasswordLength":12,"requireEmailVerification":true,
+            "autoSignIn":false,"revokeSessionsOnPasswordReset":true,"resetPasswordTokenExpiresIn":3600},
+        "verification":{"sendOnSignUp":true,"autoSignInAfterVerification":true,"expiresIn":3600},
+        "limiter":{"window":60,"max":100,"storage":"memory","customRules":{
+            "/sign-up/email":{"window":60,"max":10},
+            "/sign-in/email":{"window":60,"max":10},
+            "/request-password-reset":{"window":60,"max":5},
+            "/reset-password":{"window":60,"max":5},
+            "/send-verification-email":{"window":60,"max":5}
+        }},
+        "production":{"mode":"production","allowInsecureLocalhostDevFallback":false},
+        "development":{"mode":"development","allowInsecureLocalhostDevFallback":true}
+    }"#, mut out)
+}
+
+// Stop at the first missing binding. CHS validates secret strength and origins.
+@export("auth_factory_required")
+pub fn wasm_auth_factory_required(tenancy: i32, origin: i32, secret: i32, mut out: [u8]) -> i32 {
+    let message = if tenancy != 1 { "TENANCY D1 binding is required for auth" }
+        else if origin != 1 { "APP_ORIGIN is required for auth (https origin)" }
+        else if secret != 1 { "BETTER_AUTH_SECRET is required for auth (at least 32 characters)" }
+        else { "" }
+    write_text(message, mut out)
+}
+
+@export("auth_factory_cookie")
+pub fn wasm_auth_factory_cookie(secure: i32, base: i32) -> bool {
+    secure == 1 || base == 1
+}
+
+@export("auth_factory_disable_signup")
+pub fn wasm_auth_factory_disable_signup(enabled: i32) -> bool {
+    enabled != 1
+}
+
+@export("auth_factory_limiter")
+pub fn wasm_auth_factory_limiter(explicit_false: i32) -> bool {
+    explicit_false != 1
+}

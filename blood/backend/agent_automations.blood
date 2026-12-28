@@ -1,0 +1,35 @@
+namespace aboiteau.backend
+
+@export("agent_automations_contract")
+priv fn agent_automations_contract(mut out: [u8]) -> i32 {
+    write_text(r#"{"invalidCursor":"Invalid cursor.","cursorStatus":400,"registryUnavailable":"Automation registry unavailable","invalidRegistry":"Invalid automation registry","readFailure":"Could not read schedule","invalidSchedule":"Invalid schedule","timeout":8000,"legacyDiscoveryLimited":true,"cacheControl":"private, no-store"}"#, mut out)
+}
+
+@export("agent_automations_cursor")
+priv fn agent_automations_cursor(count: u32, owned: bool) -> bool {
+    count == 0 || (count == 1 && owned)
+}
+
+// Reject malformed or oversized pages before asking the index to check keys.
+@export("agent_automations_size")
+priv fn agent_automations_size(array: bool, count: u32, limit: u32) -> bool {
+    array && count <= limit
+}
+
+@export("agent_automations_registry")
+priv fn agent_automations_registry(owned: bool, terminal: bool, valid_next: bool, last: bool) -> bool {
+    owned && (terminal || (valid_next && last))
+}
+
+@export("agent_automations_schedule")
+priv fn agent_automations_schedule(empty: bool, rule: bool, runs: bool) -> bool {
+    empty || (rule && runs)
+}
+
+// 0 unavailable, 1 item, 2 forget provisional source, 3 keep empty source.
+@export("agent_automations_row")
+priv fn agent_automations_row(fulfilled: bool, empty: bool, provisional: bool) -> i32 {
+    if !fulfilled { return 0 }
+    if !empty { return 1 }
+    if provisional { 2 } else { 3 }
+}

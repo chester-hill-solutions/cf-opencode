@@ -1,0 +1,295 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/turn_execution.blood.
+
+priv fn tpe_test_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { turn_execution_constants_abi(data, mut out) }
+    else if kind == "streamStart" { turn_execution_stream_start_gate_abi(data, mut out) }
+    else if kind == "streamSettings" { turn_execution_stream_settings_gate_abi(data, mut out) }
+    else if kind == "streamEvent" { turn_execution_stream_event_abi(data, mut out) }
+    else if kind == "streamState" { turn_execution_stream_state_abi(data, mut out) }
+    else if kind == "streamEnd" { turn_execution_stream_end_plan_abi(data, mut out) }
+    else if kind == "pumpLatch" { turn_execution_pump_latch_abi(data, mut out) }
+    else if kind == "pumpPhase" { turn_execution_pump_phase_abi(data, mut out) }
+    else if kind == "observeSlack" { turn_execution_observe_slack_gate_abi(data, mut out) }
+    else if kind == "observeTool" { turn_execution_observe_tool_gate_abi(data, mut out) }
+    else if kind == "requestedStop" { turn_execution_requested_stop_gate_abi(data, mut out) }
+    else if kind == "continuation" { turn_execution_pump_continuation_abi(data, mut out) }
+    else if kind == "stalled" { turn_execution_stalled_settlement_abi(data, mut out) }
+    else if kind == "pause" { turn_execution_pause_plan_abi(data, mut out) }
+    else if kind == "close" { turn_execution_stalled_close_plan_abi(data, mut out) }
+    else if kind == "finishTrace" { turn_execution_finish_trace_plan_abi(data, mut out) }
+    else if kind == "prelude" { turn_execution_settle_prelude_abi(data, mut out) }
+    else if kind == "usageFailure" { turn_execution_usage_failure_message_abi(data, mut out) }
+    else if kind == "publicReply" { turn_execution_public_reply_abi(data, mut out) }
+    else if kind == "budgetRelease" { turn_execution_budget_release_gate_abi(data, mut out) }
+    else if kind == "outcome" { turn_execution_outcome_plan_abi(data, mut out) }
+    else if kind == "reportFailure" { turn_execution_report_failure_plan_abi(data, mut out) }
+    else if kind == "slackReply" { turn_execution_slack_reply_plan_abi(data, mut out) }
+    else if kind == "settledEvent" { turn_execution_settled_event_abi(data, mut out) }
+    else if kind == "archiveEvent" { turn_execution_archive_event_plan_abi(data, mut out) }
+    else if kind == "queueWake" { turn_execution_queue_wake_plan_abi(data, mut out) }
+    else if kind == "memoryGate" { turn_execution_memory_review_gate_abi(data, mut out) }
+    else if kind == "telemetry" { turn_execution_telemetry_plan_abi(data, mut out) }
+    else if kind == "verifiedStop" { turn_execution_verified_stop_abi(data, mut out) }
+    else if kind == "permissionIds" { turn_execution_permission_ids_abi(data, mut out) }
+    else if kind == "inspectionGate" { turn_execution_inspection_grant_gate_abi(data, mut out) }
+    else if kind == "inspectionRemaining" { turn_execution_inspection_remaining_abi(data, mut out) }
+    else if kind == "permissionNotification" { turn_execution_permission_notification_plan_abi(data, mut out) }
+    else if kind == "permissionFailure" { turn_execution_permission_failure_plan_abi(data, mut out) }
+    else if kind == "questionPrecheck" { turn_execution_question_precheck_abi(data, mut out) }
+    else if kind == "questionState" { turn_execution_question_state_gate_abi(data, mut out) }
+    else if kind == "questionPrepare" { turn_execution_question_prepare_abi(data, mut out) }
+    else if kind == "questionPost" { turn_execution_question_post_plan_abi(data, mut out) }
+    else if kind == "questionRetry" { turn_execution_question_retry_plan_abi(data, mut out) }
+    else if kind == "questionFailure" { turn_execution_question_failure_plan_abi(data, mut out) }
+    else if kind == "questionAnnounced" { turn_execution_question_announced_plan_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+const tpe_undef: str = r#"{"__aboiteauUndefined__":true}"#
+
+priv fn tpe_u(expected: str) -> str {
+    expected.replace("__U__", tpe_undef)
+}
+
+test "turn execution ABI refuses malformed JSON and invalid wrapper shapes" {
+    assert tpe_test_out("streamEvent", "{") == "REFUSED:-2"
+    assert tpe_test_out("streamEvent", "[]") == "REFUSED:-2"
+    assert tpe_test_out("streamEnd", "{}") == "REFUSED:-2"
+    assert tpe_test_out("pumpLatch", "{}") == "REFUSED:-2"
+    assert tpe_test_out("pumpPhase", r#"{"state":null}"#) == "REFUSED:-2"
+    assert tpe_test_out("pause", r#"{"state":{}}"#) == "REFUSED:-2"
+    assert tpe_test_out("prelude", r#"{"state":{},"now":"x"}"#) == "REFUSED:-2"
+    assert tpe_test_out("permissionIds", r#"{"pending":null}"#) == "REFUSED:-2"
+    assert tpe_test_out("questionPrepare", r#"{"state":{},"sessionID":"s","forms":null}"#) == "REFUSED:-2"
+    assert tpe_test_out("questionPost", r#"{"form":null,"state":{},"now":1}"#) == "REFUSED:-2"
+}
+
+test "turn execution constants" {
+    assert tpe_test_out("constants", "{}") ==
+        r#"{"pollMs":2000,"observeTimeoutMs":30000,"pumpLatchMs":600000,"streamTimeoutMs":600000,"streamStopWaitMs":10000,"deliveryRetryBaseMs":5000,"deliveryRetryMaxMs":300000,"pausedSettlementPollMs":60000,"stalledSettlementMs":3600000,"deliveryRetryMaxAttempts":32,"announcedFormsLimit":100,"questionSectionChars":2800,"questionActionValueLimit":2000,"messageNoPublicAnswer":"The run finished without a public answer. Send a follow-up to continue.","messageTerminalUsageUnavailable":"terminal current-turn assistant usage is unavailable; reservation retained","messageUsageContextUnavailable":"terminal usage context is unavailable; reservation retained","messageUsageReportFailedPrefix":"usage report failed: ","messageWorkspaceUnverified":"workspace revision is unverified; reservation retained","messageTimeoutUsageUnavailable":"turn timed out without terminal usage context; reservation retained","messageReleaseUnacknowledged":"reservation release was not acknowledged; reservation retained","messageSettlementPausedPrefix":"Settlement paused: ","messageSettlementExpired":"This turn could not be settled within an hour; its reservation is retained for an operator.","messageWorkspaceCheckpointFailed":"workspace checkpoint failed; retrying in the background","messagePermissionFailure":"Permission notification failed; retrying with backoff.","messageQuestionFailurePrefix":"Slack question delivery failed; retrying with backoff: ","messageTimedOut":"turn timed out","counterPumpLatchExpired":"pump.latch_expired"}"#
+}
+
+test "turn execution streaming gates, event classification and end plan" {
+    assert tpe_test_out("streamStart", r#"{"hasOwner":false,"hasOpenStream":true}"#) == "true"
+    assert tpe_test_out("streamStart", r#"{"hasOwner":true,"hasOpenStream":true}"#) == "false"
+    assert tpe_test_out("streamStart", r#"{"hasOwner":false,"hasOpenStream":false}"#) == "false"
+    assert tpe_test_out("streamSettings", r#"{"owned":true,"settingsPresent":true,"streaming":true}"#) == "true"
+    assert tpe_test_out("streamSettings", r#"{"owned":true,"settingsPresent":true,"streaming":false}"#) == "false"
+    assert tpe_test_out("streamSettings", r#"{"owned":false,"settingsPresent":true,"streaming":true}"#) == "false"
+
+    assert tpe_test_out("streamEvent", r#"{"event":"session.step.ended","data":"{}","owned":false,"sessionID":"ses_1","seen":{}}"#) ==
+        r#"{"record":false,"name":"","count":0,"pump":false,"usageRefresh":false}"#
+    assert tpe_test_out("streamEvent", r#"{"event":"message","data":"{\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_1\"}}","owned":true,"sessionID":"ses_1","seen":{}}"#) ==
+        r#"{"record":true,"name":"session.execution.succeeded","count":1,"pump":true,"usageRefresh":false}"#
+    assert tpe_test_out("streamEvent", r#"{"event":"form.created","data":"not-json","owned":true,"sessionID":"ses_1","seen":{"form.created":4}}"#) ==
+        r#"{"record":true,"name":"form.created","count":5,"pump":true,"usageRefresh":false}"#
+    assert tpe_test_out("streamEvent", r#"{"event":"message","data":"{\"type\":\"session.step.ended\",\"data\":{\"sessionID\":\"ses_1\"}}","owned":true,"sessionID":"ses_1","seen":{}}"#) ==
+        r#"{"record":true,"name":"session.step.ended","count":1,"pump":false,"usageRefresh":true}"#
+    assert tpe_test_out("streamEvent", r#"{"event":"message","data":"{\"type\":\"session.usage.updated\",\"data\":{\"sessionID\":\"ses_2\"}}","owned":true,"sessionID":"ses_1","seen":{}}"#) ==
+        r#"{"record":true,"name":"session.usage.updated","count":1,"pump":false,"usageRefresh":false}"#
+    assert tpe_test_out("streamEvent", r#"{"event":"message","data":"{}","owned":true,"sessionID":"ses_1","seen":{}}"#) ==
+        r#"{"record":false,"name":"","count":0,"pump":false,"usageRefresh":false}"#
+    assert tpe_test_out("streamEvent", r#"{"event":"custom.event","data":"{\"type\":\"form.created\"}","owned":true,"sessionID":"ses_1","seen":{}}"#) ==
+        r#"{"record":true,"name":"custom.event","count":1,"pump":false,"usageRefresh":false}"#
+
+    assert tpe_test_out("streamState", r#"{"ok":true,"hasBody":true,"status":200}"#) == r#"{"state":"opened"}"#
+    assert tpe_test_out("streamState", r#"{"ok":false,"hasBody":true,"status":503}"#) == r#"{"state":"http 503"}"#
+    assert tpe_test_out("streamState", r#"{"ok":true,"hasBody":false,"status":200}"#) == r#"{"state":"http 200"}"#
+
+    assert tpe_test_out("streamEnd", r#"{"state":{"budgetReservation":{"reservationID":"r1","date":"2026-11-20","dispatched":true}},"sessionID":"ses_1","now":1000}"#) ==
+        r#"{"schedule":true,"kind":"turn:observe","at":3000,"payload":{"reservationID":"r1","reservationDate":"2026-11-20","sessionID":"ses_1","reason":"stream-ended"}}"#
+    assert tpe_test_out("streamEnd", r#"{"state":{"budgetReservation":{"reservationID":"r1","dispatched":true}},"sessionID":"ses_1","now":1000}"#) ==
+        tpe_u(r#"{"schedule":true,"kind":"turn:observe","at":3000,"payload":{"reservationID":"r1","reservationDate":__U__,"sessionID":"ses_1","reason":"stream-ended"}}"#)
+    assert tpe_test_out("streamEnd", r#"{"state":{"budgetReservation":{"reservationID":"r1","dispatched":false}},"sessionID":"ses_1","now":1000}"#) ==
+        r#"{"schedule":false,"kind":null,"at":null,"payload":null}"#
+}
+
+test "turn execution pump latch, phases, observe gates, stop and continuation" {
+    assert tpe_test_out("pumpLatch", r#"{"startedAt":900,"now":1000}"#) ==
+        r#"{"blocked":true,"expired":false,"counter":null}"#
+    assert tpe_test_out("pumpLatch", r#"{"startedAt":0,"now":700000}"#) ==
+        r#"{"blocked":false,"expired":true,"counter":"pump.latch_expired"}"#
+    assert tpe_test_out("pumpLatch", r#"{"startedAt":null,"now":1000}"#) ==
+        r#"{"blocked":false,"expired":false,"counter":null}"#
+
+    assert tpe_test_out("pumpPhase", r#"{"state":{"phase":"running"}}"#) == r#"{"action":"advance-idle","sessionID":null}"#
+    assert tpe_test_out("pumpPhase", r#"{"state":{"sessionID":"s","phase":"running"}}"#) == r#"{"action":"observe","sessionID":"s"}"#
+    assert tpe_test_out("pumpPhase", r#"{"state":{"sessionID":"s","phase":"settling"}}"#) == r#"{"action":"observe","sessionID":"s"}"#
+    assert tpe_test_out("pumpPhase", r#"{"state":{"sessionID":"s","phase":"idle"}}"#) == r#"{"action":"skip","sessionID":"s"}"#
+    assert tpe_test_out("pumpPhase", r#"{"state":{"sessionID":"s"}}"#) == r#"{"action":"skip","sessionID":"s"}"#
+
+    assert tpe_test_out("observeSlack", r#"{"slack":null}"#) == "false"
+    assert tpe_test_out("observeSlack", r#"{"slack":{"channel":"C1"}}"#) == "true"
+    assert tpe_test_out("observeTool", r#"{"state":{"phase":"running","turnID":"t1","sessionID":"s"},"sessionID":"s","settled":false,"failurePresent":false,"toolActivityPresent":true}"#) == "true"
+    assert tpe_test_out("observeTool", r#"{"state":{"phase":"running","turnID":"t1","sessionID":"other"},"sessionID":"s","settled":false,"failurePresent":false,"toolActivityPresent":true}"#) == "false"
+    assert tpe_test_out("observeTool", r#"{"state":{"phase":"running","turnID":"t1","sessionID":"s"},"sessionID":"s","settled":true,"failurePresent":false,"toolActivityPresent":true}"#) == "false"
+    assert tpe_test_out("observeTool", r#"{"state":{"phase":"settling","turnID":"t1","sessionID":"s"},"sessionID":"s","settled":false,"failurePresent":false,"toolActivityPresent":true}"#) == "false"
+
+    assert tpe_test_out("requestedStop", r#"{"turnID":"t1","turn":{"cancellation":{"requested":true,"verified":false}}}"#) == "true"
+    assert tpe_test_out("requestedStop", r#"{"turnID":"t1","turn":{"cancellation":{"requested":true,"verified":true}}}"#) == "false"
+    assert tpe_test_out("requestedStop", r#"{"turnID":"t1","turn":{"cancellation":{"requested":false}}}"#) == "false"
+    assert tpe_test_out("requestedStop", r#"{"turnID":null,"turn":{"cancellation":{"requested":true}}}"#) == "false"
+
+    assert tpe_test_out("continuation", r#"{"state":{"lastReply":"old"},"observed":{"reply":"new","settled":false,"failurePresent":false,"pending":[]}}"#) ==
+        r#"{"emitAssistant":true,"event":{"type":"assistant","text":"new"},"patch":{"lastReply":"new"},"pollPermissions":true,"terminal":false}"#
+    assert tpe_test_out("continuation", r#"{"state":{"lastReply":"same"},"observed":{"reply":"same","settled":true,"failurePresent":false,"pending":null}}"#) ==
+        r#"{"emitAssistant":false,"event":null,"patch":null,"pollPermissions":false,"terminal":true}"#
+    assert tpe_test_out("continuation", r#"{"state":{},"observed":{"reply":"","settled":false,"failurePresent":true,"pending":null}}"#) ==
+        r#"{"emitAssistant":false,"event":null,"patch":null,"pollPermissions":false,"terminal":true}"#
+}
+
+test "turn execution stalled settlement, pause and close plans" {
+    let state: str = r#"{"phase":"settling","sessionID":"ses_1","runStartedAt":1000,"settlementError":"old","settlementProgress":{"pausedAt":2000,"attempts":2},"budgetReservation":{"reservationID":"r1","date":"2026-11-20","dispatched":true}}"#
+    assert tpe_test_out("stalled", "{\"state\":${state},\"now\":1000000}") == "false"
+    assert tpe_test_out("stalled", "{\"state\":${state},\"now\":3700001}") == "true"
+    assert tpe_test_out("stalled", r#"{"state":{"budgetReservation":{"dispatched":1},"runStartedAt":1},"now":99999999999}"#) == "false"
+    assert tpe_test_out("stalled", r#"{"state":{"budgetReservation":{"dispatched":true},"runStartedAt":0},"now":99999999999}"#) == "false"
+
+    assert tpe_test_out("pause", "{\"state\":${state},\"conversationID\":\"C1\",\"message\":\"old\",\"now\":1000}") ==
+        r#"{"newlyPaused":false,"delay":2000,"patch":{"settlementProgress":{"pausedAt":2000,"lastAttemptAt":1000,"attempts":3,"nextRetryAt":3000}},"job":{"kind":"turn:observe","at":3000,"payload":{"reservationID":"r1","reservationDate":"2026-11-20","sessionID":"ses_1","reason":"settlement-paused"}},"count":null,"log":null,"event":null}"#
+    assert tpe_test_out("pause", "{\"state\":${state},\"conversationID\":\"C1\",\"message\":\"new\",\"now\":1000}") ==
+        r#"{"newlyPaused":true,"delay":2000,"patch":{"settlementError":"new","settlementProgress":{"pausedAt":2000,"lastAttemptAt":1000,"attempts":3,"nextRetryAt":3000}},"job":{"kind":"turn:observe","at":3000,"payload":{"reservationID":"r1","reservationDate":"2026-11-20","sessionID":"ses_1","reason":"settlement-paused"}},"count":null,"log":null,"event":{"type":"error","message":"Settlement paused: new"}}"#
+    assert tpe_test_out("pause", r#"{"state":{"sessionID":"ses_1","settlementProgress":{"attempts":9000}},"conversationID":"C1","message":"first","now":5000000}"#) ==
+        tpe_u(r#"{"newlyPaused":true,"delay":2000,"patch":{"settlementError":"first","settlementProgress":{"pausedAt":5000000,"lastAttemptAt":5000000,"attempts":9000,"nextRetryAt":5002000}},"job":{"kind":"turn:observe","at":5002000,"payload":{"reservationID":__U__,"reservationDate":__U__,"sessionID":"ses_1","reason":"settlement-paused"}},"count":"settlement.paused","log":{"event":"settlement.paused","fields":{"conversationID":"C1","sessionID":"ses_1","message":"first"}},"event":{"type":"error","message":"Settlement paused: first"}}"#)
+    assert tpe_test_out("pause", r#"{"state":{"sessionID":"ses_1","runStartedAt":1000},"conversationID":"C1","message":"first","now":1300000}"#) ==
+        tpe_u(r#"{"newlyPaused":true,"delay":60000,"patch":{"settlementError":"first","settlementProgress":{"pausedAt":1300000,"lastAttemptAt":1300000,"attempts":1,"nextRetryAt":1360000}},"job":{"kind":"turn:observe","at":1360000,"payload":{"reservationID":__U__,"reservationDate":__U__,"sessionID":"ses_1","reason":"settlement-paused"}},"count":"settlement.paused","log":{"event":"settlement.paused","fields":{"conversationID":"C1","sessionID":"ses_1","message":"first"}},"event":{"type":"error","message":"Settlement paused: first"}}"#)
+
+    assert tpe_test_out("close", r#"{"state":{"sessionID":"ses_1","runStartedAt":1000,"settlementProgress":{"pausedAt":2000,"lastAttemptAt":3000,"attempts":2}},"conversationID":"C1","message":"stalled","now":9000}"#) ==
+        tpe_u(r#"{"patch":{"phase":"idle","runStartedAt":__U__,"settlementError":"stalled","turnRetry":__U__,"settlementProgress":{"pausedAt":2000,"lastAttemptAt":3000,"attempts":2,"exhausted":true},"closedTurn":{"at":9000,"reason":"settlement_expired","sessionID":"ses_1"}},"counter":"settlement.expired","log":{"event":"settlement.expired","fields":{"conversationID":"C1","sessionID":"ses_1","ageMs":8000}},"event":{"type":"error","message":"This turn could not be settled within an hour; its reservation is retained for an operator."}}"#)
+}
+
+test "turn execution completion prelude, trace, outcome and telemetry plans" {
+    assert tpe_test_out("prelude", r#"{"state":{"turnID":"t1","sessionID":"ses_1","budgetReservation":{"reservationID":"r1","dispatched":true}},"currentTurn":[{"id":"a0","type":"assistant"},{"id":"a1","type":"assistant","cost":0.25}],"messagesPresent":true,"settled":true,"failurePresent":false,"now":1000}"#) ==
+        r#"{"completionPatchPresent":true,"completionPatch":{"turnCompletion":{"turnID":"t1","at":1000,"outcome":"completed","sessionID":"ses_1","assistantMessageID":"a1"}},"completionOutcome":"completed","terminalAssistantID":"a1","terminalAssistantPresent":true,"hasDispatched":true,"hasTerminalUsage":true,"pauseTerminalUsage":false,"reportFailureBeforePause":false,"pauseNoContext":false,"pauseMessage":null}"#
+    assert tpe_test_out("prelude", r#"{"state":{"turnID":"t1","turnCompletion":{"turnID":"t1","at":500,"outcome":"completed","assistantMessageID":"a1"}},"currentTurn":[{"id":"a1","type":"assistant","cost":0.25}],"messagesPresent":true,"settled":true,"failurePresent":false,"now":1000}"#) ==
+        r#"{"completionPatchPresent":false,"completionPatch":null,"completionOutcome":"completed","terminalAssistantID":"a1","terminalAssistantPresent":true,"hasDispatched":false,"hasTerminalUsage":false,"pauseTerminalUsage":false,"reportFailureBeforePause":false,"pauseNoContext":false,"pauseMessage":null}"#
+    assert tpe_test_out("prelude", r#"{"state":{"turnID":"t1","turnCompletion":{"turnID":"t1","at":500,"outcome":"completed","assistantMessageID":"a1"}},"currentTurn":[{"id":"a2","type":"assistant","cost":0.1}],"messagesPresent":true,"settled":true,"failurePresent":true,"now":1000}"#) ==
+        r#"{"completionPatchPresent":true,"completionPatch":{"turnCompletion":{"turnID":"t1","at":500,"outcome":"failed","assistantMessageID":"a2"}},"completionOutcome":"failed","terminalAssistantID":"a2","terminalAssistantPresent":true,"hasDispatched":false,"hasTerminalUsage":false,"pauseTerminalUsage":false,"reportFailureBeforePause":false,"pauseNoContext":false,"pauseMessage":null}"#
+    assert tpe_test_out("prelude", r#"{"state":{"turnID":"t1","sessionID":"ses_1","budgetReservation":{"reservationID":"r1","dispatched":true}},"currentTurn":[{"type":"assistant"}],"messagesPresent":true,"settled":true,"failurePresent":true,"now":1000}"#) ==
+        r#"{"completionPatchPresent":true,"completionPatch":{"turnCompletion":{"turnID":"t1","at":1000,"outcome":"failed","sessionID":"ses_1"}},"completionOutcome":"failed","terminalAssistantID":null,"terminalAssistantPresent":true,"hasDispatched":true,"hasTerminalUsage":false,"pauseTerminalUsage":true,"reportFailureBeforePause":true,"pauseNoContext":false,"pauseMessage":"terminal current-turn assistant usage is unavailable; reservation retained"}"#
+    assert tpe_test_out("prelude", r#"{"state":{"sessionID":"ses_1","budgetReservation":{"reservationID":"r1"}},"currentTurn":[],"messagesPresent":false,"settled":false,"failurePresent":false,"now":1000}"#) ==
+        r#"{"completionPatchPresent":false,"completionPatch":null,"completionOutcome":"completed","terminalAssistantID":null,"terminalAssistantPresent":false,"hasDispatched":false,"hasTerminalUsage":false,"pauseTerminalUsage":false,"reportFailureBeforePause":false,"pauseNoContext":true,"pauseMessage":"terminal usage context is unavailable; reservation retained"}"#
+
+    assert tpe_test_out("finishTrace", r#"{"conversationKey":null,"state":{"runStartedAt":1000},"failurePresent":false,"reply":"hé","now":1500}"#) ==
+        r#"{"conversation.key":"unknown","conversation.failed":false,"conversation.turn_ms":500,"conversation.reply_chars":2}"#
+    assert tpe_test_out("finishTrace", r#"{"conversationKey":"","state":{},"failurePresent":true,"reply":"","now":1500}"#) ==
+        r#"{"conversation.key":"","conversation.failed":true,"conversation.reply_chars":0}"#
+    assert tpe_test_out("usageFailure", r#"{"error":"boom"}"#) == r#"{"message":"usage report failed: boom"}"#
+    assert tpe_test_out("publicReply", r#"{"stopped":false,"reply":"","failurePresent":false}"#) == r#"{"publicReply":"The run finished without a public answer. Send a follow-up to continue."}"#
+    assert tpe_test_out("publicReply", r#"{"stopped":false,"reply":"","failurePresent":true}"#) == r#"{"publicReply":""}"#
+    assert tpe_test_out("publicReply", r#"{"stopped":true,"reply":"x","failurePresent":false}"#) == r#"{"publicReply":""}"#
+
+    assert tpe_test_out("budgetRelease", r#"{"state":{"budgetReservation":{"reservationID":"r1"}},"failureMessage":"turn timed out"}"#) ==
+        r#"{"action":"pause","pauseMessage":"turn timed out without terminal usage context; reservation retained"}"#
+    assert tpe_test_out("budgetRelease", r#"{"state":{"budgetReservation":{"reservationID":"r1"}},"failureMessage":"other"}"#) ==
+        r#"{"action":"release","pauseMessage":null}"#
+    assert tpe_test_out("budgetRelease", r#"{"state":{},"failureMessage":null}"#) ==
+        r#"{"action":"none","pauseMessage":null}"#
+
+    assert tpe_test_out("outcome", r#"{"state":{"turnID":"t1"},"failurePresent":false,"stopped":false}"#) ==
+        tpe_u(r#"{"patch":{"settlementError":__U__,"settlementProgress":__U__,"turnRetry":__U__},"settleTurnRecord":true,"failed":false}"#)
+    assert tpe_test_out("outcome", r#"{"state":{"turnID":""},"failurePresent":true,"stopped":true}"#) ==
+        tpe_u(r#"{"patch":{"settlementError":__U__,"settlementProgress":__U__,"turnRetry":__U__,"lastTurnError":__U__},"settleTurnRecord":false,"failed":true}"#)
+
+    assert tpe_test_out("reportFailure", r#"{"state":{"turnID":"t1","reportedError":"5:boom"},"failure":{"message":"boom","at":5},"stopped":true}"#) ==
+        r#"{"skip":true,"key":"5:boom","event":null,"eventOptions":null,"patch":null}"#
+    assert tpe_test_out("reportFailure", r#"{"state":{"turnID":"t1"},"failure":{"message":"boom","at":5},"stopped":true}"#) ==
+        tpe_u(r#"{"skip":false,"key":"5:boom","event":{"type":"error","message":"boom","turnID":"t1"},"eventOptions":{"slack":false},"patch":{"reportedError":"5:boom","lastTurnError":__U__}}"#)
+    assert tpe_test_out("reportFailure", r#"{"state":{},"failure":{"message":"boom"},"stopped":false}"#) ==
+        tpe_u(r#"{"skip":false,"key":"unknown:boom","event":{"type":"error","message":"boom","turnID":__U__},"eventOptions":{"slack":true},"patch":{"reportedError":"unknown:boom","lastTurnError":"boom"}}"#)
+
+    assert tpe_test_out("slackReply", r#"{"state":{"lastSlackReply":"done"},"hasFinalReply":false,"publicReply":"done"}"#) ==
+        r#"{"send":false,"event":null,"patch":null}"#
+    assert tpe_test_out("slackReply", r#"{"state":{},"hasFinalReply":false,"publicReply":"done"}"#) ==
+        r#"{"send":true,"event":{"type":"assistant","text":"done"},"patch":{"lastSlackReply":"done"}}"#
+    assert tpe_test_out("slackReply", r#"{"state":{},"hasFinalReply":true,"publicReply":"done"}"#) ==
+        r#"{"send":false,"event":null,"patch":null}"#
+    assert tpe_test_out("settledEvent", r#"{"state":{}}"#) == tpe_u(r#"{"type":"settled","turnID":__U__}"#)
+    assert tpe_test_out("archiveEvent", r#"{"saved":false,"failurePresent":false}"#) ==
+        r#"{"event":{"type":"error","message":"workspace checkpoint failed; retrying in the background"}}"#
+    assert tpe_test_out("archiveEvent", r#"{"saved":false,"failurePresent":true}"#) == r#"{"event":null}"#
+    assert tpe_test_out("queueWake", r#"{"queued":null,"now":1000}"#) == r#"{"schedule":false,"kind":null,"at":null,"payload":null}"#
+    assert tpe_test_out("queueWake", r#"{"queued":{"id":"q1","nextAttemptAt":0},"now":1000}"#) ==
+        r#"{"schedule":true,"kind":"admission:retry","at":2000,"payload":{"queueID":"q1","reason":"turn-settled-queue-wake"}}"#
+    assert tpe_test_out("queueWake", r#"{"queued":{"id":"q1","nextAttemptAt":5000},"now":1000}"#) ==
+        r#"{"schedule":true,"kind":"admission:retry","at":5000,"payload":{"queueID":"q1","reason":"turn-settled-queue-wake"}}"#
+    assert tpe_test_out("memoryGate", r#"{"failurePresent":false,"messagesPresent":true}"#) == "true"
+    assert tpe_test_out("memoryGate", r#"{"failurePresent":true,"messagesPresent":true}"#) == "false"
+    assert tpe_test_out("telemetry", r#"{"state":{"sessionID":"ses_1","runStartedAt":1000,"budgetReservation":{"reservationID":"r1"}},"conversationID":"C1","failurePresent":false,"now":1500}"#) ==
+        r#"{"counter":"turn.settled","telemetry":{"event":"turn.settled","conversationID":"C1","sessionID":"ses_1","turnID":"r1","durationMs":500,"result":"settled","reasonCode":"terminal_usage_acknowledged"}}"#
+    assert tpe_test_out("telemetry", r#"{"state":{},"conversationID":"C1","failurePresent":true,"now":1500}"#) ==
+        tpe_u(r#"{"counter":"turn.failed","telemetry":{"event":"turn.settled","conversationID":"C1","sessionID":__U__,"turnID":__U__,"result":"failed","reasonCode":"provider_failure"}}"#)
+    assert tpe_test_out("verifiedStop", r#"{"turnID":"t1","turn":{"cancellation":{"verified":true,"observedStop":true}}}"#) == "true"
+    assert tpe_test_out("verifiedStop", r#"{"turnID":"t1","turn":{"cancellation":{"verified":true,"observedStop":false}}}"#) == "false"
+    assert tpe_test_out("verifiedStop", r#"{"turnID":null,"turn":{"cancellation":{"verified":true,"observedStop":true}}}"#) == "false"
+}
+
+test "turn execution permission plans" {
+    assert tpe_test_out("permissionIds", r#"{"pending":[{"id":"p1"},{"id":"p2"}]}"#) == r#"["p1","p2"]"#
+    assert tpe_test_out("inspectionGate", r#"{"turnID":"t1","hasApply":true}"#) == "true"
+    assert tpe_test_out("inspectionGate", r#"{"turnID":null,"hasApply":true}"#) == "false"
+    assert tpe_test_out("inspectionGate", r#"{"turnID":"t1","hasApply":false}"#) == "false"
+    assert tpe_test_out("inspectionRemaining", r#"{"pendingLength":4,"applied":[true,false,true]}"#) == r#"[1,3]"#
+
+    let base: str = r#"{"state":{"sessionID":"ses_1","permissionNotifications":{"p1":{"sessionID":"ses_1","delivered":false,"attempts":0,"nextAttemptAt":0}}},"sessionID":"ses_1","request":{"id":"p1","action":"shell","resources":["cmd"]},"turnID":"t1","now":1000}"#
+    assert tpe_test_out("permissionNotification", base) ==
+        r#"{"action":"send","update":{"attempts":1,"nextAttemptAt":6000},"event":{"type":"permission","requestID":"p1","action":"shell","resources":["cmd"],"turnID":"t1"},"updateDelivered":{"delivered":true,"nextAttemptAt":0}}"#
+    assert tpe_test_out("permissionNotification", r#"{"state":{"sessionID":"ses_1","permissionNotifications":{"p1":{"sessionID":"ses_1","delivered":false,"attempts":0,"nextAttemptAt":2000}}},"sessionID":"ses_1","request":{"id":"p1","action":"shell","resources":["cmd"]},"turnID":null,"now":1000}"#) ==
+        r#"{"action":"skip","update":null,"event":null,"updateDelivered":null}"#
+    assert tpe_test_out("permissionNotification", r#"{"state":{"sessionID":"other","permissionNotifications":{"p1":{"sessionID":"other","delivered":false,"attempts":0,"nextAttemptAt":0}}},"sessionID":"ses_1","request":{"id":"p1","action":"shell","resources":[]},"turnID":"t1","now":1000}"#) ==
+        r#"{"action":"skip","update":null,"event":null,"updateDelivered":null}"#
+    assert tpe_test_out("permissionNotification", r#"{"state":{"sessionID":"ses_1","permissionNotifications":{"p1":{"sessionID":"ses_1","delivered":true,"attempts":1,"nextAttemptAt":0}}},"sessionID":"ses_1","request":{"id":"p1","action":"shell","resources":[]},"turnID":"t1","now":1000}"#) ==
+        r#"{"action":"skip","update":null,"event":null,"updateDelivered":null}"#
+    assert tpe_test_out("permissionNotification", r#"{"state":{"sessionID":"ses_1","permissionNotifications":{"p1":{"sessionID":"ses_1","delivered":false,"attempts":31,"nextAttemptAt":0}}},"sessionID":"ses_1","request":{"id":"p1","action":"shell","resources":[]},"turnID":null,"now":1000}"#) ==
+        r#"{"action":"send","update":{"attempts":32,"nextAttemptAt":301000},"event":{"type":"permission","requestID":"p1","action":"shell","resources":[]},"updateDelivered":{"delivered":true,"nextAttemptAt":0}}"#
+    assert tpe_test_out("permissionFailure", r#"{"conversationID":"C1"}"#) ==
+        r#"{"counter":"permission.notification.failed","log":{"event":"permission.notification.failed","fields":{"conversationID":"C1"}},"event":{"type":"error","message":"Permission notification failed; retrying with backoff."},"eventOptions":{"slack":false}}"#
+}
+
+test "turn execution Slack question plans" {
+    assert tpe_test_out("questionPrecheck", r#"{"formCount":0,"token":"x"}"#) == "false"
+    assert tpe_test_out("questionPrecheck", r#"{"formCount":1,"token":null}"#) == "false"
+    assert tpe_test_out("questionPrecheck", r#"{"formCount":1,"token":""}"#) == "false"
+    assert tpe_test_out("questionPrecheck", r#"{"formCount":1,"token":"x"}"#) == "true"
+    assert tpe_test_out("questionState", r#"{"state":{"sessionID":"ses_1","slack":{"channel":"C1"}},"sessionID":"ses_1"}"#) == "true"
+    assert tpe_test_out("questionState", r#"{"state":{"sessionID":"ses_2","slack":{"channel":"C1"}},"sessionID":"ses_1"}"#) == "false"
+    assert tpe_test_out("questionState", r#"{"state":{"sessionID":"ses_1"},"sessionID":"ses_1"}"#) == "false"
+
+    let prepare: str = r#"{"state":{"sessionID":"ses_1","announcedForms":["f0","f2"]},"sessionID":"ses_1","forms":[{"id":"f1","title":"One","fields":[]},{"id":"f2","title":"Two","fields":[]},{"id":"f3","title":"Three","fields":[]}],"saved":{"sessionID":"ses_1","forms":{"f1":{"attempts":1,"nextAttemptAt":50},"f2":{"attempts":2,"nextAttemptAt":60},"f9":{"attempts":3,"nextAttemptAt":70}}}}"#
+    assert tpe_test_out("questionPrepare", prepare) ==
+        r#"{"pendingIndices":[0,2],"retries":{"sessionID":"ses_1","forms":{"f1":{"attempts":1,"nextAttemptAt":50}}}}"#
+    assert tpe_test_out("questionPrepare", r#"{"state":{},"sessionID":"ses_1","forms":[],"saved":{"sessionID":"ses_2","forms":{"f1":{"attempts":1}}}}"#) ==
+        r#"{"pendingIndices":[],"retries":{"sessionID":"ses_1","forms":{}}}"#
+
+    let form: str = r#"{"id":"form-choice","sessionID":"ses_1","title":"Choose a plan","fields":[{"key":"plan","type":"string","required":true,"options":[{"value":"basic","label":"Basic"},{"value":"plus","label":"Plus"}]}]}"#
+    let post_state: str = r#"{"sessionID":"ses_1","slack":{"channel":"C_TEST","replyTs":"thread.root"}}"#
+    let post_input: str = "{\"form\":${form},\"state\":${post_state},\"key\":\"C1:question\",\"sessionID\":\"ses_1\",\"retry\":null,\"now\":1000}"
+    let post_out = tpe_test_out("questionPost", post_input)
+    assert post_out.contains(r#""skip":false,"method":"chat.postMessage""#)
+    assert post_out.contains(r#""channel":"C_TEST""#)
+    assert post_out.contains(r#""thread_ts":"thread.root""#)
+    assert post_out.contains(r#""action_id":"form_answer""#)
+    assert post_out.contains(r#""action_id":"form_cancel""#)
+    assert post_out.contains(r#""type":"section""#)
+    assert post_out.contains(r#""text":"Skip question""#)
+    assert post_out.contains(r#""value":"{\"key\":\"C1:question\",\"requestID\":\"form-choice\",\"channel\":\"C_TEST\",\"sessionID\":\"ses_1\",\"field\":\"plan\",\"value\":\"basic\"}"#)
+    let post_skip: str = "{\"form\":${form},\"state\":${post_state},\"key\":\"C1:question\",\"sessionID\":\"ses_1\",\"retry\":{\"attempts\":1,\"nextAttemptAt\":2000},\"now\":1000}"
+    assert tpe_test_out("questionPost", post_skip) == r#"{"skip":true,"method":null,"body":null}"#
+
+    assert tpe_test_out("questionRetry", r#"{"retry":null,"now":1000}"#) ==
+        r#"{"attempts":1,"nextAttemptAt":6000,"retry":{"attempts":1,"nextAttemptAt":6000}}"#
+    assert tpe_test_out("questionRetry", r#"{"retry":{"attempts":31,"nextAttemptAt":0},"now":1000}"#) ==
+        r#"{"attempts":32,"nextAttemptAt":301000,"retry":{"attempts":32,"nextAttemptAt":301000}}"#
+    assert tpe_test_out("questionFailure", r#"{"conversationID":"C1","error":"missing_scope"}"#) ==
+        r#"{"counter":"slack.form.failed","log":{"event":"slack.form.failed","fields":{"conversationID":"C1","message":"missing_scope"}},"event":{"type":"error","message":"Slack question delivery failed; retrying with backoff: missing_scope"},"eventOptions":{"slack":false}}"#
+    assert tpe_test_out("questionAnnounced", r#"{"state":{"sessionID":"ses_1","announcedForms":["f0"]},"sessionID":"ses_1","formID":"f1"}"#) ==
+        r#"{"patchPresent":true,"patch":{"announcedForms":["f0","f1"]}}"#
+    assert tpe_test_out("questionAnnounced", r#"{"state":{"sessionID":"ses_2"},"sessionID":"ses_1","formID":"f1"}"#) ==
+        r#"{"patchPresent":false,"patch":null}"#
+}

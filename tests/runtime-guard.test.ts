@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runtimeGraph, verifyRuntimeInstall } from "../scripts/portability/runtime-guard"
@@ -34,6 +34,8 @@ function serverFixture() {
   for (const name of ["server.ts", "options.ts", "package.json", "bun.lock"]) {
     copyFileSync(join(runtime, name), join(root, "runtime/opencode", name))
   }
+  cpSync(join(repo, "src/blood"), join(root, "src/blood"), { recursive: true })
+  cpSync(join(repo, "blood/backend/aboiteau_backend.wasm"), join(root, "blood/backend/aboiteau_backend.wasm"))
   for (const name of ["browser-mcp.ts", "harness-feedback-contract.ts", "g1c-synthetic.ts"]) {
     copyFileSync(join(repo, "src", name), join(root, "src", name))
   }
@@ -95,7 +97,7 @@ test("a drifted runtime install exits 69 from server startup before readiness", 
     cwd: join(fixture.root, "runtime/opencode"), env: fixture.env,
     stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10_000,
   })
-  expect(result.exitCode).toBe(69)
+  expect(result.exitCode, result.stderr.toString()).toBe(69)
   expect(result.stdout.toString()).toBe("")
   expect(result.stderr.toString()).toBe("OpenCode startup failed (dependencies)\n")
 })

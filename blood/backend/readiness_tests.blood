@@ -1,0 +1,565 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/readiness.blood.
+
+priv fn rdt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { readiness_constants_abi(data, mut out) }
+    else if kind == "query" { readiness_workspace_restore_query_abi(data, mut out) }
+    else if kind == "transport" { readiness_source_restore_transport_code_abi(data, mut out) }
+    else if kind == "detail" { readiness_source_restore_failure_detail_abi(data, mut out) }
+    else if kind == "cpcode" { readiness_source_checkpoint_failure_code_abi(data, mut out) }
+    else if kind == "sourcePlan" { readiness_source_failure_plan_abi(data, mut out) }
+    else if kind == "reconcile" { readiness_source_reconcile_result_plan_abi(data, mut out) }
+    else if kind == "restoreFailure" { readiness_restore_failure_plan_abi(data, mut out) }
+    else if kind == "restoreLog" { readiness_restore_success_log_abi(data, mut out) }
+    else if kind == "accountRenew" { readiness_account_renew_plan_abi(data, mut out) }
+    else if kind == "refreshGate" { readiness_account_refresh_gate_abi(data, mut out) }
+    else if kind == "refreshResult" { readiness_account_refresh_result_abi(data, mut out) }
+    else if kind == "providerSettings" { readiness_provider_settings_plan_abi(data, mut out) }
+    else if kind == "providerContainer" { readiness_provider_container_gate_abi(data, mut out) }
+    else if kind == "isolatedGate" { readiness_isolated_settings_gate_abi(data, mut out) }
+    else if kind == "isolatedResult" { readiness_isolated_settings_result_abi(data, mut out) }
+    else if kind == "configGate" { readiness_configuration_gate_abi(data, mut out) }
+    else if kind == "brokerGate" { readiness_configuration_broker_gate_abi(data, mut out) }
+    else if kind == "isolation" { readiness_isolation_gate_abi(data, mut out) }
+    else if kind == "syncPlan" { readiness_provider_sync_plan_abi(data, mut out) }
+    else if kind == "syncSettings" { readiness_provider_sync_settings_gate_abi(data, mut out) }
+    else if kind == "syncRevision" { readiness_provider_sync_revision_gate_abi(data, mut out) }
+    else if kind == "syncFailure" { readiness_provider_sync_failure_abi(data, mut out) }
+    else if kind == "setupFailure" { readiness_provider_setup_failure_abi(data, mut out) }
+    else if kind == "setupSource" { readiness_provider_setup_source_gate_abi(data, mut out) }
+    else if kind == "setupCreate" { readiness_provider_setup_create_plan_abi(data, mut out) }
+    else if kind == "prepareContainer" { readiness_prepare_container_gate_abi(data, mut out) }
+    else if kind == "prepareImage" { readiness_prepare_image_gate_abi(data, mut out) }
+    else if kind == "changes" { readiness_changes_plan_abi(data, mut out) }
+    else if kind == "identity" { readiness_identity_gate_abi(data, mut out) }
+    else if kind == "bound" { readiness_container_bound_gate_abi(data, mut out) }
+    else if kind == "restart" { readiness_settings_restart_plan_abi(data, mut out) }
+    else if kind == "restartError" { readiness_settings_restart_error_abi(data, mut out) }
+    else if kind == "runningInternet" { readiness_running_internet_gate_abi(data, mut out) }
+    else if kind == "configurePlan" { readiness_configure_plan_abi(data, mut out) }
+    else if kind == "configureBody" { readiness_configure_body_abi(data, mut out) }
+    else if kind == "startFailure" { readiness_start_failure_plan_abi(data, mut out) }
+    else if kind == "startError" { readiness_container_start_error_abi(data, mut out) }
+    else if kind == "startProof" { readiness_start_proof_plan_abi(data, mut out) }
+    else if kind == "upgradeImage" { readiness_upgrade_image_gate_abi(data, mut out) }
+    else if kind == "upgradeQuiescence" { readiness_upgrade_quiescence_gate_abi(data, mut out) }
+    else if kind == "upgradeTransaction" { readiness_upgrade_transaction_plan_abi(data, mut out) }
+    else if kind == "syncSetup" { readiness_provider_sync_setup_abi(data, mut out) }
+    else if kind == "syncAfter" { readiness_provider_sync_after_start_abi(data, mut out) }
+    else if kind == "restoreFetch" { readiness_restore_fetch_plan_abi(data, mut out) }
+    else if kind == "restoreBranch" { readiness_restore_branch_plan_abi(data, mut out) }
+    else if kind == "seedBody" { readiness_seed_body_plan_abi(data, mut out) }
+    else if kind == "seedFailure" { readiness_seed_failure_plan_abi(data, mut out) }
+    else if kind == "settingsPatch" { readiness_settings_version_patch_abi(data, mut out) }
+    else if kind == "readyLog" { readiness_container_ready_log_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn rdt_bool(kind: str, input: str) -> i32 {
+    let data = std.bytes.of_str(input)
+    if kind == "busy" { readiness_busy_abi(data) }
+    else if kind == "fast" { readiness_fast_path_gate_abi(data) }
+    else { -3 }
+}
+
+test "readiness ABI refuses malformed JSON and wrong shapes" {
+    assert rdt_out("query", "{") == "REFUSED:-2"
+    assert rdt_out("query", "[]") == "REFUSED:-2"
+    assert rdt_out("transport", r#"{"isError":"yes"}"#) == "REFUSED:-2"
+    assert rdt_out("sourcePlan", r#"{"phase":5}"#) == "REFUSED:-2"
+    assert rdt_out("restoreFailure", r#"{"part":null}"#) == "REFUSED:-2"
+    assert rdt_out("providerSettings", r#"{"account":"yes"}"#) == "REFUSED:-2"
+    assert rdt_out("configGate", r#"[]"#) == "REFUSED:-2"
+    assert rdt_out("setupCreate", "[]") == "REFUSED:-2"
+    assert rdt_out("restart", r#"{"containerPresent":"yes"}"#) == "REFUSED:-2"
+    assert rdt_out("startProof", r#"{"imageVariant":5}"#) == "REFUSED:-2"
+    assert rdt_out("syncFailure", "{") == "REFUSED:-2"
+    assert rdt_out("setupFailure", "{") == "REFUSED:-2"
+    assert rdt_out("readyLog", r#"{"durationMs":"x"}"#) == "REFUSED:-2"
+    assert rdt_bool("busy", "{") == -2
+    assert rdt_bool("fast", "[]") == -2
+}
+
+test "readiness constants and workspace restore query ordering" {
+    assert rdt_out("constants", "{}") == r#"{"opencodePort":4000,"controlPort":4001,"onboardingKey":"onboarding","containerStartTimeoutMs":1500000,"workspaceRestoreTimeoutMs":600000,"stateRestoreTimeoutMs":60000,"seedTimeoutMs":60000,"sourceRestoreTimeoutMs":30000,"statusTimeoutMs":10000,"configureTimeoutMs":10000,"runtimeUpgradePendingKey":"runtimeUpgradePending","runtimeUpgradeCompletionKey":"runtimeUpgradeCompletion"}"#
+    assert rdt_out("query", r#"{"checkpoint":{"split":true,"state":true},"requiresSource":true}"#) == r#""?part=workspace""#
+    assert rdt_out("query", r#"{"checkpoint":{"split":false,"state":true},"requiresSource":false}"#) == r#""""#
+    assert rdt_out("query", r#"{"checkpoint":{"split":true,"state":true},"requiresSource":false}"#) == r#""?part=workspace""#
+    assert rdt_out("query", r#"{"checkpoint":{"split":true,"state":null},"requiresSource":false}"#) == r#""?part=workspace&final=1""#
+    assert rdt_out("query", r#"{"checkpoint":{"split":1,"state":0},"requiresSource":false}"#) == r#""?part=workspace&final=1""#
+    assert rdt_out("query", r#"{"checkpoint":null,"requiresSource":false}"#) == r#""""#
+}
+
+test "source transport code and source checkpoint failure codes" {
+    assert rdt_out("transport", r#"{"isError":false,"name":"TimeoutError"}"#) == r#""network""#
+    assert rdt_out("transport", r#"{"isError":true,"name":"TimeoutError"}"#) == r#""timeout""#
+    assert rdt_out("transport", r#"{"isError":true,"name":"AbortError"}"#) == r#""timeout""#
+    assert rdt_out("transport", r#"{"isError":true,"name":"Error"}"#) == r#""network""#
+    assert rdt_out("transport", r#"{"isError":true,"name":null}"#) == r#""network""#
+    assert rdt_out("cpcode", r#"{"isReadError":false,"code":"checkpoint_missing"}"#) == r#""checkpoint_unavailable""#
+    assert rdt_out("cpcode", r#"{"isReadError":true,"code":"checkpoint_missing"}"#) == r#""checkpoint_missing""#
+    assert rdt_out("cpcode", r#"{"isReadError":true,"code":null}"#) == r#""checkpoint_unavailable""#
+}
+
+test "source restore failure detail keeps only present fields in JS order" {
+    assert rdt_out("detail", r#"{"proof":{"base":"aaaa","head":"bbbb","code":"tree_mismatch","created":1}}"#) ==
+        r#"{"base":"aaaa","head":"bbbb","code":"tree_mismatch"}"#
+    assert rdt_out("detail", r#"{"proof":{}}"#) == "{}"
+    assert rdt_out("detail", r#"{"proof":{"code":409,"base":null}}"#) == r#"{"base":null,"code":409}"#
+    assert rdt_out("detail", r#"{"proof":null}"#) == "{}"
+}
+
+test "source failure plan classifies transport, HTTP conflict and invalid proof" {
+    assert rdt_out("sourcePlan", r#"{"phase":"transport","transportCode":"timeout","durationMs":12}"#) ==
+        r#"{"reason":"unavailable","detail":{"code":"timeout"},"log":{"durationMs":12,"status":"unavailable","code":"timeout"},"cancelBody":false}"#
+    assert rdt_out("sourcePlan", r#"{"phase":"http","status":409,"durationMs":7}"#) ==
+        r#"{"reason":"conflict","detail":{"code":409},"log":{"durationMs":7,"status":"conflict","code":409},"cancelBody":true}"#
+    assert rdt_out("sourcePlan", r#"{"phase":"http","status":503,"durationMs":7}"#) ==
+        r#"{"reason":"unavailable","detail":{"code":503},"log":{"durationMs":7,"status":"unavailable","code":503},"cancelBody":true}"#
+    assert rdt_out("sourcePlan", r#"{"phase":"invalid_proof","durationMs":0}"#) ==
+        r#"{"reason":"unavailable","detail":{"code":"invalid_proof"},"log":{"durationMs":0,"status":"unavailable","code":"invalid_proof"},"cancelBody":false}"#
+}
+
+test "source reconcile result builds ordered log, detail and clear patch" {
+    assert rdt_out("reconcile", r#"{"proof":{"status":"reconciled","created":1,"updated":2,"removed":0,"unchanged":3},"status":200,"durationMs":5}"#) ==
+        r#"{"block":false,"reason":"","detail":{},"log":{"status":"reconciled","created":1,"updated":2,"removed":0,"unchanged":3,"durationMs":5,"code":200},"clearPatch":{"sourceRestoreFailure":{"__aboiteauUndefined__":true}}}"#
+    let skipped = rdt_out("reconcile", r#"{"proof":{"status":"skipped","reason":"head_mismatch","created":0,"updated":0,"removed":0,"unchanged":1,"base":"a","head":"b","code":"tree_mismatch"},"status":200,"durationMs":9}"#)
+    assert skipped == r#"{"block":true,"reason":"head_mismatch","detail":{"base":"a","head":"b","code":"tree_mismatch"},"log":{"status":"skipped","reason":"head_mismatch","created":0,"updated":0,"removed":0,"unchanged":1,"base":"a","head":"b","code":200,"durationMs":9},"clearPatch":{"sourceRestoreFailure":{"__aboiteauUndefined__":true}}}"#
+    let no_code = rdt_out("reconcile", r#"{"proof":{"status":"skipped","reason":"head_mismatch","created":0,"updated":0,"removed":0,"unchanged":1},"status":201,"durationMs":2}"#)
+    assert no_code == r#"{"block":true,"reason":"head_mismatch","detail":{},"log":{"status":"skipped","reason":"head_mismatch","created":0,"updated":0,"removed":0,"unchanged":1,"durationMs":2,"code":201},"clearPatch":{"sourceRestoreFailure":{"__aboiteauUndefined__":true}}}"#
+}
+
+test "restore failure and success logs preserve field order and timings truthiness" {
+    assert rdt_out("restoreFailure", r#"{"part":"state","status":503}"#) ==
+        r#"{"message":"state restore failed: 503","log":{"part":"state","status":503}}"#
+    assert rdt_out("restoreFailure", r#"{"part":"workspace","status":0}"#) ==
+        r#"{"message":"workspace restore failed: 0","log":{"part":"workspace","status":0}}"#
+    assert rdt_out("restoreLog", r#"{"part":"workspace","durationMs":9,"proof":null}"#) ==
+        r#"{"part":"workspace","durationMs":9}"#
+    assert rdt_out("restoreLog", r#"{"part":"workspace","durationMs":9,"proof":{"timings":{"restore":4}}}"#) ==
+        r#"{"part":"workspace","durationMs":9,"timings":{"restore":4}}"#
+    assert rdt_out("restoreLog", r#"{"part":"state","durationMs":3,"proof":{"timings":null}}"#) ==
+        r#"{"part":"state","durationMs":3}"#
+    assert rdt_out("restoreLog", r#"{"part":"state","durationMs":3,"proof":{"timings":"no"}}"#) ==
+        r#"{"part":"state","durationMs":3}"#
+    assert rdt_out("restoreLog", r#"{"part":"state","durationMs":3,"proof":{"timings":[1]}}"#) ==
+        r#"{"part":"state","durationMs":3,"timings":[1]}"#
+}
+
+test "account renewal and refresh decisions preserve boundary and revision rules" {
+    assert rdt_out("accountRenew", r#"{"agentPresent":false,"expiresPresent":true,"expires":100,"now":10,"refreshMargin":100}"#) == r#"{"refresh":false}"#
+    assert rdt_out("accountRenew", r#"{"agentPresent":true,"expiresPresent":false,"expires":100,"now":10,"refreshMargin":100}"#) == r#"{"refresh":false}"#
+    assert rdt_out("accountRenew", r#"{"agentPresent":true,"expiresPresent":true,"expires":111,"now":10,"refreshMargin":100}"#) == r#"{"refresh":false}"#
+    assert rdt_out("accountRenew", r#"{"agentPresent":true,"expiresPresent":true,"expires":110,"now":10,"refreshMargin":100}"#) == r#"{"refresh":true}"#
+    assert rdt_out("accountRenew", r#"{"agentPresent":true,"expiresPresent":true,"expires":50,"now":10,"refreshMargin":100,"isProviderAccount":true}"#) == r#"{"refresh":false}"#
+    assert rdt_out("refreshGate", r#"{"ok":true}"#) == r#"{"error":""}"#
+    assert rdt_out("refreshGate", r#"{"ok":false}"#) == r#"{"error":"Account refresh unavailable"}"#
+    assert rdt_out("refreshResult", r#"{"expires":10,"now":10,"revisionPresent":true,"revision":2,"settingsRevisionPresent":true,"settingsRevision":2}"#) ==
+        r#"{"clearProviderSync":true,"reloadSettings":false}"#
+    assert rdt_out("refreshResult", r#"{"expires":11,"now":10,"revisionPresent":true,"revision":2,"settingsRevisionPresent":true,"settingsRevision":3}"#) ==
+        r#"{"clearProviderSync":false,"reloadSettings":true}"#
+    assert rdt_out("refreshResult", r#"{"expires":12,"now":10,"revisionPresent":false,"revision":null,"settingsRevisionPresent":false,"settingsRevision":null}"#) ==
+        r#"{"clearProviderSync":false,"reloadSettings":false}"#
+    assert rdt_out("refreshResult", r#"{"expires":12,"now":10,"revisionPresent":true,"revision":2,"settingsRevisionPresent":false,"settingsRevision":null}"#) ==
+        r#"{"clearProviderSync":false,"reloadSettings":true}"#
+}
+
+test "provider settings projection preserves spread order, account defaults and sync source" {
+    let defaults = r#"{"workspaceRepo":"https://repo","workspaceBranch":"main","model":"m","version":4,"onboarding":{"providerRevision":7,"opencodeConnectedAt":9}}"#
+    assert rdt_out("providerSettings", "{\"account\":false,\"agentPresent\":true,\"defaults\":${defaults}}") ==
+        r#"{"settings":{"workspaceRepo":"https://repo","workspaceBranch":"main","model":"m","version":4,"onboarding":{"providerRevision":7,"opencodeConnectedAt":9}},"providerSyncAt":7,"skipCredentials":false,"needsIsolatedContainer":true}"#
+    assert rdt_out("providerSettings", "{\"account\":false,\"agentPresent\":false,\"defaults\":${defaults}}") ==
+        r#"{"settings":{"workspaceRepo":"https://repo","workspaceBranch":"main","model":"m","version":4,"onboarding":{"providerRevision":7,"opencodeConnectedAt":9}},"providerSyncAt":9,"skipCredentials":false,"needsIsolatedContainer":false}"#
+    assert rdt_out("providerSettings", "{\"account\":true,\"agentPresent\":false,\"defaults\":${defaults}}") ==
+        r#"{"settings":{"workspaceRepo":"","workspaceBranch":"main","model":"m","version":1,"onboarding":{"providerRevision":7,"opencodeConnectedAt":9}},"providerSyncAt":9,"skipCredentials":true,"needsIsolatedContainer":true}"#
+    let zero = r#"{"workspaceRepo":"r","version":1,"onboarding":{"providerRevision":0,"opencodeConnectedAt":0}}"#
+    assert rdt_out("providerSettings", "{\"account\":false,\"agentPresent\":true,\"defaults\":${zero}}") ==
+        r#"{"settings":{"workspaceRepo":"r","version":1,"onboarding":{"providerRevision":0,"opencodeConnectedAt":0}},"providerSyncAt":0,"skipCredentials":false,"needsIsolatedContainer":false}"#
+    let missing = r#"{"workspaceRepo":"r","version":1,"onboarding":{}}"#
+    assert rdt_out("providerSettings", "{\"account\":false,\"agentPresent\":true,\"defaults\":${missing}}").contains(
+        r#""providerSyncAt":{"__aboiteauUndefined__":true},"#)
+    assert rdt_out("providerContainer", r#"{"needed":true,"containerUrlPresent":true}"#) ==
+        r#"{"error":"agent providers need an isolated container"}"#
+    assert rdt_out("providerContainer", r#"{"needed":true,"containerUrlPresent":false}"#) == r#"{"error":""}"#
+    assert rdt_out("providerContainer", r#"{"needed":false,"containerUrlPresent":true}"#) == r#"{"error":""}"#
+}
+
+test "isolated settings gate and result enforce eligibility and exact revision" {
+    assert rdt_out("isolatedGate", r#"{"eligible":false,"transportEnabled":false}"#) == r#"{"error":"Unsupported provider isolation"}"#
+    assert rdt_out("isolatedGate", r#"{"eligible":true,"transportEnabled":true}"#) == r#"{"error":"Unsupported provider isolation"}"#
+    assert rdt_out("isolatedGate", r#"{"eligible":true,"transportEnabled":false}"#) == r#"{"error":""}"#
+    let bases = r#"{"model":"old","workspaceRepo":"","version":1,"onboarding":{"providerRevision":3}}"#
+    assert rdt_out("isolatedResult", "{\"settings\":${bases},\"brokerModel\":\"broker/m\",\"proofRevisionPresent\":true,\"proofRevision\":2,\"settingsRevisionPresent\":true,\"settingsRevision\":3,\"brokerToken\":\"t\"}") ==
+        r#"{"error":"Provider configuration changed","skipCredentials":false,"settings":null,"providerSyncAt":null,"brokerToken":null}"#
+    assert rdt_out("isolatedResult", "{\"settings\":${bases},\"brokerModel\":\"broker/m\",\"proofRevisionPresent\":true,\"proofRevision\":3,\"settingsRevisionPresent\":true,\"settingsRevision\":3,\"brokerToken\":\"t\"}") ==
+        r#"{"error":"","skipCredentials":true,"settings":{"model":"broker/m","workspaceRepo":"","version":1,"onboarding":{"providerRevision":3}},"providerSyncAt":{"__aboiteauUndefined__":true},"brokerToken":"t"}"#
+    assert rdt_out("isolatedResult", "{\"settings\":${bases},\"brokerModel\":\"broker/m\",\"proofRevisionPresent\":true,\"proofRevision\":3,\"settingsRevisionPresent\":true,\"settingsRevision\":3,\"brokerToken\":null}").contains(
+        r#""brokerToken":{"__aboiteauUndefined__":true}"#)
+}
+
+test "configuration, broker, isolation and provider-sync gate precedence" {
+    assert rdt_out("configGate", r#"{"ok":false,"bound":false,"brokerTokenPresent":false}"#) ==
+        r#"{"action":"error","error":"container configuration was refused","cancelBody":true}"#
+    assert rdt_out("configGate", r#"{"ok":false,"bound":true,"brokerTokenPresent":true}"#) ==
+        r#"{"action":"conflict","error":"","cancelBody":false}"#
+    assert rdt_out("configGate", r#"{"ok":true,"bound":false,"brokerTokenPresent":false}"#) ==
+        r#"{"action":"ok","error":"","cancelBody":false}"#
+    assert rdt_out("configGate", r#"{"ok":true,"bound":false,"brokerTokenPresent":true}"#) ==
+        r#"{"action":"checkBroker","error":"","cancelBody":false}"#
+    assert rdt_out("brokerGate", r#"{"broker":"v1"}"#) == r#"{"error":""}"#
+    assert rdt_out("brokerGate", r#"{"broker":"v2"}"#) == r#"{"error":"Container image does not support isolated credentials"}"#
+    assert rdt_out("brokerGate", r#"{"broker":null}"#) == r#"{"error":"Container image does not support isolated credentials"}"#
+    assert rdt_out("isolation", r#"{"tokenPresent":true,"conflictPresent":true}"#) ==
+        r#"{"error":"Isolated jobs require a fresh workspace"}"#
+    assert rdt_out("isolation", r#"{"tokenPresent":true,"conflictPresent":false}"#) == r#"{"error":""}"#
+    assert rdt_out("isolation", r#"{"tokenPresent":false,"conflictPresent":true}"#) == r#"{"error":""}"#
+    assert rdt_out("syncPlan", r#"{"agentPresent":true}"#) == r#"{"mode":"agent"}"#
+    assert rdt_out("syncPlan", r#"{"agentPresent":false}"#) == r#"{"mode":"onboarding"}"#
+    assert rdt_out("syncSettings", r#"{"settingsAvailable":false}"#) == r#"{"error":"agent settings unavailable"}"#
+    assert rdt_out("syncSettings", r#"{"settingsAvailable":true}"#) == r#"{"error":""}"#
+    assert rdt_out("syncRevision", r#"{"revisionPresent":true,"revision":2,"expectedPresent":true,"expected":2}"#) == r#"{"error":""}"#
+    assert rdt_out("syncRevision", r#"{"revisionPresent":true,"revision":2,"expectedPresent":true,"expected":3}"#) ==
+        r#"{"error":"providers changed during startup"}"#
+    assert rdt_out("syncRevision", r#"{"revisionPresent":true,"revision":2,"expectedPresent":false,"expected":null}"#) ==
+        r#"{"error":"providers changed during startup"}"#
+    assert rdt_out("syncFailure", "{}") == r#""Agent provider synchronization failed. Check Settings and retry.""#
+    assert rdt_out("setupFailure", "{}") == r#""provider setup sync failed; reconnect providers with !setup""#
+}
+
+test "provider setup source gate and ordered create plan follow filter and set rules" {
+    assert rdt_out("setupSource", r#"{"sourceOk":false,"source":[]}"#) == r#"{"ok":false,"error":"source unavailable"}"#
+    assert rdt_out("setupSource", r#"{"sourceOk":true,"source":{}}"#) == r#"{"ok":false,"error":"invalid source"}"#
+    assert rdt_out("setupSource", r#"{"sourceOk":true,"source":[]}"#) == r#"{"ok":true,"error":""}"#
+    let source = r#"[
+      {"id":"c1","integrationID":"openai","label":"L1","active":true,"value":{"type":"key","key":"k1"}},
+      {"id":"c2","integrationID":"anthropic","label":"L2","active":true,"value":{"type":"oauth","methodID":"m"}},
+      {"id":"c3","integrationID":"google","label":"L3","active":false,"value":{"type":"key","key":"k3"}},
+      {"id":"c4","integrationID":"openai","label":"L4","active":true,"value":{"type":"key","key":"k4"}},
+      {"id":"c5","label":"no provider","active":true,"value":{"type":"key","key":"k5"}},
+      {"id":"c6","integrationID":"groq","label":"L6","active":true,"value":{"type":"key","key":"k6"}},
+      {"id":"c7","integrationID":"anthropic","label":"L7","active":true,"value":{"type":"key","key":"k7"}},
+      null
+    ]"#
+    let local = r#"[
+      {"integrationID":"openai","active":true},
+      {"integrationID":"groq","active":"yes"}
+    ]"#
+    assert rdt_out("setupCreate", "{\"source\":${source},\"local\":${local}}") ==
+        r#"{"ok":true,"error":"","creates":[{"id":"c7","integrationID":"anthropic","label":"L7","value":{"type":"key","key":"k7"},"activate":true}]}"#
+    assert rdt_out("setupCreate", "{\"source\":${source},\"local\":[]}") ==
+        r#"{"ok":true,"error":"","creates":[{"id":"c1","integrationID":"openai","label":"L1","value":{"type":"key","key":"k1"},"activate":true},{"id":"c6","integrationID":"groq","label":"L6","value":{"type":"key","key":"k6"},"activate":true},{"id":"c7","integrationID":"anthropic","label":"L7","value":{"type":"key","key":"k7"},"activate":true}]}"#
+    assert rdt_out("setupCreate", r#"{"source":null,"local":[]}"#) ==
+        r#"{"ok":false,"error":"invalid provider credentials","creates":[]}"#
+    assert rdt_out("setupCreate", r#"{"source":[],"local":null}"#) ==
+        r#"{"ok":false,"error":"invalid provider credentials","creates":[]}"#
+    assert rdt_out("setupCreate", r#"{"source":[{"active":true}],"local":[]}"#) ==
+        r#"{"ok":false,"error":"invalid provider credentials","creates":[]}"#
+    assert rdt_out("setupCreate", r#"{"source":[{"active":true,"value":null}],"local":[]}"#) ==
+        r#"{"ok":false,"error":"invalid provider credentials","creates":[]}"#
+    assert rdt_out("setupCreate", r#"{"source":[],"local":[null]}"#) ==
+        r#"{"ok":false,"error":"invalid provider credentials","creates":[]}"#
+    let missing_fields = r#"[{"active":true,"integrationID":"x","value":{"type":"key","key":"k"}}]"#
+    assert rdt_out("setupCreate", "{\"source\":${missing_fields},\"local\":[]}").contains(
+        r#"{"id":{"__aboiteauUndefined__":true},"integrationID":"x","label":{"__aboiteauUndefined__":true},"value":{"type":"key","key":"k"},"activate":true}"#)
+}
+
+test "prepare container and image gates preserve blocker precedence" {
+    assert rdt_out("prepareContainer", r#"{"pendingPresent":false,"resuming":false,"pendingConversationID":null,"identityID":"c1"}"#) ==
+        r#"{"ok":true,"error":""}"#
+    assert rdt_out("prepareContainer", r#"{"pendingPresent":true,"resuming":false,"pendingConversationID":"other","identityID":"c1"}"#) ==
+        r#"{"ok":false,"error":"runtime upgrade is pending; an operator must resume verification before this conversation can run"}"#
+    assert rdt_out("prepareContainer", r#"{"pendingPresent":true,"resuming":true,"pendingConversationID":"other","identityID":"c1"}"#) ==
+        r#"{"ok":false,"error":"runtime upgrade intent belongs to another conversation"}"#
+    assert rdt_out("prepareContainer", r#"{"pendingPresent":true,"resuming":true,"pendingConversationID":null,"identityID":"c1"}"#) ==
+        r#"{"ok":false,"error":"runtime upgrade intent belongs to another conversation"}"#
+    assert rdt_out("prepareContainer", r#"{"pendingPresent":true,"resuming":true,"pendingConversationID":"c1","identityID":"c1"}"#) ==
+        r#"{"ok":true,"error":""}"#
+    assert rdt_out("prepareImage", r#"{"pendingPresent":false,"image":"a","targetImage":"b"}"#) == r#"{"ok":true,"error":""}"#
+    assert rdt_out("prepareImage", r#"{"pendingPresent":true,"image":"a","targetImage":"a"}"#) == r#"{"ok":true,"error":""}"#
+    assert rdt_out("prepareImage", r#"{"pendingPresent":true,"image":"a","targetImage":"b"}"#) ==
+        r#"{"ok":false,"error":"configured evented image does not match the pending upgrade"}"#
+    assert rdt_out("prepareImage", r#"{"pendingPresent":true,"image":null,"targetImage":"a"}"#) ==
+        r#"{"ok":false,"error":"configured evented image does not match the pending upgrade"}"#
+    assert rdt_out("prepareImage", r#"{"pendingPresent":true,"image":null,"targetImage":null}"#) == r#"{"ok":true,"error":""}"#
+}
+
+test "busy classification handles phase, queues, reservations and onboarding" {
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"idle"},"networkChanged":false,"pumping":true,"onboardingOperations":0}"#) == 1
+    assert rdt_bool("busy", r#"{"key":"onboarding","state":{"phase":"idle"},"networkChanged":false,"pumping":false,"onboardingOperations":1}"#) == 1
+    assert rdt_bool("busy", r#"{"key":"onboarding","state":{"phase":"idle"},"networkChanged":false,"pumping":false,"onboardingOperations":0}"#) == 0
+    assert rdt_bool("busy", r#"{"key":"onboarding","state":{"phase":"idle"},"networkChanged":false,"pumping":false,"onboardingOperations":-1}"#) == 0
+    assert rdt_bool("busy", r#"{"key":"other","state":{"phase":"idle"},"networkChanged":false,"pumping":false,"onboardingOperations":5}"#) == 0
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"idle"},"networkChanged":false,"pumping":false,"onboardingOperations":0}"#) == 0
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"running"},"networkChanged":false,"pumping":false,"onboardingOperations":0}"#) == 1
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"settling"},"networkChanged":false,"pumping":false,"onboardingOperations":0}"#) == 1
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"queued"},"networkChanged":false,"pumping":false,"onboardingOperations":0}"#) == 0
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":true},"networkChanged":false,"pumping":false,"onboardingOperations":0}"#) == 0
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"idle","budgetReservation":{}},"networkChanged":false,"pumping":false,"onboardingOperations":0}"#) == 1
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"idle","budgetReservation":{}},"networkChanged":true,"pumping":false,"onboardingOperations":0}"#) == 0
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"idle","budgetReservation":{"dispatched":true}},"networkChanged":true,"pumping":false,"onboardingOperations":0}"#) == 1
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"idle","budgetReservation":{"dispatched":1}},"networkChanged":true,"pumping":false,"onboardingOperations":0}"#) == 1
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"idle","budgetReservation":{"dispatched":false}},"networkChanged":true,"pumping":false,"onboardingOperations":0}"#) == 0
+    assert rdt_bool("busy", r#"{"key":"k","state":{"phase":"idle","budgetReservation":"x"},"networkChanged":true,"pumping":false,"onboardingOperations":0}"#) == 0
+}
+
+test "changes plan orders internet-upgrade error, version comparison and observe flag" {
+    let base = r#""key":"k","state":{"phase":"idle"},"pumping":false,"onboardingOperations":0,"settingsVersion":3"#
+    assert rdt_out("changes", "{\"changed\":true,\"upgrading\":true,\"stateSettingsVersionPresent\":true,\"stateSettingsVersion\":3,\"isProviderAccount\":false,${base}}") ==
+        r#"{"ok":false,"error":"Internet policy changed during upgrade. Restart the workspace before resuming.","busy":false,"versionChanged":false,"observeUnchanged":false}"#
+    assert rdt_out("changes", "{\"changed\":false,\"upgrading\":false,\"stateSettingsVersionPresent\":true,\"stateSettingsVersion\":3,\"isProviderAccount\":false,${base}}") ==
+        r#"{"ok":true,"error":"","busy":false,"versionChanged":false,"observeUnchanged":true}"#
+    assert rdt_out("changes", "{\"changed\":false,\"upgrading\":false,\"stateSettingsVersionPresent\":true,\"stateSettingsVersion\":3,\"isProviderAccount\":true,${base}}") ==
+        r#"{"ok":true,"error":"","busy":false,"versionChanged":false,"observeUnchanged":false}"#
+    assert rdt_out("changes", "{\"changed\":false,\"upgrading\":false,\"stateSettingsVersionPresent\":true,\"stateSettingsVersion\":2,\"isProviderAccount\":false,${base}}") ==
+        r#"{"ok":true,"error":"","busy":false,"versionChanged":true,"observeUnchanged":false}"#
+    assert rdt_out("changes", "{\"changed\":true,\"upgrading\":false,\"stateSettingsVersionPresent\":true,\"stateSettingsVersion\":3,\"isProviderAccount\":false,${base}}") ==
+        r#"{"ok":true,"error":"","busy":false,"versionChanged":true,"observeUnchanged":false}"#
+    assert rdt_out("changes", "{\"changed\":false,\"upgrading\":false,\"stateSettingsVersionPresent\":false,\"stateSettingsVersion\":null,\"isProviderAccount\":false,${base}}") ==
+        r#"{"ok":true,"error":"","busy":false,"versionChanged":false,"observeUnchanged":true}"#
+    assert rdt_out("changes", "{\"changed\":false,\"upgrading\":false,\"stateSettingsVersionPresent\":true,\"stateSettingsVersion\":null,\"isProviderAccount\":false,${base}}") ==
+        r#"{"ok":true,"error":"","busy":false,"versionChanged":true,"observeUnchanged":false}"#
+}
+
+test "identity and container-bound gates preserve truthiness" {
+    assert rdt_out("identity", r#"{"key":"tenant:agent"}"#) == r#"{"ok":true,"error":"","key":"tenant:agent"}"#
+    assert rdt_out("identity", r#"{"key":""}"#) == r#"{"ok":false,"error":"conversation identity unavailable; runtime preparation is blocked","key":""}"#
+    assert rdt_out("identity", r#"{"key":null}"#) == r#"{"ok":false,"error":"conversation identity unavailable; runtime preparation is blocked","key":""}"#
+    assert rdt_out("bound", r#"{"containerPresent":false,"containerUrlPresent":false,"transportEnabled":false}"#) ==
+        r#"{"ok":false,"error":"no container bound"}"#
+    assert rdt_out("bound", r#"{"containerPresent":true,"containerUrlPresent":false,"transportEnabled":false}"#) == r#"{"ok":true,"error":""}"#
+    assert rdt_out("bound", r#"{"containerPresent":false,"containerUrlPresent":true,"transportEnabled":false}"#) == r#"{"ok":true,"error":""}"#
+    assert rdt_out("bound", r#"{"containerPresent":false,"containerUrlPresent":false,"transportEnabled":true}"#) == r#"{"ok":true,"error":""}"#
+}
+
+test "settings restart plans early return, defer and restart in order" {
+    let ready = r#""containerPresent":true,"versionChanged":true,"containerRunning":true,"busy":true,"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"repository":null"#
+    assert rdt_out("restart", "{${ready}}") == r#"{"action":"returnApiPort","defer":false}"#
+    let unready = r#""containerPresent":true,"versionChanged":true,"containerRunning":true,"busy":true,"upgradePendingPresent":false,"runtimeReady":false,"apiPortPresent":true,"generationPresent":true,"repository":null"#
+    assert rdt_out("restart", "{${unready}}") == r#"{"action":"defer","defer":true}"#
+    let pending_repo = r#""containerPresent":true,"versionChanged":true,"containerRunning":true,"busy":true,"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"repository":{"status":"pending"}"#
+    assert rdt_out("restart", "{${pending_repo}}") == r#"{"action":"defer","defer":true}"#
+    let bound_repo = r#""containerPresent":true,"versionChanged":true,"containerRunning":true,"busy":true,"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"repository":{"status":"bound"}"#
+    assert rdt_out("restart", "{${bound_repo}}") == r#"{"action":"returnApiPort","defer":false}"#
+    let restart = r#""containerPresent":true,"versionChanged":true,"containerRunning":true,"busy":false,"upgradePendingPresent":false,"runtimeReady":false,"apiPortPresent":false,"generationPresent":false,"repository":null"#
+    assert rdt_out("restart", "{${restart}}") == r#"{"action":"restart","defer":false}"#
+    let upgrade = r#""containerPresent":true,"versionChanged":true,"containerRunning":true,"busy":false,"upgradePendingPresent":true,"runtimeReady":false,"apiPortPresent":false,"generationPresent":false,"repository":null"#
+    assert rdt_out("restart", "{${upgrade}}") == r#"{"action":"none","defer":false}"#
+    let absent = r#""containerPresent":false,"versionChanged":true,"containerRunning":false,"busy":true,"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"repository":null"#
+    assert rdt_out("restart", "{${absent}}") == r#"{"action":"none","defer":false}"#
+    assert rdt_out("restartError", r#"{"step":"capture"}"#) == r#""settings changed but checkpoint failed; keeping the current container""#
+    assert rdt_out("restartError", r#"{"step":"stop"}"#) == r#""container stop was not confirmed; keeping the current runtime""#
+    assert rdt_out("restartError", r#"{"step":"lease"}"#) == r#""container lease release is pending; keeping restart blocked""#
+    assert rdt_out("restartError", r#"{"step":"other"}"#) == r#""""#
+}
+
+test "fast path gate matches every runtime, repository and sync condition" {
+    let good = r#""upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":null"#
+    assert rdt_bool("fast", "{${good}}") == 1
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":true,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":null}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":false,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":null}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":false,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":null}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":false,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":null}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":false,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":null}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":false,"containerRunning":false,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":null}"#) == 1
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":true,"providerSyncNeeded":false,"busy":false,"repository":null}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":true,"busy":false,"repository":null}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":true,"busy":true,"repository":null}"#) == 1
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":true,"repository":{"status":"bound"}}"#) == 1
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":{"status":"bound"}}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":true,"repository":{"status":"pending"}}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":true,"repository":{}}"#) == 0
+    assert rdt_bool("fast", r#"{"upgradePendingPresent":false,"runtimeReady":true,"apiPortPresent":true,"generationPresent":true,"containerPresent":true,"containerRunning":true,"versionChanged":false,"providerSyncNeeded":false,"busy":false,"repository":{}}"#) == 0
+}
+
+test "running internet and configure plan/body preserve spread and gate order" {
+    assert rdt_out("runningInternet", r#"{"changed":true}"#) == r#"{"error":"Running workspace Internet policy was not verified"}"#
+    assert rdt_out("runningInternet", r#"{"changed":false}"#) == r#"{"error":""}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":false,"initialized":false,"versionChanged":false,"deferSettingsRestart":false,"repository":null,"busy":false}"#) ==
+        r#"{"configure":true,"bindingOnly":false}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":false,"initialized":true,"versionChanged":false,"deferSettingsRestart":false,"repository":null,"busy":false}"#) ==
+        r#"{"configure":false,"bindingOnly":false}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":false,"initialized":true,"versionChanged":true,"deferSettingsRestart":false,"repository":null,"busy":false}"#) ==
+        r#"{"configure":true,"bindingOnly":false}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":false,"initialized":true,"versionChanged":true,"deferSettingsRestart":true,"repository":null,"busy":false}"#) ==
+        r#"{"configure":false,"bindingOnly":false}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":true,"initialized":false,"versionChanged":false,"deferSettingsRestart":false,"repository":null,"busy":false}"#) ==
+        r#"{"configure":false,"bindingOnly":false}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":true,"initialized":true,"versionChanged":false,"deferSettingsRestart":false,"repository":{"status":"bound"},"busy":false}"#) ==
+        r#"{"configure":true,"bindingOnly":true}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":false,"initialized":true,"versionChanged":false,"deferSettingsRestart":false,"repository":{"status":"pending"},"busy":true}"#) ==
+        r#"{"configure":true,"bindingOnly":true}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":false,"initialized":true,"versionChanged":false,"deferSettingsRestart":false,"repository":{"status":"pending"},"busy":false}"#) ==
+        r#"{"configure":true,"bindingOnly":false}"#
+    assert rdt_out("configurePlan", r#"{"upgradePendingPresent":false,"initialized":0,"versionChanged":false,"deferSettingsRestart":false,"repository":null,"busy":false}"#) ==
+        r#"{"configure":true,"bindingOnly":false}"#
+    let settings = r#"{"workspaceRepo":"r","workspaceBranch":"b","model":"m","version":1}"#
+    assert rdt_out("configureBody", "{\"brokerToken\":null,\"settings\":${settings},\"repository\":null,\"bindingOnly\":false,\"githubToken\":null}") ==
+        r#"{"brokerToken":{"__aboiteauUndefined__":true},"workspaceRepo":"r","workspaceBranch":"b","model":"m","version":1}"#
+    let repo = r#"{"bindingID":"id","status":"bound"}"#
+    assert rdt_out("configureBody", "{\"brokerToken\":\"bt\",\"settings\":${settings},\"repository\":${repo},\"bindingOnly\":false,\"githubToken\":\"gh\"}") ==
+        r#"{"brokerToken":"bt","model":"m","version":1,"githubToken":"gh","workspaceRepository":{"bindingID":"id","status":"bound"}}"#
+    assert rdt_out("configureBody", "{\"brokerToken\":\"bt\",\"settings\":${settings},\"repository\":${repo},\"bindingOnly\":true,\"githubToken\":\"\"}") ==
+        r#"{"brokerToken":"bt","workspaceRepository":{"bindingID":"id","status":"bound"}}"#
+    let overrides = r#"{"workspaceRepo":"r","workspaceBranch":"b","githubToken":"old","workspaceRepository":"old","model":"m"}"#
+    assert rdt_out("configureBody", "{\"brokerToken\":null,\"settings\":${overrides},\"repository\":${repo},\"bindingOnly\":false,\"githubToken\":\"new\"}") ==
+        r#"{"brokerToken":{"__aboiteauUndefined__":true},"githubToken":"new","workspaceRepository":{"bindingID":"id","status":"bound"},"model":"m"}"#
+}
+
+test "start failure, start error and start proof plans preserve proof precedence" {
+    assert rdt_out("startFailure", r#"{"ok":true,"repository":null}"#) == r#"{"action":"ok"}"#
+    assert rdt_out("startFailure", r#"{"ok":false,"repository":null}"#) == r#"{"action":"error"}"#
+    assert rdt_out("startFailure", r#"{"ok":false,"repository":{"status":"bound"}}"#) == r#"{"action":"conflict"}"#
+    assert rdt_out("startFailure", r#"{"ok":false,"repository":{}}"#) == r#"{"action":"conflict"}"#
+    assert rdt_out("startError", r#"{"text":"boom"}"#) == r#""container start failed: boom""#
+    assert rdt_out("startError", r#"{"text":""}"#) == r#""container start failed: ""#
+    let base = r#""accountingPolicyId":"foreground-usage-v1","conversationID":"c1","configuredEventedImagePresent":false,"configuredEventedImage":null"#
+    let proof = r#"{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g1"}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${proof},${base},\"imageVariant\":null,\"currentGeneration\":\"g1\"}") ==
+        r#"{"action":"ok","error":"","missingEventPersistence":false,"log":null,"generation":"g1","eventPersistence":false,"runtimeChanged":false}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${proof},${base},\"imageVariant\":null,\"currentGeneration\":\"g2\"}") ==
+        r#"{"action":"ok","error":"","missingEventPersistence":false,"log":null,"generation":"g1","eventPersistence":false,"runtimeChanged":true}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${proof},${base},\"imageVariant\":null,\"currentGeneration\":null}") ==
+        r#"{"action":"ok","error":"","missingEventPersistence":false,"log":null,"generation":"g1","eventPersistence":false,"runtimeChanged":true}"#
+    let with_event = r#"{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g1","eventPersistence":true}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${with_event},${base},\"imageVariant\":null,\"currentGeneration\":\"g1\"}") ==
+        r#"{"action":"ok","error":"","missingEventPersistence":false,"log":null,"generation":"g1","eventPersistence":true,"runtimeChanged":false}"#
+    let unexpected = r#"{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g1","workspaceRepository":null}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${unexpected},${base},\"imageVariant\":null,\"currentGeneration\":\"g1\"}") ==
+        r#"{"action":"conflict","error":"","missingEventPersistence":false,"log":null,"generation":"","eventPersistence":false,"runtimeChanged":false}"#
+    assert rdt_out("startProof", "{\"repository\":{\"status\":\"bound\"},\"proof\":${unexpected},${base},\"imageVariant\":null,\"currentGeneration\":\"g1\"}") ==
+        r#"{"action":"ok","error":"","missingEventPersistence":false,"log":null,"generation":"g1","eventPersistence":false,"runtimeChanged":false}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":null,${base},\"imageVariant\":null,\"currentGeneration\":null}") ==
+        r#"{"action":"error","error":"container start returned no valid accounting runtime proof","missingEventPersistence":false,"log":null,"generation":"","eventPersistence":false,"runtimeChanged":false}"#
+    assert rdt_out("startProof", "{\"repository\":{\"status\":\"bound\"},\"proof\":null,${base},\"imageVariant\":null,\"currentGeneration\":null}") ==
+        r#"{"action":"conflict","error":"","missingEventPersistence":false,"log":null,"generation":"","eventPersistence":false,"runtimeChanged":false}"#
+    let bad_accounting = r#"{"ok":true,"accountingPolicy":"other","opencodeGeneration":"g1"}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${bad_accounting},${base},\"imageVariant\":null,\"currentGeneration\":null}") ==
+        r#"{"action":"error","error":"container start returned no valid accounting runtime proof","missingEventPersistence":false,"log":null,"generation":"","eventPersistence":false,"runtimeChanged":false}"#
+    let bad_generation = r#"{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":""}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${bad_generation},${base},\"imageVariant\":null,\"currentGeneration\":null}") ==
+        r#"{"action":"error","error":"container start returned no valid accounting runtime proof","missingEventPersistence":false,"log":null,"generation":"","eventPersistence":false,"runtimeChanged":false}"#
+    let missing_event = r#"{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g1","z":1,"a":2}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${missing_event},\"accountingPolicyId\":\"foreground-usage-v1\",\"conversationID\":\"c1\",\"configuredEventedImagePresent\":true,\"configuredEventedImage\":\"img\",\"imageVariant\":\"evented\",\"currentGeneration\":\"g1\"}") ==
+        r#"{"action":"error","error":"evented canary runtime did not confirm persistent events","missingEventPersistence":true,"log":{"conversationID":"c1","proofFields":["a","accountingPolicy","ok","opencodeGeneration","z"],"configuredEventedImage":"img"},"generation":"g1","eventPersistence":false,"runtimeChanged":false}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${missing_event},\"accountingPolicyId\":\"foreground-usage-v1\",\"conversationID\":\"c1\",\"configuredEventedImagePresent\":false,\"configuredEventedImage\":null,\"imageVariant\":\"evented\",\"currentGeneration\":\"g1\"}").contains(
+        r#""log":{"conversationID":"c1","proofFields":["a","accountingPolicy","ok","opencodeGeneration","z"],"configuredEventedImage":{"__aboiteauUndefined__":true}}"#)
+    let false_event = r#"{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g1","eventPersistence":false}"#
+    assert rdt_out("startProof", "{\"repository\":{\"status\":\"bound\"},\"proof\":${false_event},${base},\"imageVariant\":\"evented\",\"currentGeneration\":\"g1\"}").contains(
+        r#""action":"error","error":"evented canary runtime did not confirm persistent events","missingEventPersistence":true"#)
+    let one_event = r#"{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g1","eventPersistence":1}"#
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${one_event},${base},\"imageVariant\":\"evented\",\"currentGeneration\":\"g1\"}").contains(
+        r#""missingEventPersistence":true"#)
+    assert rdt_out("startProof", "{\"repository\":null,\"proof\":${false_event},${base},\"imageVariant\":\"base\",\"currentGeneration\":\"g1\"}") ==
+        r#"{"action":"ok","error":"","missingEventPersistence":false,"log":null,"generation":"g1","eventPersistence":false,"runtimeChanged":false}"#
+}
+
+test "upgrade restore image, quiescence and transaction gates" {
+    assert rdt_out("upgradeImage", r#"{"targetImage":"img","pendingTargetImage":"img","imageVariant":"evented"}"#) == r#"{"ok":true,"error":""}"#
+    assert rdt_out("upgradeImage", r#"{"targetImage":null,"pendingTargetImage":"img","imageVariant":"evented"}"#) ==
+        r#"{"ok":false,"error":"restored runtime image does not match the pending upgrade"}"#
+    assert rdt_out("upgradeImage", r#"{"targetImage":"","pendingTargetImage":"","imageVariant":"evented"}"#) ==
+        r#"{"ok":false,"error":"restored runtime image does not match the pending upgrade"}"#
+    assert rdt_out("upgradeImage", r#"{"targetImage":"a","pendingTargetImage":"b","imageVariant":"evented"}"#) ==
+        r#"{"ok":false,"error":"restored runtime image does not match the pending upgrade"}"#
+    assert rdt_out("upgradeImage", r#"{"targetImage":"img","pendingTargetImage":"img","imageVariant":"base"}"#) ==
+        r#"{"ok":false,"error":"restored runtime image does not match the pending upgrade"}"#
+    assert rdt_out("upgradeImage", r#"{"targetImage":"img","pendingTargetImage":"img","imageVariant":null}"#) ==
+        r#"{"ok":false,"error":"restored runtime image does not match the pending upgrade"}"#
+    assert rdt_out("upgradeQuiescence", r#"{"runtimeGeneration":"g","proofGeneration":"g","contextDigest":"d","pendingContextDigest":"d"}"#) ==
+        r#"{"ok":true,"error":""}"#
+    assert rdt_out("upgradeQuiescence", r#"{"runtimeGeneration":"g","proofGeneration":"h","contextDigest":"d","pendingContextDigest":"d"}"#) ==
+        r#"{"ok":false,"error":"restored runtime quiescence does not match the saved upgrade intent"}"#
+    assert rdt_out("upgradeQuiescence", r#"{"runtimeGeneration":"g","proofGeneration":"g","contextDigest":"d","pendingContextDigest":"e"}"#) ==
+        r#"{"ok":false,"error":"restored runtime quiescence does not match the saved upgrade intent"}"#
+    assert rdt_out("upgradeQuiescence", r#"{"runtimeGeneration":null,"proofGeneration":null,"contextDigest":null,"pendingContextDigest":null}"#) ==
+        r#"{"ok":true,"error":""}"#
+    assert rdt_out("upgradeTransaction", r#"{"currentPlanID":"p","expectedPlanID":"p","currentConversationID":"c","conversationID":"c"}"#) ==
+        r#"{"ok":true,"error":"","pendingKey":"runtimeUpgradePending","completionKey":"runtimeUpgradeCompletion"}"#
+    assert rdt_out("upgradeTransaction", r#"{"currentPlanID":"p","expectedPlanID":"q","currentConversationID":"c","conversationID":"c"}"#) ==
+        r#"{"ok":false,"error":"runtime upgrade intent changed during restore verification"}"#
+    assert rdt_out("upgradeTransaction", r#"{"currentPlanID":"p","expectedPlanID":"p","currentConversationID":"c","conversationID":"d"}"#) ==
+        r#"{"ok":false,"error":"runtime upgrade intent changed during restore verification"}"#
+}
+
+test "provider sync setup and after-start ordering" {
+    assert rdt_out("syncSetup", r#"{"providerSyncAt":null,"key":"tenant:agent:c","skipCredentials":false,"previous":null}"#) ==
+        r#"{"eligible":false,"clearStored":true,"needed":false}"#
+    assert rdt_out("syncSetup", r#"{"providerSyncAt":0,"key":"tenant:agent:c","skipCredentials":false,"previous":null}"#) ==
+        r#"{"eligible":false,"clearStored":true,"needed":false}"#
+    assert rdt_out("syncSetup", r#"{"providerSyncAt":-1,"key":"tenant:agent:c","skipCredentials":false,"previous":null}"#) ==
+        r#"{"eligible":true,"clearStored":false,"needed":true}"#
+    assert rdt_out("syncSetup", r#"{"providerSyncAt":5,"key":"tenant:agent:c","skipCredentials":false,"previous":null}"#) ==
+        r#"{"eligible":true,"clearStored":false,"needed":true}"#
+    assert rdt_out("syncSetup", r#"{"providerSyncAt":5,"key":"tenant:agent:c","skipCredentials":false,"previous":5}"#) ==
+        r#"{"eligible":true,"clearStored":false,"needed":false}"#
+    assert rdt_out("syncSetup", r#"{"providerSyncAt":5,"key":"tenant:agent:c","skipCredentials":false,"previous":4}"#) ==
+        r#"{"eligible":true,"clearStored":false,"needed":true}"#
+    assert rdt_out("syncSetup", r#"{"providerSyncAt":5,"key":"onboarding","skipCredentials":false,"previous":null}"#) ==
+        r#"{"eligible":false,"clearStored":true,"needed":false}"#
+    assert rdt_out("syncSetup", r#"{"providerSyncAt":5,"key":"tenant:agent:c","skipCredentials":true,"previous":null}"#) ==
+        r#"{"eligible":false,"clearStored":true,"needed":false}"#
+    assert rdt_out("syncAfter", r#"{"eligible":true,"providerSyncAt":5,"busy":true,"runtimeChanged":true,"needed":false}"#) ==
+        r#"{"clearStored":true,"syncNow":false}"#
+    assert rdt_out("syncAfter", r#"{"eligible":true,"providerSyncAt":5,"busy":false,"runtimeChanged":true,"needed":false}"#) ==
+        r#"{"clearStored":false,"syncNow":true}"#
+    assert rdt_out("syncAfter", r#"{"eligible":true,"providerSyncAt":5,"busy":false,"runtimeChanged":false,"needed":true}"#) ==
+        r#"{"clearStored":false,"syncNow":true}"#
+    assert rdt_out("syncAfter", r#"{"eligible":true,"providerSyncAt":5,"busy":true,"runtimeChanged":false,"needed":true}"#) ==
+        r#"{"clearStored":false,"syncNow":false}"#
+    assert rdt_out("syncAfter", r#"{"eligible":false,"providerSyncAt":5,"busy":false,"runtimeChanged":true,"needed":true}"#) ==
+        r#"{"clearStored":false,"syncNow":false}"#
+    assert rdt_out("syncAfter", r#"{"eligible":true,"providerSyncAt":0,"busy":false,"runtimeChanged":true,"needed":true}"#) ==
+        r#"{"clearStored":false,"syncNow":false}"#
+    assert rdt_out("syncAfter", r#"{"eligible":true,"providerSyncAt":null,"busy":false,"runtimeChanged":true,"needed":true}"#) ==
+        r#"{"clearStored":false,"syncNow":false}"#
+}
+
+test "restore fetch, restore branch, seed body and seed failure plans" {
+    assert rdt_out("restoreFetch", r#"{"initialized":true,"upgradePendingPresent":true}"#) == r#"{"fetch":false,"source":""}"#
+    assert rdt_out("restoreFetch", r#"{"initialized":false,"upgradePendingPresent":true}"#) == r#"{"fetch":true,"source":"upgrade"}"#
+    assert rdt_out("restoreFetch", r#"{"initialized":null,"upgradePendingPresent":false}"#) == r#"{"fetch":true,"source":"latest"}"#
+    assert rdt_out("restoreFetch", r#"{"initialized":0,"upgradePendingPresent":false}"#) == r#"{"fetch":true,"source":"latest"}"#
+    let clear = r#","clearFingerprints":{"checkpointFingerprint":{"__aboiteauUndefined__":true},"checkpointStateFingerprint":{"__aboiteauUndefined__":true}}"#
+    assert rdt_out("restoreBranch", r#"{"checkpointPresent":true,"upgradePendingPresent":true,"skipCredentials":true}"#) ==
+        "{\"restore\":true,\"seed\":false${clear}}"
+    assert rdt_out("restoreBranch", r#"{"checkpointPresent":false,"upgradePendingPresent":false,"skipCredentials":false}"#) ==
+        "{\"restore\":false,\"seed\":true${clear}}"
+    assert rdt_out("restoreBranch", r#"{"checkpointPresent":false,"upgradePendingPresent":true,"skipCredentials":false}"#) ==
+        "{\"restore\":false,\"seed\":false${clear}}"
+    assert rdt_out("restoreBranch", r#"{"checkpointPresent":false,"upgradePendingPresent":false,"skipCredentials":true}"#) ==
+        "{\"restore\":false,\"seed\":false${clear}}"
+    assert rdt_out("seedBody", r#"{"seedPresent":false,"bodyPresent":false,"encrypted":null}"#) == r#"{"process":false,"decrypt":false}"#
+    assert rdt_out("seedBody", r#"{"seedPresent":true,"bodyPresent":true,"encrypted":"1"}"#) == r#"{"process":true,"decrypt":true}"#
+    assert rdt_out("seedBody", r#"{"seedPresent":true,"bodyPresent":true,"encrypted":"0"}"#) == r#"{"process":true,"decrypt":false}"#
+    assert rdt_out("seedBody", r#"{"seedPresent":true,"bodyPresent":true,"encrypted":"01"}"#) == r#"{"process":true,"decrypt":false}"#
+    assert rdt_out("seedBody", r#"{"seedPresent":true,"bodyPresent":true,"encrypted":null}"#) == r#"{"process":true,"decrypt":false}"#
+    assert rdt_out("seedFailure", r#"{"ok":true,"status":200}"#) == r#"{"log":null}"#
+    assert rdt_out("seedFailure", r#"{"ok":false,"status":500}"#) == r#"{"log":{"status":500}}"#
+}
+
+test "settings version patch and container ready log projections" {
+    assert rdt_out("settingsPatch", r#"{"upgradePendingPresent":true,"stateSettingsVersionPresent":false,"stateSettingsVersion":null,"settingsVersion":3,"deferSettingsRestart":false}"#) == r#"{"patch":false}"#
+    assert rdt_out("settingsPatch", r#"{"upgradePendingPresent":false,"stateSettingsVersionPresent":false,"stateSettingsVersion":null,"settingsVersion":3,"deferSettingsRestart":true}"#) == r#"{"patch":false}"#
+    assert rdt_out("settingsPatch", r#"{"upgradePendingPresent":false,"stateSettingsVersionPresent":false,"stateSettingsVersion":null,"settingsVersion":3,"deferSettingsRestart":false}"#) == r#"{"patch":true}"#
+    assert rdt_out("settingsPatch", r#"{"upgradePendingPresent":false,"stateSettingsVersionPresent":true,"stateSettingsVersion":3,"settingsVersion":3,"deferSettingsRestart":false}"#) == r#"{"patch":false}"#
+    assert rdt_out("settingsPatch", r#"{"upgradePendingPresent":false,"stateSettingsVersionPresent":true,"stateSettingsVersion":2,"settingsVersion":3,"deferSettingsRestart":false}"#) == r#"{"patch":true}"#
+    assert rdt_out("settingsPatch", r#"{"upgradePendingPresent":false,"stateSettingsVersionPresent":true,"stateSettingsVersion":null,"settingsVersion":3,"deferSettingsRestart":false}"#) == r#"{"patch":true}"#
+    assert rdt_out("settingsPatch", r#"{"upgradePendingPresent":false,"stateSettingsVersionPresent":true,"stateSettingsVersion":"3","settingsVersion":3,"deferSettingsRestart":false}"#) == r#"{"patch":true}"#
+    assert rdt_out("readyLog", r#"{"durationMs":10,"restoreWorkspaceMs":null,"restoreStateMs":null,"proof":null}"#) ==
+        r#"{"durationMs":10}"#
+    assert rdt_out("readyLog", r#"{"durationMs":10,"restoreWorkspaceMs":0,"restoreStateMs":25,"proof":{"timings":{"a":1}}}"#) ==
+        r#"{"durationMs":10,"restoreWorkspaceMs":0,"restoreStateMs":25,"startTimings":{"a":1}}"#
+    assert rdt_out("readyLog", r#"{"durationMs":10,"restoreWorkspaceMs":null,"restoreStateMs":null,"proof":{"timings":[1]}}"#) ==
+        r#"{"durationMs":10,"startTimings":[1]}"#
+    assert rdt_out("readyLog", r#"{"durationMs":10,"restoreWorkspaceMs":null,"restoreStateMs":null,"proof":{"timings":null}}"#) ==
+        r#"{"durationMs":10}"#
+    assert rdt_out("readyLog", r#"{"durationMs":10,"restoreWorkspaceMs":null,"restoreStateMs":null,"proof":{"timings":"x"}}"#) ==
+        r#"{"durationMs":10}"#
+    assert rdt_out("readyLog", r#"{"durationMs":10,"restoreWorkspaceMs":null,"restoreStateMs":null,"proof":{"timings":0}}"#) ==
+        r#"{"durationMs":10}"#
+}

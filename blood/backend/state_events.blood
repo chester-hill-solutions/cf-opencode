@@ -1,0 +1,150 @@
+namespace aboiteau.backend
+
+// Live records may have getters and holes. Consume one observation at a time.
+const STATE_TTL: f64 = 86_400_000.0
+pub const STATE_WINDOW: u64 = 200u64
+
+@export("state_window")
+pub fn state_window() -> i32 { STATE_WINDOW.to_i32() }
+
+@export("state_command")
+pub fn state_command(input: [u8]) -> i32 {
+    let .Some(name) = read_text(input) else { return 0 }
+    if !img_benign_command(name) { return 0 }
+    if name == "workspace" { 2 } else { 1 }
+}
+
+@export("state_fields")
+pub fn state_fields(row: i32, input: [u8]) -> bool {
+    let .Some(keys) = read_text(input) else { return false }
+    match row {
+        1 => keys == "events,kind,schemaVersion",
+        2 => keys == "command,id",
+        3 => keys == "at,command,kind,schemaVersion",
+        _ => false,
+    }
+}
+
+@export("state_version")
+pub fn wasm_state_version(version: f64) -> bool { state_version(version) }
+
+pub fn state_version(version: f64) -> bool { version == 1.0 }
+
+@export("state_kind")
+pub fn state_kind(tombstone: bool, input: [u8]) -> bool {
+    let .Some(kind) = read_text(input) else { return false }
+    state_kind_matches(tombstone, kind)
+}
+
+pub fn state_kind_matches(tombstone: bool, kind: str) -> bool {
+    if tombstone { kind == "benign_slack_control" } else { kind == "benign_only" }
+}
+
+@export("state_length")
+pub fn state_length(length: f64, history: bool) -> bool {
+    let limit = if history { STATE_WINDOW } else { WRR_SEEN_LIMIT }
+    !(length > limit.to_f64())
+}
+
+pub fn state_clean_id(id: str) -> bool {
+    for c in id.chars() {
+        if c <= 0x20 || c == 0x7f { return false }
+    }
+    true
+}
+
+pub fn state_valid_id(id: str) -> bool {
+    !id.is_empty() && utf16_length(id) <= WRR_SEEN_LIMIT && state_clean_id(id)
+}
+
+@export("state_clean_chunk")
+pub fn state_clean_chunk(input: [u8]) -> bool {
+    let .Some(text) = read_text(input) else { return false }
+    state_clean_id(text)
+}
+
+@export("state_history_row")
+pub fn state_history_row(matches: bool, prior: i32) -> bool { matches && prior == 0 }
+
+@export("state_safe_time")
+pub fn wasm_state_safe_time(at: f64) -> bool { state_safe_time(at) }
+
+pub fn state_safe_time(at: f64) -> bool {
+    std.f64.is_finite(at) && std.f64.floor(at) == at && std.f64.abs(at) <= WRR_SAFE_INTEGER_MAX
+}
+
+@export("state_timestamp")
+pub fn wasm_state_timestamp(at: f64) -> bool { state_timestamp(at) }
+
+pub fn state_timestamp(at: f64) -> bool { at >= 0.0 }
+
+@export("state_blocked")
+pub fn state_blocked(now: f64, at: f64) -> bool {
+    std.f64.is_finite(at) && now >= at && now - at < STATE_TTL
+}
+
+@export("state_expired")
+pub fn state_expired(now: f64, at: f64) -> bool { at <= now - STATE_TTL }
+
+@export("state_preserve")
+pub fn wasm_state_preserve(control: i32, proven: bool) -> bool { state_preserve(control, proven) }
+
+pub fn state_preserve(control: i32, proven: bool) -> bool { control != 0 && !proven }
+
+// Reject duplicate, claim unproven, inspect history, append proven.
+@export("state_claim")
+pub fn state_claim(duplicate: bool, command: i32, provenance: i32) -> i32 {
+    if duplicate { return 0 }
+    if command == 0 || provenance == 0 { return 1 }
+    if provenance == 1 { return 3 }
+    2
+}
+
+// -1 denotes a truthy unknown command: protect evidence even in this case.
+@export("state_mark")
+pub fn state_mark(control: i32, unproven: bool) -> i32 {
+    if state_preserve(control, !unproven) { return 0 }
+    if control <= 0 { 1 } else { 2 }
+}
+
+// Both scans need two observations in opposite orders. Eviction checks
+// kind before turn presence; live lookup checks identity before kind.
+// 0 skip, 1 select, 2 inspect turn, 3 inspect kind, 4 scan for other output.
+@export("state_reply")
+pub fn state_reply(stage: i32, yes: bool) -> i32 {
+    if stage == 4 && !yes { return 4 }
+    if !yes { return 0 }
+    match stage {
+        0 => 2,
+        1 => 3,
+        2 | 3 | 4 => 1,
+        _ => 0,
+    }
+}
+
+// Only evicted replies with a retained turn survive. A removed turn
+// always loses its reply and may have a separate work-order archive.
+@export("state_archive")
+pub fn state_archive(retained: bool, work_order: i32) -> i32 {
+    if retained { return 0 }
+    if work_order == 1 { 2 } else { 1 }
+}
+
+// Skip, inspect storage, create, parse identity, duplicate, conflict.
+@export("state_workspace_event")
+pub fn state_workspace_event(command: i32, present: i32, same: i32) -> i32 {
+    if command != 2 { return 0 }
+    if present < 0 { return 1 }
+    if present == 0 { return 2 }
+    if same < 0 { return 3 }
+    if same == 1 { 4 } else { 5 }
+}
+
+// Equality is exact host identity, including unknown legacy phases.
+// Ask for the existing transition table only for a real change.
+@export("state_advance")
+pub fn state_advance(same: bool, allowed: i32) -> i32 {
+    if same { return 1 }
+    if allowed < 0 { return 3 }
+    if allowed == 1 { 2 } else { 0 }
+}

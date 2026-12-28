@@ -1,0 +1,340 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/repository_inspection.blood.
+
+priv fn rirt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { repository_inspection_constants_abi(data, mut out) }
+    else if kind == "upgrade" { repository_inspection_upgrade_gate_abi(data, mut out) }
+    else if kind == "owner" { repository_inspection_owner_abi(data, mut out) }
+    else if kind == "ownerGate" { repository_inspection_owner_gate_abi(data, mut out) }
+    else if kind == "active" { repository_inspection_active_grant_abi(data, mut out) }
+    else if kind == "requestGate" { repository_inspection_request_gate_abi(data, mut out) }
+    else if kind == "applyGate" { repository_inspection_apply_gate_abi(data, mut out) }
+    else if kind == "clientGate" { repository_inspection_client_gate_abi(data, mut out) }
+    else if kind == "redirectGate" { repository_inspection_redirect_gate_abi(data, mut out) }
+    else if kind == "redirectPlan" { repository_inspection_redirect_plan_abi(data, mut out) }
+    else if kind == "grantPlan" { repository_inspection_grant_plan_abi(data, mut out) }
+    else if kind == "replyPlan" { repository_inspection_reply_plan_abi(data, mut out) }
+    else if kind == "replyGate" { repository_inspection_reply_gate_abi(data, mut out) }
+    else if kind == "ackPlan" { repository_inspection_ack_plan_abi(data, mut out) }
+    else if kind == "resultPlan" { repository_inspection_result_plan_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn rirt_tiny(kind: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    let data = std.bytes.of_str(input)
+    if kind == "upgrade" { repository_inspection_upgrade_gate_abi(data, mut out) }
+    else if kind == "owner" { repository_inspection_owner_abi(data, mut out) }
+    else if kind == "ownerGate" { repository_inspection_owner_gate_abi(data, mut out) }
+    else if kind == "active" { repository_inspection_active_grant_abi(data, mut out) }
+    else if kind == "requestGate" { repository_inspection_request_gate_abi(data, mut out) }
+    else if kind == "applyGate" { repository_inspection_apply_gate_abi(data, mut out) }
+    else if kind == "clientGate" { repository_inspection_client_gate_abi(data, mut out) }
+    else if kind == "redirectGate" { repository_inspection_redirect_gate_abi(data, mut out) }
+    else if kind == "redirectPlan" { repository_inspection_redirect_plan_abi(data, mut out) }
+    else if kind == "grantPlan" { repository_inspection_grant_plan_abi(data, mut out) }
+    else if kind == "replyPlan" { repository_inspection_reply_plan_abi(data, mut out) }
+    else if kind == "replyGate" { repository_inspection_reply_gate_abi(data, mut out) }
+    else if kind == "ackPlan" { repository_inspection_ack_plan_abi(data, mut out) }
+    else if kind == "resultPlan" { repository_inspection_result_plan_abi(data, mut out) }
+    else { -99 }
+}
+
+priv fn rirt_state() -> str {
+    r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running"}],"pending":{"per1":"ses"}}"#
+}
+
+priv fn rirt_owner() -> str {
+    r#"{"sessionID":"ses","turnID":"turn1"}"#
+}
+
+priv fn rirt_request() -> str {
+    r#"{"id":"per1","sessionID":"ses","action":"repository_inspection","resources":["README.md"],"metadata":{"operation":"read"}}"#
+}
+
+priv fn rirt_shell() -> str {
+    r#"{"id":"per1","sessionID":"ses","action":"shell","resources":["grep -rn marker docs"],"metadata":{"operation":"read"}}"#
+}
+
+priv fn rirt_grant() -> str {
+    r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[]}"#
+}
+
+priv fn rirt_uses(count: u64, acknowledged: bool) -> str {
+    let text: str = "["
+    for i in 0..count {
+        if i > 0u64 { text.push(",") }
+        text.push("{\"requestID\":\"seed_${i}\",\"path\":\"seed.md\",\"operation\":\"read\",\"authorizedAt\":1")
+        if acknowledged { text.push(",\"acknowledgedAt\":1") }
+        text.push("}")
+    }
+    text.push("]")
+    text
+}
+
+priv fn rirt_grant_with_uses(uses: str) -> str {
+    "{\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"grantedAt\":1000,\"expiresAt\":1810000,\"uses\":${uses}}"
+}
+
+test "repository inspection constants and upgrade gate" {
+    let constants = repository_inspection_constants_value()
+    assert constants.grantLifetimeMs == 1_800_000.0
+    assert constants.maxAuditedReads == 200.0
+    assert constants.refusalStatus == 409.0
+    assert constants.noContentStatus == 204.0
+    assert constants.allowDecision == "allow_repository_inspection"
+    assert constants.useToolsDecision == "use_repository_tools"
+    assert constants.redirectMessage == "Use OpenCode read, grep, or glob for checkout inspection. If repository_inspect is available, use that structured tool. Keep paths inside the bound repository. Continue the original task."
+    assert constants.runtimeUpgradePendingError == "runtime_upgrade_pending"
+    assert constants.notPendingError == "not_pending"
+    assert constants.notRepositoryInspectionError == "not_repository_inspection"
+    assert constants.notShellPermissionError == "not_shell_permission"
+    assert constants.inspectionLimitError == "repository_inspection_limit"
+    assert rirt_out("constants", "{}") ==
+        r#"{"grantLifetimeMs":1800000.0,"maxAuditedReads":200.0,"refusalStatus":409.0,"noContentStatus":204.0,"allowDecision":"allow_repository_inspection","useToolsDecision":"use_repository_tools","redirectMessage":"Use OpenCode read, grep, or glob for checkout inspection. If repository_inspect is available, use that structured tool. Keep paths inside the bound repository. Continue the original task.","runtimeUpgradePendingError":"runtime_upgrade_pending","notPendingError":"not_pending","notRepositoryInspectionError":"not_repository_inspection","notShellPermissionError":"not_shell_permission","inspectionLimitError":"repository_inspection_limit"}"#
+
+    assert rirt_out("upgrade", r#"{"pending":true}"#) ==
+        r#"{"action":"reply","status":409.0,"error":"runtime_upgrade_pending"}"#
+    assert rirt_out("upgrade", r#"{"pending":false}"#) ==
+        r#"{"action":"continue","status":0.0,"error":""}"#
+    assert rirt_out("upgrade", "{}") == r#"{"action":"continue","status":0.0,"error":""}"#
+}
+
+test "repository inspection owner classification and precedence" {
+    let state = rirt_state()
+    let owner = rirt_owner()
+    let proceed = r#"{"action":"continue","status":0.0,"error":"","bindingID":"bind1","priorPresent":false,"prior":null}"#
+    let refusal = r#"{"action":"reply","status":409.0,"error":"not_pending","bindingID":"","priorPresent":false,"prior":null}"#
+    assert rirt_out("ownerGate", "{\"state\":${state},\"owner\":${owner},\"requestID\":\"per1\"}") == proceed
+    assert rirt_out("ownerGate", "{\"state\":${state},\"owner\":${owner},\"requestID\":\"other\"}") == refusal
+    assert rirt_out("ownerGate", "{\"state\":${state},\"owner\":${owner},\"requestID\":\"toString\"}") == refusal
+
+    assert rirt_out("owner", "{\"state\":${state},\"owner\":${owner}}") ==
+        r#"{"active":true,"bindingID":"bind1","priorPresent":false,"prior":null}"#
+    // A prior repositoryInspection value is projected with presence.
+    let with_prior = "{\"phase\":\"running\",\"sessionID\":\"ses\",\"turnID\":\"turn1\",\"workspaceRepository\":{\"status\":\"bound\",\"bindingID\":\"bind1\"},\"turns\":[{\"id\":\"turn1\",\"state\":\"running\",\"repositoryInspection\":{\"bindingID\":\"bind1\",\"uses\":[]}}],\"pending\":{\"per1\":\"ses\"}}"
+    assert rirt_out("owner", "{\"state\":${with_prior},\"owner\":${owner}}") ==
+        r#"{"active":true,"bindingID":"bind1","priorPresent":true,"prior":{"bindingID":"bind1","uses":[]}}"#
+    let with_null_prior = "{\"phase\":\"running\",\"sessionID\":\"ses\",\"turnID\":\"turn1\",\"workspaceRepository\":{\"status\":\"bound\",\"bindingID\":\"bind1\"},\"turns\":[{\"id\":\"turn1\",\"state\":\"running\",\"repositoryInspection\":null}],\"pending\":{\"per1\":\"ses\"}}"
+    assert rirt_out("owner", "{\"state\":${with_null_prior},\"owner\":${owner}}") ==
+        r#"{"active":true,"bindingID":"bind1","priorPresent":true,"prior":null}"#
+
+    // Phase, owner identity, binding state and turn state all gate first.
+    let idle = r#"{"phase":"idle","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running"}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${idle},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+    let session_mismatch = r#"{"phase":"running","sessionID":"other","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running"}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${session_mismatch},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+    let turn_mismatch = r#"{"phase":"running","sessionID":"ses","turnID":"turn2","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running"}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${turn_mismatch},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+    let pending_binding = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"pending","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running"}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${pending_binding},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+    let missing_binding = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","turns":[{"id":"turn1","state":"running"}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${missing_binding},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+    let completed_turn = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"completed"}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${completed_turn},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+    let missing_turn = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${missing_turn},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+    let pending_other = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running"}],"pending":{"per1":"other"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${pending_other},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+
+    // Cancellation is rejected only when truthy.
+    let cancel_true = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running","cancellation":{"requested":true}}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${cancel_true},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+    let cancel_false = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running","cancellation":{"requested":false}}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${cancel_false},\"owner\":${owner},\"requestID\":\"per1\"}") == proceed
+    let cancel_zero = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running","cancellation":{"requested":0}}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${cancel_zero},\"owner\":${owner},\"requestID\":\"per1\"}") == proceed
+    let cancel_absent = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running","cancellation":{"observedStop":false}}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${cancel_absent},\"owner\":${owner},\"requestID\":\"per1\"}") == proceed
+    let cancel_null = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running","cancellation":null}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${cancel_null},\"owner\":${owner},\"requestID\":\"per1\"}") == proceed
+    let cancel_string = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running","cancellation":{"requested":"yes"}}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("ownerGate", "{\"state\":${cancel_string},\"owner\":${owner},\"requestID\":\"per1\"}") == refusal
+}
+
+test "repository inspection active grant and request gates" {
+    let grant = rirt_grant()
+    assert rirt_out("active", "{\"grant\":${grant},\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":5000}") == "{\"active\":true}"
+    assert rirt_out("active", "{\"grant\":${grant},\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":1810000}") == "{\"active\":false}"
+    assert rirt_out("active", "{\"grant\":${grant},\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":1810001}") == "{\"active\":false}"
+    assert rirt_out("active", "{\"grant\":${grant},\"bindingID\":\"other\",\"sessionID\":\"ses\",\"now\":5000}") == "{\"active\":false}"
+    assert rirt_out("active", "{\"grant\":${grant},\"bindingID\":\"bind1\",\"sessionID\":\"other\",\"now\":5000}") == "{\"active\":false}"
+    assert rirt_out("active", r#"{"grant":null,"bindingID":"bind1","sessionID":"ses","now":5000}"#) == "{\"active\":false}"
+    assert rirt_out("active", r#"{"grant":{},"bindingID":"bind1","sessionID":"ses","now":5000}"#) == "{\"active\":false}"
+    assert rirt_out("active", r#"{"grant":"x","bindingID":"bind1","sessionID":"ses","now":5000}"#) == "{\"active\":false}"
+
+    let continue_gate = r#"{"action":"continue","status":0.0,"error":""}"#
+    let not_inspection = r#"{"action":"reply","status":409.0,"error":"not_repository_inspection"}"#
+    let request = rirt_request()
+    assert rirt_out("requestGate", "{\"request\":${request}}") == continue_gate
+    for operation in ["read", "list", "search"] {
+        let input = "{\"request\":{\"action\":\"repository_inspection\",\"resources\":[\"docs\"],\"metadata\":{\"operation\":\"${operation}\"}}}"
+        assert rirt_out("requestGate", input) == continue_gate
+    }
+    assert rirt_out("requestGate", "{\"request\":{\"action\":\"repository_inspection\",\"resources\":[\"docs\"],\"metadata\":{\"operation\":\"write\"}}}") == not_inspection
+    assert rirt_out("requestGate", r#"{"request":{"action":"repository_inspection","resources":[".env"],"metadata":{"operation":"read"}}}"#) == not_inspection
+    assert rirt_out("requestGate", r#"{"request":{"action":"repository_inspection","resources":["docs","src"],"metadata":{"operation":"read"}}}"#) == not_inspection
+    assert rirt_out("requestGate", r#"{"request":{"action":"repository_inspection","resources":["docs"]}}"#) == not_inspection
+    assert rirt_out("requestGate", r#"{"request":{"action":"shell","resources":["docs"],"metadata":{"operation":"read"}}}"#) == not_inspection
+    assert rirt_out("requestGate", r#"{"request":null}"#) == not_inspection
+
+    assert rirt_out("applyGate", "{\"request\":${request},\"sessionID\":\"ses\"}") == "{\"ok\":true}"
+    assert rirt_out("applyGate", "{\"request\":${request},\"sessionID\":\"other\"}") == "{\"ok\":false}"
+    assert rirt_out("applyGate", r#"{"request":{"action":"shell","resources":["docs"],"metadata":{"operation":"read"},"sessionID":"ses"},"sessionID":"ses"}"#) == "{\"ok\":false}"
+    assert rirt_out("applyGate", r#"{"request":null,"sessionID":"ses"}"#) == "{\"ok\":false}"
+
+    let approve = r#"{"action":"approve","status":0.0,"error":""}"#
+    let redirect = r#"{"action":"redirect","status":0.0,"error":""}"#
+    let not_pending = r#"{"action":"reply","status":409.0,"error":"not_pending"}"#
+    assert rirt_out("clientGate", "{\"request\":${request},\"requestID\":\"per1\",\"sessionID\":\"ses\",\"decision\":\"allow_repository_inspection\"}") == approve
+    assert rirt_out("clientGate", "{\"request\":${request},\"requestID\":\"per1\",\"sessionID\":\"ses\",\"decision\":\"use_repository_tools\"}") == redirect
+    assert rirt_out("clientGate", "{\"request\":${request},\"requestID\":\"per1\",\"sessionID\":\"ses\",\"decision\":\"always\"}") == approve
+    assert rirt_out("clientGate", "{\"request\":${request},\"requestID\":\"per2\",\"sessionID\":\"ses\",\"decision\":\"use_repository_tools\"}") == not_pending
+    assert rirt_out("clientGate", "{\"request\":${request},\"requestID\":\"per1\",\"sessionID\":\"other\",\"decision\":\"allow_repository_inspection\"}") == not_pending
+    assert rirt_out("clientGate", r#"{"request":{"id":"per1","action":"shell"},"requestID":"per1","sessionID":"ses","decision":"use_repository_tools"}"#) == not_pending
+    assert rirt_out("clientGate", r#"{"request":null,"requestID":"per1","sessionID":"ses","decision":"allow_repository_inspection"}"#) ==
+        r#"{"action":"invalid_request","status":0.0,"error":""}"#
+    assert rirt_out("clientGate", r#"{"request":5,"requestID":"per1","sessionID":"ses","decision":"allow_repository_inspection"}"#) == not_pending
+
+    let continue_gate = r#"{"action":"continue","status":0.0,"error":""}"#
+    let not_shell = r#"{"action":"reply","status":409.0,"error":"not_shell_permission"}"#
+    assert rirt_out("redirectGate", "{\"request\":${rirt_shell()}}") == continue_gate
+    assert rirt_out("redirectGate", "{\"request\":${request}}") == not_shell
+    assert rirt_out("redirectGate", r#"{"request":null}"#) == not_shell
+    assert rirt_out("redirectPlan", r#"{"sessionID":"ses","requestID":"per1"}"#) ==
+        r#"{"status":204.0,"permissionReply":{"sessionID":"ses","requestID":"per1","decision":"reject","message":"Use OpenCode read, grep, or glob for checkout inspection. If repository_inspect is available, use that structured tool. Keep paths inside the bound repository. Continue the original task."},"clearPermission":"per1"}"#
+}
+
+test "repository inspection grant plan reuses active grants and carries prior uses" {
+    let grant = rirt_grant()
+    assert rirt_out("grantPlan", "{\"prior\":null,\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":1000}") ==
+        r#"{"action":"created","grant":{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1801000,"uses":[]}}"#
+    assert rirt_out("grantPlan", "{\"prior\":null,\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":1810000}") ==
+        r#"{"action":"created","grant":{"bindingID":"bind1","sessionID":"ses","grantedAt":1810000,"expiresAt":3610000,"uses":[]}}"#
+
+    assert rirt_out("grantPlan", "{\"prior\":${grant},\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":5000}") ==
+        "{\"action\":\"existing\",\"grant\":${grant}}"
+    let extra = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"extra":true,"uses":[]}"#
+    assert rirt_out("grantPlan", "{\"prior\":${extra},\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":5000}") ==
+        "{\"action\":\"existing\",\"grant\":${extra}}"
+
+    // Expiry at exactly now is inactive; the replacement carries prior uses.
+    let used = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"a","operation":"read","requestID":"old","authorizedAt":1}]}"#
+    assert rirt_out("grantPlan", "{\"prior\":${used},\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":1810000}") ==
+        r#"{"action":"created","grant":{"bindingID":"bind1","sessionID":"ses","grantedAt":1810000,"expiresAt":3610000,"uses":[{"path":"a","operation":"read","requestID":"old","authorizedAt":1}]}}"#
+    assert rirt_out("grantPlan", "{\"prior\":${used},\"bindingID\":\"other\",\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"created","grant":{"bindingID":"other","sessionID":"ses","grantedAt":5000,"expiresAt":1805000,"uses":[{"path":"a","operation":"read","requestID":"old","authorizedAt":1}]}}"#
+    assert rirt_out("grantPlan", "{\"prior\":${used},\"bindingID\":\"bind1\",\"sessionID\":\"other\",\"now\":5000}") ==
+        r#"{"action":"created","grant":{"bindingID":"bind1","sessionID":"other","grantedAt":5000,"expiresAt":1805000,"uses":[{"path":"a","operation":"read","requestID":"old","authorizedAt":1}]}}"#
+    let no_expiry = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"uses":[]}"#
+    assert rirt_out("grantPlan", "{\"prior\":${no_expiry},\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"created","grant":{"bindingID":"bind1","sessionID":"ses","grantedAt":5000,"expiresAt":1805000,"uses":[]}}"#
+    let null_uses = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":null}"#
+    assert rirt_out("grantPlan", "{\"prior\":${null_uses},\"bindingID\":\"bind1\",\"sessionID\":\"ses\",\"now\":1810000}") ==
+        r#"{"action":"created","grant":{"bindingID":"bind1","sessionID":"ses","grantedAt":1810000,"expiresAt":3610000,"uses":[]}}"#
+}
+
+test "repository inspection reply plan authorizes uses, dedupes and orders transitions" {
+    let request = rirt_request()
+    let grant = rirt_grant()
+    assert rirt_out("replyPlan", "{\"request\":${request},\"grant\":${grant},\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"transition","repositoryInspection":{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"README.md","operation":"read","requestID":"per1","authorizedAt":5000}]},"permissionReply":{"sessionID":"ses","requestID":"per1","decision":"once"},"clearPermission":"per1"}"#
+
+    // Existing unacknowledged matching use is reused without duplication.
+    let used_grant = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"docs","operation":"search","requestID":"per1","authorizedAt":1}]}"#
+    let search_request = r#"{"id":"per1","sessionID":"ses","action":"repository_inspection","resources":["docs"],"metadata":{"operation":"search"}}"#
+    assert rirt_out("replyPlan", "{\"request\":${search_request},\"grant\":${used_grant},\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"transition","repositoryInspection":{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"docs","operation":"search","requestID":"per1","authorizedAt":1}]},"permissionReply":{"sessionID":"ses","requestID":"per1","decision":"once"},"clearPermission":"per1"}"#
+    // A matching requestID with a different operation or path is a refusal.
+    let wrong_operation = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"docs","operation":"read","requestID":"per1","authorizedAt":1}]}"#
+    assert rirt_out("replyPlan", "{\"request\":${search_request},\"grant\":${wrong_operation},\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"failed","repositoryInspection":null,"permissionReply":null,"clearPermission":""}"#
+    let wrong_path = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"src","operation":"search","requestID":"per1","authorizedAt":1}]}"#
+    assert rirt_out("replyPlan", "{\"request\":${search_request},\"grant\":${wrong_path},\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"failed","repositoryInspection":null,"permissionReply":null,"clearPermission":""}"#
+
+    // Presence of acknowledgedAt (even null) returns acknowledged without effects.
+    let acked = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"README.md","operation":"read","requestID":"per1","authorizedAt":1,"acknowledgedAt":null}]}"#
+    assert rirt_out("replyPlan", "{\"request\":${request},\"grant\":${acked},\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"acknowledged","repositoryInspection":null,"permissionReply":null,"clearPermission":""}"#
+    let acked_number = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"README.md","operation":"read","requestID":"per1","authorizedAt":1,"acknowledgedAt":2}]}"#
+    assert rirt_out("replyPlan", "{\"request\":${request},\"grant\":${acked_number},\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"acknowledged","repositoryInspection":null,"permissionReply":null,"clearPermission":""}"#
+
+    // Expired at or before now, invalid request, and malformed grants fail.
+    let expired = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":5000,"expiresAt":5000,"uses":[]}"#
+    assert rirt_out("replyPlan", "{\"request\":${request},\"grant\":${expired},\"sessionID\":\"ses\",\"now\":5000}") ==
+        r#"{"action":"failed","repositoryInspection":null,"permissionReply":null,"clearPermission":""}"#
+    assert rirt_out("replyPlan", r#"{"request":{"action":"repository_inspection","resources":[".env"],"metadata":{"operation":"read"}},"grant":{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[]},"sessionID":"ses","now":5000}"#) ==
+        r#"{"action":"failed","repositoryInspection":null,"permissionReply":null,"clearPermission":""}"#
+    assert rirt_out("replyPlan", r#"{"request":{"id":"per1","sessionID":"ses","action":"repository_inspection","resources":["README.md"],"metadata":{"operation":"read"}},"grant":null,"sessionID":"ses","now":5000}"#) ==
+        r#"{"action":"failed","repositoryInspection":null,"permissionReply":null,"clearPermission":""}"#
+    assert rirt_out("replyPlan", r#"{"request":{"id":"per1","sessionID":"ses","action":"repository_inspection","resources":["README.md"],"metadata":{"operation":"read"}},"grant":{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":"bad"},"sessionID":"ses","now":5000}"#) ==
+        r#"{"action":"failed","repositoryInspection":null,"permissionReply":null,"clearPermission":""}"#
+
+    // The 200-use audit bound refuses new uses but still accepts prior matches.
+    let full = rirt_grant_with_uses(rirt_uses(200u64, true))
+    assert rirt_out("replyPlan", "{\"request\":${request},\"grant\":${full},\"sessionID\":\"ses\",\"now\":5000}").starts_with("{\"action\":\"failed\"")
+    let full_199 = rirt_grant_with_uses(rirt_uses(199u64, false))
+    let at_199 = rirt_out("replyPlan", "{\"request\":${request},\"grant\":${full_199},\"sessionID\":\"ses\",\"now\":5000}")
+    assert at_199.starts_with("{\"action\":\"transition\"")
+    assert at_199.contains(r#"{"path":"README.md","operation":"read","requestID":"per1","authorizedAt":5000}"#)
+}
+
+test "repository inspection reply gate, acknowledgement and result plans" {
+    let state = rirt_state()
+    let owner = rirt_owner()
+    let grant = rirt_grant()
+    assert rirt_out("replyGate", "{\"state\":${state},\"owner\":${owner},\"requestID\":\"per1\",\"grant\":${grant},\"now\":5000}") == "{\"ok\":true}"
+    assert rirt_out("replyGate", "{\"state\":${state},\"owner\":${owner},\"requestID\":\"per1\",\"grant\":${grant},\"now\":1810000}") == "{\"ok\":false}"
+    assert rirt_out("replyGate", "{\"state\":${state},\"owner\":${owner},\"requestID\":\"other\",\"grant\":${grant},\"now\":5000}") == "{\"ok\":false}"
+    let wrong_binding = r#"{"bindingID":"other","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[]}"#
+    assert rirt_out("replyGate", "{\"state\":${state},\"owner\":${owner},\"requestID\":\"per1\",\"grant\":${wrong_binding},\"now\":5000}") == "{\"ok\":false}"
+    let no_expiry = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"uses":[]}"#
+    assert rirt_out("replyGate", "{\"state\":${state},\"owner\":${owner},\"requestID\":\"per1\",\"grant\":${no_expiry},\"now\":5000}") == "{\"ok\":true}"
+    let completed = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"completed"}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("replyGate", "{\"state\":${completed},\"owner\":${owner},\"requestID\":\"per1\",\"grant\":${grant},\"now\":5000}") == "{\"ok\":false}"
+    let cancelled = r#"{"phase":"running","sessionID":"ses","turnID":"turn1","workspaceRepository":{"status":"bound","bindingID":"bind1"},"turns":[{"id":"turn1","state":"running","cancellation":{"requested":true}}],"pending":{"per1":"ses"}}"#
+    assert rirt_out("replyGate", "{\"state\":${cancelled},\"owner\":${owner},\"requestID\":\"per1\",\"grant\":${grant},\"now\":5000}") == "{\"ok\":false}"
+
+    let ack_grant = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"a","operation":"read","requestID":"per1","authorizedAt":1},{"path":"b","operation":"list","requestID":"per2","authorizedAt":2}]}"#
+    assert rirt_out("ackPlan", "{\"grant\":${ack_grant},\"requestID\":\"per1\",\"now\":5000}") ==
+        r#"{"repositoryInspection":{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"a","operation":"read","requestID":"per1","authorizedAt":1,"acknowledgedAt":5000},{"path":"b","operation":"list","requestID":"per2","authorizedAt":2}]}}"#
+    // Existing acknowledgedAt keys keep their position when overwritten.
+    let ordered_grant = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"a","acknowledgedAt":1,"operation":"read","requestID":"per1","authorizedAt":1}]}"#
+    assert rirt_out("ackPlan", "{\"grant\":${ordered_grant},\"requestID\":\"per1\",\"now\":5000}") ==
+        r#"{"repositoryInspection":{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"a","acknowledgedAt":5000,"operation":"read","requestID":"per1","authorizedAt":1}]}}"#
+    // Duplicate matching requestIDs are all acknowledged; non-matches stay identical.
+    let duplicate_grant = r#"{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"a","operation":"read","requestID":"per1","authorizedAt":1},{"path":"b","operation":"read","requestID":"per1","authorizedAt":2}]}"#
+    assert rirt_out("ackPlan", "{\"grant\":${duplicate_grant},\"requestID\":\"per1\",\"now\":5000}") ==
+        r#"{"repositoryInspection":{"bindingID":"bind1","sessionID":"ses","grantedAt":1000,"expiresAt":1810000,"uses":[{"path":"a","operation":"read","requestID":"per1","authorizedAt":1,"acknowledgedAt":5000},{"path":"b","operation":"read","requestID":"per1","authorizedAt":2,"acknowledgedAt":5000}]}}"#
+    assert rirt_out("ackPlan", "{\"grant\":${grant},\"requestID\":\"per1\",\"now\":5000}") ==
+        "{\"repositoryInspection\":${grant}}"
+    assert rirt_out("ackPlan", r#"{"grant":null,"requestID":"per1","now":5000}"#) == "{\"repositoryInspection\":null}"
+
+    assert rirt_out("resultPlan", r#"{"ok":true}"#) == r#"{"action":"no_content","status":204.0,"error":""}"#
+    assert rirt_out("resultPlan", r#"{"ok":false}"#) ==
+        r#"{"action":"reply","status":409.0,"error":"repository_inspection_limit"}"#
+    assert rirt_out("resultPlan", "{}") ==
+        r#"{"action":"reply","status":409.0,"error":"repository_inspection_limit"}"#
+}
+
+test "repository inspection ABI rejects malformed inputs and small buffers" {
+    let kinds = ["upgrade", "owner", "ownerGate", "active", "requestGate", "applyGate",
+        "clientGate", "redirectGate", "redirectPlan", "grantPlan", "replyPlan",
+        "replyGate", "ackPlan", "resultPlan"]
+    for kind in kinds {
+        for bad in ["{", "", "[]", "null"] {
+            assert rirt_out(kind, bad) == "REFUSED:-2"
+        }
+        assert rirt_tiny(kind, "{}") == -1
+    }
+    // Wrong field types for scalar struct fields refuse the whole document.
+    assert rirt_out("upgrade", r#"{"pending":"true"}"#) == "REFUSED:-2"
+    assert rirt_out("clientGate", r#"{"request":null,"requestID":1,"sessionID":"ses","decision":"once"}"#) == "REFUSED:-2"
+}

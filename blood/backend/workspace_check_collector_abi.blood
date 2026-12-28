@@ -1,0 +1,250 @@
+namespace aboiteau.backend
+
+pub fn workspace_check_collector_config_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccEnvIn = try { std.json.decode_bytes<WccEnvIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(wcc_config_envelope_json(wcc_collector_config(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_offline_config_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccEnvIn = try { std.json.decode_bytes<WccEnvIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<Option<WccOfflineConfigOut>>(wcc_offline_config(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_owner_matches_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccOwnerPairIn = try { std.json.decode_bytes<WccOwnerPairIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wcc_owner_matches(parsed.left, parsed.right) { 1 } else { 0 }
+}
+
+pub fn workspace_check_collector_parse_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    write_text(std.json.encode<WccOwnerEnvelopeOut>(wcc_parse_owner_cursor(root)), mut out)
+}
+
+pub fn workspace_check_collector_request_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccRouteIn = try { std.json.decode_bytes<WccRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccRequestRouteOut>(wcc_request_route(parsed.pathname)), mut out)
+}
+
+pub fn workspace_check_collector_api_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccApiRouteIn = try { std.json.decode_bytes<WccApiRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccApiRouteOut>(wcc_api_route(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_access_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccAccessIn = try { std.json.decode_bytes<WccAccessIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccAccessOut>(wcc_access_plan(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_offline_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccOfflinePlanIn = try { std.json.decode_bytes<WccOfflinePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccOfflinePlanOut>(wcc_offline_plan(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_offline_report_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccOfflineReportIn = try { std.json.decode_bytes<WccOfflineReportIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccActionOut>(wcc_offline_report_plan(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_catch_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccCatchIn = try { std.json.decode_bytes<WccCatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccReplyOut>(wcc_catch_reply(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_discovery_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccOkGateIn = try { std.json.decode_bytes<WccOkGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccActionOut>(wcc_discovery_gate(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_owner_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccOkGateIn = try { std.json.decode_bytes<WccOkGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccActionOut>(wcc_owner_gate(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_acquire_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccAcquireIn = try { std.json.decode_bytes<WccAcquireIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccActionOut>(wcc_acquire_gate(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_claim_body_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccClaimBodyIn = try { std.json.decode_bytes<WccClaimBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccClaimBodyOut>(wcc_claim_body_plan(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_claim_stored_owner_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccClaimOwnerIn = try { std.json.decode_bytes<WccClaimOwnerIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccActionOut>(wcc_claim_stored_owner_gate(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_claim_release_action_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccAckIn = try { std.json.decode_bytes<WccAckIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(wcc_claim_release_action(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_completion_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccCompletionIn = try { std.json.decode_bytes<WccCompletionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccCompletionOut>(wcc_completion_plan(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_release_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccOkGateIn = try { std.json.decode_bytes<WccOkGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WccActionOut>(wcc_release_gate(parsed)), mut out)
+}
+
+pub fn workspace_check_collector_release_owner_matches_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WccReleaseMatchIn = try { std.json.decode_bytes<WccReleaseMatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wcc_release_owner_matches(parsed) { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("workspace_check_collector_config")
+pub fn wasm_workspace_check_collector_config(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_config_abi(input, mut out)
+}
+
+@export("workspace_check_collector_offline_config")
+pub fn wasm_workspace_check_collector_offline_config(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_offline_config_abi(input, mut out)
+}
+
+@export("workspace_check_collector_owner_matches")
+pub fn wasm_workspace_check_collector_owner_matches(input: [u8]) -> i32 {
+    workspace_check_collector_owner_matches_abi(input)
+}
+
+@export("workspace_check_collector_parse_owner")
+pub fn wasm_workspace_check_collector_parse_owner(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_parse_owner_abi(input, mut out)
+}
+
+@export("workspace_check_collector_request_route")
+pub fn wasm_workspace_check_collector_request_route(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_request_route_abi(input, mut out)
+}
+
+@export("workspace_check_collector_api_route")
+pub fn wasm_workspace_check_collector_api_route(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_api_route_abi(input, mut out)
+}
+
+@export("workspace_check_collector_access_plan")
+pub fn wasm_workspace_check_collector_access_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_access_plan_abi(input, mut out)
+}
+
+@export("workspace_check_collector_offline_plan")
+pub fn wasm_workspace_check_collector_offline_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_offline_plan_abi(input, mut out)
+}
+
+@export("workspace_check_collector_offline_report_plan")
+pub fn wasm_workspace_check_collector_offline_report_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_offline_report_plan_abi(input, mut out)
+}
+
+@export("workspace_check_collector_catch_reply")
+pub fn wasm_workspace_check_collector_catch_reply(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_catch_reply_abi(input, mut out)
+}
+
+@export("workspace_check_collector_discovery_gate")
+pub fn wasm_workspace_check_collector_discovery_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_discovery_gate_abi(input, mut out)
+}
+
+@export("workspace_check_collector_owner_gate")
+pub fn wasm_workspace_check_collector_owner_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_owner_gate_abi(input, mut out)
+}
+
+@export("workspace_check_collector_acquire_gate")
+pub fn wasm_workspace_check_collector_acquire_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_acquire_gate_abi(input, mut out)
+}
+
+@export("workspace_check_collector_claim_body_plan")
+pub fn wasm_workspace_check_collector_claim_body_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_claim_body_plan_abi(input, mut out)
+}
+
+@export("workspace_check_collector_claim_stored_owner_gate")
+pub fn wasm_workspace_check_collector_claim_stored_owner_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_claim_stored_owner_gate_abi(input, mut out)
+}
+
+@export("workspace_check_collector_claim_release_action")
+pub fn wasm_workspace_check_collector_claim_release_action(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_claim_release_action_abi(input, mut out)
+}
+
+@export("workspace_check_collector_completion_plan")
+pub fn wasm_workspace_check_collector_completion_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_completion_plan_abi(input, mut out)
+}
+
+@export("workspace_check_collector_release_gate")
+pub fn wasm_workspace_check_collector_release_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_collector_release_gate_abi(input, mut out)
+}
+
+@export("workspace_check_collector_release_owner_matches")
+pub fn wasm_workspace_check_collector_release_owner_matches(input: [u8]) -> i32 {
+    workspace_check_collector_release_owner_matches_abi(input)
+}
+
+@export("workspace_collector_invalid_char")
+pub fn wasm_workspace_collector_invalid_char(c: u32) -> bool {
+    workspace_collector_invalid_char(c)
+}
+
+priv fn workspace_collector_invalid_char(c: u32) -> bool {
+    is_js_whitespace(c) || c <= 0x1f || c == 0x7f
+}
+
+// Pass token facts only. Approval parsing and platform checks are separate
+// so the host does not touch the runner binding until parsing succeeds.
+@derive(std.Json)
+priv struct SetupPolicyFacts {
+    units: u64
+    alias: bool
+    invalidChar: bool
+    collectorID: str
+    bytes: u64
+}
+
+@export("workspace_setup_policy")
+pub fn workspace_setup_policy(input: [u8]) -> i32 {
+    let facts = try { std.json.decode_bytes<SetupPolicyFacts>(input)? } catch {
+        std.json.Bad { .. } => { return 0 }
+    }
+    if facts.units < 32 || facts.alias || facts.invalidChar { return 0 }
+    if facts.bytes == 0 || facts.bytes > 8192 { return 0 }
+    if workspace_check_uuid_text(facts.collectorID) { 1 } else { 0 }
+}
+
+@export("workspace_setup_platform")
+pub fn workspace_setup_platform(input: [u8]) -> i32 {
+    let .Some(doc) = read_json(input) else { return 0 }
+    let runner = ca_field_string(doc, "runner") ?? "linux/amd64"
+    if ca_field_string(doc, "checker") == .Some(runner) { 1 } else { 0 }
+}

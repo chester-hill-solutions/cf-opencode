@@ -1,0 +1,481 @@
+namespace aboiteau.backend
+
+// Workspace revision selection metadata from src/workspace-revision.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkspaceRevisionOut {
+    ok: bool
+    error: str
+    bindingID: str
+    base: str
+    commit: str
+    tree: str
+    remoteHead: Option<str>
+}
+
+priv fn revision_failed(message: str) -> WorkspaceRevisionOut {
+    WorkspaceRevisionOut { ok: false, error: message.clone(), bindingID: "", base: "", commit: "", tree: "", remoteHead: .None }
+}
+
+pub fn parse_workspace_revision_value(input: std.json.Value) -> WorkspaceRevisionOut {
+    if !(input.is_object()) { return revision_failed("Missing revision metadata.") }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(std.json.encode<std.json.Value>(input.clone())))
+    if cursor_field_count(cursor) != 5 {
+        return revision_failed("Invalid revision binding.")
+    }
+    let binding_id = match cursor_string(cursor, "bindingID") {
+        .Some(v) => v,
+        .None => { return revision_failed("Invalid revision binding.") }
+    }
+    if !is_publication_uuid(binding_id) {
+        return revision_failed("Invalid revision binding.")
+    }
+    let base = cursor_string(cursor, "base")
+    let commit = cursor_string(cursor, "commit")
+    let tree = cursor_string(cursor, "tree")
+    let revision = match parse_revision_values(base, commit, tree) {
+        .Some(v) => v,
+        .None => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") }
+    }
+    let remote_field = cursor_field(cursor, "remoteHead")
+    let remote_head: Option<str> = match remote_field {
+        .Some(field) => match field.kind() ?? .Null {
+            .Null => .None,
+            .Str => {
+                let remote_text: str = try { field.as_str()? } catch { std.json.Bad { .. } => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") } }
+                let remote_revision = match parse_revision_values(base, .Some(remote_text), tree) {
+                    .Some(v) => v,
+                    .None => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") }
+                }
+                .Some(remote_revision.commit)
+            },
+            _ => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") }
+        },
+        .None => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") }
+    }
+    WorkspaceRevisionOut {
+        ok: true,
+        error: "",
+        bindingID: binding_id,
+        base: revision.base,
+        commit: revision.commit,
+        tree: revision.tree,
+        remoteHead: remote_head,
+    }
+}
+
+@export("parse_workspace_revision")
+pub fn wasm_parse_workspace_revision(input: [u8], mut out: [u8]) -> i32 {
+    let document: std.json.Value = match read_json(input) { .Some(v) => v, .None => std.json.Value.Null }
+    let result = parse_workspace_revision_value(document)
+    write_text(std.json.encode<WorkspaceRevisionOut>(result), mut out)
+}
+
+
+// ---------------------------------------------------------------------------
+// Conversation workspace-revision policy from
+// src/conversation/workspace-revision.ts.
+//
+// Key/delivery gate, reviewed-revision validation, prompt and digest-text
+// assembly, session-availability gate, admission receipt classification and
+// the binding, checkout and remote verification gates live here. Store and
+// admission reads/writes, turnDigest SHA-256 hashing, newTurn UUID/clock
+// inputs, Response construction, error classes/throw mapping, network reads
+// and async orchestration stay in TypeScript. This module reuses
+// workspace_revision.blood's selection parser, workspace_patch.blood's
+// revision rules through it, workspace_repository.blood's receipt parser at
+// the wrapper boundary, conversation_admissions.blood's ordered JSON/field
+// helpers and strict equality, control_plane.blood's JS string coercion,
+// slack_forms.blood's number formatting through it and abi.blood's
+// JSON/text helpers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON, wrong top-level
+// shape or undecodable wrappers return -2, a too-small output buffer returns -1):
+//   workspace_revision_submit_plan
+//     {"text":str,"key"?:any,"replaceQueue"?:any,"delivery"?:any,
+//      "user"?:any,"revision"?:any}
+//     -> {"action":"reply"|"proceed","status":number,"error":str,"code":str,
+//         "cacheControl":str,"key":any,"review":obj|null,"prompt":str,
+//         "digestText":str}
+//   workspace_revision_session_plan {"sessionID"?:any}
+//     -> {"action":"reply"|"continue","status":number,"error":str,"code":str,
+//         "cacheControl":str,"sessionID":any}
+//   workspace_revision_receipt_plan {"kind"?:any,"duplicate"?:any,"turn"?:any}
+//     -> {"action":"conflict"|"accepted"|"refused"|"queue_refusal",
+//         "status":number,"error":str,"code":str,"cacheControl":str}
+//   workspace_revision_binding_gate {"state":obj,"revision":obj}
+//     -> {"action":"continue"|"block","code":str}
+//   workspace_revision_checkout_gate {"head":any,"revision":obj}
+//     -> {"action":"continue"|"block","code":str}
+//   workspace_revision_remote_gate
+//     {"remote":any,"remotePresent":bool,"revision":obj}
+//     -> {"action":"continue"|"block","code":str}
+
+pub const WORKSPACE_REVISION_INVALID_KEY_ERROR: str = "A revision requires an idempotency key and ordinary queue delivery."
+pub const WORKSPACE_REVISION_INVALID_REVISION_ERROR: str = "A revision requires the reviewed binding, base, commit, tree and expected remote head (SHA or null)."
+pub const WORKSPACE_REVISION_SESSION_UNAVAILABLE_ERROR: str = "There is no existing conversation session to revise."
+pub const WORKSPACE_REVISION_KEY_CONFLICT_ERROR: str = "idempotency_conflict"
+pub const WORKSPACE_REVISION_INVALID_CODE: str = "INVALID_WORKSPACE_REVISION"
+pub const WORKSPACE_REVISION_SESSION_UNAVAILABLE_CODE: str = "WORKSPACE_REVISION_SESSION_UNAVAILABLE"
+pub const WORKSPACE_REVISION_KEY_CONFLICT_CODE: str = "WORKSPACE_REVISION_KEY_CONFLICT"
+pub const WORKSPACE_REVISION_NO_STORE: str = "no-store"
+pub const WORKSPACE_REVISION_BLOCK_SESSION_CHANGED: str = "WORKSPACE_REVISION_SESSION_CHANGED"
+pub const WORKSPACE_REVISION_BLOCK_BINDING_CHANGED: str = "WORKSPACE_REVISION_BINDING_CHANGED"
+pub const WORKSPACE_REVISION_BLOCK_CHECKOUT_UNVERIFIED: str = "WORKSPACE_REVISION_CHECKOUT_UNVERIFIED"
+pub const WORKSPACE_REVISION_BLOCK_CHECKOUT_CHANGED: str = "WORKSPACE_REVISION_CHECKOUT_CHANGED"
+pub const WORKSPACE_REVISION_BLOCK_REMOTE_UNVERIFIED: str = "WORKSPACE_REVISION_REMOTE_UNVERIFIED"
+pub const WORKSPACE_REVISION_BLOCK_REMOTE_CHANGED: str = "WORKSPACE_REVISION_REMOTE_CHANGED"
+
+@derive(std.Json)
+pub struct WorkspaceRevisionSubmitIn {
+    text: str = ""
+    key: std.json.Value = .Null
+    replaceQueue: std.json.Value = .Null
+    delivery: std.json.Value = .Null
+    user: std.json.Value = .Null
+    revision: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionSubmitOut {
+    action: str
+    status: f64
+    error: str
+    code: str
+    cacheControl: str
+    key: std.json.Value
+    review: std.json.Value
+    prompt: str
+    digestText: str
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionSessionIn {
+    sessionID: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionSessionOut {
+    action: str
+    status: f64
+    error: str
+    code: str
+    cacheControl: str
+    sessionID: std.json.Value
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionReceiptIn {
+    kind: std.json.Value = .Null
+    duplicate: std.json.Value = .Null
+    turn: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionReceiptOut {
+    action: str
+    status: f64
+    error: str
+    code: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionBindingGateIn {
+    state: std.json.Value = .Null
+    revision: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionCheckoutGateIn {
+    head: std.json.Value = .Null
+    revision: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionRemoteGateIn {
+    remote: std.json.Value = .Null
+    remotePresent: bool = false
+    revision: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorkspaceRevisionGateOut {
+    action: str
+    code: str
+}
+
+priv fn wrc_gate_block(code: str) -> WorkspaceRevisionGateOut {
+    WorkspaceRevisionGateOut { action: "block", code: code.clone() }
+}
+
+priv fn wrc_gate_continue() -> WorkspaceRevisionGateOut {
+    WorkspaceRevisionGateOut { action: "continue", code: "" }
+}
+
+priv fn wrc_submit_reply(status: f64, error: str, code: str) -> WorkspaceRevisionSubmitOut {
+    WorkspaceRevisionSubmitOut {
+        action: "reply",
+        status,
+        error: error.clone(),
+        code: code.clone(),
+        cacheControl: WORKSPACE_REVISION_NO_STORE.clone(),
+        key: .Null,
+        review: .Null,
+        prompt: "",
+        digestText: "",
+    }
+}
+
+/// Boolean(key) && !input.replaceQueue && (input.delivery ?? "queue") === "queue".
+pub fn workspace_revision_key_allowed(
+    key: std.json.Value,
+    replace_queue: std.json.Value,
+    delivery: std.json.Value,
+) -> bool {
+    if !json_truthy(key) { return false }
+    if json_truthy(replace_queue) { return false }
+    match delivery {
+        .Null => true,
+        .Str { value } => value == "queue",
+        _ => false,
+    }
+}
+
+pub fn workspace_revision_submit_plan_value(input: WorkspaceRevisionSubmitIn) -> WorkspaceRevisionSubmitOut {
+    if !workspace_revision_key_allowed(input.key, input.replaceQueue, input.delivery) {
+        return wrc_submit_reply(
+            400.0,
+            WORKSPACE_REVISION_INVALID_KEY_ERROR.clone(),
+            WORKSPACE_REVISION_INVALID_CODE.clone(),
+        )
+    }
+    let parsed = parse_workspace_revision_value(input.revision)
+    if !parsed.ok {
+        return wrc_submit_reply(
+            400.0,
+            WORKSPACE_REVISION_INVALID_REVISION_ERROR.clone(),
+            WORKSPACE_REVISION_INVALID_CODE.clone(),
+        )
+    }
+    let prompt = if json_truthy(input.user) {
+        let user_text = ctrlp_js_string(input.user)
+        "${user_text}: ${input.text}"
+    } else {
+        input.text.clone()
+    }
+    let review = ca_empty_object()
+    let review = ca_set(review, "bindingID", .Str { value: parsed.bindingID.clone() })
+    let review = ca_set(review, "base", .Str { value: parsed.base.clone() })
+    let review = ca_set(review, "commit", .Str { value: parsed.commit.clone() })
+    let review = ca_set(review, "tree", .Str { value: parsed.tree.clone() })
+    let review = ca_set(review, "remoteHead", match parsed.remoteHead.clone() {
+        .Some(value) => .Str { value },
+        .None => .Null,
+    })
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(review.clone())
+    items.push(.Str { value: prompt.clone() })
+    let digest_text = std.json.encode<std.json.Value>(.List { items })
+    WorkspaceRevisionSubmitOut {
+        action: "proceed",
+        status: 0.0,
+        error: "",
+        code: "",
+        cacheControl: WORKSPACE_REVISION_NO_STORE.clone(),
+        key: input.key.clone(),
+        review,
+        prompt,
+        digestText: digest_text,
+    }
+}
+
+pub fn workspace_revision_session_plan_value(input: WorkspaceRevisionSessionIn) -> WorkspaceRevisionSessionOut {
+    if !json_truthy(input.sessionID) {
+        return WorkspaceRevisionSessionOut {
+            action: "reply",
+            status: 409.0,
+            error: WORKSPACE_REVISION_SESSION_UNAVAILABLE_ERROR.clone(),
+            code: WORKSPACE_REVISION_SESSION_UNAVAILABLE_CODE.clone(),
+            cacheControl: WORKSPACE_REVISION_NO_STORE.clone(),
+            sessionID: .Null,
+        }
+    }
+    WorkspaceRevisionSessionOut {
+        action: "continue",
+        status: 0.0,
+        error: "",
+        code: "",
+        cacheControl: WORKSPACE_REVISION_NO_STORE.clone(),
+        sessionID: input.sessionID.clone(),
+    }
+}
+
+pub fn workspace_revision_receipt_plan_value(input: WorkspaceRevisionReceiptIn) -> WorkspaceRevisionReceiptOut {
+    let kind = match input.kind {
+        .Str { value } => value,
+        _ => "",
+    }
+    if kind == "enqueued" {
+        if json_truthy(input.duplicate) && !json_truthy(input.turn) {
+            return WorkspaceRevisionReceiptOut {
+                action: "conflict",
+                status: 409.0,
+                error: WORKSPACE_REVISION_KEY_CONFLICT_ERROR.clone(),
+                code: WORKSPACE_REVISION_KEY_CONFLICT_CODE.clone(),
+                cacheControl: WORKSPACE_REVISION_NO_STORE.clone(),
+            }
+        }
+        return WorkspaceRevisionReceiptOut {
+            action: "accepted",
+            status: 0.0,
+            error: "",
+            code: "",
+            cacheControl: WORKSPACE_REVISION_NO_STORE.clone(),
+        }
+    }
+    if kind == "replayed" || kind == "conflict" || kind == "expired" {
+        return WorkspaceRevisionReceiptOut {
+            action: "refused",
+            status: 0.0,
+            error: "",
+            code: "",
+            cacheControl: WORKSPACE_REVISION_NO_STORE.clone(),
+        }
+    }
+    WorkspaceRevisionReceiptOut {
+        action: "queue_refusal",
+        status: 0.0,
+        error: "",
+        code: "",
+        cacheControl: WORKSPACE_REVISION_NO_STORE.clone(),
+    }
+}
+
+pub fn workspace_revision_binding_gate_value(input: WorkspaceRevisionBindingGateIn) -> WorkspaceRevisionGateOut {
+    if !ca_strict_option_eq(
+        ca_opt_field(input.state, "sessionID"),
+        ca_opt_field(input.revision, "sessionID"),
+    ) {
+        return wrc_gate_block(WORKSPACE_REVISION_BLOCK_SESSION_CHANGED.clone())
+    }
+    let stored = match ca_opt_field(input.state, "workspaceRepository") {
+        .Some(value) => value,
+        .None => { return wrc_gate_block(WORKSPACE_REVISION_BLOCK_BINDING_CHANGED.clone()) }
+    }
+    let bound = match ca_opt_field(stored, "status") {
+        .Some(.Str { value }) => value == "bound",
+        _ => false,
+    }
+    if !bound { return wrc_gate_block(WORKSPACE_REVISION_BLOCK_BINDING_CHANGED.clone()) }
+    if !ca_strict_option_eq(
+        ca_opt_field(stored, "bindingID"),
+        ca_opt_field(input.revision, "bindingID"),
+    ) {
+        return wrc_gate_block(WORKSPACE_REVISION_BLOCK_BINDING_CHANGED.clone())
+    }
+    if !ca_strict_option_eq(
+        ca_opt_field(stored, "baseCommit"),
+        ca_opt_field(input.revision, "base"),
+    ) {
+        return wrc_gate_block(WORKSPACE_REVISION_BLOCK_BINDING_CHANGED.clone())
+    }
+    wrc_gate_continue()
+}
+
+pub fn workspace_revision_checkout_gate_value(input: WorkspaceRevisionCheckoutGateIn) -> WorkspaceRevisionGateOut {
+    if !json_truthy(input.head) {
+        return wrc_gate_block(WORKSPACE_REVISION_BLOCK_CHECKOUT_UNVERIFIED.clone())
+    }
+    if !ca_strict_option_eq(
+        ca_opt_field(input.head, "commit"),
+        ca_opt_field(input.revision, "commit"),
+    ) || !ca_strict_option_eq(
+        ca_opt_field(input.head, "tree"),
+        ca_opt_field(input.revision, "tree"),
+    ) {
+        return wrc_gate_block(WORKSPACE_REVISION_BLOCK_CHECKOUT_CHANGED.clone())
+    }
+    wrc_gate_continue()
+}
+
+pub fn workspace_revision_remote_gate_value(input: WorkspaceRevisionRemoteGateIn) -> WorkspaceRevisionGateOut {
+    let actual: Option<std.json.Value> = if input.remotePresent {
+        .Some(input.remote.clone())
+    } else {
+        .None
+    }
+    if !ca_strict_option_eq(actual, ca_opt_field(input.revision, "remoteHead")) {
+        return wrc_gate_block(WORKSPACE_REVISION_BLOCK_REMOTE_CHANGED.clone())
+    }
+    wrc_gate_continue()
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn workspace_revision_submit_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorkspaceRevisionSubmitIn = try { std.json.decode_bytes<WorkspaceRevisionSubmitIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorkspaceRevisionSubmitOut>(workspace_revision_submit_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_revision_session_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorkspaceRevisionSessionIn = try { std.json.decode_bytes<WorkspaceRevisionSessionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorkspaceRevisionSessionOut>(workspace_revision_session_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_revision_receipt_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorkspaceRevisionReceiptIn = try { std.json.decode_bytes<WorkspaceRevisionReceiptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorkspaceRevisionReceiptOut>(workspace_revision_receipt_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_revision_binding_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorkspaceRevisionBindingGateIn = try { std.json.decode_bytes<WorkspaceRevisionBindingGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorkspaceRevisionGateOut>(workspace_revision_binding_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_revision_checkout_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorkspaceRevisionCheckoutGateIn = try { std.json.decode_bytes<WorkspaceRevisionCheckoutGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorkspaceRevisionGateOut>(workspace_revision_checkout_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_revision_remote_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorkspaceRevisionRemoteGateIn = try { std.json.decode_bytes<WorkspaceRevisionRemoteGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorkspaceRevisionGateOut>(workspace_revision_remote_gate_value(parsed)), mut out)
+}
+
+@export("workspace_revision_submit_plan")
+pub fn wasm_workspace_revision_submit_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_revision_submit_plan_abi(input, mut out)
+}
+
+@export("workspace_revision_session_plan")
+pub fn wasm_workspace_revision_session_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_revision_session_plan_abi(input, mut out)
+}
+
+@export("workspace_revision_receipt_plan")
+pub fn wasm_workspace_revision_receipt_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_revision_receipt_plan_abi(input, mut out)
+}
+
+@export("workspace_revision_binding_gate")
+pub fn wasm_workspace_revision_binding_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_revision_binding_gate_abi(input, mut out)
+}
+
+@export("workspace_revision_checkout_gate")
+pub fn wasm_workspace_revision_checkout_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_revision_checkout_gate_abi(input, mut out)
+}
+
+@export("workspace_revision_remote_gate")
+pub fn wasm_workspace_revision_remote_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_revision_remote_gate_abi(input, mut out)
+}

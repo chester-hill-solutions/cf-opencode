@@ -1,0 +1,521 @@
+namespace aboiteau.backend
+
+/// Port of parseReviewEvidenceRecord(value: unknown).
+pub fn review_evidence_parse_record_cursor(root: std.json.Cursor) -> Option<ReviewEvidenceRecordOut> {
+    if !review_evidence_has_exact_fields(root, REVIEW_EVIDENCE_RECORD_FIELDS) { return .None }
+    let version_field = match cursor_field(root, "schemaVersion") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    match cursor_safe_integer(version_field) {
+        .Some(v) => if v != 1.0 { return .None },
+        .None => { return .None }
+    }
+    let checks_cursor = match cursor_field(root, "checks") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    if (checks_cursor.kind() ?? .Null) != .Array { return .None }
+    let attempts_field = match cursor_field(root, "attempts") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let attempts = match cursor_safe_integer(attempts_field) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    if attempts < 0.0 || attempts > 10000.0 { return .None }
+    let checks_state = match review_evidence_required_enum(
+        root, "checksState", REVIEW_EVIDENCE_CHECKS_STATES) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let request_id = match review_evidence_required_string(root, "requestID", 1) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let repository = match review_evidence_required_bounded(root, "repository", 512u64) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let branch = match review_evidence_required_bounded(root, "branch", 512u64) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let base_branch = match review_evidence_required_bounded(root, "baseBranch", 512u64) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let base = match review_evidence_required_string(root, "base", 2) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let commit = match review_evidence_required_string(root, "commit", 2) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let tree = match review_evidence_required_string(root, "tree", 2) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let pull_cursor = match cursor_field(root, "pullRequest") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let pull = match review_evidence_parse_pull_cursor(pull_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let published_field = match cursor_field(root, "publishedAt") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let published_at = match cursor_safe_integer(published_field) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    if published_at < 0.0 { return .None }
+    let checks: Vec<ReviewEvidenceCheckOut> = []
+    let iter: std.json.Cursor = checks_cursor
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if checks.len() >= REVIEW_EVIDENCE_MAX_CHECKS { return .None }
+        let parsed = match review_evidence_parse_check_cursor(item) {
+            .Some(v) => v,
+            .None => { return .None }
+        };
+        checks.push(parsed)
+    }
+    let delivery = match review_evidence_required_enum(root, "delivery", REVIEW_EVIDENCE_DELIVERIES) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let comment_id_read = match review_evidence_nullable_integer(
+        root, "commentID", 1.0, REVIEW_EVIDENCE_MAX_SAFE_INTEGER) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let comment_id: Option<f64> = if comment_id_read.is_null { .None } else { .Some(comment_id_read.value) };
+    let comment_url_read = match review_evidence_nullable_pattern(root, "commentURL", 3) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let comment_url: Option<str> = if comment_url_read.is_null { .None } else { .Some(comment_url_read.value.clone()) };
+    let updated_field = match cursor_field(root, "updatedAt") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let updated_at = match cursor_safe_integer(updated_field) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    if updated_at < 0.0 { return .None }
+    .Some(ReviewEvidenceRecordOut {
+        schemaVersion: 1.0,
+        requestID: request_id,
+        repository,
+        branch,
+        baseBranch: base_branch,
+        base,
+        commit,
+        tree,
+        pullRequest: pull,
+        publishedAt: published_at,
+        checksState: checks_state,
+        checks,
+        delivery,
+        commentID: comment_id,
+        commentURL: comment_url,
+        attempts,
+        updatedAt: updated_at,
+    })
+}
+
+/// Decode a JSON value and parse it as a review-evidence record.
+pub fn review_evidence_parse_record_value(document: std.json.Value) -> Option<ReviewEvidenceRecordOut> {
+    let encoded = std.json.encode<std.json.Value>(document)
+    review_evidence_parse_record_cursor(std.json.Cursor.new(std.bytes.of_str(encoded)))
+}
+
+priv fn review_evidence_cursor_raw_text(cursor: std.json.Cursor) -> Option<str> {
+    let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Raw JSON array text for input.checks.slice(0, MAX_CHECKS), or "null" when
+/// checks is absent or not an array (which the record parser then refuses).
+priv fn review_evidence_slice_checks_json(root: std.json.Cursor) -> str {
+    let field = match cursor_field(root, "checks") {
+        .Some(v) => v,
+        .None => { return "null" }
+    };
+    if (field.kind() ?? .Null) != .Array { return "null" }
+    let out: str = "["
+    let count: u64 = 0
+    let iter: std.json.Cursor = field
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if count >= REVIEW_EVIDENCE_MAX_CHECKS { break }
+        let raw = match review_evidence_cursor_raw_text(item) {
+            .Some(v) => v,
+            .None => { return "null" }
+        };
+        if count > 0 { out.push(",") }
+        out.push(raw)
+        count += 1
+    }
+    out.push("]")
+    out
+}
+
+/// Port of composeReviewEvidence(input): slice checks to 64, pin the pending
+/// delivery fields, then run the single record validation path.
+pub fn review_evidence_compose_record_cursor(root: std.json.Cursor) -> Option<ReviewEvidenceRecordOut> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let checks = review_evidence_slice_checks_json(root)
+    let text: str = "{\"schemaVersion\":1"
+    text.push(",\"requestID\":")
+    text.push(raw_field_or_null(root, "requestID"))
+    text.push(",\"repository\":")
+    text.push(raw_field_or_null(root, "repository"))
+    text.push(",\"branch\":")
+    text.push(raw_field_or_null(root, "branch"))
+    text.push(",\"baseBranch\":")
+    text.push(raw_field_or_null(root, "baseBranch"))
+    text.push(",\"base\":")
+    text.push(raw_field_or_null(root, "base"))
+    text.push(",\"commit\":")
+    text.push(raw_field_or_null(root, "commit"))
+    text.push(",\"tree\":")
+    text.push(raw_field_or_null(root, "tree"))
+    text.push(",\"pullRequest\":")
+    text.push(raw_field_or_null(root, "pullRequest"))
+    text.push(",\"publishedAt\":")
+    text.push(raw_field_or_null(root, "publishedAt"))
+    text.push(",\"checksState\":")
+    text.push(raw_field_or_null(root, "checksState"))
+    text.push(",\"checks\":")
+    text.push(checks)
+    text.push(",\"delivery\":\"pending\",\"commentID\":null,\"commentURL\":null,\"attempts\":0,\"updatedAt\":")
+    text.push(raw_field_or_null(root, "now"))
+    text.push("}")
+    let composed = std.json.Cursor.new(std.bytes.of_str(text))
+    review_evidence_parse_record_cursor(composed)
+}
+
+/// Port of reviewEvidenceMarker(requestID, commit).
+pub fn review_evidence_marker_text(request_id: str, commit: str) -> Option<str> {
+    if !publication_string_text(request_id, 1) { return .None }
+    if !publication_string_text(commit, 2) { return .None }
+    .Some("<!-- aboiteau-review-evidence:${request_id}:${commit} -->")
+}
+
+/// Port of summarizeReviewEvidence(record).
+pub fn review_evidence_summarize(record: ReviewEvidenceRecordOut) -> ReviewEvidenceSummaryOut {
+    let comment_url: Option<str> = if record.delivery == "delivered" {
+        record.commentURL.clone()
+    } else {
+        .None
+    };
+    ReviewEvidenceSummaryOut {
+        state: record.delivery.clone(),
+        commit: record.commit.clone(),
+        tree: record.tree.clone(),
+        commentURL: comment_url,
+    }
+}
+
+/// JavaScript String.prototype.replaceAll(/\s+/g, " ") for one string.
+pub fn review_evidence_collapse_whitespace(value: str) -> str {
+    let out: str = ""
+    let in_run: bool = false
+    for c in value.chars() {
+        if is_js_whitespace(c) {
+            if !in_run {
+                out.push(" ")
+                in_run = true
+            }
+            continue
+        }
+        out.push_scalar(c)
+        in_run = false
+    }
+    out
+}
+
+/// Clone the first limit UTF-16 code units, matching JS String.prototype.slice.
+pub fn review_evidence_slice_utf16(value: str, limit: u64) -> str {
+    let units = std.utf16.utf8_to_utf16(value)
+    if units.len() <= limit { return value.clone() }
+    std.utf16.utf16_to_utf8_lossy(units[0..limit])
+}
+
+/// Port of mdText(value).
+pub fn review_evidence_md_text(value: str) -> str {
+    let collapsed = review_evidence_collapse_whitespace(value)
+    let out: str = ""
+    for c in collapsed.chars() {
+        if c == '\\' { out.push("\\\\") }
+        else if c == '`' { out.push("\\`") }
+        else if c == '|' { out.push("\\|") }
+        else if c == '<' { out.push("\\<") }
+        else if c == '>' { out.push("\\>") }
+        else if c == '[' { out.push("\\[") }
+        else if c == ']' { out.push("\\]") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// Port of codeCell(value).
+pub fn review_evidence_code_cell(value: str) -> str {
+    let collapsed = review_evidence_collapse_whitespace(value)
+    let flat: str = ""
+    for c in collapsed.chars() {
+        if c == '`' { flat.push("'") }
+        else if c == '|' { flat.push("\\|") }
+        else { flat.push_scalar(c) }
+    }
+    "`${review_evidence_slice_utf16(flat, REVIEW_EVIDENCE_MAX_ARGV_CELL)}`"
+}
+
+/// Port of codeSpan(value).
+pub fn review_evidence_code_span(value: str) -> str {
+    let collapsed = review_evidence_collapse_whitespace(value)
+    let flat: str = ""
+    for c in collapsed.chars() {
+        if c == '`' { flat.push("'") } else { flat.push_scalar(c) }
+    }
+    "`${flat}`"
+}
+
+/// ECMAScript Date.prototype.toISOString() for validated numeric instants.
+/// Non-finite input is "not recorded"; values outside the Date range also
+/// return "not recorded" instead of throwing.
+pub fn review_evidence_instant(value: Option<f64>) -> str {
+    let number = match value {
+        .Some(v) => v,
+        .None => { return "not recorded" }
+    };
+    if !std.f64.is_finite(number) { return "not recorded" }
+    let truncated = if number < 0.0 { -std.f64.floor(-number) } else { std.f64.floor(number) };
+    review_summary_instant_number(truncated)
+}
+
+/// Port of provenanceLabel(provenance).
+pub fn review_evidence_provenance_label(provenance: Option<str>) -> str {
+    match provenance {
+        .None => "unknown",
+        .Some(value) => if value == "local_operator" {
+            "local checker"
+        } else {
+            review_evidence_md_text(value)
+        },
+    }
+}
+
+/// Port of checkRow(check).
+pub fn review_evidence_check_row(check: ReviewEvidenceCheckOut) -> str {
+    let result = match check.outcome.clone() {
+        .Some(v) => v,
+        .None => check.status.clone(),
+    };
+    let exit = match check.exitCode {
+        .Some(v) => format_number(v),
+        .None => "—",
+    };
+    let cleanup = match check.cleanup.clone() {
+        .Some(v) => v,
+        .None => "unrecorded",
+    };
+    let joined: str = ""
+    for i in 0..check.argv.len() {
+        if i > 0 { joined.push(" ") }
+        joined.push(check.argv[i].clone())
+    }
+    let prefix = check.requestID[0..8].clone()
+    "| ${review_evidence_code_cell(joined)} (${prefix}) | ${result} | ${exit} | ${review_evidence_instant(check.finishedAt)} | ${review_evidence_provenance_label(check.provenance)} | ${cleanup} |"
+}
+
+/// Port of checksSection(record).
+pub fn review_evidence_checks_section(record: ReviewEvidenceRecordOut) -> Vec<str> {
+    let lines: Vec<str> = []
+    if record.checksState == "unavailable" {
+        lines.push("Retained check records were unavailable when this evidence was composed. Treat this revision as unverified.")
+        return lines
+    }
+    if record.checks.len() == 0 {
+        lines.push("No retained check matches this commit and tree. This revision is unverified by retained checks.")
+        return lines
+    }
+    lines.push("| Check | Result | Exit | Recorded | Provenance | Cleanup |")
+    lines.push("| --- | --- | --- | --- | --- | --- |")
+    let shown = if record.checks.len() < REVIEW_EVIDENCE_MAX_SHOWN_CHECKS {
+        record.checks.len()
+    } else {
+        REVIEW_EVIDENCE_MAX_SHOWN_CHECKS
+    };
+    for i in 0..shown {
+        lines.push(review_evidence_check_row(record.checks[i].clone()))
+    }
+    if record.checks.len() > shown {
+        lines.push("")
+        lines.push("_${record.checks.len() - shown} more retained checks are listed in Work._")
+    }
+    lines
+}
+
+/// Port of formatReviewEvidenceComment(record).
+pub fn review_evidence_format_comment(record: ReviewEvidenceRecordOut) -> str {
+    let marker = review_evidence_marker_text(record.requestID, record.commit) ?? ""
+    let lines: Vec<str> = []
+    lines.push(marker)
+    lines.push("")
+    lines.push("## Aboiteau review evidence")
+    lines.push("")
+    lines.push("Bound to the exact revision below. Results do not carry over to a later head.")
+    lines.push("")
+    lines.push("- Repository: ${record.repository}")
+    lines.push("- Base: ${review_evidence_code_span(record.baseBranch)} at ${review_evidence_code_span(record.base)}")
+    lines.push("- Head commit: `${record.commit}`")
+    lines.push("- Tree: `${record.tree}`")
+    lines.push("- Pull request: [#${format_number(record.pullRequest.number)}](${record.pullRequest.url}) · [Files changed](${record.pullRequest.url}/files)")
+    lines.push("- Publication request: `${record.requestID}`")
+    lines.push("- Published: ${review_evidence_instant(.Some(record.publishedAt))}")
+    lines.push("")
+    lines.push("### Checks at this revision")
+    lines.push("")
+    let section = review_evidence_checks_section(record)
+    for line in section { lines.push(line.clone()) }
+    lines.push("")
+    lines.push("### Not verified")
+    lines.push("")
+    lines.push("- Working-tree edits: unverified")
+    lines.push("- Baseline checks: not run by the workspace checker")
+    lines.push("- Test/configuration change review: not evaluated")
+    lines.push("- Acceptance criteria: not recorded")
+    lines.push("")
+    lines.push("A later head does not inherit these results; each revision carries its own evidence.")
+    let body: str = ""
+    for i in 0..lines.len() {
+        if i > 0 { body.push("\n") }
+        body.push(lines[i].clone())
+    }
+    if utf16_length(body) <= REVIEW_EVIDENCE_MAX_BODY { return body }
+    review_evidence_slice_utf16(body, REVIEW_EVIDENCE_MAX_BODY)
+}
+
+// --- Exported ABI wrappers ---
+
+pub fn review_evidence_marker_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {}
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: ReviewEvidenceTextResult = if (root.kind() ?? .Null) != .Object ||
+        !review_evidence_has_exact_fields(root, REVIEW_EVIDENCE_MARKER_FIELDS) {
+        review_evidence_text_failure()
+    } else {
+        let request_id = match review_evidence_required_string(root, "requestID", 1) {
+            .Some(v) => v,
+            .None => { return write_text(std.json.encode<ReviewEvidenceTextResult>(review_evidence_text_failure()), mut out) }
+        };
+        let commit = match review_evidence_required_string(root, "commit", 2) {
+            .Some(v) => v,
+            .None => { return write_text(std.json.encode<ReviewEvidenceTextResult>(review_evidence_text_failure()), mut out) }
+        };
+        match review_evidence_marker_text(request_id, commit) {
+            .Some(value) => ReviewEvidenceTextResult { ok: true, error: "", value },
+            .None => review_evidence_text_failure(),
+        }
+    };
+    write_text(std.json.encode<ReviewEvidenceTextResult>(result), mut out)
+}
+
+@export("review_evidence_marker")
+pub fn wasm_review_evidence_marker(input: [u8], mut out: [u8]) -> i32 {
+    review_evidence_marker_abi(input, mut out)
+}
+
+pub fn parse_review_evidence_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {}
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: ReviewEvidenceRecordResult = match review_evidence_parse_record_cursor(root) {
+        .Some(value) => ReviewEvidenceRecordResult { ok: true, error: "", value },
+        .None => review_evidence_record_failure(),
+    }
+    write_text(std.json.encode<ReviewEvidenceRecordResult>(result), mut out)
+}
+
+@export("parse_review_evidence_record")
+pub fn wasm_parse_review_evidence_record(input: [u8], mut out: [u8]) -> i32 {
+    parse_review_evidence_record_abi(input, mut out)
+}
+
+pub fn compose_review_evidence_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {}
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: ReviewEvidenceRecordResult = match review_evidence_compose_record_cursor(root) {
+        .Some(value) => ReviewEvidenceRecordResult { ok: true, error: "", value },
+        .None => review_evidence_record_failure(),
+    }
+    write_text(std.json.encode<ReviewEvidenceRecordResult>(result), mut out)
+}
+
+@export("compose_review_evidence")
+pub fn wasm_compose_review_evidence(input: [u8], mut out: [u8]) -> i32 {
+    compose_review_evidence_abi(input, mut out)
+}
+
+pub fn summarize_review_evidence_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {}
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let record = match review_evidence_parse_record_cursor(root) {
+        .Some(v) => v,
+        .None => { return write_text(std.json.encode<ReviewEvidenceSummaryResult>(review_evidence_summary_failure()), mut out) }
+    };
+    let summary = review_evidence_summarize(record)
+    let result = ReviewEvidenceSummaryResult { ok: true, error: "", value: summary }
+    write_text(std.json.encode<ReviewEvidenceSummaryResult>(result), mut out)
+}
+
+@export("summarize_review_evidence")
+pub fn wasm_summarize_review_evidence(input: [u8], mut out: [u8]) -> i32 {
+    summarize_review_evidence_abi(input, mut out)
+}
+
+pub fn format_review_evidence_comment_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {}
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let record = match review_evidence_parse_record_cursor(root) {
+        .Some(v) => v,
+        .None => { return write_text(std.json.encode<ReviewEvidenceTextResult>(review_evidence_text_failure()), mut out) }
+    };
+    let body = review_evidence_format_comment(record)
+    let result = ReviewEvidenceTextResult { ok: true, error: "", value: body }
+    write_text(std.json.encode<ReviewEvidenceTextResult>(result), mut out)
+}
+
+@export("format_review_evidence_comment")
+pub fn wasm_format_review_evidence_comment(input: [u8], mut out: [u8]) -> i32 {
+    format_review_evidence_comment_abi(input, mut out)
+}

@@ -1,3 +1,4 @@
+import { turnsBackend as backend } from "./blood/api-turns"
 import type { GithubAppEnv } from "./github-app"
 import type { BrowserContainerSource } from "./browser-mcp"
 import type { WorkspaceFeatureEnv } from "./workspace-features"
@@ -62,7 +63,6 @@ export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, Github
   CHECKPOINTS: R2Bucket
   /** Optional D1 database holding tenants, agents and channel bindings. Bound means strict. */
   TENANCY?: import("./tenancy").TenancyDatabase
-  /** Explicit migration switch: "legacy" keeps unbound Slack channels on legacy keys. */
   /** Test seam: route container calls to an HTTP origin instead of ctx.container. */
   CONTAINER_URL?: string
   /** Operator-only bearer token for provisioning, health and global routes. Tenant routes use hashed API keys. */
@@ -165,11 +165,7 @@ export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, Github
 
 /** Model reference in provider/model[#variant] form. */
 export function parseModelRef(ref: string | undefined): { providerID: string; id: string; variant?: string } | undefined {
-  if (!ref) return undefined
-  const [modelPart, variant] = ref.split("#", 2)
-  const slash = modelPart.indexOf("/")
-  if (slash <= 0 || slash === modelPart.length - 1) return undefined
-  const providerID = modelPart.slice(0, slash)
-  const id = modelPart.slice(slash + 1)
-  return variant ? { providerID, id, variant } : { providerID, id }
+  return backend.conversationSessionParseModelRef<{ providerID: string; id: string; variant?: string }>({
+    ref: ref ?? null,
+  }) ?? undefined
 }

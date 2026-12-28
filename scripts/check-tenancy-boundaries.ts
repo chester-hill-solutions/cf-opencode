@@ -115,10 +115,26 @@ const BOUNDARY_RULES: BoundaryRule[] = [
     requirement: "settingsVaultWorkspace(this.ctx.id.name)",
     summary: "A Settings DO scopes its vault by its own identity, never another DO or WORKSPACE_ID.",
   },
+  {
+    id: "account-state-literal",
+    legacy: "legacyAccountSeed",
+    pattern: /backend\.legacyAccountStateKey\(\) as "account\/state\.tar\.gz"|\.legacyAccountStateKey\b|(?<!\/)account\/state\.tar\.gz/g,
+    summary: "The old unscoped seed may only be identified by the storage inventory.",
+  },
 ]
 
 /** Sanctioned legacy sites. Every entry names why the fallback is still correct. */
 const LEGACY_ALLOWANCES: LegacyAllowance[] = [
+  {
+    legacy: "legacyAccountSeed",
+    description: "Identify the historical archive without routing new writes to it.",
+    sites: [
+      { file: "src/tenancy.ts", line: 'export const LEGACY_ACCOUNT_STATE_KEY = backend.legacyAccountStateKey() as "account/state.tar.gz"',
+        reason: "preserve the exported historical identifier" },
+      { file: "src/storage-inventory.ts", line: 'const LEGACY_SEED_KEY = "account/state.tar.gz"',
+        reason: "recognize an existing unscoped seed during inventory" },
+    ],
+  },
   {
     legacy: "legacySettings",
     description: "Pre-tenant surfaces that legitimately address the global Settings DO.",
@@ -137,7 +153,7 @@ const LEGACY_ALLOWANCES: LegacyAllowance[] = [
         reason: "pre-tenant onboarding has no agent to scope the vault to yet" },
       { file: "src/workspace-check-collector.ts", line: "const url = new URL(request.url), settings = legacySettings(env)",
         reason: "the check collector is a pre-tenant service" },
-      { file: "src/conversation/workspace-check-registration.ts", line: 'const result = await legacySettings(env).fetch("https://settings/conversations", {',
+      { file: "src/conversation/workspace-check-registration.ts", line: "const settings = legacySettings(env)",
         reason: "registers the conversation in the global registry" },
     ],
   },

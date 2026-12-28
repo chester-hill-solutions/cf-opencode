@@ -1,6 +1,8 @@
-import { KEY_PATTERN } from "../../src/conversation-key"
-import { agentKeyPrefix, type AgentRef } from "../../src/tenancy"
-import { branchReference, type BranchReference } from "../../src/workspace-repository"
+import { KEY_PATTERN } from "../../src/conversation-key-pattern"
+import type { AgentRef } from "../../src/tenancy"
+import { agentKeyPrefix } from "../shared/contracts/tenancy"
+import type { BranchReference } from "../../src/workspace-repository"
+import { branchReference } from "../shared/contracts/workspace-repository"
 import { api, ApiError } from "../shared/api"
 
 export type UsageExposure = {

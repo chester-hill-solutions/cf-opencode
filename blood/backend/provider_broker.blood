@@ -1,0 +1,105 @@
+namespace aboiteau.backend
+
+// Each guard requests one lazy host predicate. Stop at the first refusal.
+@derive(std.Json)
+pub struct ProviderBrokerPlan {
+    repository: RepositoryBrokerPlan
+    issue: Vec<str>
+    matchJob: Vec<str>
+    outcomes: Vec<Vec<str>>
+    eligible: Vec<str>
+    active: Vec<str>
+    grant: Vec<str>
+    settings: Vec<str>
+    access: Vec<str>
+    proof: Vec<str>
+    egress: BrokerEgressPlan
+    denied: u64
+    unavailable: str
+}
+
+pub fn provider_broker_plan() -> ProviderBrokerPlan {
+    ProviderBrokerPlan {
+        repository: repository_broker_plan(),
+        issue: ["revision", "eligible"],
+        matchJob: ["active", "name"],
+        outcomes: [["deny"], ["reply"], ["increment", "reply"]],
+        eligible: ["enabled", "local", "model", "emptyRepo", "unrestricted"],
+        active: ["agent", "model", "submitted", "running", "progress", "conversation", "execution", "scopeModel", "live"],
+        grant: ["sameGrant", "agent"],
+        settings: ["eligible", "sameRevision"],
+        access: ["binding", "enabled", "local"],
+        proof: ["conversation", "unexpired"],
+        egress: BrokerEgressPlan {
+            request: ["probe", "authorize", "normalize", "requireUpstream", "consume", "uuid", "reserve", "infer"],
+            reported: broker_completion("reported"),
+            rejected: broker_completion("rejected"),
+            unknown: broker_completion("unknown"),
+            failure: 502,
+            kind: "chat",
+            mode: "model",
+            prefix: "chatcmpl-",
+            status: "completed",
+            store: false,
+            background: false,
+            includeUsage: true,
+        },
+        denied: 403,
+        unavailable: "Isolated provider unavailable",
+    }
+}
+
+@export("provider_broker_plan")
+pub fn wasm_provider_broker_plan(mut out: [u8]) -> i32 {
+    write_text(std.json.encode(provider_broker_plan()), mut out)
+}
+
+pub const BROKER_LIFETIME_MS: f64 = 300000.0
+
+@export("provider_broker_expiry")
+pub fn provider_broker_expiry(created: f64) -> f64 {
+    created * 1000.0 + BROKER_LIFETIME_MS
+}
+
+// 0 deny, 1 reply, 2 persist increment then reply. Probes share the limit.
+@export("provider_broker_admission")
+pub fn provider_broker_admission(active: i32, cancelled: i32, calls: f64, phase: i32) -> i32 {
+    if active == 0 || cancelled != 0 || calls < 0.0 || calls > 8.0 || calls != std.f64.floor(calls) { return 0 }
+    // A recheck verifies a consumed slot. The eighth call still owns its slot.
+    if phase == 2 { return if calls > 0.0 { 1 } else { 0 } }
+    if calls >= 8.0 { return 0 }
+    match phase {
+        0 => 1,
+        1 => 2,
+        _ => 0,
+    }
+}
+
+@derive(std.Json)
+pub struct BrokerEgressPlan {
+    request: Vec<str>
+    reported: Vec<str>
+    rejected: Vec<str>
+    unknown: Vec<str>
+    failure: u64
+    kind: str
+    mode: str
+    prefix: str
+    status: str
+    store: bool
+    background: bool
+    includeUsage: bool
+}
+
+priv fn broker_completion(outcome: str) -> Vec<str> {
+    match model_settlement(outcome) {
+        "report" => ["charge", "serialize"],
+        "reject" => ["release", "fail"],
+        _ => ["fail"],
+    }
+}
+
+@export("provider_broker_refusal")
+pub fn provider_broker_refusal(status: f64) -> i32 {
+    if status == 429.0 { 429 } else { 503 }
+}

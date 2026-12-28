@@ -1,0 +1,713 @@
+namespace aboiteau.backend
+
+// Pure checkpoint archive policy from src/conversation/checkpoints.ts.
+//
+// Prefix/key/request planning, quiescence and crypto-key gates, latest
+// manifest/recorded/legacy selection, split manifest validation and stream
+// bounds, prune retention/ordering, upload mode/metadata/head verification,
+// legacy/state/workspace response gates, publication manifest/patch plans,
+// retry gates/plans, capture outcome/failure plans and decrypt gates live
+// here. Storage/R2/DO transactions, container HTTP, streams, crypto and
+// hashing, clocks (Date.now), checkpoints failure classification
+// (checkpointFailure in source-checkpoint.ts), error classes and orchestration
+// stay in TypeScript. The archive encryption policy reuses archive_policy.blood,
+// URL escaping reuses workspace_profile.blood and JS-order sorting reuses
+// objective_evidence.blood rather than duplicating those rules.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   checkpoints_constants .. checkpoints_decrypt_gate
+//   (see the @export wrappers at the end of this file)
+//
+// Outputs that carry an explicit undefined state property use the shared
+// {"__aboiteauUndefined__":true} marker so TypeScript restores undefined.
+
+const CP_RETRY_MS: f64 = 30_000.0
+const CP_RETRY_LIMIT: f64 = 3.0
+const CP_KEEP: f64 = 5.0
+const CP_ARCHIVE_TIMEOUT_MS: f64 = 600_000.0
+const CP_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+const CP_RETRY_DELIVER_ERROR: str = "workspace checkpoint failed repeatedly; recent changes may not be recoverable"
+const CP_SKIPPED_MISSING: str = "checkpoint was skipped but the archive is missing"
+const CP_SPLIT_INCOMPLETE: str = "split checkpoint is incomplete"
+const CP_SPLIT_INVALID: str = "split checkpoint metadata is invalid"
+const CP_PLAINTEXT_DISABLED: str = "plaintext checkpoint archives are disabled"
+const CP_SPLIT_MISMATCH: str = "split checkpoint object does not match its manifest"
+const CP_SPLIT_TOO_LARGE: str = "split checkpoint archive is too large"
+const CP_SPLIT_EMPTY: str = "split checkpoint archive is empty"
+const CP_NO_BODY: str = "checkpoint part has no body"
+const CP_UPLOAD_GONE: str = "checkpoint upload disappeared"
+const CP_STATE_NO_ARCHIVE: str = "state checkpoint was skipped but no archive exists"
+const CP_NO_MANIFEST: str = "checkpoint was skipped but no manifest exists"
+
+// ---------------------------------------------------------------------------
+// JSON and value helpers
+
+priv fn cp_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn cp_json_str(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn cp_num_text(value: f64) -> str {
+    if std.f64.is_finite(value) { js_number_to_string(value) } else { "null" }
+}
+
+priv fn cp_opt_str_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => cp_json_str(text),
+        .None => "null",
+    }
+}
+
+priv fn cp_opt_num_json(value: Option<f64>) -> str {
+    match value {
+        .Some(number) => cp_num_text(number),
+        .None => "null",
+    }
+}
+
+priv fn cp_encode_value(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn cp_undefined_json() -> str {
+    "{\"${CP_UNDEFINED_KEY}\":true}"
+}
+
+priv fn cp_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn cp_string_field(document: std.json.Value, key: str) -> Option<str> {
+    match cp_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn cp_bool_field(document: std.json.Value, key: str) -> Option<bool> {
+    match cp_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn cp_number_field(document: std.json.Value, key: str) -> Option<f64> {
+    match cp_field(document, key) {
+        .Some(.Number { value }) => number_as_f64(value),
+        _ => .None,
+    }
+}
+
+priv fn cp_safe_integer(value: f64) -> bool {
+    std.f64.is_finite(value) && std.f64.floor(value) == value &&
+        std.f64.abs(value) <= 9_007_199_254_740_991.0
+}
+
+priv fn cp_safe_integer_field(document: std.json.Value, key: str) -> Option<f64> {
+    match cp_number_field(document, key) {
+        .Some(value) => if cp_safe_integer(value) { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn cp_truthy_field(document: std.json.Value, key: str) -> bool {
+    match cp_field(document, key) {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+priv fn cp_truthy_string_field(document: std.json.Value, key: str) -> Option<str> {
+    match cp_field(document, key) {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn cp_opt_str_same(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match right {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn cp_slice_from_utf16(text: str, units: u64) -> str {
+    let consumed: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && consumed < units {
+        let decoded = std.text.decode_char(text, at)
+        consumed += if decoded.c > 0xFFFF { 2 } else { 1 }
+        at += decoded.len
+    }
+    text[at..text.len()].clone()
+}
+
+priv fn cp_after_prefix(text: str, prefix: str) -> Option<str> {
+    if !text.starts_with(prefix) { return .None }
+    let start = prefix.len()
+    .Some(text[start..text.len()].clone())
+}
+
+priv fn cp_numeric_tar_name(text: str) -> bool {
+    let suffix = ".tar.gz"
+    if !text.ends_with(suffix) { return false }
+    if text.len() <= suffix.len() { return false }
+    let digits = text.len() - suffix.len()
+    for i in 0..digits {
+        let byte = text.byte(i)
+        if byte < '0' || byte > '9' { return false }
+    }
+    true
+}
+
+priv fn cp_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn cp_append_unique(target: Vec<str>, value: str) -> Vec<str> {
+    if cp_contains(target, value) { return target.clone() }
+    let out: Vec<str> = []
+    for item in target { out.push(item.clone()) }
+    out.push(value.clone())
+    out
+}
+
+priv fn cp_archive_error(part: str, status: f64) -> str {
+    if status == 504.0 {
+        "${part} checkpoint timed out"
+    } else {
+        "${part} checkpoint returned ${cp_num_text(status)}"
+    }
+}
+
+priv fn cp_clear_retry_fields_json(clear_failure: bool) -> str {
+    let out = "{\"checkpointPending\":${cp_undefined_json()},\"checkpointAttempts\":${cp_undefined_json()},\"checkpointRetryAt\":${cp_undefined_json()}"
+    if clear_failure {
+        out.push(",\"workspaceCheckpointFailure\":${cp_undefined_json()}")
+    }
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Input shapes
+
+@derive(Copy, std.Json)
+pub struct CpConstantsIn {}
+
+@derive(std.Json)
+pub struct CpPrefixIn {
+    conversationID: str = ""
+}
+
+@derive(std.Json)
+pub struct CpArchiveKeysIn {
+    prefix: str = ""
+    startedAt: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CpArchivePlanIn {
+    encrypted: bool = false
+    checkpointEncrypted: std.json.Value = .Null
+    workspaceFingerprint: Option<str> = .None
+    stateFingerprint: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CpStateIn {
+    state: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct CpCryptoKeyGateIn {
+    configured: bool = false
+    masterPresent: bool = false
+    allowPlaintext: str = ""
+}
+
+@derive(std.Json)
+pub struct CpLatestMissingIn {
+    kind: str = ""
+    key: str = ""
+    present: bool = false
+}
+
+@derive(std.Json)
+pub struct CpLatestRecordedIn {
+    key: str = ""
+    present: bool = false
+}
+
+@derive(std.Json)
+pub struct CpLegacySelectionIn {
+    conversationID: str = ""
+    prefix: str = ""
+    keys: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CpSplitVerifyIn {
+    manifest: std.json.Value = .Null
+    prefix: str = ""
+    requireEncrypted: bool = false
+    masterPresent: bool = false
+    allowPlaintext: str = ""
+}
+
+@derive(std.Json)
+pub struct CpSplitObjectIn {
+    present: bool = false
+    size: f64 = 0.0
+    metadataEncrypted: Option<str> = .None
+    expectedSize: f64 = 0.0
+    encrypted: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct CpSplitChunkIn {
+    bytes: f64 = 0.0
+    chunkBytes: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct CpSplitEndIn {
+    bytes: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CpPrunePlanIn {
+    prefix: str = ""
+    keys: Vec<str>
+    state: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct CpUploadGateIn {
+    hasBody: bool = false
+    encrypted: bool = false
+    contentLength: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CpArchiveMetadataIn {
+    encrypted: bool = false
+    keyId: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct CpUploadHeadIn {
+    present: bool = false
+    storedSize: f64 = 0.0
+    bytes: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CpRequirePartLookupIn {
+    kind: str = "workspace"
+    partKey: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CpRequirePartMissIn {
+    kind: str = "workspace"
+    headPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct CpLegacyResponseIn {
+    status: f64 = 0.0
+    ok: bool = false
+    checkpointKey: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CpLegacyPatchIn {
+    bytes: f64 = 0.0
+    key: str = ""
+    encrypted: bool = false
+    fingerprint: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CpStatePartIn {
+    status: f64 = 0.0
+    ok: bool = false
+    stateHeader: Option<str> = .None
+    manifestStateFingerprint: Option<str> = .None
+    manifestStatePresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct CpWorkspacePartIn {
+    status: f64 = 0.0
+    ok: bool = false
+    currentPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct CpArchiveModeIn {
+    header: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct CpArchiveSkippedIn {
+    workspaceStatus: f64 = 0.0
+    uploadedState: bool = false
+}
+
+@derive(std.Json)
+pub struct CpPublishSplitIn {
+    workspaceKey: str = ""
+    workspaceSize: f64 = 0.0
+    workspaceEncrypted: bool = false
+    statePresent: bool = false
+    stateKey: str = ""
+    stateSize: f64 = 0.0
+    stateEncrypted: bool = false
+    encrypted: bool = false
+    now: f64 = 0.0
+    workspaceHeader: Option<str> = .None
+    manifestFingerprint: Option<str> = .None
+    stateFingerprint: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CpRetryGateIn {
+    state: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct CpRetryAttemptsIn {
+    attempts: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct CpRetryResultIn {
+    attempts: f64 = 0.0
+    saved: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct CpCaptureSuccessIn {
+    bytes: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct CpCaptureSuccessTelemetryIn {
+    bytes: Option<f64> = .None
+    startedAt: f64 = 0.0
+    now: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct CpCaptureFailureTelemetryIn {
+    startedAt: f64 = 0.0
+    now: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct CpRetryTimingIn {
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CpCaptureFailurePatchIn {
+    retryAt: f64 = 0.0
+    failure: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct CpDecryptGateIn {
+    encrypted: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Pure values
+
+pub fn checkpoints_constants_value() -> str {
+    "{\"retryMs\":${cp_num_text(CP_RETRY_MS)},\"retryLimit\":${cp_num_text(CP_RETRY_LIMIT)},\"keep\":${cp_num_text(CP_KEEP)},\"archiveTimeoutMs\":${cp_num_text(CP_ARCHIVE_TIMEOUT_MS)}}"
+}
+
+pub fn checkpoints_prefix_value(input: CpPrefixIn) -> str {
+    let prefix = "workspaces/${input.conversationID}/"
+    let legacy = "workspaces/${input.conversationID}.tar.gz"
+    "{\"prefix\":${cp_json_str(prefix)},\"legacyKey\":${cp_json_str(legacy)}}"
+}
+
+pub fn checkpoints_archive_keys_value(input: CpArchiveKeysIn) -> str {
+    let started = js_number_to_string(input.startedAt)
+    let workspace = "${input.prefix}workspace-${started}.tar.gz"
+    let state = "${input.prefix}state-${started}.tar.gz"
+    "{\"workspace\":${cp_json_str(workspace)},\"state\":${cp_json_str(state)}}"
+}
+
+pub fn checkpoints_archive_plan_value(input: CpArchivePlanIn) -> str {
+    let matching = match input.checkpointEncrypted {
+        .Bool { value } => value == input.encrypted,
+        _ => false,
+    }
+    let workspace_since = if matching {
+        match input.workspaceFingerprint { .Some(text) => text, .None => "" }
+    } else { "" }
+    let state_since = if matching {
+        match input.stateFingerprint { .Some(text) => text, .None => "" }
+    } else { "" }
+    let workspace_url = "http://container/checkpoint?part=workspace&since=${encode_uri_component(workspace_since)}"
+    let state_url = "http://container/checkpoint?part=state&since=${encode_uri_component(state_since)}"
+    let timeout = cp_num_text(CP_ARCHIVE_TIMEOUT_MS)
+    "{\"matching\":${cp_bool_text(matching)},\"workspaceRequest\":{\"url\":${cp_json_str(workspace_url)},\"timeoutMs\":${timeout}},\"stateRequest\":{\"url\":${cp_json_str(state_url)},\"timeoutMs\":${timeout}}}"
+}
+
+pub fn checkpoints_source_quiescent_value(input: CpStateIn) -> bool {
+    let state = input.state
+    if cp_truthy_field(state, "turnID") { return false }
+    if cp_truthy_field(state, "budgetReservation") { return false }
+    match cp_string_field(state, "phase") {
+        .Some(phase) => if phase == "running" || phase == "admitting" { false } else { true },
+        .None => true,
+    }
+}
+
+pub fn checkpoints_crypto_key_gate_value(input: CpCryptoKeyGateIn) -> str {
+    if input.configured {
+        return "{\"action\":\"keyring\",\"error\":\"\"}"
+    }
+    if plaintext_allowed(input.masterPresent, input.allowPlaintext) {
+        return "{\"action\":\"none\",\"error\":\"\"}"
+    }
+    "{\"action\":\"error\",\"error\":\"VAULT_MASTER_KEY is required to encrypt checkpoints; set it or explicitly allow plaintext archives\"}"
+}
+
+pub fn checkpoints_latest_mode_value(input: CpStateIn) -> str {
+    let state = input.state
+    match cp_field(state, "checkpointManifest") {
+        .Some(manifest) => if manifest.is_object() {
+            match cp_field(manifest, "workspace") {
+                .Some(workspace) => if json_truthy(workspace) {
+                    let workspace_key: Option<str> = if workspace.is_object() { cp_string_field(workspace, "key") } else { Option.None }
+                    let state_key: Option<str> = match cp_field(manifest, "state") {
+                        .Some(value) => if json_truthy(value) {
+                            if value.is_object() { cp_string_field(value, "key") } else { Option.None }
+                        } else { Option.None },
+                        .None => Option.None,
+                    }
+                    return "{\"kind\":\"manifest\",\"workspaceKey\":${cp_opt_str_json(workspace_key)},\"stateKey\":${cp_opt_str_json(state_key)},\"recordedKey\":null}"
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match cp_field(state, "checkpointKey") {
+        .Some(.Str { value }) => if value.len() > 0 {
+            return "{\"kind\":\"recorded\",\"workspaceKey\":null,\"stateKey\":null,\"recordedKey\":${cp_json_str(value)}}"
+        },
+        _ => {},
+    }
+    "{\"kind\":\"legacy\",\"workspaceKey\":null,\"stateKey\":null,\"recordedKey\":null}"
+}
+
+pub fn checkpoints_latest_missing_value(input: CpLatestMissingIn) -> str {
+    if input.present {
+        return "{\"ok\":true,\"event\":\"\",\"reasonCode\":\"\",\"error\":\"\"}"
+    }
+    if input.kind == "workspace" {
+        let error = "checkpoint manifest workspace is missing: ${input.key}"
+        return "{\"ok\":false,\"event\":\"checkpoint.manifest.missing\",\"reasonCode\":\"workspace_archive_missing\",\"error\":${cp_json_str(error)}}"
+    }
+    let error = "checkpoint manifest state is missing: ${input.key}"
+    "{\"ok\":false,\"event\":\"checkpoint.manifest.missing\",\"reasonCode\":\"state_archive_missing\",\"error\":${cp_json_str(error)}}"
+}
+
+pub fn checkpoints_latest_recorded_value(input: CpLatestRecordedIn) -> str {
+    if input.present {
+        return "{\"ok\":true,\"error\":\"\"}"
+    }
+    let error = "recorded checkpoint is missing: ${input.key}"
+    "{\"ok\":false,\"error\":${cp_json_str(error)}}"
+}
+
+pub fn checkpoints_legacy_selection_value(input: CpLegacySelectionIn) -> str {
+    let units = utf16_length(input.prefix)
+    let numeric: Vec<str> = []
+    for key in input.keys {
+        let basename = cp_slice_from_utf16(key, units)
+        if cp_numeric_tar_name(basename) { numeric.push(key.clone()) }
+    }
+    numeric.sort_by { left, right => objective_evidence_compare(left, right) }
+    if numeric.len() > 0 {
+        let selected = numeric[numeric.len() - 1].clone()
+        return "{\"key\":${cp_json_str(selected)},\"numeric\":true}"
+    }
+    let legacy = "workspaces/${input.conversationID}.tar.gz"
+    "{\"key\":${cp_json_str(legacy)},\"numeric\":false}"
+}
+
+priv fn cp_part_invalid(part: std.json.Value, prefix: str, require_encrypted: bool, plain_allowed: bool) -> Option<str> {
+    if !part.is_object() { return .Some(CP_SPLIT_INVALID) }
+    let key = match cp_string_field(part, "key") {
+        .Some(value) => value,
+        .None => { return .Some(CP_SPLIT_INVALID) },
+    }
+    if !key.starts_with(prefix) { return .Some(CP_SPLIT_INVALID) }
+    let size = match cp_safe_integer_field(part, "size") {
+        .Some(value) => value,
+        .None => { return .Some(CP_SPLIT_INVALID) },
+    }
+    if size <= 0.0 { return .Some(CP_SPLIT_INVALID) }
+    let encrypted = match cp_bool_field(part, "encrypted") {
+        .Some(value) => value,
+        .None => { return .Some(CP_SPLIT_INVALID) },
+    }
+    if !encrypted && (require_encrypted || !plain_allowed) {
+        return .Some(CP_PLAINTEXT_DISABLED)
+    }
+    .None
+}
+
+pub fn checkpoints_split_verify_start_value(input: CpSplitVerifyIn) -> str {
+    let manifest = input.manifest
+    let state_part: Option<std.json.Value> = match cp_field(manifest, "state") {
+        .Some(value) => if json_truthy(value) { Option.Some(value) } else { Option.None },
+        .None => Option.None,
+    }
+    let state_part = match state_part {
+        .Some(value) => value,
+        .None => {
+            return "{\"ok\":false,\"error\":${cp_json_str(CP_SPLIT_INCOMPLETE)},\"parts\":[]}"
+        },
+    }
+    let workspace_part = match cp_field(manifest, "workspace") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let workspace_key: Option<str> = if workspace_part.is_object() { cp_string_field(workspace_part, "key") } else { Option.None }
+    let state_key: Option<str> = if state_part.is_object() { cp_string_field(state_part, "key") } else { Option.None }
+    if cp_opt_str_same(workspace_key, state_key) {
+        return "{\"ok\":false,\"error\":${cp_json_str(CP_SPLIT_INCOMPLETE)},\"parts\":[]}"
+    }
+    let plain_allowed = plaintext_allowed(input.masterPresent, input.allowPlaintext)
+    match cp_part_invalid(workspace_part, input.prefix, input.requireEncrypted, plain_allowed) {
+        .Some(error) => return "{\"ok\":false,\"error\":${cp_json_str(error)},\"parts\":[]}",
+        .None => {},
+    }
+    match cp_part_invalid(state_part, input.prefix, input.requireEncrypted, plain_allowed) {
+        .Some(error) => return "{\"ok\":false,\"error\":${cp_json_str(error)},\"parts\":[]}",
+        .None => {},
+    }
+    let workspace_key_text = cp_string_field(workspace_part, "key")
+    let state_key_text = cp_string_field(state_part, "key")
+    let workspace_size = cp_safe_integer_field(workspace_part, "size")
+    let state_size = cp_safe_integer_field(state_part, "size")
+    let workspace_encrypted = cp_bool_field(workspace_part, "encrypted")
+    let state_encrypted = cp_bool_field(state_part, "encrypted")
+    let parts = "[{\"kind\":\"workspace\",\"key\":${cp_opt_str_json(workspace_key_text)},\"size\":${cp_opt_num_json(workspace_size)},\"encrypted\":${cp_bool_text(workspace_encrypted ?? false)}},{\"kind\":\"state\",\"key\":${cp_opt_str_json(state_key_text)},\"size\":${cp_opt_num_json(state_size)},\"encrypted\":${cp_bool_text(state_encrypted ?? false)}}]"
+    "{\"ok\":true,\"error\":\"\",\"parts\":${parts}}"
+}
+
+pub fn checkpoints_split_object_value(input: CpSplitObjectIn) -> str {
+    let expected_flag = if input.encrypted { "1" } else { "0" }
+    let metadata_matches = match input.metadataEncrypted {
+        .Some(value) => value == expected_flag,
+        .None => false,
+    }
+    let ok = input.present && input.size == input.expectedSize && metadata_matches
+    if ok {
+        return "{\"ok\":true,\"error\":\"\"}"
+    }
+    "{\"ok\":false,\"error\":${cp_json_str(CP_SPLIT_MISMATCH)}}"
+}
+
+pub fn checkpoints_split_chunk_value(input: CpSplitChunkIn) -> str {
+    let next = input.bytes + input.chunkBytes
+    let too_large = !cp_safe_integer(next)
+    let error = if too_large { CP_SPLIT_TOO_LARGE } else { "" }
+    "{\"bytes\":${cp_num_text(next)},\"tooLarge\":${cp_bool_text(too_large)},\"error\":${cp_json_str(error)}}"
+}
+
+pub fn checkpoints_split_end_value(input: CpSplitEndIn) -> str {
+    if input.bytes == 0.0 {
+        return "{\"ok\":false,\"error\":${cp_json_str(CP_SPLIT_EMPTY)}}"
+    }
+    "{\"ok\":true,\"error\":\"\"}"
+}
+
+pub fn checkpoints_prune_plan_value(input: CpPrunePlanIn) -> str {
+    let units = utf16_length(input.prefix)
+    let active: Vec<str> = []
+    match cp_truthy_string_field(input.state, "checkpointKey") {
+        .Some(value) => active.push(value),
+        .None => {},
+    }
+    match cp_field(input.state, "checkpointManifest") {
+        .Some(manifest) => if manifest.is_object() {
+            match cp_field(manifest, "workspace") {
+                .Some(workspace) => if workspace.is_object() {
+                    match cp_truthy_string_field(workspace, "key") {
+                        .Some(value) => active.push(value),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            match cp_field(manifest, "state") {
+                .Some(state_part) => if state_part.is_object() {
+                    match cp_truthy_string_field(state_part, "key") {
+                        .Some(value) => active.push(value),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let workspace_keys: Vec<str> = []
+    let state_keys: Vec<str> = []
+    for key in input.keys {
+        let basename = cp_slice_from_utf16(key, units)
+        match cp_after_prefix(basename, "workspace-") {
+            .Some(rest) => if cp_numeric_tar_name(rest) {
+                workspace_keys.push(key.clone())
+            },
+            .None => {},
+        }
+        match cp_after_prefix(basename, "state-") {
+            .Some(rest) => if cp_numeric_tar_name(rest) {
+                state_keys.push(key.clone())
+            },
+            .None => {},
+        }
+    }
+    workspace_keys.sort_by { left, right => objective_evidence_compare(left, right) }
+    state_keys.sort_by { left, right => objective_evidence_compare(left, right) }
+    let retained: Vec<str> = []
+    let workspace_keep = cp_keep_keys(workspace_keys, active)
+    for key in workspace_keep { retained = cp_append_unique(retained, key) }
+    let state_keep = cp_keep_keys(state_keys, active)
+    for key in state_keep { retained = cp_append_unique(retained, key) }
+    let stale: Vec<str> = []
+    for key in workspace_keys {
+        if !cp_contains(retained, key) { stale.push(key.clone()) }
+    }
+    for key in state_keys {
+        if !cp_contains(retained, key) { stale.push(key.clone()) }
+    }
+    let count = stale.len().to_f64()
+    "{\"deleteKeys\":${std.json.encode<Vec<str>>(stale)},\"count\":${cp_num_text(count)},\"event\":\"checkpoint.pruned\"}"
+}

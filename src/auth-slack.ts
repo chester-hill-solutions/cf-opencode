@@ -16,6 +16,7 @@
 import { AuthConfigError } from "@chester-hill-solutions/auth"
 import { slack } from "better-auth/social-providers"
 import { serialize, type SerializeOptions } from "cookie"
+import { signIn } from "./blood/api-auth-slack"
 import { createAuth, type AuthHooks } from "./auth"
 import { defaultAgentID, writeAuthBinding } from "./auth-session"
 import { constantTimeEqual } from "./control-auth"
@@ -42,16 +43,20 @@ export const SLACK_CLIENT_SECRET_KEY = "slack.client_secret"
 /** Signed state lifetime: long enough for a person to approve, short enough to matter. */
 export const SLACK_STATE_TTL_MS = 10 * 60_000
 
-const SLACK_ROUTE = "/api/auth/slack"
 const STATE_VERSION = "v1"
 const STATE_PURPOSE = "slack-signin"
-const MAX_STATE_LENGTH = 4096
 /** Browser-bound half of the state: the callback must present the nonce it started with. */
 const STATE_COOKIE = "aboiteau_slack_state"
 const STATE_COOKIE_PATH = "/api/auth/slack"
-const NONCE_PATTERN = /^[A-Za-z0-9_-]{32,128}$/
-const SLACK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const NONCE_PATTERN = /^[A-Za-z0-9_-]+$/
+const SLACK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+// Fail closed if a mismatched planner ever requests an absent host value.
+function required<T>(value: T | null | undefined): T {
+  if (value === null || value === undefined) throw new Error("Missing Slack sign-in input")
+  return value
+}
 
 // ── Configuration ────────────────────────────────────────────────
 
@@ -66,11 +71,7 @@ function validRedirect(value: string | undefined): string | undefined {
   const trimmed = value?.trim()
   if (!trimmed) return undefined
   try {
-    const url = new URL(trimmed)
-    if (url.hash) return undefined
-    if (url.protocol === "https:") return trimmed
-    const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]"
-    return url.protocol === "http:" && local ? trimmed : undefined
+    return signIn.redirect(new URL(trimmed)) ? trimmed : undefined
   } catch {
     return undefined
   }
@@ -80,23 +81,28 @@ function validRedirect(value: string | undefined): string | undefined {
 export function slackConfig(env: SlackAuthEnv): SlackAuthConfig | undefined {
   const clientID = env.SLACK_CLIENT_ID?.trim()
   const redirectURI = validRedirect(env.SLACK_REDIRECT_URI)
-  if (!clientID || !redirectURI) return undefined
+  if (!signIn.config(Boolean(clientID), Boolean(redirectURI))) return undefined
   const listed = (env.SLACK_REDIRECT_ALLOWLIST ?? "")
     .split(/[,\s]+/)
     .map((entry) => entry.trim())
     .filter(Boolean)
-  const allowlist = [...new Set(listed.length > 0 ? listed : [redirectURI])]
+  const allowlist = [...new Set(listed.length > 0 ? listed : [required(redirectURI)])]
   // The exact URI must itself be listed, and every entry must be a safe URL.
-  if (!allowlist.includes(redirectURI)) return undefined
-  return allowlist.every((entry) => validRedirect(entry) !== undefined)
-    ? { clientID, redirectURI, redirectAllowlist: allowlist }
+  const included = allowlist.includes(required(redirectURI))
+  return signIn.config(true, true, included, included && allowlist.every((entry) => validRedirect(entry) !== undefined))
+    ? { clientID: required(clientID), redirectURI: required(redirectURI), redirectAllowlist: allowlist }
     : undefined
 }
 
 /** One allowlist decision for an explicitly requested redirect. */
 export function allowedRedirect(config: SlackAuthConfig, requested: string): string | undefined {
-  const candidate = requested.trim()
-  return config.redirectAllowlist.includes(candidate) ? candidate : undefined
+  return selectRedirect(config, requested.trim())
+}
+
+function selectRedirect(config: SlackAuthConfig, candidate: string | undefined): string | undefined {
+  const choice = signIn.selection(candidate !== undefined, candidate !== undefined && config.redirectAllowlist.includes(candidate))
+  if (choice === 0) return config.redirectURI
+  return choice === 1 ? candidate : undefined
 }
 
 /**
@@ -262,7 +268,7 @@ function stateRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 function stateNonce(value: unknown): string | undefined {
-  return typeof value === "string" && NONCE_PATTERN.test(value) ? value : undefined
+  return typeof value === "string" && signIn.identifier(true, value.length, NONCE_PATTERN.test(value)) ? value : undefined
 }
 
 function stateExpiry(value: unknown): number | undefined {
@@ -304,16 +310,19 @@ export async function verifySlackState(
   state: string | null,
   now: number,
 ): Promise<SlackStateVerification> {
-  if (!state) return { ok: false, reason: "state_missing" }
-  if (state.length > MAX_STATE_LENGTH) return { ok: false, reason: "state_malformed" }
-  const parts = splitState(state)
-  if (!parts) return { ok: false, reason: "state_malformed" }
-  if (!(await hmacVerify(secret, `${STATE_VERSION}.${parts.payload}`, parts.signature))) {
-    return { ok: false, reason: "state_invalid" }
-  }
-  const parsed = parseStatePayload(parts.payload)
-  if (!parsed) return { ok: false, reason: "state_malformed" }
-  return now >= parsed.expiresAt ? { ok: false, reason: "state_expired" } : { ok: true, state: parsed }
+  const length = state ? state.length : 0
+  const initial = signIn.state(length)
+  if (initial !== "split") return { ok: false, reason: initial }
+  const parts = splitState(required(state))
+  const split = signIn.state(length, parts ? 1 : 0)
+  if (split !== "verify") return { ok: false, reason: split }
+  const { payload, signature: bytes } = required(parts)
+  const verified = await hmacVerify(secret, `${STATE_VERSION}.${payload}`, bytes)
+  const signature = signIn.state(length, 1, verified ? 1 : 0)
+  if (signature !== "parse") return { ok: false, reason: signature }
+  const parsed = parseStatePayload(payload)
+  const result = signIn.payload(length, Boolean(parsed), now >= (parsed?.expiresAt ?? NaN))
+  return result === "valid" ? { ok: true, state: required(parsed) } : { ok: false, reason: result }
 }
 
 // ── One-time state store ────────────────────────────────────────
@@ -366,7 +375,7 @@ function stringField(value: unknown): string | undefined {
 
 function slackID(value: unknown): string | undefined {
   const id = stringField(value)
-  return id && SLACK_ID_PATTERN.test(id) ? id : undefined
+  return id && signIn.identifier(false, id.length, SLACK_ID_PATTERN.test(id)) ? id : undefined
 }
 
 function slackEmail(value: unknown): string | undefined {
@@ -380,8 +389,11 @@ export function slackIdentity(profile: Record<string, unknown>): SlackIdentity |
   const userID = slackID(profile["https://slack.com/user_id"]) ?? slackID(profile.sub)
   const email = slackEmail(profile.email)
   const name = stringField(profile.name) ?? email
-  if (!teamID || !userID || !email || !name) return undefined
-  return { teamID, userID, email, emailVerified: profile.email_verified === true, name }
+  if (!signIn.profile(Boolean(teamID), Boolean(userID), Boolean(email), Boolean(name))) return undefined
+  return {
+    teamID: required(teamID), userID: required(userID), email: required(email),
+    emailVerified: profile.email_verified === true, name: required(name),
+  }
 }
 
 /**
@@ -435,8 +447,9 @@ async function resolveSlackUser(context: SlackAuthContext, identity: SlackIdenti
   const existing = await context.internalAdapter.findUserByEmail(identity.email)
   // Never sign in an unverified local account from a provider claim: that is
   // the account pre-hijack shape. Better Auth refuses the same link.
-  if (existing) return existing.user.emailVerified === true ? existing.user : undefined
-  if (!identity.emailVerified) return undefined
+  const action = signIn.user(Boolean(existing), existing ? existing.user.emailVerified === true : Boolean(identity.emailVerified))
+  if (action === "session") return required(existing).user
+  if (action === "email_unverified") return undefined
   return context.internalAdapter.createUser(
     { email: identity.email, name: identity.name, emailVerified: true },
     { method: "oauth", oauth: { providerId: "slack", profile: { teamID: identity.teamID, userID: identity.userID } } },
@@ -454,16 +467,16 @@ async function bindSlackSession(env: SlackAuthEnv, input: SlackBindingInput): Pr
   const { session, identity, tenantID, audit } = input
   try {
     const agentID = env.TENANCY ? await defaultAgentID(env.TENANCY, tenantID) : null
-    const binding = agentID
+    const binding = signIn.binding(Boolean(agentID)) === "write"
       ? await writeAuthBinding(env, {
           sessionID: session.id,
           tenantID,
-          agentID,
+          agentID: required(agentID),
           slackTeamID: identity.teamID,
           userID: session.userId,
         })
       : null
-    if (!binding) audit({ event: "auth.slack.binding_failed", teamID: identity.teamID, tenantID })
+    if (signIn.binding(Boolean(agentID), binding ? 1 : 0) === "bindingFailed") audit({ event: "auth.slack.binding_failed", teamID: identity.teamID, tenantID })
   } catch {
     audit({ event: "auth.slack.binding_failed", teamID: identity.teamID, tenantID })
   }
@@ -481,12 +494,12 @@ async function createSlackSession(
   const context = await createAuth(env, hooks).$context
   const user = await resolveSlackUser(context, identity)
   if (!user) {
-    return refuse(audit, 403, "email_unverified", { teamID: identity.teamID, tenantID })
+    return refuse(audit, "email_unverified", { teamID: identity.teamID, tenantID })
   }
   const session = await context.internalAdapter.createSession(user.id)
   const headers = new Headers({ location: "/", "set-cookie": await sessionCookie(context, session.token) })
   audit({ event: "auth.slack.signed_in", teamID: identity.teamID, tenantID })
-  return new Response(null, { status: 303, headers })
+  return new Response(null, { status: signIn.status("signedIn"), headers })
 }
 
 // ── Routes ─────────────────────────────────────────────────────
@@ -510,20 +523,20 @@ interface SlackSetup {
 
 function refuse(
   audit: SlackAuditSink,
-  status: number,
   reason: SlackAuditReason,
   extra: { teamID?: string; tenantID?: string } = {},
 ): Response {
+  const status = signIn.status(reason)
   audit({ event: "auth.slack.refused", reason, status, ...extra })
   return Response.json({ error: "Slack sign-in was refused", reason }, { status })
 }
 
 function methodNotAllowed(allow: string): Response {
-  return Response.json({ error: "method not allowed" }, { status: 405, headers: { allow } })
+  return Response.json({ error: "method not allowed" }, { status: signIn.status("method"), headers: { allow } })
 }
 
 function inert(): Response {
-  return Response.json({ error: "Slack sign-in is not configured", configured: false }, { status: 501 })
+  return Response.json({ error: "Slack sign-in is not configured", configured: false }, { status: signIn.status("inert") })
 }
 
 /** Resolve config + client secret + state secret, or the inert/refusal response. */
@@ -533,15 +546,16 @@ async function slackSetup(
   audit: SlackAuditSink,
 ): Promise<SlackSetup | Response> {
   const config = slackConfig(env)
-  if (!config) return inert()
+  if (signIn.setup(Boolean(config)) === "inert") return inert()
   const clientSecret = await (deps.readClientSecret ?? readSlackClientSecret)(env)
-  if (!clientSecret) return inert()
-  if (!env.BETTER_AUTH_SECRET) return refuse(audit, 503, "auth_unavailable")
-  return { config, clientSecret, authSecret: env.BETTER_AUTH_SECRET }
+  const action = signIn.setup(true, clientSecret ? 1 : 0, Boolean(clientSecret && env.BETTER_AUTH_SECRET))
+  if (action === "inert") return inert()
+  if (action === "auth_unavailable") return refuse(audit, action)
+  return { config: required(config), clientSecret: required(clientSecret), authSecret: required(env.BETTER_AUTH_SECRET) }
 }
 
 function authUnavailable(error: unknown, audit: SlackAuditSink): Response {
-  if (error instanceof AuthConfigError) return refuse(audit, 503, "auth_unavailable")
+  if (error instanceof AuthConfigError) return refuse(audit, "auth_unavailable")
   throw error
 }
 
@@ -578,8 +592,8 @@ type SlackRouteContext = {
 async function startRoute(route: SlackRouteContext): Promise<Response> {
   const { url, env, deps, setup, audit } = route
   const requested = url.searchParams.get("redirect_uri")
-  const redirectURI = requested === null ? setup.config.redirectURI : allowedRedirect(setup.config, requested)
-  if (!redirectURI) return refuse(audit, 400, "redirect_not_allowed")
+  const redirectURI = selectRedirect(setup.config, requested?.trim())
+  if (signIn.start(Boolean(redirectURI)) !== "reserve") return refuse(audit, "redirect_not_allowed")
 
   let context: SlackAuthContext
   try {
@@ -590,11 +604,12 @@ async function startRoute(route: SlackRouteContext): Promise<Response> {
 
   const nonce = slackStateNonce()
   const expiresAt = (deps.now?.() ?? Date.now()) + SLACK_STATE_TTL_MS
-  if (!(await reserveState(context, nonce, expiresAt))) return refuse(audit, 503, "state_unavailable")
-  const state = await signSlackState(setup.authSecret, { nonce, expiresAt, redirectURI })
-  const location = await slackProvider(deps, setup).authorizeURL({ state, redirectURI })
+  const reserved = await reserveState(context, nonce, expiresAt)
+  if (signIn.start(true, reserved ? 1 : 0) !== "signAuthorize") return refuse(audit, "state_unavailable")
+  const state = await signSlackState(setup.authSecret, { nonce, expiresAt, redirectURI: required(redirectURI) })
+  const location = await slackProvider(deps, setup).authorizeURL({ state, redirectURI: required(redirectURI) })
   return new Response(null, {
-    status: 302,
+    status: signIn.status("signAuthorize"),
     headers: { location, "set-cookie": stateCookie(secureCookie(env), nonce) },
   })
 }
@@ -614,17 +629,20 @@ async function completeSignIn(
   audit: SlackAuditSink,
 ): Promise<Response> {
   let tenantID: string | undefined
+  let outcome: -1 | 0 | 1
   try {
     tenantID = await tenantForTeam(env, identity.teamID)
+    outcome = tenantID ? 1 : 0
   } catch {
-    return refuse(audit, 503, "tenancy_unavailable", { teamID: identity.teamID })
+    outcome = -1
   }
-  if (!tenantID) return refuse(audit, 403, "team_unknown", { teamID: identity.teamID })
+  const action = signIn.tenant(outcome)
+  if (action !== "lookup") return refuse(audit, action, { teamID: identity.teamID })
   try {
-    return await createSlackSession(env, identity, tenantID, audit)
+    return await createSlackSession(env, identity, required(tenantID), audit)
   } catch (error) {
-    if (error instanceof AuthConfigError) return refuse(audit, 503, "auth_unavailable", { teamID: identity.teamID })
-    return refuse(audit, 503, "session_failed", { teamID: identity.teamID, tenantID })
+    if (error instanceof AuthConfigError) return refuse(audit, "auth_unavailable", { teamID: identity.teamID })
+    return refuse(audit, "session_failed", { teamID: identity.teamID, tenantID })
   }
 }
 
@@ -646,19 +664,15 @@ async function checkedCallbackState(
 ): Promise<CallbackState> {
   const { url, audit } = input
   const verified = await verifySlackState(setup.authSecret, url.searchParams.get("state"), now)
-  if (!verified.ok) return { ok: false, response: refuse(audit, 400, verified.reason) }
+  if (!verified.ok) return { ok: false, response: refuse(audit, verified.reason) }
   const state = verified.state
-  if (allowedRedirect(setup.config, state.redirectURI) !== state.redirectURI) {
-    return { ok: false, response: refuse(audit, 400, "redirect_not_allowed") }
-  }
-  const echoed = url.searchParams.get("redirect_uri")
-  if (echoed !== null && echoed !== state.redirectURI) {
-    return { ok: false, response: refuse(audit, 400, "redirect_mismatch") }
-  }
+  const allowed = allowedRedirect(setup.config, state.redirectURI) === state.redirectURI
+  const echoed = allowed ? url.searchParams.get("redirect_uri") : null
+  const action = signIn.callback(allowed, echoed === null || echoed === state.redirectURI)
+  if (action !== "cookie") return { ok: false, response: refuse(audit, action) }
   const bound = cookieValue(input.request, STATE_COOKIE)
-  if (!bound || !constantTimeEqual(bound, state.nonce)) {
-    return { ok: false, response: refuse(audit, 400, "state_mismatch") }
-  }
+  const next = signIn.callback(true, true, bound && constantTimeEqual(bound, state.nonce) ? 1 : 0)
+  if (next !== "consume") return { ok: false, response: refuse(audit, next) }
   return { ok: true, state }
 }
 
@@ -673,25 +687,22 @@ async function consumeState(context: SlackAuthContext, nonce: string): Promise<C
   }
 }
 
-function consumptionRefusal(audit: SlackAuditSink, consumed: Exclude<Consumed, "ok">): Response {
-  return consumed === "replayed"
-    ? refuse(audit, 400, "state_replayed")
-    : refuse(audit, 503, "state_unavailable")
-}
-
 /** Exchange the spent state's code and sign the identity in. */
 async function exchangeAndSignIn(
   input: CallbackInput,
   setup: SlackSetup,
   state: SlackState,
+  consumed: Consumed,
 ): Promise<Response> {
   const { url, env, deps, audit } = input
-  if (url.searchParams.has("error")) return refuse(audit, 400, "provider_error")
-  const code = url.searchParams.get("code")
-  if (!code) return refuse(audit, 400, "code_missing")
-  const identity = await slackProvider(deps, setup).exchange({ code, redirectURI: state.redirectURI })
-  if (!identity) return refuse(audit, 502, "exchange_failed")
-  return completeSignIn(env, identity, audit)
+  const error = consumed === "ok" && url.searchParams.has("error")
+  const code = consumed === "ok" && !error ? url.searchParams.get("code") : null
+  const action = signIn.spent(consumed, error, Boolean(code))
+  if (action !== "exchange") return refuse(audit, action)
+  const identity = await slackProvider(deps, setup).exchange({ code: required(code), redirectURI: state.redirectURI })
+  const next = signIn.spent(consumed, error, true, identity ? 1 : 0)
+  if (next !== "tenant") return refuse(audit, next)
+  return completeSignIn(env, required(identity), audit)
 }
 
 async function callbackRoute(route: SlackRouteContext): Promise<Response> {
@@ -707,8 +718,7 @@ async function callbackRoute(route: SlackRouteContext): Promise<Response> {
     return authUnavailable(error, audit)
   }
   const consumed = await consumeState(context, checked.state.nonce)
-  if (consumed !== "ok") return consumptionRefusal(audit, consumed)
-  return exchangeAndSignIn(input, setup, checked.state)
+  return exchangeAndSignIn(input, setup, checked.state, consumed)
 }
 
 /** Fixed dispatcher entry: route /api/auth/slack[/start|/callback]. */
@@ -719,14 +729,14 @@ export async function handleSlackAuthRoute(
 ): Promise<Response> {
   const url = new URL(request.url)
   const slackEnv = env as SlackAuthEnv
-  const start = url.pathname === SLACK_ROUTE || url.pathname === `${SLACK_ROUTE}/start`
-  if (!start && url.pathname !== `${SLACK_ROUTE}/callback`) {
-    return Response.json({ error: "not found" }, { status: 404 })
+  const action = signIn.route(url.pathname, request.method)
+  if (action === "missing") {
+    return Response.json({ error: "not found" }, { status: signIn.status("missing") })
   }
-  if (request.method !== "GET") return methodNotAllowed("GET")
+  if (action === "method") return methodNotAllowed("GET")
   const audit = deps.audit ?? defaultAudit
   const setup = await slackSetup(slackEnv, deps, audit)
   if (setup instanceof Response) return setup
   const route: SlackRouteContext = { request, url, env: slackEnv, deps, setup, audit }
-  return start ? startRoute(route) : callbackRoute(route)
+  return action === "start" ? startRoute(route) : callbackRoute(route)
 }

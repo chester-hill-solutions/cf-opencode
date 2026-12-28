@@ -1,0 +1,55 @@
+namespace aboiteau.backend
+
+// Actor admission (including refusal logging) runs first via slack_auth.
+priv fn slack_access_target(doc: std.json.Value) -> str {
+    let key = ca_field_string(doc, "key")
+    let .Some(agent) = parse_conversation_key_text(key) else { return r#""allowed""# }
+    let channel = ca_field_string(doc, "channel") ?? ""
+    if !ca_truthy_field(doc, "user") || channel.is_empty() ||
+        !(key ?? "").starts_with("${agent_key_prefix_text(agent)}${channel}:") {
+        return r#""denied""#
+    }
+    std.json.encode(agent)
+}
+
+// Request native includes() only when reached: malformed lists can throw.
+priv fn slack_access_policy(doc: std.json.Value) -> str {
+    if ca_truthy_field(doc, "nullPolicy") { return "allowed" }
+    if !ca_truthy_field(doc, "principal") || !ca_truthy_field(doc, "sameTeam") { return "denied" }
+    let .Some(bound) = ca_field_bool(doc, "bound") else { return "bindings" }
+    if !bound || !ca_truthy_field(doc, "configured") { return "denied" }
+    let .Some(channel) = ca_field_bool(doc, "channelListed") else { return "channels" }
+    if !channel || (ca_truthy_field(doc, "dm") && !ca_truthy_field(doc, "allowDMs")) { return "denied" }
+    match ca_field_string(doc, "mode") ?? "" {
+        "members" => {},
+        "selected" => {
+            let .Some(user) = ca_field_bool(doc, "userListed") else { return "users" }
+            if !user { return "denied" }
+        },
+        _ => { return "denied" }
+    }
+    match ca_field_string(doc, "phase") ?? "" {
+        "approval" | "intake" => "allowed",
+        _ => "membership"
+    }
+}
+
+priv fn slack_access_plan(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let plan = match ca_field_string(doc, "step") ?? "" {
+        "target" => slack_access_target(doc),
+        "policy" => std.json.encode(slack_access_policy(doc)),
+        "member" => match ca_field_bool(doc, "member") {
+            .Some(true) => r#""allowed""#,
+            .Some(false) => r#""denied""#,
+            .None => r#""retry""#
+        },
+        _ => { return -2 }
+    }
+    write_text(plan, mut out)
+}
+
+@export("slack_access_plan")
+pub fn wasm_slack_access_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_access_plan(input, mut out)
+}

@@ -1,13 +1,11 @@
 import { sha256Hex } from "../control-auth"
 import { installGitEgress } from "../git-egress-startup"
-import { isBrokerTurn } from "../provider-channel/broker-key"
 import { PROVIDER_PROXY_HOST } from "../provider-egress"
-import { isProviderAccount } from "../agent-provider-store"
 import { BROWSER_CONTAINER_ENV } from "../browser-mcp"
 import { internetPolicy, type InternetPolicy } from "../internet-policy"
 import type { HarnessSettings } from "../settings"
-import { parseConversationKey } from "../tenancy"
 import { policyHash, type WorkspaceEgressScope } from "../workspace-egress"
+import { conversationInternetBackend as backend } from "../blood/api-conversation-internet"
 
 type Container = NonNullable<DurableObjectState["container"]>
 type Binding = Pick<Container, "running" | "inspect">
@@ -15,117 +13,179 @@ type Platform = { container(): Binding | undefined; transportEnabled(): boolean 
 type Workspace = { key?: string; settings(): Promise<HarnessSettings>; platform: Platform }
 type Handlers = Pick<Container, "interceptAllOutboundHttp" | "interceptOutboundHttps">
 type Loopback = (options: { props: WorkspaceEgressScope }) => Fetcher
-const label = "internet-policy"
-const ca = "/etc/cloudflare/certs/cloudflare-containers-ca.crt"
-const filteredEntrypoint = [
-  "/bin/sh", "-ec",
-  `cp ${ca} /usr/local/share/ca-certificates/cloudflare-containers-ca.crt && update-ca-certificates && exec /app/entrypoint.sh`,
-]
 
-function workspaceAgent(key: string | undefined) {
-  return isProviderAccount(key) ? undefined : parseConversationKey(key)
+let cachedConstants: ReturnType<typeof backend.conversationInternetConstants> | undefined
+function internetConstants() {
+  return cachedConstants ??= backend.conversationInternetConstants()
 }
 
 function checkSupport(container: Binding | undefined, hosted: boolean) {
-  if (!container || hosted || typeof container.inspect !== "function") {
-    throw new Error("Restricted Internet requires native Cloudflare Container enforcement")
-  }
+  const containerPresent = Boolean(container)
+  const inspectIsFunction = containerPresent && !hosted
+    ? typeof (container as Binding).inspect === "function"
+    : false
+  const gate = backend.conversationInternetSupportGate({ containerPresent, hosted, inspectIsFunction })
+  if (gate.error) throw new Error(gate.error)
+}
+
+function labelMismatch(observed: unknown, expected: string | undefined) {
+  return backend.conversationInternetLabelMismatch({
+    observedPresent: observed !== undefined,
+    observed: observed === undefined ? null : observed,
+    expectedPresent: expected !== undefined,
+    expected: expected ?? "",
+  }).mismatch
+}
+
+async function brokerLabelMismatch(observed: unknown, key: string) {
+  return labelMismatch(observed, await sha256Hex(key))
 }
 
 async function installFilter(ctx: Pick<DurableObjectState, "exports">, container: Handlers, props: WorkspaceEgressScope) {
-  const handler: Loopback | undefined = Reflect.get(ctx.exports, "WorkspaceEgress")
-  if (typeof handler !== "function" || !container.interceptAllOutboundHttp || !container.interceptOutboundHttps) {
-    throw new Error("Internet filtering unsupported on this runtime")
-  }
-  const interceptor = handler({ props })
-  await container.interceptAllOutboundHttp(interceptor)
-  await container.interceptOutboundHttps("*", interceptor)
+  const handler: Loopback | undefined = Reflect.get(ctx.exports, internetConstants().filterHandler)
+  const handlerIsFunction = typeof handler === "function"
+  const interceptAll = handlerIsFunction ? Boolean(container.interceptAllOutboundHttp) : false
+  const interceptHttps = handlerIsFunction && interceptAll ? Boolean(container.interceptOutboundHttps) : false
+  const plan = backend.conversationInternetFilterPlan({ handlerIsFunction, interceptAll, interceptHttps })
+  if (plan.error) throw new Error(plan.error)
+  let interceptor: Fetcher | undefined
+  if (plan.effects[0] === "interceptor") interceptor = (handler as Loopback)({ props })
+  if (plan.effects[1] === "intercept_all") await container.interceptAllOutboundHttp(interceptor as Fetcher)
+  if (plan.effects[2] === "intercept_https") await container.interceptOutboundHttps(plan.httpsHost, interceptor as Fetcher)
 }
-
-const brokerLabel = "provider-broker"
 
 async function installBroker(ctx: Pick<DurableObjectState, "exports">, container: Container,
   options: ContainerStartupOptions, scope: { key: string; policies: InternetPolicy[]; hosted: boolean }): Promise<ContainerStartupOptions> {
   const { key, policies, hosted } = scope
   checkSupport(container, hosted)
   const token = options.env?.CONTROL_TOKEN
-  const handler: ((input: { props: { key: string } }) => Fetcher) | undefined = Reflect.get(ctx.exports, "BrokerEgress")
-  if (!token || policies.length || typeof handler !== "function" || !container.interceptOutboundHttp) {
-    throw new Error("Native provider isolation unavailable")
+  const handler: ((input: { props: { key: string } }) => Fetcher) | undefined =
+    Reflect.get(ctx.exports, internetConstants().brokerHandler)
+  const handlerIsFunction = typeof handler === "function"
+  const interceptOutboundHttp = Boolean(token) && policies.length === 0 && handlerIsFunction
+    ? Boolean(container.interceptOutboundHttp)
+    : false
+  const gate = backend.conversationInternetBrokerGate({
+    token: token === undefined ? null : token,
+    policyCount: policies.length,
+    handlerIsFunction,
+    interceptOutboundHttp,
+  })
+  if (gate.error) throw new Error(gate.error)
+  await container.interceptOutboundHttp(PROVIDER_PROXY_HOST,
+    (handler as (input: { props: { key: string } }) => Fetcher)({ props: { key } }))
+  return {
+    ...options,
+    env: { ...(options.env ?? {}), [gate.envKey]: token as string },
+    enableInternet: gate.enableInternet,
+    labels: { ...options.labels, [gate.brokerLabel]: await sha256Hex(key) },
   }
-  await container.interceptOutboundHttp(PROVIDER_PROXY_HOST, handler({ props: { key } }))
-  return { ...options, env: { ...(options.env ?? {}), CONTROL_TOKEN: token }, enableInternet: false,
-    labels: { ...options.labels, [brokerLabel]: await sha256Hex(key) } }
 }
 
 async function verifyBroker(key: string, settings: HarnessSettings, platform: Platform) {
   const container = platform.container()
   checkSupport(container, platform.transportEnabled())
-  if (internetPolicy(settings).length) throw new Error("Workspace Internet policy changed")
-  if (container?.running && (await container.inspect())?.labels?.[brokerLabel] !== await sha256Hex(key)) {
-    throw new Error("Running provider isolation unavailable")
+  const policies = internetPolicy(settings)
+  const policyGate = backend.conversationInternetBrokerVerifyGate({ policyCount: policies.length })
+  if (policyGate.error) throw new Error(policyGate.error)
+  if (container?.running) {
+    const current = await container.inspect()
+    const observed = current?.labels?.[internetConstants().brokerLabel]
+    if (await brokerLabelMismatch(observed, key)) throw new Error(internetConstants().brokerRunningError)
   }
   return false
 }
 
 /** Chromium runs outside the workspace interceptor, so the same host rules cannot be guaranteed. */
 function withoutExternalBrowser(options: ContainerStartupOptions): ContainerStartupOptions {
-  if (!options.env) return options
-  if (options.env.CRAB_BROWSER_REQUIRED === "1") {
-    throw new Error("A required Crab browser is incompatible with restricted workspace Internet")
+  const envPresent = Boolean(options.env)
+  if (!envPresent) {
+    backend.conversationInternetBrowserPlan({
+      envPresent: false, envKeys: [], required: null, names: [],
+    })
+    return options
   }
-  const env = { ...options.env }
-  for (const name of BROWSER_CONTAINER_ENV) delete env[name]
-  return { ...options, env }
+  const required = (options.env as Record<string, unknown>).CRAB_BROWSER_REQUIRED
+  const gate = backend.conversationInternetBrowserPlan({
+    envPresent: true, envKeys: [], required, names: [],
+  })
+  if (gate.action === "error") throw new Error(gate.error)
+  const copy = { ...(options.env as Record<string, unknown>) }
+  const plan = backend.conversationInternetBrowserPlan({
+    envPresent: true,
+    envKeys: Object.keys(copy),
+    required: null,
+    names: [...BROWSER_CONTAINER_ENV],
+  })
+  const next: Record<string, unknown> = {}
+  for (const name of plan.keys) next[name] = copy[name]
+  return { ...options, env: next as ContainerStartupOptions["env"] }
 }
 
 /** Called for every native start, including boot from a filesystem snapshot. */
 export async function workspaceStartupOptions(ctx: Pick<DurableObjectState, "exports">, container: Container,
   workspace: Workspace, options: ContainerStartupOptions): Promise<ContainerStartupOptions> {
-  const agent = workspaceAgent(workspace.key)
-  if (!agent) return options
+  const keyPlan = backend.conversationInternetKeyPlan({ key: workspace.key })
+  if (!keyPlan.workspace) return options
   // The container gets a short-lived scoped git grant, never the agent token.
   const gitProxyToken = workspace.key
     ? await installGitEgress(ctx, container, workspace.key, "fetch").catch(() => undefined)
     : undefined
-  const withGit = gitProxyToken ? { ...options, env: { ...(options.env ?? {}), GIT_PROXY_TOKEN: gitProxyToken } } : options
-  return policyStartupOptions({ ctx, container, workspace, agent, options: withGit })
-}
-
-async function policyStartupOptions({ ctx, container, workspace, agent, options }: {
-  ctx: Pick<DurableObjectState, "exports">; container: Container; workspace: Workspace
-  agent: NonNullable<ReturnType<typeof workspaceAgent>>; options: ContainerStartupOptions
-}): Promise<ContainerStartupOptions> {
+  if (gitProxyToken) options = { ...options, env: { ...(options.env ?? {}), GIT_PROXY_TOKEN: gitProxyToken } }
   const policies = internetPolicy(await workspace.settings())
-  if (workspace.key && isBrokerTurn(workspace.key)) {
-    return installBroker(ctx, container, withoutExternalBrowser(options), { key: workspace.key, policies, hosted: workspace.platform.transportEnabled() })
+  const keyTruthy = Boolean(workspace.key)
+  let broker = false
+  if (keyTruthy) {
+    broker = backend.conversationInternetKeyPlan({ key: workspace.key }).broker
   }
-  if (!policies.length) return options
+  const startup = backend.conversationInternetStartupPlan({ broker, policies })
+  if (startup.action === "broker") {
+    return installBroker(ctx, container, withoutExternalBrowser(options), {
+      key: workspace.key as string, policies, hosted: workspace.platform.transportEnabled(),
+    })
+  }
+  if (startup.action === "unchanged") return options
   checkSupport(container, workspace.platform.transportEnabled())
   const hash = await policyHash(policies)
-  const restricted = { ...withoutExternalBrowser(options), enableInternet: false, labels: { ...options.labels, [label]: hash } }
-  if (policies.some(policy => policy.mode === "off")) return restricted
-  await installFilter(ctx, container, { agent, policyHash: hash })
-  return { ...restricted, entrypoint: filteredEntrypoint }
+  const restricted = {
+    ...withoutExternalBrowser(options),
+    enableInternet: startup.enableInternet,
+    labels: { ...options.labels, [startup.policyLabel]: hash },
+  }
+  if (startup.hasOff) return restricted
+  await installFilter(ctx, container, { agent: keyPlan.agent as WorkspaceEgressScope["agent"], policyHash: hash })
+  return { ...restricted, entrypoint: startup.entrypoint }
 }
 
 async function runningPolicyChanged(container: Binding | undefined, policies: InternetPolicy[], hosted: boolean) {
   if (policies.length) checkSupport(container, hosted)
-  if (!container?.running || !container.inspect) return false
-  const current = await container.inspect()
-  if (!current && policies.length) throw new Error("Cannot verify running workspace Internet policy")
-  const expected = policies.length ? await policyHash(policies) : undefined
-  return current?.labels?.[label] !== expected
+  const containerPresent = Boolean(container)
+  const running = containerPresent && Boolean((container as Binding).running)
+  const inspectPresent = running && Boolean((container as Binding).inspect)
+  const gate = backend.conversationInternetRunningGate({ containerPresent, running, inspectPresent })
+  if (gate.action === "return_false") return false
+  const current = await (container as Binding).inspect()
+  const verify = backend.conversationInternetRunningVerify({
+    currentTruthy: Boolean(current),
+    policyCount: policies.length,
+  })
+  if (verify.error) throw new Error(verify.error)
+  const expected = verify.hashRequired ? await policyHash(policies) : undefined
+  return labelMismatch(current?.labels?.[internetConstants().policyLabel], expected)
 }
 
 /** Cloudflare applies enableInternet at boot. Never infer the running policy from settings alone. */
 export function internetChanged(key: string, settings: HarnessSettings, platform: Platform) {
-  if (isBrokerTurn(key)) return verifyBroker(key, settings, platform)
-  if (!workspaceAgent(key)) return false
+  const keyPlan = backend.conversationInternetKeyPlan({ key })
+  if (keyPlan.broker) return verifyBroker(key, settings, platform)
+  if (!keyPlan.workspace) return false
   return runningPolicyChanged(platform.container(), internetPolicy(settings), platform.transportEnabled())
 }
 
 export async function assertWarmInternet({ key, settings, platform }: Workspace) {
-  if (!key || !workspaceAgent(key)) return
-  if (await internetChanged(key, await settings(), platform)) throw new Error("Workspace Internet changed. Restart required.")
+  const keyPlan = backend.conversationInternetKeyPlan({ key })
+  if (!key || !keyPlan.workspace) return
+  if (await internetChanged(key, await settings(), platform)) {
+    throw new Error(internetConstants().restartRequiredError)
+  }
 }

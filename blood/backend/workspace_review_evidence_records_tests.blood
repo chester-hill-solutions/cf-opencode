@@ -1,0 +1,395 @@
+namespace aboiteau.backend
+
+test "review evidence composes pending records and slices checks to 64" {
+    let composed = match wre_compose(wre_composition()) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    assert composed.delivery == "pending"
+    assert composed.commentID == .None
+    assert composed.commentURL == .None
+    assert composed.attempts == 0.0
+    assert composed.publishedAt == 1700000000000.0
+    assert composed.updatedAt == 1700000000001.0
+
+    // More than 64 checks are sliced before parsing; the 65th invalid entry is ignored.
+    let sixty_four = wre_many_checks(64)
+    let first = sixty_four[0..sixty_four.len() - 1].clone()
+    let with_invalid_tail = "${first},{\"bogus\":true}]"
+    let sliced = match wre_compose(wre_composition_checks(with_invalid_tail)) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert sliced.checks.len() == 64
+
+    // 65 valid checks also settle at 64.
+    let sixty_five = match wre_compose(wre_composition_checks(wre_many_checks(65))) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert sixty_five.checks.len() == 64
+
+    // Zero checks is allowed.
+    let zero = match wre_compose(wre_composition_checks("[]")) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert zero.checks.len() == 0
+
+    // Extra input fields are ignored by the TypeScript object read.
+    let with_extra = wre_composition().replace(r#""now":1700000000001}"#, r#""now":1700000000001,"extra":true}"#)
+    assert wre_compose(with_extra) is .Some
+
+    // Missing, null and non-array fields fail through the single record parser.
+    assert wre_compose(wre_composition().replace(r#","now":1700000000001"#, "")) == .None
+    assert wre_compose(wre_composition().replace(r#""now":1700000000001"#, r#""now":null"#)) == .None
+    assert wre_compose(wre_composition().replace(r#""now":1700000000001"#, r#""now":-1"#)) == .None
+    assert wre_compose(wre_composition().replace(r#""checksState":"available""#, r#""checksState":"partial""#)) == .None
+    assert wre_compose(wre_composition().replace(r#""checks":[__CHECK__]"#.replace("__CHECK__", wre_check()), r#""checks":null"#)) == .None
+    assert wre_compose(wre_composition().replace(r#""checks":[__CHECK__]"#.replace("__CHECK__", wre_check()), r#""checks":{}"#)) == .None
+    assert wre_compose(wre_composition().replace(r#""commit":"__COMMIT__""#.replace("__COMMIT__", wre_commit()), r#""commit":"short""#)) == .None
+    assert wre_compose(r#"null"#) == .None
+    assert wre_compose(r#"[]"#) == .None
+    let bad_check = wre_composition_checks("[{\"bogus\":true}]")
+    assert wre_compose(bad_check) == .None
+}
+
+test "review evidence check argv validation matches parseWorkspaceCheckArgv" {
+    assert wre_argv(r#"["bun","test","test/example.test.ts"]"#) is .Some
+    let with_later_empty = wre_argv(r#"["bun","","--flag","–dash"]"#)
+    assert with_later_empty is .Some
+    match with_later_empty {
+        .Some(v) => { assert v.len() == 4 && v[1] == "" && v[2] == "--flag" },
+        .None => { assert false }
+    }
+
+    let max_args: str = "["
+    for i in 0..64 {
+        if i > 0 { max_args.push(",") }
+        max_args.push("\"a\"")
+    }
+    max_args.push("]")
+    assert wre_argv(max_args) is .Some
+    assert wre_argv(max_args.replace("]", ",\"a\"]")) == .None
+    assert wre_argv("[]") == .None
+
+    let bad_shapes: [str; 8] = [
+        "null", "true", "1", r#""bun""#, "{}",
+        r#"["bun",1]"#, r#"["bun",null]"#, r#"["bun",["test"]]"#,
+    ]
+    for value in bad_shapes {
+        assert wre_argv(value) == .None
+    }
+
+    assert wre_argv(r#"[""]"#) == .None
+    assert wre_argv(r#"["-bun"]"#) == .None
+    assert wre_argv(r#"["--"]"#) == .None
+    assert wre_argv(r#"[" "]"#) is .Some
+
+    let arg2048 = "x".repeat(2048)
+    assert wre_argv("[\"${arg2048}\"]") is .Some
+    assert wre_argv("[\"${arg2048}x\"]") == .None
+    let emoji1024 = "😀".repeat(1024)
+    assert utf16_length(emoji1024) == 2048
+    assert wre_argv("[\"${emoji1024}\"]") is .Some
+    assert wre_argv("[\"${emoji1024}x\"]") == .None
+
+    // 2 * 4096 bytes = 8192 bytes is allowed; one more byte is refused.
+    assert wre_argv("[\"${emoji1024}\",\"${emoji1024}\"]") is .Some
+    assert wre_argv("[\"${emoji1024}\",\"${emoji1024}\",\"x\"]") == .None
+
+    let controls: [str; 6] = [
+        r#"["a\u0000b"]"#, r#"["a\u001fb"]"#, r#"["a\u007fb"]"#,
+        r#"["a\nb"]"#, r#"["a\tb"]"#, r#"["a\rb"]"#,
+    ]
+    for value in controls {
+        assert wre_argv(value) == .None
+    }
+    assert wre_argv(r#"["ab"]"#) is .Some
+    assert wre_argv(r#"["a b"]"#) is .Some
+
+    // Invalid argv inside an otherwise valid record still refuses the record.
+    let bad_record = wre_record_with_checks("[__CHECK__]".replace("__CHECK__",
+        wre_check_full(wre_check_request_id(), r#"["-bad"]"#, "completed", "null", "null", "null", "null", "null")))
+    assert wre_parse(bad_record) == .None
+}
+
+test "review evidence summary exposes a comment URL only when delivered" {
+    let delivered_record = wre_record()
+        .replace(r#""delivery":"pending""#, r#""delivery":"delivered""#)
+        .replace(r#""commentID":null"#, r#""commentID":41"#)
+        .replace(r#""commentURL":null"#, r#""commentURL":"__URL__""#.replace("__URL__", "${wre_repository()}/issues/5#issuecomment-41"))
+        .replace(r#""attempts":0"#, r#""attempts":1"#)
+    let delivered = match wre_parse(delivered_record) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    let summary = review_evidence_summarize(delivered)
+    assert summary.state == "delivered"
+    assert summary.commit == wre_commit()
+    assert summary.tree == wre_tree()
+    assert summary.commentURL == .Some("${wre_repository()}/issues/5#issuecomment-41")
+    assert std.json.encode<ReviewEvidenceSummaryOut>(summary) ==
+        r#"{"state":"delivered","commit":"__COMMIT__","tree":"__TREE__","commentURL":"__REPO__/issues/5#issuecomment-41"}"#
+            .replace("__COMMIT__", wre_commit()).replace("__TREE__", wre_tree()).replace("__REPO__", wre_repository())
+
+    let failed = match wre_parse(delivered_record.replace(r#""delivery":"delivered""#, r#""delivery":"failed""#)) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert review_evidence_summarize(failed).state == "failed"
+    assert review_evidence_summarize(failed).commentURL == .None
+
+    let pending_record = match wre_parse(wre_record()) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    assert review_evidence_summarize(pending_record).commentURL == .None
+
+    let delivered_null_url = delivered_record.replace(r#""commentURL":"__URL__""#.replace("__URL__", "${wre_repository()}/issues/5#issuecomment-41"), r#""commentURL":null"#)
+    let parsed_null = match wre_parse(delivered_null_url) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    assert review_evidence_summarize(parsed_null).commentURL == .None
+
+    let expected = r#"{"ok":true,"error":"","value":{"state":"delivered","commit":"__COMMIT__","tree":"__TREE__","commentURL":"__REPO__/issues/5#issuecomment-41"}}"#
+        .replace("__COMMIT__", wre_commit()).replace("__TREE__", wre_tree()).replace("__REPO__", wre_repository())
+    assert wre_summary_abi_text(delivered_record) == expected
+    let failed_record = delivered_record.replace(r#""delivery":"delivered""#, r#""delivery":"failed""#)
+    let failed_expected = r#"{"ok":true,"error":"","value":{"state":"failed","commit":"__COMMIT__","tree":"__TREE__","commentURL":null}}"#
+        .replace("__COMMIT__", wre_commit()).replace("__TREE__", wre_tree())
+    assert wre_summary_abi_text(failed_record) == failed_expected
+    assert wre_summary_abi_text(r#"{"bad":true}"#) ==
+        r#"{"ok":false,"error":"Publication metadata is invalid.","value":{"state":"","commit":"","tree":"","commentURL":null}}"#
+}
+
+test "review evidence comment binds revision identity and pull request links" {
+    let record = match wre_parse(wre_record()) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    let body = review_evidence_format_comment(record)
+    let marker = "<!-- aboiteau-review-evidence:${wre_request_id()}:${wre_commit()} -->"
+    assert body.split("\n")[0] == marker
+    for value in [wre_base(), wre_commit(), wre_tree(), wre_request_id(),
+        "[#5](${wre_repository()}/pull/5)",
+        "[Files changed](${wre_repository()}/pull/5/files)",
+        "2023-11-14T22:13:20.000Z"] {
+        assert body.contains(value)
+    }
+
+    let expected_lines: Vec<str> = [
+        marker,
+        "",
+        "## Aboiteau review evidence",
+        "",
+        "Bound to the exact revision below. Results do not carry over to a later head.",
+        "",
+        "- Repository: ${wre_repository()}",
+        "- Base: `master` at `${wre_base()}`",
+        "- Head commit: `${wre_commit()}`",
+        "- Tree: `${wre_tree()}`",
+        "- Pull request: [#5](${wre_repository()}/pull/5) · [Files changed](${wre_repository()}/pull/5/files)",
+        "- Publication request: `${wre_request_id()}`",
+        "- Published: 2023-11-14T22:13:20.000Z",
+        "",
+        "### Checks at this revision",
+        "",
+        "| Check | Result | Exit | Recorded | Provenance | Cleanup |",
+        "| --- | --- | --- | --- | --- | --- |",
+        "| `bun test test/example.test.ts` (22222222) | passed | 0 | 2023-11-14T22:13:21.000Z | local checker | confirmed |",
+        "",
+        "### Not verified",
+        "",
+        "- Working-tree edits: unverified",
+        "- Baseline checks: not run by the workspace checker",
+        "- Test/configuration change review: not evaluated",
+        "- Acceptance criteria: not recorded",
+        "",
+        "A later head does not inherit these results; each revision carries its own evidence.",
+    ]
+    let expected = ""
+    for i in 0..expected_lines.len() {
+        if i > 0 { expected.push("\n") }
+        expected.push(expected_lines[i].clone())
+    }
+    assert body == expected
+}
+
+test "review evidence comment escapes and bounds check cells" {
+    let escaped_check = wre_check_full(
+        wre_check_request_id(), r#"["bun","test","a|b","x`y"]"#, "completed",
+        r#""failed""#, "1", "1700000001000", r#""local_operator""#, r#""confirmed""#)
+    let escaped_record = match wre_parse(wre_record_with_checks("[__CHECK__]".replace("__CHECK__", escaped_check))) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    let escaped = review_evidence_format_comment(escaped_record)
+    assert escaped.contains("a\\|b")
+    assert escaped.contains("x'y")
+    assert escaped.contains("| failed |")
+    assert escaped.contains("local checker")
+    assert escaped.contains("confirmed")
+    assert !escaped.contains("x`y")
+
+    let queued_check = wre_check_full(
+        wre_check_request_id(), r#"["bun","test"]"#, "queued",
+        "null", "null", "null", "null", "null")
+    let queued_record = match wre_parse(wre_record_with_checks("[__CHECK__]".replace("__CHECK__", queued_check))) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    let queued = review_evidence_format_comment(queued_record)
+    assert queued.contains("| `bun test` (22222222) | queued | — | not recorded | unknown | unrecorded |")
+
+    // mdText escapes markdown metacharacters and collapses JavaScript whitespace runs.
+    assert review_evidence_md_text("a|b<c>d[e]\\f`g") == r#"a\|b\<c\>d\[e\]\\f\`g"#
+    assert review_evidence_md_text("  a\t\nb  ") == " a b "
+    assert review_evidence_md_text("a\u{00a0}\u{2003}b") == "a b"
+    assert review_evidence_md_text("plain") == "plain"
+    assert review_evidence_code_span("a  b`c") == "`a b'c`"
+    assert review_evidence_code_span("a\nb") == "`a b`"
+
+    // codeCell collapses whitespace, replaces backticks, escapes pipes, then slices UTF-16 units.
+    assert review_evidence_code_cell("a  b") == "`a b`"
+    let x240 = "x".repeat(240)
+    assert review_evidence_code_cell(x240) == "`${x240}`"
+    assert review_evidence_code_cell("${x240}y") == "`${x240}`"
+    let a239 = "a".repeat(239)
+    assert review_evidence_code_cell("${a239}|b") == "`${a239}\\`"
+    let emoji_slice = "${"x".repeat(239)}😀"
+    let sliced = review_evidence_code_cell(emoji_slice)
+    assert sliced == "`${"x".repeat(239)}\u{FFFD}`"
+
+    // Provenance other than local_operator goes through mdText.
+    let prov_check = wre_check_full(
+        wre_check_request_id(), r#"["bun"]"#, "completed", r#""passed""#, "0",
+        "1700000001000", std.json.encode<str>("p|q<r>s[t]u\\v`w"), r#""confirmed""#)
+    let prov_record = match wre_parse(wre_record_with_checks("[__CHECK__]".replace("__CHECK__", prov_check))) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    let prov_body = review_evidence_format_comment(prov_record)
+    assert prov_body.contains(r#"p\|q\<r\>s\[t\]u\\v\`w"#)
+    assert !prov_body.contains("local checker")
+
+    // argv entries are joined by a single space before codeCell normalisation.
+    let joined_check = wre_check_full(
+        wre_check_request_id(), r#"["a","","b"]"#, "completed", r#""passed""#, "0",
+        "1700000001000", r#""local_operator""#, r#""confirmed""#)
+    let joined_record = match wre_parse(wre_record_with_checks("[__CHECK__]".replace("__CHECK__", joined_check))) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert review_evidence_format_comment(joined_record).contains("| `a b` (22222222) |")
+}
+
+test "review evidence comment reports unverified revisions and bounds check lists" {
+    let empty = match wre_parse(wre_record_with_checks("[]")) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    let empty_body = review_evidence_format_comment(empty)
+    assert empty_body.contains("No retained check matches this commit and tree. This revision is unverified by retained checks.")
+    assert !empty_body.contains("| Check | Result |")
+
+    let unavailable = match wre_parse(wre_record_with_checks("[${wre_check()}]").replace(
+        r#""checksState":"available""#, r#""checksState":"unavailable""#)) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    let unavailable_body = review_evidence_format_comment(unavailable)
+    assert unavailable_body.contains("Retained check records were unavailable when this evidence was composed. Treat this revision as unverified.")
+    assert !unavailable_body.contains("test/example.test.ts")
+
+    let twenty = match wre_parse(wre_record_with_checks(wre_many_checks(20))) {
+        .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert !review_evidence_format_comment(twenty).contains("more retained checks are listed in Work.")
+    let twenty_one = match wre_parse(wre_record_with_checks(wre_many_checks(21))) {
+        .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert review_evidence_format_comment(twenty_one).contains("_1 more retained checks are listed in Work._")
+
+    let many = match wre_parse(wre_record_with_checks(wre_many_checks(25))) {
+        .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    let many_body = review_evidence_format_comment(many)
+    assert many_body.contains("5 more retained checks are listed in Work.")
+    assert utf16_length(many_body) <= 12000
+
+    let sixty_four = match wre_parse(wre_record_with_checks(wre_many_checks(64))) {
+        .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    let sixty_four_body = review_evidence_format_comment(sixty_four)
+    assert sixty_four_body.contains("44 more retained checks are listed in Work.")
+    assert utf16_length(sixty_four_body) <= 12000
+
+    // A long pull request URL pushes the rendered body past MAX_BODY; slice keeps 12000 UTF-16 units.
+    let long_url = "${wre_repository()}/pull/${"x".repeat(13000)}"
+    let long_pull = r#"{"number":5,"url":__URL__,"draft":true}"#.replace("__URL__", std.json.encode<str>(long_url))
+    let long_record_text = wre_record_full(
+        "1", std.json.encode<str>(wre_request_id()), std.json.encode<str>(wre_repository()),
+        std.json.encode<str>("aboiteau/task"), std.json.encode<str>("master"),
+        std.json.encode<str>(wre_base()), std.json.encode<str>(wre_commit()),
+        std.json.encode<str>(wre_tree()), long_pull, "1700000000000",
+        r#""available""#, "[${wre_check()}]", r#""pending""#, "null", "null", "0",
+        "1700000000000")
+    let long_record = match wre_parse(long_record_text) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    let long_body = review_evidence_format_comment(long_record)
+    assert utf16_length(long_body) == 12000
+    assert long_body.starts_with("<!-- aboiteau-review-evidence:")
+    assert !long_body.contains("A later head does not inherit these results")
+
+    let inst_ok = review_evidence_instant(.Some(1700000000000.0))
+    assert inst_ok == "2023-11-14T22:13:20.000Z"
+    assert review_evidence_instant(.Some(1.5)) == "1970-01-01T00:00:00.001Z"
+    assert review_evidence_instant(.Some(-1.5)) == "1969-12-31T23:59:59.999Z"
+    assert review_evidence_instant(.Some(0.0)) == "1970-01-01T00:00:00.000Z"
+    assert review_evidence_instant(.Some(253402300800000.0)) == "+010000-01-01T00:00:00.000Z"
+    assert review_evidence_instant(.Some(8640000000000001.0)) == "not recorded"
+    assert review_evidence_instant(.None) == "not recorded"
+}
+
+test "review evidence exports return JSON envelopes and refusal codes" {
+    let record = wre_record()
+    let composition = wre_composition()
+    let marker_input = r#"{"requestID":__RID__,"commit":__COMMIT__}"#
+        .replace("__RID__", std.json.encode<str>(wre_request_id()))
+        .replace("__COMMIT__", std.json.encode<str>(wre_commit()))
+    let failure_text = r#"{"ok":false,"error":"Publication metadata is invalid.","value":""}"#
+    let failure_record = r#"{"ok":false,"error":"Publication metadata is invalid.","value":{"schemaVersion":1.0,"requestID":"","repository":"","branch":"","baseBranch":"","base":"","commit":"","tree":"","pullRequest":{"number":0.0,"url":"","draft":false},"publishedAt":0.0,"checksState":"","checks":[],"delivery":"","commentID":null,"commentURL":null,"attempts":0.0,"updatedAt":0.0}}"#
+    let failure_summary = r#"{"ok":false,"error":"Publication metadata is invalid.","value":{"state":"","commit":"","tree":"","commentURL":null}}"#
+
+    // Exact success envelopes for the small-value wrappers.
+    assert wre_marker_abi_text(marker_input) ==
+        r#"{"ok":true,"error":"","value":"<!-- aboiteau-review-evidence:__RID__:__COMMIT__ -->"}"#
+            .replace("__RID__", wre_request_id()).replace("__COMMIT__", wre_commit())
+    assert wre_parse_abi_text(record).starts_with(r#"{"ok":true,"error":"","value":{"schemaVersion":1.0,"requestID":"__RID__""#.replace("__RID__", wre_request_id()))
+    assert wre_compose_abi_text(composition).starts_with(r#"{"ok":true,"error":"","value":{"schemaVersion":1.0,"requestID":"__RID__""#.replace("__RID__", wre_request_id()))
+    assert wre_format_abi_text(record).starts_with(r#"{"ok":true,"error":"","value":"<!-- aboiteau-review-evidence:"#)
+
+    // Semantic refusals are positive-length JSON envelopes, not -2 or -1.
+    assert wre_marker_abi_text(r#"{"requestID":"bad","commit":"__COMMIT__"}"#.replace("__COMMIT__", wre_commit())) == failure_text
+    assert wre_parse_abi_text(r#"{"bad":true}"#) == failure_record
+    assert wre_compose_abi_text(r#"{"bad":true}"#) == failure_record
+    assert wre_summary_abi_text(r#"null"#) == failure_summary
+    assert wre_format_abi_text(r#"[]"#) == failure_text
+
+    // Every raw wrapper refuses malformed JSON, empty input and malformed UTF-8 with -2.
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    let small: [u8; 256] = [0; 256]
+    assert review_evidence_marker_abi(std.bytes.of_str("{"), mut small) == -2
+    assert parse_review_evidence_record_abi(std.bytes.of_str("{"), mut small) == -2
+    assert compose_review_evidence_abi(std.bytes.of_str("{"), mut small) == -2
+    assert summarize_review_evidence_abi(std.bytes.of_str("{"), mut small) == -2
+    assert format_review_evidence_comment_abi(std.bytes.of_str("{"), mut small) == -2
+    assert review_evidence_marker_abi(std.bytes.of_str(""), mut small) == -2
+    assert parse_review_evidence_record_abi(std.bytes.of_str(""), mut small) == -2
+    assert compose_review_evidence_abi(std.bytes.of_str(""), mut small) == -2
+    assert summarize_review_evidence_abi(std.bytes.of_str(""), mut small) == -2
+    assert format_review_evidence_comment_abi(std.bytes.of_str(""), mut small) == -2
+    assert review_evidence_marker_abi(bad_utf8, mut small) == -2
+    assert parse_review_evidence_record_abi(bad_utf8, mut small) == -2
+    assert compose_review_evidence_abi(bad_utf8, mut small) == -2
+    assert summarize_review_evidence_abi(bad_utf8, mut small) == -2
+    assert format_review_evidence_comment_abi(bad_utf8, mut small) == -2
+
+    // A too-small output buffer refuses with -1 for every wrapper.
+    let tiny: [u8; 4] = [0; 4]
+    assert review_evidence_marker_abi(std.bytes.of_str(marker_input), mut tiny) == -1
+    assert parse_review_evidence_record_abi(std.bytes.of_str(std.json.encode<str>(record)), mut tiny) == -1
+    assert compose_review_evidence_abi(std.bytes.of_str(composition), mut tiny) == -1
+    assert summarize_review_evidence_abi(std.bytes.of_str(std.json.encode<str>(record)), mut tiny) == -1
+    assert format_review_evidence_comment_abi(std.bytes.of_str(std.json.encode<str>(record)), mut tiny) == -1
+
+    // Success returns the exact byte count written.
+    let out: [u8; 4096] = [0; 4096]
+    let n = review_evidence_marker_abi(std.bytes.of_str(marker_input), mut out)
+    assert n > 0
+    let written = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    assert written == wre_marker_abi_text(marker_input)
+}

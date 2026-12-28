@@ -1,0 +1,255 @@
+namespace aboiteau.backend
+
+// Narrow commit request validation from src/workspace-commit.ts.
+// The agent names the files and the message; it cannot ask for --all, amend,
+// force, or a pathspec that expands to files it did not list.
+//
+// ABI exports (input is UTF-8 JSON; malformed UTF-8/JSON returns -2,
+// an output buffer that is too small returns -1, otherwise bytes written):
+//   parse_commit_request(input, out) -> JSON envelope
+//
+// Envelopes:
+//   success: {"ok":true,"value":{"message":<str>,"paths":[<str>,...]}}
+//   failure: {"ok":false,"error":"<exact parseCommitRequest error string>"}
+//
+// Error strings (TS template literals):
+//   "invalid commit request"
+//   "message must be 1-200 printable characters"
+//   "paths must be 1-50 repository files"
+//
+// Message: WHITESPACE runs collapse to one space and the ends are trimmed;
+// the result must be non-empty, at most 200 UTF-16 code units, and printable
+// (src/printable.ts: control chars except tab/newline are refused).
+//
+// Paths: each item is trimmed; must be non-empty and at most 400 UTF-16 code
+// units; must not start with "/" or "-", contain "..", contain any of
+// * ? [ ] { } ! : \ or a control character below U+0020; must not be .git,
+// .git/..., .env, .env.*, or contain "/.env". Duplicates collapse preserving
+// the first occurrence order. The array limit (50) applies before dedupe.
+//
+// Unicode note: Blood strings are valid UTF-8 scalars. JSON input containing
+// an unpaired surrogate escape is refused with the corresponding field error
+// instead of being silently decoded to U+FFFD.
+
+pub const COMMIT_MESSAGE_LIMIT: u64 = 200
+pub const COMMIT_PATHS_LIMIT: u64 = 50
+pub const COMMIT_PATH_LIMIT: u64 = 400
+pub const COMMIT_REQUEST_KEYS: [str; 2] = ["message", "paths"]
+pub const COMMIT_FORBIDDEN: str = "*?[]{}!:\\"
+pub const COMMIT_INVALID_REQUEST: str = "invalid commit request"
+pub const COMMIT_MESSAGE_ERROR: str = "message must be 1-200 printable characters"
+pub const COMMIT_PATHS_ERROR: str = "paths must be 1-50 repository files"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CommitRequestOut {
+    message: str
+    paths: Vec<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CommitRequestResult {
+    ok: bool
+    error: str
+    request: CommitRequestOut
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+
+/// Decode a JSON string cursor, refusing unpaired surrogate escapes that
+/// Blood text cannot represent.
+pub fn workspace_commit_cursor_string(cursor: std.json.Cursor) -> Option<str> {
+    if (cursor.kind() ?? .Null) != .Str { return .None }
+    let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    if !workspace_check_json_surrogates_valid(raw) { return .None }
+    try { .Some(cursor.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// message(value): collapse whitespace, trim, then bound and check printable.
+pub fn workspace_commit_message_value(text: str) -> Option<str> {
+    let collapsed = collapse_text(text)
+    if collapsed.len() == 0 { return .None }
+    if utf16_length(collapsed) > COMMIT_MESSAGE_LIMIT { return .None }
+    if !printable_text(collapsed) { return .None }
+    .Some(collapsed)
+}
+
+/// True when the path contains a forbidden glob/option character or a control
+/// character (charCode < 32).
+pub fn workspace_commit_forbidden(path: str) -> bool {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c < 32u8 { return true }
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' ||
+            c == '!' || c == ':' || c == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+/// unsafeShape(path): absolute, parent-escaping, option-shaped or forbidden.
+pub fn workspace_commit_unsafe_shape(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    if path.contains("..") { return true }
+    if path.starts_with("-") { return true }
+    workspace_commit_forbidden(path)
+}
+
+/// credentialPath(path): git internals and dotenv files.
+pub fn workspace_commit_credential_path(path: str) -> bool {
+    if path == ".git" || path.starts_with(".git/") { return true }
+    if path == ".env" || path.starts_with(".env.") { return true }
+    path.contains("/.env")
+}
+
+/// One listed file: relative, literal, and never a credential or git internal.
+pub fn workspace_commit_valid_path(text: str) -> Option<str> {
+    let path = trim_js(text)
+    if path.len() == 0 { return .None }
+    if utf16_length(path) > COMMIT_PATH_LIMIT { return .None }
+    if workspace_commit_unsafe_shape(path) { return .None }
+    if workspace_commit_credential_path(path) { return .None }
+    .Some(path)
+}
+
+/// Field closure using decoded JSON keys (escaped key spellings such as
+/// "\u006dessage" are still the "message" field).
+pub fn workspace_commit_only_fields(root: std.json.Cursor) -> bool {
+    if (root.kind() ?? .Null) != .Object { return false }
+    let iter: std.json.Cursor = root
+    loop {
+        let field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let key = try { field.key_str()? } catch { std.json.Bad { .. } => { return false } }
+        if key != "message" && key != "paths" { return false }
+    }
+    true
+}
+
+/// paths(value): 1..50 strings validated, trimmed and deduplicated in order.
+pub fn workspace_commit_paths_cursor(cursor: std.json.Cursor) -> Option<Vec<str>> {
+    if (cursor.kind() ?? .Null) != .Array { return .None }
+    let accepted: Vec<str> = []
+    let count: u64 = 0
+    let iter: std.json.Cursor = cursor
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        count += 1
+        if count > COMMIT_PATHS_LIMIT { return .None }
+        let text = match workspace_commit_cursor_string(item) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let path = match workspace_commit_valid_path(text) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !accepted.contains(path) { accepted.push(path) }
+    }
+    if count == 0 { return .None }
+    .Some(accepted)
+}
+
+// ---------------------------------------------------------------------------
+// Request parsing
+
+pub fn parse_commit_request_cursor(root: std.json.Cursor) -> CommitRequestResult {
+    if (root.kind() ?? .Null) != .Object {
+        return CommitRequestResult {
+            ok: false,
+            error: COMMIT_INVALID_REQUEST.clone(),
+            request: CommitRequestOut { message: "", paths: [] },
+        }
+    }
+    if !workspace_commit_only_fields(root) {
+        return CommitRequestResult {
+            ok: false,
+            error: COMMIT_INVALID_REQUEST.clone(),
+            request: CommitRequestOut { message: "", paths: [] },
+        }
+    }
+    let message: Option<str> = match cursor_field(root, "message") {
+        .Some(value) => match workspace_commit_cursor_string(value) {
+            .Some(text) => workspace_commit_message_value(text),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let paths: Option<Vec<str>> = match cursor_field(root, "paths") {
+        .Some(value) => workspace_commit_paths_cursor(value),
+        .None => .None,
+    }
+    match message {
+        .None => CommitRequestResult {
+            ok: false,
+            error: COMMIT_MESSAGE_ERROR.clone(),
+            request: CommitRequestOut { message: "", paths: [] },
+        },
+        .Some(text) => match paths {
+            .None => CommitRequestResult {
+                ok: false,
+                error: COMMIT_PATHS_ERROR.clone(),
+                request: CommitRequestOut { message: "", paths: [] },
+            },
+            .Some(files) => CommitRequestResult {
+                ok: true,
+                error: "",
+                request: CommitRequestOut { message: text, paths: files },
+            },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Envelope encoding
+
+pub fn workspace_commit_request_json(request: CommitRequestOut) -> str {
+    let text: str = "{\"message\":"
+    text.push(std.json.encode<str>(request.message.clone()))
+    text.push(",\"paths\":[")
+    for i in 0..request.paths.len() {
+        if i > 0 { text.push(",") }
+        text.push(std.json.encode<str>(request.paths[i].clone()))
+    }
+    text.push("]}")
+    text
+}
+
+pub fn workspace_commit_success_json(request: CommitRequestOut) -> str {
+    "{\"ok\":true,\"value\":${workspace_commit_request_json(request)}}"
+}
+
+pub fn workspace_commit_failure_json(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)}}"
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export function wraps them)
+
+pub fn workspace_commit_parse_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = parse_commit_request_cursor(root)
+    if result.ok {
+        write_text(workspace_commit_success_json(result.request), mut out)
+    } else {
+        write_text(workspace_commit_failure_json(result.error), mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("parse_commit_request")
+pub fn wasm_parse_commit_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_commit_parse_abi(input, mut out)
+}

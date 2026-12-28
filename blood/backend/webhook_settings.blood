@@ -1,0 +1,570 @@
+namespace aboiteau.backend
+
+// Pure webhook settings policy from src/conversation/webhook-settings.ts.
+//
+// Hook field mapping, scalar payload projection, strict edit validation,
+// fence/owner/eversion precedence, view field order, saved-hook and response
+// body plans live here. Storage/DO reads and writes, webhookCredentials
+// cryptography, crypto.randomUUID, Response construction and orchestration stay
+// in TypeScript.
+
+pub const WH_STALE_ERROR: str = "The automation changed. Reload it before editing."
+pub const WH_INVALID_ERROR: str = "Check the event name and selected scalar fields."
+pub const WH_MISSING_WEBHOOK_ERROR: str = "Missing webhook"
+
+const WH_MAX_FIELDS: u64 = 8
+const WH_MAX_SCALAR_UTF16: u64 = 1024
+const WH_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+struct WhEdit {
+    expectedRuleID: str
+    expectedRevision: f64
+    expectedWebhookVersion: Option<str>
+    action: str
+    enabled: bool
+    event: str
+    fields: Vec<str>
+    sample: std.json.Value
+}
+
+// ---------------------------------------------------------------------------
+// Small JSON helpers
+
+priv fn whs_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn whs_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn whs_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn whs_str_list(values: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..values.len() {
+        items.push(whs_str(values[i]))
+    }
+    .List { items }
+}
+
+priv fn whs_byte_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn whs_ci_equal(left: str, right: str) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if whs_byte_lower(left.byte(i)) != whs_byte_lower(right.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn whs_reserved_field(name: str) -> bool {
+    let reserved: [str; 11] = [
+        "__proto__", "prototype", "constructor", "event", "authorization",
+        "cookie", "password", "secret", "token", "api_key", "apikey",
+    ]
+    for entry in reserved {
+        if whs_ci_equal(name, entry) { return true }
+    }
+    false
+}
+
+priv fn whs_event_text(text: str) -> bool {
+    let n = text.len()
+    if n < 1 || n > 64 { return false }
+    for i in 0..n {
+        let c = text.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn whs_field_text(text: str) -> bool {
+    let n = text.len()
+    if n < 1 || n > 48 { return false }
+    let first = text.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) { return false }
+    for i in 1..n {
+        let c = text.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    !whs_reserved_field(text)
+}
+
+priv fn whs_code_point_length(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+priv fn whs_scalar_valid(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => whs_code_point_length(text) <= WH_MAX_SCALAR_UTF16,
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => std.f64.is_finite(parsed),
+            .None => false,
+        },
+        .Bool { .. } => true,
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn whs_exact_fields(value: std.json.Value, required: [str]) -> bool {
+    match value {
+        .Object { keys, values } => {
+            let _ = values
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let known: bool = for name in required { if key == name { break true } } else { false }
+                if !known { return false }
+            }
+            for name in required {
+                let present: bool = for i in 0..keys.len() { if keys[i] == name { break true } } else { false }
+                if !present { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mapHookData
+
+pub fn webhook_settings_map_data_value(document: std.json.Value) -> Option<std.json.Value> {
+    let hook = match ca_opt_field(document, "hook") { .Some(v) => v, .None => { return .None } }
+    let payload = match ca_opt_field(document, "payload") { .Some(v) => v, .None => { return .None } }
+    if !payload.is_object() { return .None }
+    let event_value = match ca_opt_field(payload, "event") { .Some(v) => v, .None => { return .None } }
+    let event_text = match event_value {
+        .Str { value: text } => text,
+        _ => { return .None }
+    }
+    if !whs_event_text(event_text) { return .None }
+    let matched = match ca_opt_field(hook, "event") {
+        .Some(.Str { value: hook_event }) => hook_event == event_text,
+        _ => false,
+    }
+    if !matched {
+        let empty = ca_empty_object()
+        let out = ca_set(ca_empty_object(), "matched", whs_bool(false))
+        return .Some(ca_set(out, "data", empty))
+    }
+    let field_names: Vec<str> = match ca_opt_field(hook, "fields") {
+        .Some(.List { items }) => {
+            let names: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value: name } => names.push(name.clone()),
+                    _ => { return .None }
+                }
+            }
+            names
+        },
+        _ => { return .None }
+    }
+    let data = ca_empty_object()
+    for i in 0..field_names.len() {
+        let name = field_names[i]
+        let value = match ca_opt_field(payload, name) {
+            .Some(found) => found,
+            .None => { return .None }
+        }
+        if !whs_scalar_valid(value) { return .None }
+        // Plain JS assignment of a scalar/null to "__proto__" creates no own key.
+        if name != "__proto__" {
+            data = ca_set(data, name, value)
+        }
+    }
+    let out = ca_set(ca_empty_object(), "matched", whs_bool(true))
+    .Some(ca_set(out, "data", data))
+}
+
+// ---------------------------------------------------------------------------
+// Views and edit parsing
+
+pub fn webhook_settings_view_value(hook_value: Option<std.json.Value>) -> std.json.Value {
+    let hook = match hook_value { .Some(v) => v, .None => { return .Null } }
+    if !hook.is_object() { return ca_empty_object() }
+    let out = ca_empty_object()
+    let out = match ca_opt_field(hook, "version") { .Some(v) => ca_set(out, "version", v), .None => out }
+    let out = match ca_opt_field(hook, "path") { .Some(v) => ca_set(out, "path", v), .None => out }
+    let out = match ca_opt_field(hook, "enabled") { .Some(v) => ca_set(out, "enabled", v), .None => out }
+    let out = match ca_opt_field(hook, "event") { .Some(v) => ca_set(out, "event", v), .None => out }
+    match ca_opt_field(hook, "fields") { .Some(v) => ca_set(out, "fields", v), .None => out }
+}
+
+priv fn whs_fields_value(value: std.json.Value) -> Option<Vec<str>> {
+    let items = match value {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    if items.len() > WH_MAX_FIELDS { return .None }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let text = match items[i] {
+            .Str { value: text } => text,
+            _ => { return .None }
+        }
+        if !whs_field_text(text) { return .None }
+        if out.contains(text) { return .None }
+        out.push(text.clone())
+    }
+    .Some(out)
+}
+
+priv fn whs_parse_edit(value: std.json.Value) -> Option<WhEdit> {
+    if !value.is_object() { return .None }
+    let action = match ca_opt_field(value, "action") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    if action == "create" || action == "update" {
+        let required: [str; 7] = [
+            "expectedRuleID", "expectedRevision", "expectedWebhookVersion",
+            "action", "enabled", "event", "fields",
+        ]
+        if !whs_exact_fields(value, required) { return .None }
+    } else if action == "rotate" || action == "revoke" {
+        let required: [str; 4] = [
+            "expectedRuleID", "expectedRevision", "expectedWebhookVersion", "action",
+        ]
+        if !whs_exact_fields(value, required) { return .None }
+    } else if action == "test" {
+        let required: [str; 5] = [
+            "expectedRuleID", "expectedRevision", "expectedWebhookVersion",
+            "action", "sample",
+        ]
+        if !whs_exact_fields(value, required) { return .None }
+    } else {
+        return .None
+    }
+    let expected_rule_id = match ca_opt_field(value, "expectedRuleID") {
+        .Some(.Str { value: text }) => if branch_uuid_text(text) { text } else { return .None },
+        _ => { return .None }
+    }
+    let expected_revision = match ca_opt_field(value, "expectedRevision") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                std.f64.abs(parsed) <= WH_MAX_SAFE_INTEGER && parsed >= 1.0 { parsed } else { return .None },
+            .None => { return .None }
+        },
+        _ => { return .None }
+    }
+    let expected_webhook_version: Option<str> = match ca_opt_field(value, "expectedWebhookVersion") {
+        .Some(.Null) => .None,
+        .Some(.Str { value: text }) => if branch_uuid_text(text) { .Some(text) } else { return .None },
+        _ => { return .None }
+    }
+    let enabled: bool = false
+    let event: str = ""
+    let fields: Vec<str> = []
+    let sample: std.json.Value = .Null
+    if action == "create" || action == "update" {
+        enabled = match ca_opt_field(value, "enabled") {
+            .Some(.Bool { value: flag }) => flag,
+            _ => { return .None }
+        }
+        event = match ca_opt_field(value, "event") {
+            .Some(.Str { value: text }) => if whs_event_text(text) { text } else { return .None },
+            _ => { return .None }
+        }
+        let raw_fields = match ca_opt_field(value, "fields") { .Some(v) => v, .None => { return .None } }
+        fields = match whs_fields_value(raw_fields) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+    } else if action == "test" {
+        sample = match ca_opt_field(value, "sample") {
+            .Some(.Object { .. }) => match ca_opt_field(value, "sample") {
+                .Some(found) => found,
+                .None => { return .None }
+            },
+            _ => { return .None }
+        }
+    }
+    .Some(WhEdit {
+        expectedRuleID: expected_rule_id,
+        expectedRevision: expected_revision,
+        expectedWebhookVersion: expected_webhook_version,
+        action,
+        enabled,
+        event,
+        fields,
+        sample,
+    })
+}
+
+priv fn whs_current(edit: WhEdit, stored: std.json.Value, prior: Option<std.json.Value>) -> bool {
+    let rule = match ca_opt_field(stored, "rule") {
+        .Some(v) => if v.is_object() { v } else { return false },
+        .None => { return false }
+    }
+    let rule_id_matches = match ca_opt_field(rule, "ruleID") {
+        .Some(.Str { value: text }) => text == edit.expectedRuleID,
+        _ => false,
+    }
+    if !rule_id_matches { return false }
+    let revision_matches = match ca_opt_field(rule, "revision") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed == edit.expectedRevision,
+            .None => false,
+        },
+        _ => false,
+    }
+    if !revision_matches { return false }
+    let version_matches = match prior {
+        .None => edit.expectedWebhookVersion.is_none(),
+        .Some(hook) => match ca_opt_field(hook, "version") {
+            .None => edit.expectedWebhookVersion.is_none(),
+            .Some(.Null) => edit.expectedWebhookVersion.is_none(),
+            .Some(.Str { value: text }) => match edit.expectedWebhookVersion {
+                .Some(expected) => expected == text,
+                .None => false,
+            },
+            .Some(_) => false,
+        },
+    }
+    if !version_matches { return false }
+    (edit.action == "create") == prior.is_none()
+}
+
+priv fn whs_response_plan(status: f64, body: std.json.Value) -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "kind", whs_str("response"))
+    let out = ca_set(out, "status", whs_num(status))
+    ca_set(out, "body", body)
+}
+
+priv fn whs_error_plan(status: f64, message: str) -> std.json.Value {
+    let body = ca_set(ca_empty_object(), "error", whs_str(message))
+    whs_response_plan(status, body)
+}
+
+priv fn whs_invalid_plan() -> std.json.Value {
+    whs_error_plan(400.0, WH_INVALID_ERROR)
+}
+
+priv fn whs_stale_plan() -> std.json.Value {
+    whs_error_plan(409.0, WH_STALE_ERROR)
+}
+
+priv fn whs_config_value(event: str, enabled: bool, fields: Vec<str>) -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "event", whs_str(event))
+    let out = ca_set(out, "enabled", whs_bool(enabled))
+    ca_set(out, "fields", whs_str_list(fields))
+}
+
+// ---------------------------------------------------------------------------
+// manageHook plan
+
+pub fn webhook_settings_manage_value(document: std.json.Value) -> Option<std.json.Value> {
+    let stored = match ca_opt_field(document, "stored") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !stored.is_object() { return .None }
+    let owner: Option<str> = match ca_opt_field(document, "owner") {
+        .Some(.Str { value: text }) => .Some(text),
+        _ => .None,
+    }
+    let prior: Option<std.json.Value> = match ca_opt_field(stored, "webhook") {
+        .Some(hook) => {
+            if !hook.is_object() { .None } else {
+                match owner {
+                    .Some(owner_hash) => match ca_opt_field(hook, "owner") {
+                        .Some(.Str { value: hook_owner }) => if hook_owner == owner_hash { .Some(hook) } else { .None },
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+    let has_input = match ca_opt_field(document, "hasInput") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => false,
+    }
+    if !has_input {
+        let body = ca_set(ca_empty_object(), "webhook", webhook_settings_view_value(prior))
+        return .Some(whs_response_plan(200.0, body))
+    }
+    let input: std.json.Value = match ca_opt_field(document, "input") { .Some(v) => v, .None => .Null }
+    let edit = match whs_parse_edit(input) {
+        .Some(parsed) => parsed,
+        .None => { return .Some(whs_invalid_plan()) }
+    }
+    if !whs_current(edit, stored, prior) { return .Some(whs_stale_plan()) }
+    if edit.action == "test" {
+        let preview: Option<std.json.Value> = match prior {
+            .Some(hook) => {
+                let mapped = ca_set(ca_empty_object(), "hook", hook)
+                let mapped = ca_set(mapped, "payload", edit.sample)
+                webhook_settings_map_data_value(mapped)
+            },
+            .None => .None,
+        }
+        return match preview {
+            .Some(value) => {
+                let body = ca_set(ca_empty_object(), "webhook", webhook_settings_view_value(prior))
+                let body = ca_set(body, "preview", value)
+                .Some(whs_response_plan(200.0, body))
+            },
+            .None => .Some(whs_invalid_plan()),
+        }
+    }
+    if edit.action == "revoke" {
+        let body = ca_set(ca_empty_object(), "webhook", .Null)
+        let out = ca_set(ca_empty_object(), "kind", whs_str("revoke"))
+        let out = ca_set(out, "status", whs_num(200.0))
+        return .Some(ca_set(out, "body", body))
+    }
+    if edit.action == "create" || edit.action == "update" {
+        let out = ca_set(ca_empty_object(), "kind", whs_str("apply"))
+        let out = ca_set(out, "action", whs_str(edit.action))
+        let reuse = edit.action == "update"
+        let out = ca_set(out, "reusePath", whs_bool(reuse))
+        let prior_path: std.json.Value = if reuse {
+            match prior {
+                .Some(hook) => match ca_opt_field(hook, "path") {
+                    .Some(.Str { value: text }) => whs_str(text),
+                    _ => .Null,
+                },
+                .None => .Null,
+            }
+        } else { .Null }
+        let out = ca_set(out, "priorPath", prior_path)
+        let out = ca_set(out, "config", whs_config_value(edit.event, edit.enabled, edit.fields))
+        let out = ca_set(out, "prior", .Null)
+        return .Some(out)
+    }
+    // rotate
+    let prior_value = match prior {
+        .Some(hook) => hook,
+        .None => { return .Some(whs_throw_plan()) }
+    }
+    let out = ca_set(ca_empty_object(), "kind", whs_str("apply"))
+    let out = ca_set(out, "action", whs_str("rotate"))
+    let out = ca_set(out, "reusePath", whs_bool(false))
+    let out = ca_set(out, "priorPath", .Null)
+    let out = ca_set(out, "config", .Null)
+    .Some(ca_set(out, "prior", prior_value))
+}
+
+priv fn whs_throw_plan() -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "kind", whs_str("throw"))
+    ca_set(out, "message", whs_str(WH_MISSING_WEBHOOK_ERROR))
+}
+
+// ---------------------------------------------------------------------------
+// Post-credential webhook assembly
+
+pub fn webhook_settings_apply_value(document: std.json.Value) -> Option<std.json.Value> {
+    let action = match ca_opt_field(document, "action") {
+        .Some(.Str { value: text }) => text,
+        _ => { return .None }
+    }
+    if action != "create" && action != "update" && action != "rotate" { return .None }
+    let webhook = ca_empty_object()
+    if action == "rotate" {
+        let prior = match ca_opt_field(document, "prior") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        match prior {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    webhook = ca_set(webhook, keys[i], values[i])
+                }
+            },
+            _ => { return .None }
+        }
+    } else {
+        let config = match ca_opt_field(document, "config") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        match config {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    webhook = ca_set(webhook, keys[i], values[i])
+                }
+            },
+            _ => { return .None }
+        }
+    }
+    match ca_opt_field(document, "path") {
+        .Some(.Str { value: text }) => { webhook = ca_set(webhook, "path", whs_str(text)) },
+        .Some(.Null) => {},
+        _ => {},
+    }
+    match ca_opt_field(document, "owner") {
+        .Some(.Str { value: text }) => { webhook = ca_set(webhook, "owner", whs_str(text)) },
+        _ => {},
+    }
+    match ca_opt_field(document, "version") {
+        .Some(.Str { value: text }) => { webhook = ca_set(webhook, "version", whs_str(text)) },
+        _ => {},
+    }
+    let has_secret = match ca_opt_field(document, "hasSecret") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => false,
+    }
+    let body = ca_set(ca_empty_object(), "webhook", webhook_settings_view_value(.Some(webhook.clone())))
+    let body = body
+    if has_secret {
+        match ca_opt_field(document, "secret") {
+            .Some(.Str { value: text }) => { body = ca_set(body, "secret", whs_str(text)) },
+            _ => {},
+        }
+    }
+    let out = ca_set(ca_empty_object(), "webhook", webhook)
+    .Some(ca_set(out, "body", body))
+}
+
+// ---------------------------------------------------------------------------
+// ABI exports (UTF-8 JSON in/out; malformed input returns -2, small output -1)
+
+priv fn whs_write_value(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => write_text("null", mut out),
+    }
+}
+
+@export("webhook_settings_map_data")
+pub fn wasm_webhook_settings_map_data(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    whs_write_value(webhook_settings_map_data_value(document), mut out)
+}
+
+@export("webhook_settings_manage")
+pub fn wasm_webhook_settings_manage(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match webhook_settings_manage_value(document) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}
+
+@export("webhook_settings_apply")
+pub fn wasm_webhook_settings_apply(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match webhook_settings_apply_value(document) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}

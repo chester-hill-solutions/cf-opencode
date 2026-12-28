@@ -1,3 +1,5 @@
+import { memoryShadowBackend as backend } from "../blood/api-memory-shadow"
+import type { MemoryShadowRecordJson } from "../blood/types"
 import {
   memoryCandidateRequest,
   memoryVerdict,
@@ -30,27 +32,17 @@ import {
  * after settlement and its failure is invisible to the conversation.
  */
 
-export const MEMORY_SHADOW_KEY = "memoryShadow"
-export const MEMORY_SHADOW_LIMIT = 20
+const SHADOW = backend.memoryShadowConstants()
+export const MEMORY_SHADOW_KEY = SHADOW.key as "memoryShadow"
+export const MEMORY_SHADOW_LIMIT = SHADOW.limit as 20
+
 const DECISION_PRICE_CATALOG_VERSION = "decision-env-2026-12-18.1"
 const DECISION_PRICE_KEYS = new Set([
   "inputUSDPerMillion", "cachedInputUSDPerMillion", "outputUSDPerMillion", "maxInputTokens", "maxOutputTokens",
 ])
 
-export interface MemoryShadowRecord {
-  at: number
-  /** Which provider answered: the configured model, or the offline rules baseline. */
-  source: "model" | "rules"
-  decision: "accept" | "reject" | "absent"
-  probability?: number
-  scope?: string
-  scopeConfidence?: number
-  model?: string
-  inputTokens?: number
+export interface MemoryShadowRecord extends MemoryShadowRecordJson {
   outputTokens?: number
-  latencyMs: number
-  /** Present when the model failed and the rules baseline answered instead. */
-  error?: string
   priceVersion?: string
   reservedUSD?: number
   costUSD?: number
@@ -204,7 +196,7 @@ export class ConversationMemoryShadow {
 
   async list(): Promise<MemoryShadowRecord[]> {
     const stored = await this.options.storage.get<MemoryShadowRecord[]>(MEMORY_SHADOW_KEY).catch(() => undefined)
-    return Array.isArray(stored) ? stored : []
+    return backend.memoryShadowList({ stored })
   }
 
   private async measure(
@@ -218,19 +210,15 @@ export class ConversationMemoryShadow {
   }
 
   private recordResult(source: MemoryShadowRecord["source"], result: DecisionResult, started: number): MemoryShadowRecord {
-    const verdict = memoryVerdict(result)
-    return {
-      at: started,
-      source,
-      decision: verdict.decision,
-      ...(verdict.probability === undefined ? {} : { probability: verdict.probability }),
-      ...(verdict.scope === undefined ? {} : { scope: verdict.scope }),
-      ...(verdict.scopeConfidence === undefined ? {} : { scopeConfidence: verdict.scopeConfidence }),
-      ...(result.model === undefined ? {} : { model: result.model }),
-      ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),
-      ...(result.outputTokens === undefined ? {} : { outputTokens: result.outputTokens }),
-      latencyMs: this.now() - started,
-    }
+    const record = backend.memoryShadowRecord({
+      started, source, verdict: memoryVerdict(result),
+      modelPresent: result.model !== undefined, model: result.model ?? null,
+      inputTokensPresent: result.inputTokens !== undefined, inputTokens: result.inputTokens ?? null,
+      latencyMs: this.now() - started, errorPresent: false, error: null,
+    })
+    if (result.outputTokens === undefined) return record
+    const { latencyMs, ...fields } = record
+    return { ...fields, outputTokens: result.outputTokens, latencyMs }
   }
 
   private async measureBudgeted(
@@ -271,8 +259,9 @@ export class ConversationMemoryShadow {
 
   /** Newest first, bounded so evidence cannot grow the conversation state forever. */
   private async append(record: MemoryShadowRecord): Promise<void> {
-    const existing = await this.list()
-    await this.options.storage.put(MEMORY_SHADOW_KEY, [record, ...existing].slice(0, MEMORY_SHADOW_LIMIT)).catch(() => {})
+    const stored = await this.options.storage.get<MemoryShadowRecord[]>(MEMORY_SHADOW_KEY).catch(() => undefined)
+    const next = backend.memoryShadowAppend({ stored, record })
+    await this.options.storage.put(MEMORY_SHADOW_KEY, next).catch(() => {})
   }
 
   private now(): number {
@@ -291,7 +280,7 @@ export function memoryShadowFor(
   env: { DECISION_URL?: string; DECISION_API_KEY?: string; DECISION_MODEL?: string; DECISION_PROVIDER_PRICE?: string },
   context?: MemoryShadowContext,
 ): ConversationMemoryShadow {
-  const modelID = env.DECISION_MODEL ?? "jev-1.13"
+  const modelID = env.DECISION_MODEL ?? SHADOW.defaultModel
   const pricing = context ? parseMemoryShadowPricing(env.DECISION_PROVIDER_PRICE, modelID) : undefined
   const enabled = Boolean(env.DECISION_URL && env.DECISION_API_KEY && pricing && context)
   const budget = enabled && context && pricing
@@ -302,10 +291,9 @@ export function memoryShadowFor(
     ...(budget ? { budget } : {}),
     // Built per call so a settings-driven restart or a test override is honoured.
     model: () => {
-      const url = env.DECISION_URL
-      const apiKey = env.DECISION_API_KEY
-      if (!url || !apiKey || !budget) return undefined
-      return systemOneDecision({ url, apiKey, model: modelID })
+      if (!budget) return undefined
+      const config = backend.memoryShadowConfig({ url: env.DECISION_URL, apiKey: env.DECISION_API_KEY, model: modelID })
+      return config.configured ? systemOneDecision(config) : undefined
     },
     rules: () => rulesDecision(),
   })

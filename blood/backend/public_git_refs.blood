@@ -1,0 +1,145 @@
+namespace aboiteau.backend
+
+// Public Git smart-HTTP reference advertisement parsing (src/public-git-refs.ts).
+
+pub const SERVICE_PREFIX: str = "001e# service=git-upload-pack\n0000"
+
+pub struct RefPacket {
+    valid: bool
+    sha: str
+    ref: str
+}
+
+pub struct AdvertisedHead {
+    valid: bool
+    found: bool
+    sha: str
+}
+
+priv fn packet_size(bytes: [u8], offset: u64) -> i64 {
+    if offset + 4 > bytes.len { return -1 }
+    let value: u64 = 0
+    for i in 0..4 {
+        let digit = hex_value_lower(bytes[offset + i])
+        if digit < 0 { return -1 }
+        value = value * 16 + digit.to_u64()
+    }
+    value.to_i64()
+}
+
+priv fn is_js_space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13
+}
+
+priv fn bytes_text(bytes: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn starts_with_bytes(bytes: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > bytes.len { return false }
+    for i in 0..needle.len() {
+        if bytes[at + i] != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn invalid_packet() -> RefPacket {
+    RefPacket { valid: false, sha: "", ref: "" }
+}
+
+priv fn parse_reference(packet: [u8], first: bool) -> RefPacket {
+    if packet.len() == 0 { return invalid_packet() }
+    if packet[packet.len() - 1] != '\n' { return invalid_packet() }
+    let body_len = packet.len() - 1
+    let nul: i64 = -1
+    for i in 0..body_len {
+        if packet[i] == 0 {
+            nul = i.to_i64()
+            break
+        }
+    }
+    if !first && nul >= 0 { return invalid_packet() }
+    let meta_end: u64 = if nul >= 0 { nul.to_u64() } else { body_len }
+    let space: i64 = -1
+    for i in 0..meta_end {
+        if packet[i] == ' ' {
+            space = i.to_i64()
+            break
+        }
+    }
+    if space <= 0 { return invalid_packet() }
+    let sha_len = space.to_u64()
+    if sha_len != 40 && sha_len != 64 { return invalid_packet() }
+    for i in 0..sha_len {
+        let c = packet[i]
+        if !std.enc.is_lower_hex_byte(c) { return invalid_packet() }
+    }
+    let ref_start = sha_len + 1
+    if ref_start >= meta_end { return invalid_packet() }
+    let ref_len = meta_end - ref_start
+    let valid_ref: bool = if ref_len == 4 && starts_with_bytes(packet, ref_start, "HEAD") {
+        true
+    } else if ref_len == 14 && starts_with_bytes(packet, ref_start, "capabilities^{}") {
+        true
+    } else if ref_len > 5 && starts_with_bytes(packet, ref_start, "refs/") {
+        for i in ref_start..meta_end {
+            if is_js_space(packet[i]) { break false }
+        } else { true }
+    } else { false }
+    if !valid_ref { return invalid_packet() }
+    let sha = match bytes_text(packet[0..sha_len]) { .Some(t) => t, .None => { return invalid_packet() } }
+    let ref_text = match bytes_text(packet[ref_start..meta_end]) { .Some(t) => t, .None => "" }
+    RefPacket { valid: true, sha, ref: ref_text }
+}
+
+priv fn all_zero(text: str) -> bool {
+    if text.len() == 0 { return true }
+    for i in 0..text.len() {
+        if text.byte(i) != '0' { return false }
+    }
+    true
+}
+
+pub fn parse_advertised_head(bytes: [u8], branch: str) -> AdvertisedHead {
+    let invalid = AdvertisedHead { valid: false, found: false, sha: "" }
+    if bytes.len() < SERVICE_PREFIX.len() { return invalid }
+    for i in 0..SERVICE_PREFIX.len() {
+        if bytes[i] != SERVICE_PREFIX.byte(i) { return invalid }
+    }
+    let target: str = "refs/heads/${branch}"
+    let offset: u64 = SERVICE_PREFIX.len()
+    let head: str = ""
+    let head_present: bool = false
+    while offset + 4 <= bytes.len {
+        let size = packet_size(bytes, offset)
+        if size < 0 { return invalid }
+        if size == 0 {
+            if offset + 4 == bytes.len {
+                return AdvertisedHead { valid: true, found: head_present, sha: head }
+            }
+            return invalid
+        }
+        let next = offset + size.to_u64()
+        if next <= offset + 4 || next > bytes.len { return invalid }
+        let packet = bytes[offset + 4..next]
+        let first = offset == SERVICE_PREFIX.len()
+        let parsed = parse_reference(packet, first)
+        if !parsed.valid { return invalid }
+        offset = next
+        if parsed.ref == target {
+            if head_present || all_zero(parsed.sha) { return invalid }
+            head = parsed.sha
+            head_present = true
+        }
+    }
+    invalid
+}
+
+@export("advertised_head")
+pub fn wasm_advertised_head(bytes: [u8], branch: [u8], mut out: [u8]) -> i32 {
+    let branch_text = match read_text(branch) { .Some(t) => t, .None => { return -2 } }
+    let result = parse_advertised_head(bytes, branch_text)
+    if !result.valid { return -2 }
+    if !result.found { return 0 }
+    write_text(result.sha, mut out)
+}

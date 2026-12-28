@@ -1,0 +1,599 @@
+namespace aboiteau.backend
+
+// Pure conversation accounting-cutover decisions from
+// src/conversation/accounting-cutover.ts.
+//
+// Preview local/ledger blockers, runtime-proof validation, the durable log
+// state machine (sync marker, watermark, row and execution-fence checks,
+// sequence tracking), session timing/execution blockers, canonical snapshot
+// assembly with projected/sorted ledger rows, plan shape, preview response
+// plan, apply receipt/plan decisions/request payload, response passthrough and
+// 503 error envelopes live here. Reuses recovery.blood for the queue summary
+// and accounting policy constant assumptions. Store/usage/runtime reads, log
+// streaming, proof verification, WebCrypto SHA-256, locks, clocks, error
+// message extraction and orchestration stay in TypeScript.
+//
+// ABI exports (UTF-8/JSON in, UTF-8/JSON out; malformed JSON or invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   accounting_cutover_proof_check
+//     {"responseOk": bool, "proof": any}
+//     -> {"ok": bool, "error": str, "generation": str|null,
+//         "recordPersistence": bool}
+//   accounting_cutover_log_row
+//     {"sessionID": str, "state": LogState|null, "row": any}
+//     -> {"ok": true, "state": LogState}
+//        | {"ok": false, "error": str}
+//   accounting_cutover_log_finish
+//     {"state": LogState|null}
+//     -> {"ok": true, "error": "", "throughSeq": number, "latestSeq": number,
+//         "latestStartedSeq": number, "latestExecutionTerminalSeq": number,
+//         "latestStepSeq": number}
+//        | {"ok": false, "error": str}
+//   accounting_cutover_inspect_decide
+//     {"sessionID": str, "usageCursor": any, "sessionTime": any,
+//      "log": LogFinish, "runtimeGeneration": str}
+//     -> {"ok": true, "error": "", "runtimeStatus": object, "logState": object,
+//         "throughSeq": number, "timingBusy": bool, "executionBusy": bool,
+//         "missingStepTerminal": bool, "sessionExists": bool,
+//         "latestStartedSeq": number, "latestExecutionTerminalSeq": number,
+//         "latestStepSeq": number, "blockers": [str]}
+//        | {"ok": false, "error": str}
+//   accounting_cutover_preview_build
+//     {"conversationID": str, "state": object, "ledgerAvailable": bool,
+//      "ledger"?: any, "runtimeGeneration"?: str|null,
+//      "inspect"?: any, "inspectFailed"?: bool}
+//     -> {"canApply": bool, "blockers": [str], "conversationID": str,
+//         "sessionID": any, "accountingPolicy": str, "opencodeGeneration": any,
+//         "throughSeq": any, "ledger": any, "historicalUsageUnreconciled": true,
+//         "snapshotJSON": str}
+//   accounting_cutover_preview_plan
+//     {"planID": str, "build": PreviewBuild}
+//     -> final preview plan JSON (fields in public order, snapshot raw)
+//   accounting_cutover_preview_response
+//     {"ok": bool, "plan"?: any, "error"?: str}
+//     -> {"status": number, "body": any}
+//   accounting_cutover_apply_ledger
+//     {"expectedPlanID": str, "ledger": any}
+//     -> {"action":"respond","status":number,"body":any}
+//        | {"action":"preview"}
+//   accounting_cutover_apply_plan
+//     {"expectedPlanID": str, "plan": object, "conversationID": str,
+//      "snapshotID"?: any}
+//     -> {"action":"respond","status":number,"body":any}
+//        | {"action":"forward","request":{...}}
+//   accounting_cutover_apply_response
+//     {"status": number, "unreadable": bool, "body": any}
+//     -> {"status": number, "body": any}
+//   accounting_cutover_error_response
+//     {"error": str} -> {"status": 503, "body": {"error": str}}
+
+pub const ACCOUNTING_CUTOVER_POLICY_ID: str = "foreground-usage-v1"
+const AC_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+const AC_LOG_UNREADABLE: str = "durable session log is unreadable"
+const AC_LOG_SYNC_INVALID: str = "durable log sync marker is invalid"
+const AC_LOG_WATERMARK_INVALID: str = "durable log watermark is invalid"
+const AC_LOG_WATERMARK_MISSING: str = "durable log watermark is missing"
+const AC_LOG_ROWS_AFTER_SYNC: str = "durable session log has rows after log.synced"
+const AC_LOG_ROW_INVALID: str = "durable session log row is invalid"
+const AC_LOG_FENCE_INVALID: str = "durable execution fence has no matching session id"
+const AC_LOG_ENDED_WITHOUT_SYNC: str = "durable session log ended without log.synced"
+
+// ---------------------------------------------------------------------------
+// Cursor/value helpers
+
+priv fn ac_field_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    if (c.kind() ?? .Null) != .Object { return .None }
+    cursor_field(c, key)
+}
+
+priv fn ac_cursor_kind(c: std.json.Cursor) -> std.json.Kind {
+    c.kind() ?? .Null
+}
+
+priv fn ac_cursor_string(c: std.json.Cursor) -> Option<str> {
+    if ac_cursor_kind(c) != .Str { return .None }
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn ac_cursor_bool(c: std.json.Cursor) -> Option<bool> {
+    if ac_cursor_kind(c) != .Bool { return .None }
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn ac_cursor_number(c: std.json.Cursor) -> Option<f64> {
+    if ac_cursor_kind(c) != .Number { return .None }
+    try { .Some(c.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn ac_field_string(c: std.json.Cursor, key: str) -> Option<str> {
+    match ac_field_cursor(c, key) {
+        .Some(found) => ac_cursor_string(found),
+        .None => .None,
+    }
+}
+
+priv fn ac_field_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match ac_field_cursor(c, key) {
+        .Some(found) => ac_cursor_bool(found),
+        .None => .None,
+    }
+}
+
+priv fn ac_field_number(c: std.json.Cursor, key: str) -> Option<f64> {
+    match ac_field_cursor(c, key) {
+        .Some(found) => ac_cursor_number(found),
+        .None => .None,
+    }
+}
+
+priv fn ac_cursor_raw_text(c: std.json.Cursor) -> Option<str> {
+    let raw: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn ac_raw_or_null_field(c: std.json.Cursor, key: str) -> str {
+    let found = match ac_field_cursor(c, key) {
+        .Some(v) => v,
+        .None => { return "null" }
+    }
+    if ac_cursor_kind(found) == .Null { return "null" }
+    match ac_cursor_raw_text(found) {
+        .Some(text) => text,
+        .None => "null",
+    }
+}
+
+priv fn ac_raw_or_text_field(c: std.json.Cursor, key: str, fallback: str) -> str {
+    let found = match ac_field_cursor(c, key) {
+        .Some(v) => v,
+        .None => { return std.json.encode<str>(fallback) }
+    }
+    if ac_cursor_kind(found) == .Null { return std.json.encode<str>(fallback) }
+    match ac_cursor_raw_text(found) {
+        .Some(text) => text,
+        .None => std.json.encode<str>(fallback),
+    }
+}
+
+priv fn ac_member(current: str, name: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode<str>(name))
+    out.push(":")
+    out.push(value_json)
+    out
+}
+
+priv fn ac_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn ac_field_value(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn ac_value_string(document: std.json.Value, key: str) -> Option<str> {
+    match ac_field_value(document, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => .None,
+    }
+}
+
+priv fn ac_value_number(document: std.json.Value, key: str) -> Option<f64> {
+    match ac_field_value(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn ac_value_safe_integer(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n &&
+                std.f64.abs(n) <= AC_MAX_SAFE_INTEGER { .Some(n) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn ac_value_truthy(value: std.json.Value) -> bool {
+    json_truthy(value)
+}
+
+priv fn ac_js_value_number(item: std.json.Value) -> f64 {
+    match item {
+        .Number { value: number } => number_as_f64(number) ?? std.f64.NAN,
+        .Null => 0.0,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Str { value } => js_number(value),
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn ac_js_cursor_number(c: std.json.Cursor) -> f64 {
+    match ac_cursor_kind(c) {
+        .Null => 0.0,
+        .Bool => match ac_cursor_bool(c) {
+            .Some(true) => 1.0,
+            _ => 0.0,
+        },
+        .Number => ac_cursor_number(c) ?? std.f64.NAN,
+        .Str => match ac_cursor_string(c) {
+            .Some(text) => js_number(text),
+            .None => std.f64.NAN,
+        },
+        _ => std.f64.NAN,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript String() projection for row date sorting
+
+priv fn ac_js_string_cursor(c: std.json.Cursor) -> str {
+    match ac_cursor_kind(c) {
+        .Null => "null",
+        .Bool => if (ac_cursor_bool(c) ?? false) { "true" } else { "false" },
+        .Number => js_number_to_string(ac_cursor_number(c) ?? std.f64.NAN),
+        .Str => ac_cursor_string(c) ?? "",
+        .Array => {
+            let out = ""
+            let iter: std.json.Cursor = c
+            let first = true
+            loop {
+                let item = match (iter.next_elem() ?? .None) {
+                    .Some(v) => v,
+                    .None => break
+                }
+                if !first { out.push(",") }
+                first = false
+                if ac_cursor_kind(item) != .Null {
+                    out.push(ac_js_string_cursor(item))
+                }
+            }
+            out
+        }
+        .Object => "[object Object]",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local and ledger blockers
+
+priv fn ac_length_nonzero(parent: std.json.Cursor, key: str) -> bool {
+    let found = match ac_field_cursor(parent, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    match ac_cursor_kind(found) {
+        .Null => false,
+        .Array => {
+            let iter: std.json.Cursor = found
+            match (iter.next_elem() ?? .None) {
+                .Some(_) => true,
+                .None => false,
+            }
+        }
+        .Str => match ac_cursor_string(found) {
+            .Some(text) => text.len() > 0,
+            .None => false,
+        },
+        .Object => match ac_field_number(found, "length") {
+            .Some(n) => n > 0.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn ac_field_truthy(parent: std.json.Cursor, key: str) -> bool {
+    match ac_field_cursor(parent, key) {
+        .Some(found) => cursor_truthy(found),
+        .None => false,
+    }
+}
+
+pub fn accounting_cutover_local_blockers_cursor(state: std.json.Cursor) -> Vec<str> {
+    let blockers: Vec<str> = []
+    if !ac_field_truthy(state, "sessionID") {
+        blockers.push("current_session_missing")
+    }
+    let phase_idle = match ac_field_cursor(state, "phase") {
+        .Some(found) => match ac_cursor_kind(found) {
+            .Null => true,
+            .Str => match ac_cursor_string(found) {
+                .Some(text) => text == "idle",
+                .None => false,
+            },
+            _ => false,
+        },
+        .None => true,
+    }
+    if !phase_idle { blockers.push("conversation_not_idle") }
+    if ac_length_nonzero(state, "queue") { blockers.push("queued_message_present") }
+    if ac_field_truthy(state, "budgetReservation") { blockers.push("budget_reservation_present") }
+    blockers
+}
+
+pub fn accounting_cutover_ledger_blockers_cursor(root: std.json.Cursor) -> Vec<str> {
+    let blockers: Vec<str> = []
+    let available = ac_field_bool(root, "ledgerAvailable") ?? false
+    if !available {
+        blockers.push("settings_ledger_unavailable")
+        return blockers
+    }
+    let ledger = match ac_field_cursor(root, "ledger") {
+        .Some(v) => v,
+        .None => { return blockers }
+    }
+    if ac_cursor_kind(ledger) == .Null { return blockers }
+    if ac_length_nonzero(ledger, "holds") { blockers.push("budget_holds_present") }
+    if ac_length_nonzero(ledger, "blockers") { blockers.push("settings_ledger_invalid") }
+    if ac_field_truthy(ledger, "receipt") { blockers.push("cutover_already_applied") }
+    blockers
+}
+
+priv fn ac_blockers_json(blockers: Vec<str>) -> str {
+    let out = "["
+    for i in 0..blockers.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(blockers[i]))
+    }
+    out.push("]")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Runtime proof check
+
+priv fn ac_proof_fail(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)},\"generation\":null,\"recordPersistence\":false}"
+}
+
+pub fn accounting_cutover_proof_check_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let response_ok = match ac_field_value(document, "responseOk") {
+        .Some(.Bool { value }) => value,
+        _ => { return .None }
+    }
+    if !response_ok {
+        return .Some(ac_proof_fail("runtime proof could not be refreshed"))
+    }
+    let proof = ac_field_value(document, "proof") ?? .Null
+    if !proof.is_object() {
+        return .Some(ac_proof_fail("runtime generation proof is unavailable"))
+    }
+    let ok = match ac_field_value(proof, "ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let policy_match = match ac_field_value(proof, "accountingPolicy") {
+        .Some(.Str { value }) => value == ACCOUNTING_CUTOVER_POLICY_ID,
+        _ => false,
+    }
+    let generation: Option<str> = match ac_field_value(proof, "opencodeGeneration") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    if !ok || !policy_match || generation is .None {
+        return .Some(ac_proof_fail("runtime generation proof is unavailable"))
+    }
+    let generation_text = match generation {
+        .Some(value) => value,
+        .None => { return .Some(ac_proof_fail("runtime generation proof is unavailable")) }
+    }
+    let persistence = match ac_field_value(proof, "eventPersistence") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    .Some("{\"ok\":true,\"error\":\"\",\"generation\":${std.json.encode<str>(generation_text)},\"recordPersistence\":${ac_bool_text(persistence)}}")
+}
+
+// ---------------------------------------------------------------------------
+// Durable session log state machine
+
+priv fn ac_log_state_json(latest: f64, started: f64, terminal: f64, step: f64,
+    synced: bool, marker_present: bool, marker_seq: f64) -> str {
+    "{\"latestSeq\":${js_number_to_string(latest)},\"latestStartedSeq\":${js_number_to_string(started)},\"latestExecutionTerminalSeq\":${js_number_to_string(terminal)},\"latestStepSeq\":${js_number_to_string(step)},\"synced\":${ac_bool_text(synced)},\"markerPresent\":${ac_bool_text(marker_present)},\"markerSeq\":${js_number_to_string(marker_seq)}}"
+}
+
+priv fn ac_log_row_fail(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)}}"
+}
+
+pub fn accounting_cutover_log_row_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let session_id = match ac_value_string(document, "sessionID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let state = ac_field_value(document, "state") ?? .Null
+    let latest_seq: f64 = 0.0
+    let latest_started: f64 = 0.0
+    let latest_terminal: f64 = 0.0
+    let latest_step: f64 = 0.0
+    let synced: bool = false
+    let marker_present: bool = false
+    let marker_seq: f64 = 0.0
+    if state.is_object() {
+        latest_seq = ac_value_number(state, "latestSeq") ?? 0.0
+        latest_started = ac_value_number(state, "latestStartedSeq") ?? 0.0
+        latest_terminal = ac_value_number(state, "latestExecutionTerminalSeq") ?? 0.0
+        latest_step = ac_value_number(state, "latestStepSeq") ?? 0.0
+        match ac_field_value(state, "synced") {
+            .Some(.Bool { value }) => { synced = value }
+            _ => {}
+        }
+        match ac_field_value(state, "markerPresent") {
+            .Some(.Bool { value }) => { marker_present = value }
+            _ => {}
+        }
+        marker_seq = ac_value_number(state, "markerSeq") ?? 0.0
+    }
+    let row = match ac_field_value(document, "row") {
+        .Some(v) => v,
+        .None => { return .Some(ac_log_row_fail(AC_LOG_UNREADABLE)) }
+    }
+    if !(row.is_object() || row is .List) {
+        return .Some(ac_log_row_fail(AC_LOG_UNREADABLE))
+    }
+    let row_type: Option<str> = match ac_field_value(row, "type") {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => .None,
+    }
+    let is_sync = match row_type {
+        .Some(value) => value == "log.synced",
+        .None => false,
+    }
+    if is_sync {
+        let aggregate_ok = match ac_field_value(row, "aggregateID") {
+            .Some(.Str { value }) => value == session_id,
+            _ => false,
+        }
+        if synced || !aggregate_ok {
+            return .Some(ac_log_row_fail(AC_LOG_SYNC_INVALID))
+        }
+        let seq_field = ac_field_value(row, "seq")
+        let new_marker_present = false
+        let new_marker_seq = 0.0
+        match seq_field {
+            .Some(seq_value) => {
+                let seq = match ac_value_safe_integer(seq_value) {
+                    .Some(v) => v,
+                    .None => { return .Some(ac_log_row_fail(AC_LOG_WATERMARK_INVALID)) }
+                }
+                if seq < latest_seq {
+                    return .Some(ac_log_row_fail(AC_LOG_WATERMARK_INVALID))
+                }
+                new_marker_present = true
+                new_marker_seq = seq
+            }
+            .None => {
+                if latest_seq != 0.0 {
+                    return .Some(ac_log_row_fail(AC_LOG_WATERMARK_MISSING))
+                }
+            }
+        }
+        marker_present = new_marker_present
+        marker_seq = new_marker_seq
+        synced = true
+        return .Some("{\"ok\":true,\"state\":${ac_log_state_json(latest_seq, latest_started, latest_terminal, latest_step, synced, marker_present, marker_seq)}}")
+    }
+    if synced {
+        return .Some(ac_log_row_fail(AC_LOG_ROWS_AFTER_SYNC))
+    }
+    let durable: Option<std.json.Value> = match ac_field_value(row, "durable") {
+        .Some(value) => if value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+    let data: Option<std.json.Value> = match ac_field_value(row, "data") {
+        .Some(value) => if value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+    let id_ok = match ac_field_value(row, "id") {
+        .Some(.Str { value }) => value.len() > 0,
+        _ => false,
+    }
+    let created_ok = match ac_field_value(row, "created") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(n) => std.f64.is_finite(n) && n > 0.0,
+            .None => false,
+        },
+        _ => false,
+    }
+    let seq: Option<f64> = match durable {
+        .Some(d) => match ac_field_value(d, "seq") {
+            .Some(v) => ac_value_safe_integer(v),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let durable_owner_ok = match durable {
+        .Some(d) => match ac_field_value(d, "aggregateID") {
+            .Some(.Str { value }) => value == session_id,
+            _ => false,
+        },
+        .None => false,
+    }
+    let data_owner_ok = match data {
+        .Some(d) => match ac_field_value(d, "sessionID") {
+            .Some(.Str { value }) => value == session_id,
+            .Some(_) => false,
+            .None => true,
+        },
+        .None => true,
+    }
+    let seq_value = match seq {
+        .Some(v) => v,
+        .None => { return .Some(ac_log_row_fail(AC_LOG_ROW_INVALID)) }
+    }
+    if !id_ok || !created_ok || seq_value <= latest_seq || !durable_owner_ok || !data_owner_ok {
+        return .Some(ac_log_row_fail(AC_LOG_ROW_INVALID))
+    }
+    let row_type_text = row_type ?? ""
+    let is_fence = row_type_text == "session.execution.started" ||
+        row_type_text == "session.execution.succeeded" ||
+        row_type_text == "session.execution.failed" ||
+        row_type_text == "session.execution.interrupted"
+    if is_fence {
+        let fence_ok = match data {
+            .Some(d) => match ac_field_value(d, "sessionID") {
+                .Some(.Str { value }) => value == session_id,
+                _ => false,
+            },
+            .None => false,
+        }
+        if !fence_ok {
+            return .Some(ac_log_row_fail(AC_LOG_FENCE_INVALID))
+        }
+    }
+    if row_type_text == "session.execution.started" { latest_started = seq_value }
+    if row_type_text == "session.execution.succeeded" || row_type_text == "session.execution.failed" ||
+        row_type_text == "session.execution.interrupted" { latest_terminal = seq_value }
+    if row_type_text == "session.step.ended" || row_type_text == "session.step.failed" {
+        latest_step = seq_value
+    }
+    latest_seq = seq_value
+    .Some("{\"ok\":true,\"state\":${ac_log_state_json(latest_seq, latest_started, latest_terminal, latest_step, synced, marker_present, marker_seq)}}")
+}
+
+pub fn accounting_cutover_log_finish_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let state = ac_field_value(document, "state") ?? .Null
+    let synced = false
+    let latest_seq: f64 = 0.0
+    let latest_started: f64 = 0.0
+    let latest_terminal: f64 = 0.0
+    let latest_step: f64 = 0.0
+    let marker_present = false
+    let marker_seq: f64 = 0.0
+    if state.is_object() {
+        match ac_field_value(state, "synced") {
+            .Some(.Bool { value }) => { synced = value }
+            _ => {}
+        }
+        latest_seq = ac_value_number(state, "latestSeq") ?? 0.0
+        latest_started = ac_value_number(state, "latestStartedSeq") ?? 0.0
+        latest_terminal = ac_value_number(state, "latestExecutionTerminalSeq") ?? 0.0
+        latest_step = ac_value_number(state, "latestStepSeq") ?? 0.0
+        match ac_field_value(state, "markerPresent") {
+            .Some(.Bool { value }) => { marker_present = value }
+            _ => {}
+        }
+        marker_seq = ac_value_number(state, "markerSeq") ?? 0.0
+    }
+    if !synced {
+        return .Some("{\"ok\":false,\"error\":${std.json.encode<str>(AC_LOG_ENDED_WITHOUT_SYNC)}}")
+    }
+    let through_seq = if marker_present { marker_seq } else { latest_seq }
+    .Some("{\"ok\":true,\"error\":\"\",\"throughSeq\":${js_number_to_string(through_seq)},\"latestSeq\":${js_number_to_string(latest_seq)},\"latestStartedSeq\":${js_number_to_string(latest_started)},\"latestExecutionTerminalSeq\":${js_number_to_string(latest_terminal)},\"latestStepSeq\":${js_number_to_string(latest_step)}}")
+}
+
+// ---------------------------------------------------------------------------
+// Session inspection decisions
+
+priv fn ac_inspect_fail(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)}}"
+}

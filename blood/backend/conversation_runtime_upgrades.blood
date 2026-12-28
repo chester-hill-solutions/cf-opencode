@@ -1,0 +1,686 @@
+namespace aboiteau.backend
+
+// Pure conversation runtime-upgrade decisions from
+// src/conversation/runtime-upgrades.ts (distinct from
+// src/runtime-upgrade.ts / runtime_upgrade.blood).
+//
+// Pending lookup/ownership, preview/resume gates, plan blockers, local
+// snapshot projection, plan core/plan assembly, runtime proof checks,
+// quiescence/after-checkpoint proof gates, checkpoint/apply decisions and
+// response/error envelopes live here. Reuses runtime_upgrade.blood for pending
+// parsing and pinned-image validation, recovery.blood for the queue summary
+// and accounting_cutover.blood for the accounting policy constant. Store/
+// storage reads and writes, runtime/container/lease/checkpoint calls, control
+// port fetch/JSON, WebCrypto SHA-256, locks, clocks, errorMessage extraction
+// and orchestration stay in TypeScript.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON or canonical payload text out;
+// malformed JSON or an invalid wrapper shape returns -2, an output buffer that
+// is too small returns -1):
+//   conversation_runtime_upgrade_pending_lookup
+//     {"present": bool, "raw": any, "conversationID": str}
+//     -> {"kind":"none"}
+//        | {"kind":"invalid","message":str,"parse":bool}
+//        | {"kind":"pending","pending":Pending}
+//   conversation_runtime_upgrade_has_pending
+//     {"present": bool} -> true | false
+//   conversation_runtime_upgrade_live_gate
+//     {"admitting": bool, "pumping": bool, "recoveryActive": bool}
+//     -> {"blocked":bool,"status":0|409,"body":any}
+//   conversation_runtime_upgrade_preview_pending
+//     {"conversationID":str,"pending":object,"state":object,
+//      "ledgerAvailable":bool,"ledger":any}
+//     -> {"status":200|409,"body":object}
+//   conversation_runtime_upgrade_resume_blocked
+//     {"conversationID":str,"pending":object,"state":object,
+//      "ledgerAvailable":bool,"ledger":any,
+//      "liveAdmitting":bool,"livePumping":bool}
+//     -> {"blocked":bool,"status":0|409,"body":any}
+//   conversation_runtime_upgrade_plan_blockers
+//     {"conversationID":str,"state":object,
+//      "live":{"admitting":bool,"pumping":bool},"recoveryActive":bool,
+//      "eventedImage":any,"containerImageVariant":any,
+//      "ledgerAvailable":bool,"ledger":any}
+//     -> {"ok":bool,"status":number,"error":str,"blockers":[str]}
+//   conversation_runtime_upgrade_local_snapshot_payload
+//     {"state":object,"containerImageVariant":any}
+//     -> canonical local snapshot JSON text
+//   conversation_runtime_upgrade_plan_core_payload
+//     {"conversationID":str,"sessionID":str,"contextDigest":str,
+//      "sourceGeneration":str,"targetImage":str,"localSnapshotID":str,
+//      "centralSnapshotID"?:any}
+//     -> canonical plan-core JSON text
+//   conversation_runtime_upgrade_plan
+//     {...,"planID":str,"now":number}
+//     -> {"pending":Pending,"body":PlanBody}
+//   conversation_runtime_upgrade_proof_check
+//     {"responseOk":bool,"proof":any}
+//     -> {"ok":bool,"error":str,"generation":str|null,
+//         "recordPersistence":bool}
+//   conversation_runtime_upgrade_runtime_availability
+//     {"portPresent":bool,"generation":any}
+//     -> {"ok":bool,"error":str}
+//   conversation_runtime_upgrade_quiescence_proof_gate
+//     {"proofSessionID":any,"proofRuntimeGeneration":any,
+//      "sessionID":str,"sourceGeneration":str}
+//     -> {"ok":bool,"error":str}
+//   conversation_runtime_upgrade_preview_draft_response
+//     {"ok":bool,"status"?:number,"error"?:str,"blockers"?:[str],"body"?:any}
+//     -> {"status":number,"body":any}
+//   conversation_runtime_upgrade_preview_error_response
+//     {} -> {"status":503,"body":{"error":str,"retryable":true}}
+//   conversation_runtime_upgrade_error_response
+//     {"code":str} -> {"status":number,"body":any}
+//   conversation_runtime_upgrade_apply_plan_decision
+//     {"ok":bool,"status"?:number,"error"?:str,"blockers"?:[str],
+//      "planID"?:str,"expectedPlanID":str}
+//     -> {"action":"respond","status":number,"body":any}
+//        | {"action":"continue"}
+//   conversation_runtime_upgrade_apply_replay
+//     {"expectedPlanID":str,"conversationID":str,"completed":any}
+//     -> {"action":"replay","status":200,"body":any}
+//        | {"action":"continue"}
+//   conversation_runtime_upgrade_apply_pending_decision
+//     {"pending":object,"expectedPlanID":str}
+//     -> {"action":"respond","status":409,"body":any}
+//        | {"action":"continue"}
+//   conversation_runtime_upgrade_apply_container_gate
+//     {"containerPresent":bool,"eventedImage":any,"targetImage":str}
+//     -> {"action":"respond","status":number,"body":any}
+//        | {"action":"continue"}
+//   conversation_runtime_upgrade_apply_after_checkpoint_gate
+//     {"proofContextDigest":any,"proofRuntimeGeneration":any,
+//      "contextDigest":str,"sourceGeneration":str}
+//     -> {"blocked":bool,"status":0|409,"body":any}
+//   conversation_runtime_upgrade_apply_receipt
+//     {"receipt":any,"expectedPlanID":str}
+//     -> {"action":"respond","status":503,"body":any}
+//        | {"action":"complete","status":200,"body":any}
+//   conversation_runtime_upgrade_apply_error_response
+//     {"error":str}
+//     -> {"status":503,"body":{"error":str,"pending":true,"retryable":true}}
+//   conversation_runtime_upgrade_checkpoint_gate
+//     {"hasWorkspace":bool,"hasState":bool} -> {"ok":bool,"error":str}
+
+const CRU_PREVIEW_MANIFEST: str = "{\"workspace\":{\"key\":\"preview/workspace.tar.gz\",\"size\":1,\"encrypted\":true},\"state\":{\"key\":\"preview/state.tar.gz\",\"size\":1,\"encrypted\":true},\"createdAt\":1}"
+const CRU_PLAN_NOTE: str = "Applying checkpoints and verifies the saved session before switching this conversation to the evented runtime."
+const CRU_OWNER_ERROR: str = "runtime upgrade intent belongs to another conversation"
+const CRU_LIVE_ERROR: str = "conversation has a live local operation"
+const CRU_RESUME_ERROR: str = "runtime upgrade resume is blocked by changed work or usage state"
+const CRU_PLAN_BLOCKED_ERROR: str = "runtime upgrade is blocked"
+// Quiescence failure blockers are produced by conversation_runtime_upgrade_quiescence_failure.
+
+// ---------------------------------------------------------------------------
+// Cursor helpers
+
+priv fn cru_field_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    if (c.kind() ?? .Null) != .Object { return .None }
+    cursor_field(c, key)
+}
+
+priv fn cru_cursor_string(c: std.json.Cursor) -> Option<str> {
+    if (c.kind() ?? .Null) != .Str { return .None }
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cru_field_string(c: std.json.Cursor, key: str) -> Option<str> {
+    match cru_field_cursor(c, key) {
+        .Some(found) => cru_cursor_string(found),
+        .None => .None,
+    }
+}
+
+priv fn cru_field_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    let found = match cru_field_cursor(c, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (found.kind() ?? .Null) != .Bool { return .None }
+    try { .Some(found.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cru_field_number(c: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match cru_field_cursor(c, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (found.kind() ?? .Null) != .Number { return .None }
+    cursor_as_number(found)
+}
+
+priv fn cru_cursor_raw_text(c: std.json.Cursor) -> Option<str> {
+    let raw: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn cru_raw_or_null_field(c: std.json.Cursor, key: str) -> str {
+    let found = match cru_field_cursor(c, key) {
+        .Some(v) => v,
+        .None => { return "null" }
+    }
+    if (found.kind() ?? .Null) == .Null { return "null" }
+    match cru_cursor_raw_text(found) {
+        .Some(text) => text,
+        .None => "null",
+    }
+}
+
+priv fn cru_raw_or_text_field(c: std.json.Cursor, key: str, fallback: str) -> str {
+    let found = match cru_field_cursor(c, key) {
+        .Some(v) => v,
+        .None => { return std.json.encode<str>(fallback) }
+    }
+    if (found.kind() ?? .Null) == .Null { return std.json.encode<str>(fallback) }
+    match cru_cursor_raw_text(found) {
+        .Some(text) => text,
+        .None => std.json.encode<str>(fallback),
+    }
+}
+
+priv fn cru_required_raw(c: std.json.Cursor, key: str) -> Option<str> {
+    let found = match cru_field_cursor(c, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (found.kind() ?? .Null) == .Null { return .Some("null") }
+    cru_cursor_raw_text(found)
+}
+
+priv fn cru_member(current: str, name: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode<str>(name))
+    out.push(":")
+    out.push(value_json)
+    out
+}
+
+priv fn cru_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn cru_blockers_json(blockers: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..blockers.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(blockers[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn cru_string_array_json(array: std.json.Cursor) -> Option<str> {
+    if (array.kind() ?? .Null) != .Array { return .None }
+    let out: str = "["
+    let iter: std.json.Cursor = array
+    let first: bool = true
+    loop {
+        let elem = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let text = match cru_cursor_string(elem) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !first { out.push(",") }
+        out.push(std.json.encode<str>(text))
+        first = false
+    }
+    out.push("]")
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// State and ledger predicates
+
+priv fn cru_field_truthy(c: std.json.Cursor, key: str) -> bool {
+    match cru_field_cursor(c, key) {
+        .Some(found) => cursor_truthy(found),
+        .None => false,
+    }
+}
+
+priv fn cru_phase_is_idle(state: std.json.Cursor) -> bool {
+    let found = match cru_field_cursor(state, "phase") {
+        .Some(v) => v,
+        .None => { return true }
+    }
+    let kind = found.kind() ?? .Null
+    if kind == .Null { return true }
+    match cru_cursor_string(found) {
+        .Some(text) => text == "idle",
+        .None => false,
+    }
+}
+
+priv fn cru_queue_nonempty(state: std.json.Cursor) -> bool {
+    let found = match cru_field_cursor(state, "queue") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    match (found.kind() ?? .Null) {
+        .Null => false,
+        .Array => {
+            let iter: std.json.Cursor = found
+            match (iter.next_elem() ?? .None) {
+                .Some(_) => true,
+                .None => false,
+            }
+        },
+        .Str => match cru_cursor_string(found) {
+            .Some(text) => utf16_length(text) > 0,
+            .None => false,
+        },
+        .Object => match cru_field_cursor(found, "length") {
+            .Some(length) => cursor_truthy(length),
+            .None => false,
+        },
+        .Number | .Bool => false,
+    }
+}
+
+priv fn cru_state_session_matches(state: std.json.Cursor, pending_session_id: str) -> bool {
+    match cru_field_string(state, "sessionID") {
+        .Some(text) => text == pending_session_id,
+        .None => false,
+    }
+}
+
+/// JS length truthiness of an object field, distinguishing a missing/null
+/// property (which throws in TypeScript) from present falsy lengths.
+priv fn cru_length_truthy_field(c: std.json.Cursor, key: str) -> Option<bool> {
+    let found = match cru_field_cursor(c, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match (found.kind() ?? .Null) {
+        .Null => .None,
+        .Array => {
+            let iter: std.json.Cursor = found
+            match (iter.next_elem() ?? .None) {
+                .Some(_) => .Some(true),
+                .None => .Some(false),
+            }
+        },
+        .Str => match cru_cursor_string(found) {
+            .Some(text) => .Some(utf16_length(text) > 0),
+            .None => .Some(false),
+        },
+        .Object => match cru_field_cursor(found, "length") {
+            .Some(length) => if (length.kind() ?? .Null) == .Null { .Some(false) } else { .Some(cursor_truthy(length)) },
+            .None => .Some(false),
+        },
+        .Number | .Bool => .Some(false),
+    }
+}
+
+priv fn cru_resume_blocked_root(
+    root: std.json.Cursor,
+    conversation_id: str,
+    pending_session_id: str,
+    live_admitting: bool,
+    live_pumping: bool,
+) -> bool {
+    let state = match cru_field_cursor(root, "state") {
+        .Some(v) => v,
+        .None => { return true }
+    }
+    if (state.kind() ?? .Null) != .Object { return true }
+    let ledger_available = match cru_field_bool(root, "ledgerAvailable") {
+        .Some(v) => v,
+        .None => { return true }
+    }
+    if !ledger_available { return true }
+    let ledger = match cru_field_cursor(root, "ledger") {
+        .Some(v) => v,
+        .None => { return true }
+    }
+    if (ledger.kind() ?? .Null) != .Object { return true }
+    match cru_field_string(ledger, "conversationID") {
+        .Some(text) => if text != conversation_id { return true },
+        .None => { return true }
+    }
+    match cru_length_truthy_field(ledger, "holds") {
+        .Some(truthy) => if truthy { return true },
+        .None => { return true }
+    }
+    match cru_length_truthy_field(ledger, "blockers") {
+        .Some(truthy) => if truthy { return true },
+        .None => { return true }
+    }
+    if !cru_state_session_matches(state, pending_session_id) { return true }
+    if cru_queue_nonempty(state) { return true }
+    if cru_field_truthy(state, "budgetReservation") { return true }
+    if cru_field_truthy(state, "checkpointPending") { return true }
+    if !cru_phase_is_idle(state) { return true }
+    if live_admitting || live_pumping { return true }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Fixed error responses
+
+priv fn cru_error_status(code: str) -> Option<str> {
+    if code == "live_operation" { .Some("409") }
+    else if code == "resume_blocked" { .Some("409") }
+    else if code == "plan_changed" { .Some("409") }
+    else if code == "checkpoint_failed" { .Some("503") }
+    else if code == "split_checkpoint_required" { .Some("503") }
+    else if code == "port_changed" { .Some("409") }
+    else if code == "session_changed" { .Some("409") }
+    else if code == "another_pending" { .Some("409") }
+    else if code == "stream_not_drained" { .Some("503") }
+    else if code == "container_unavailable" { .Some("503") }
+    else if code == "target_changed" { .Some("409") }
+    else if code == "stop_unconfirmed" { .Some("503") }
+    else if code == "lease_pending" { .Some("503") }
+    else if code == "restored_incomplete" { .Some("503") }
+    else { .None }
+}
+
+priv fn cru_error_body(code: str) -> Option<str> {
+    let message: str = if code == "live_operation" { CRU_LIVE_ERROR.clone() }
+    else if code == "resume_blocked" { CRU_RESUME_ERROR.clone() }
+    else if code == "plan_changed" { "runtime upgrade plan changed; review a fresh preview" }
+    else if code == "checkpoint_failed" { "checkpoint failed; current runtime was kept" }
+    else if code == "split_checkpoint_required" { "a published split checkpoint is required; current runtime was kept" }
+    else if code == "port_changed" { "runtime port changed after checkpoint; current runtime was kept" }
+    else if code == "session_changed" { "session changed after checkpoint; current runtime was kept" }
+    else if code == "another_pending" { "another runtime upgrade is pending" }
+    else if code == "stream_not_drained" { "native stream did not drain; runtime was kept" }
+    else if code == "container_unavailable" { "container binding unavailable; upgrade remains pending" }
+    else if code == "target_changed" { "configured evented image changed; upgrade remains pending" }
+    else if code == "stop_unconfirmed" { "container stop was not confirmed; upgrade remains pending" }
+    else if code == "lease_pending" { "container lease release is pending; upgrade remains pending" }
+    else if code == "restored_incomplete" { "restored runtime proof is incomplete; upgrade remains pending" }
+    else { return .None }
+    .Some("{\"error\":${std.json.encode<str>(message)}}")
+}
+
+priv fn cru_respond_error(code: str) -> Option<str> {
+    let status = match cru_error_status(code) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let body = match cru_error_body(code) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some("{\"action\":\"respond\",\"status\":${status},\"body\":${body}}")
+}
+
+priv fn cru_gate_response(blocked: bool, code: str) -> Option<str> {
+    if !blocked { return .Some("{\"blocked\":false,\"status\":0,\"body\":null}") }
+    let status = match cru_error_status(code) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let body = match cru_error_body(code) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some("{\"blocked\":true,\"status\":${status},\"body\":${body}}")
+}
+
+// ---------------------------------------------------------------------------
+// Pending lookup and preview/resume gates
+
+pub fn conversation_runtime_upgrade_pending_lookup_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let present = match cru_field_bool(root, "present") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let conversation_id = match cru_field_string(root, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !present { return .Some("{\"kind\":\"none\"}") }
+    let raw = match cru_field_cursor(root, "raw") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let parsed = parse_runtime_upgrade_pending_cursor(raw)
+    if !parsed.ok {
+        let out: str = "{\"kind\":\"invalid\",\"message\":"
+        out.push(std.json.encode<str>(parsed.error))
+        out.push(",\"parse\":true}")
+        return .Some(out)
+    }
+    if parsed.pending.conversationID != conversation_id {
+        let out: str = "{\"kind\":\"invalid\",\"message\":"
+        out.push(std.json.encode<str>(CRU_OWNER_ERROR))
+        out.push(",\"parse\":false}")
+        return .Some(out)
+    }
+    let out: str = "{\"kind\":\"pending\",\"pending\":"
+    out.push(runtime_upgrade_pending_json(parsed.pending))
+    out.push("}")
+    .Some(out)
+}
+
+pub fn conversation_runtime_upgrade_preview_pending_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let conversation_id = match cru_field_string(root, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let pending = match cru_field_cursor(root, "pending") {
+        .Some(v) => if (v.kind() ?? .Null) == .Object { v } else { return .None },
+        .None => { return .None }
+    }
+    let plan_id = match cru_field_string(pending, "planID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let session_id = match cru_field_string(pending, "sessionID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let target_image = match cru_field_string(pending, "targetImage") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (match cru_field_cursor(root, "state") { .Some(v) => (v.kind() ?? .Null) == .Object, .None => false }) == false {
+        return .None
+    }
+    if cru_field_bool(root, "ledgerAvailable") is .None { return .None }
+    let blocked = cru_resume_blocked_root(root, conversation_id, session_id, false, false)
+    if blocked {
+        return .Some("{\"status\":409,\"body\":{\"pending\":true,\"canApply\":false,\"error\":\"runtime upgrade resume is blocked by changed work or usage state\"}}")
+    }
+    let body: str = "{\"pending\":true,\"canApply\":true,\"planID\":"
+    body.push(std.json.encode<str>(plan_id))
+    body.push(",\"sessionID\":")
+    body.push(std.json.encode<str>(session_id))
+    body.push(",\"targetImage\":")
+    body.push(std.json.encode<str>(target_image))
+    body.push("}")
+    let out: str = "{\"status\":200,\"body\":"
+    out.push(body)
+    out.push("}")
+    .Some(out)
+}
+
+pub fn conversation_runtime_upgrade_resume_blocked_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let conversation_id = match cru_field_string(root, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let pending = match cru_field_cursor(root, "pending") {
+        .Some(v) => if (v.kind() ?? .Null) == .Object { v } else { return .None },
+        .None => { return .None }
+    }
+    let session_id = match cru_field_string(pending, "sessionID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (match cru_field_cursor(root, "state") { .Some(s) => (s.kind() ?? .Null) == .Object, .None => false }) == false {
+        return .None
+    }
+    if cru_field_bool(root, "ledgerAvailable") is .None { return .None }
+    let admitting = match cru_field_bool(root, "liveAdmitting") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let pumping = match cru_field_bool(root, "livePumping") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let blocked = cru_resume_blocked_root(root, conversation_id, session_id, admitting, pumping)
+    cru_gate_response(blocked, "resume_blocked")
+}
+
+pub fn conversation_runtime_upgrade_live_gate_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let admitting = match cru_field_bool(root, "admitting") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let pumping = match cru_field_bool(root, "pumping") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let recovery_active = match cru_field_bool(root, "recoveryActive") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    cru_gate_response(admitting || pumping || recovery_active, "live_operation")
+}
+
+// ---------------------------------------------------------------------------
+// Plan blockers
+
+pub fn conversation_runtime_upgrade_plan_blockers_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let conversation_id = match cru_field_string(root, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let state = match cru_field_cursor(root, "state") {
+        .Some(v) => if (v.kind() ?? .Null) == .Object { v } else { return .None },
+        .None => { return .None }
+    }
+    let live = match cru_field_cursor(root, "live") {
+        .Some(v) => if (v.kind() ?? .Null) == .Object { v } else { return .None },
+        .None => { return .None }
+    }
+    let admitting = match cru_field_bool(live, "admitting") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let pumping = match cru_field_bool(live, "pumping") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let recovery_active = match cru_field_bool(root, "recoveryActive") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let ledger_available = match cru_field_bool(root, "ledgerAvailable") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let blockers: Vec<str> = []
+    if !cru_field_truthy(state, "sessionID") { blockers.push("original_session_required") }
+    if !cru_phase_is_idle(state) { blockers.push("conversation_not_idle") }
+    if cru_queue_nonempty(state) { blockers.push("queued_work") }
+    if cru_field_truthy(state, "budgetReservation") { blockers.push("local_usage_hold") }
+    if cru_field_truthy(state, "checkpointPending") { blockers.push("checkpoint_pending") }
+    if admitting || pumping || !recovery_active { blockers.push("live_local_operation") }
+    let target_image: str = match cru_field_cursor(root, "eventedImage") {
+        .Some(found) => match cru_cursor_string(found) {
+            .Some(text) => text,
+            .None => "",
+        },
+        .None => "",
+    }
+    if !runtime_upgrade_pinned_image_matches(target_image) {
+        blockers.push("pinned_evented_image_unavailable")
+    }
+    let variant_is_evented = match cru_field_string(root, "containerImageVariant") {
+        .Some(text) => text == "evented",
+        .None => false,
+    }
+    if variant_is_evented { blockers.push("runtime_already_evented") }
+    if !ledger_available {
+        blockers.push("central_usage_authority_unavailable")
+    } else {
+        match cru_field_cursor(root, "ledger") {
+            .None => blockers.push("central_usage_authority_unavailable"),
+            .Some(ledger) => {
+                let ledger_kind = ledger.kind() ?? .Null
+                if ledger_kind == .Null {
+                    blockers.push("central_usage_authority_unavailable")
+                } else if ledger_kind != .Object {
+                    blockers.push("central_usage_hold_or_ledger_blocker")
+                } else {
+                    let ledger_matches = match cru_field_string(ledger, "conversationID") {
+                        .Some(text) => text == conversation_id,
+                        .None => false,
+                    }
+                    if !ledger_matches {
+                        blockers.push("central_usage_hold_or_ledger_blocker")
+                    } else {
+                        match cru_length_truthy_field(ledger, "blockers") {
+                            .None => blockers.push("central_usage_authority_unavailable"),
+                            .Some(truthy) => if truthy {
+                                blockers.push("central_usage_hold_or_ledger_blocker")
+                            } else {
+                                match cru_length_truthy_field(ledger, "holds") {
+                                    .None => blockers.push("central_usage_authority_unavailable"),
+                                    .Some(holds_truthy) => if holds_truthy {
+                                        blockers.push("central_usage_hold_or_ledger_blocker")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if blockers.len() > 0 {
+        let has_authority = false
+        for item in blockers.clone() {
+            if item == "central_usage_authority_unavailable" {
+                has_authority = true
+            }
+        }
+        let status = if has_authority { "503" } else { "409" }
+        let out: str = "{\"ok\":false,\"status\":${status},\"error\":"
+        out.push(std.json.encode<str>(CRU_PLAN_BLOCKED_ERROR))
+        out.push(",\"blockers\":")
+        out.push(cru_blockers_json(blockers))
+        out.push("}")
+        .Some(out)
+    } else {
+        .Some("{\"ok\":true,\"status\":0,\"error\":\"\",\"blockers\":[]}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot, plan core and plan assembly
+
+pub fn conversation_runtime_upgrade_local_snapshot_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let state = match cru_field_cursor(root, "state") {
+        .Some(v) => if (v.kind() ?? .Null) == .Object { v } else { return .None },
+        .None => { return .None }
+    }
+    let out: str = "{"
+    out = cru_member(out, "sessionID", cru_raw_or_null_field(state, "sessionID"))
+    out = cru_member(out, "phase", cru_raw_or_text_field(state, "phase", "idle"))
+    out = cru_member(out, "queue", recovery_queue_summary_json(recovery_queue_summary_cursor(state)))
+    out = cru_member(out, "budgetReservation", cru_raw_or_null_field(state, "budgetReservation"))
+    out = cru_member(out, "checkpointPending", cru_raw_or_null_field(state, "checkpointPending"))
+    out = cru_member(out, "checkpointManifest", cru_raw_or_null_field(state, "checkpointManifest"))
+    out = cru_member(out, "checkpointKey", cru_raw_or_null_field(state, "checkpointKey"))
+    out = cru_member(out, "settingsVersion", cru_raw_or_null_field(state, "settingsVersion"))
+    out = cru_member(out, "operatorReconciliation", cru_raw_or_null_field(state, "operatorReconciliation"))
+    out = cru_member(out, "containerImageVariant", cru_raw_or_null_field(root, "containerImageVariant"))
+    out.push("}")
+    .Some(out)
+}

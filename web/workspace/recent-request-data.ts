@@ -1,5 +1,5 @@
 import { recentRequests, requestReference, type RecentRequests } from "../../src/recent-requests"
-import { parseConversationKey } from "../../src/tenancy"
+import { parseConversationKey } from "../shared/contracts/tenancy"
 import { sameBinding, scopeKey } from "../shared/agent-scope"
 import { api, ApiError } from "../shared/api"
 import { sessionSnapshot } from "../shared/session"

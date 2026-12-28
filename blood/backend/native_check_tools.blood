@@ -1,0 +1,293 @@
+namespace aboiteau.backend
+
+// Pure OpenCode native-check tool policy from src/conversation/native-check-tools.ts.
+//
+// TypeScript keeps the CodeMode tool wrapper, port/start/wait I/O, async
+// execution and JSON.stringify of effect results, onError error handling and
+// error throwing. This module owns the OpenCode tool identity/context gates,
+// single-argument validation and UUID identity gate, and the ordered
+// check/writer plugin and tool descriptor/schema projection.
+//
+// ABI exports (UTF-8 JSON in/out; malformed input or a wrong top-level shape
+// returns -2, a too-small output buffer returns -1):
+//   native_check_tools_identity {present, object, context}
+//     -> {ok, error, sessionID, messageID, callID}
+//   native_check_tools_input {input, key}
+//     -> {ok, error, id}
+//   native_check_tools_plan {writer}
+//     -> {id, tools:[{kind, name, key, description, options:{codemode}, input}]}
+//
+// The identifier pattern reuses workspace_file_bounded_id_value from
+// workspace_file_tools.blood and CHECK_UUID reuses workspace_check_uuid_text
+// from workspace_check.blood.
+
+const NCT_CONTEXT_ERROR: str = "Missing OpenCode tool context"
+const NCT_IDENTITY_ERROR: str = "Missing OpenCode tool identity"
+const NCT_ARGUMENTS_ERROR: str = "Invalid native check arguments"
+const NCT_CHECK_IDENTITY_ERROR: str = "Invalid native check identity"
+
+const NCT_CHECK_PLUGIN_ID: str = "aboiteau.native-check"
+const NCT_WRITER_PLUGIN_ID: str = "aboiteau.native-writer"
+
+const NCT_CHECK_START_DESCRIPTION: str =
+    "Request the granted check for this immutable workspace revision."
+const NCT_WRITER_START_DESCRIPTION: str =
+    "Request the authorized native job for this immutable revision. Only the operator-granted paths may change."
+const NCT_RESULT_DESCRIPTION: str =
+    "Read this turn's native result. If queued, running or unknown, inspect the same request again."
+
+@derive(std.Json)
+pub struct NctIdentityIn {
+    present: bool = false
+    object: bool = false
+    context: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct NctIdentityOut {
+    ok: bool
+    error: str
+    sessionID: str
+    messageID: str
+    callID: str
+}
+
+@derive(std.Json)
+pub struct NctInputIn {
+    input: std.json.Value = .Null
+    key: str = ""
+}
+
+@derive(std.Json)
+pub struct NctInputOut {
+    ok: bool
+    error: str
+    id: str
+}
+
+@derive(Copy, std.Json)
+pub struct NctToolOptionsOut {
+    codemode: bool
+}
+
+@derive(std.Json)
+pub struct NctToolDescriptorOut {
+    kind: str
+    name: str
+    key: str
+    description: str
+    options: NctToolOptionsOut
+    input: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct NctPlanIn {
+    writer: bool = false
+}
+
+@derive(std.Json)
+pub struct NctPlanOut {
+    id: str
+    tools: Vec<NctToolDescriptorOut>
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+
+priv fn nct_object_last(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    match document {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity and input validation
+
+priv fn nct_identity_failure(message: str) -> NctIdentityOut {
+    NctIdentityOut {
+        ok: false,
+        error: message.clone(),
+        sessionID: "",
+        messageID: "",
+        callID: "",
+    }
+}
+
+priv fn nct_identifier_value(value: std.json.Value) -> Option<str> {
+    let bounded = workspace_file_bounded_id_value(WftBoundedIdIn { value: value.clone(), label: "OpenCode tool identity" })
+    if !bounded.ok { return .None }
+    .Some(bounded.value)
+}
+
+priv fn nct_identifier_field(context: std.json.Value, key: str) -> Option<str> {
+    match nct_object_last(context, key) {
+        .Some(value) => nct_identifier_value(value),
+        .None => .None,
+    }
+}
+
+pub fn native_check_tools_identity_value(input: NctIdentityIn) -> NctIdentityOut {
+    // JavaScript accepts arrays as objects, then destructures their named
+    // properties (which are absent), producing the identity error rather than
+    // the context error. Only truthy non-objects and null are context errors.
+    if !input.present || !input.object {
+        return nct_identity_failure(NCT_CONTEXT_ERROR.clone())
+    }
+    let session_id = match nct_identifier_field(input.context, "sessionID") {
+        .Some(value) => value,
+        .None => { return nct_identity_failure(NCT_IDENTITY_ERROR.clone()) }
+    }
+    let message_id = match nct_identifier_field(input.context, "messageID") {
+        .Some(value) => value,
+        .None => { return nct_identity_failure(NCT_IDENTITY_ERROR.clone()) }
+    }
+    let call_id = match nct_identifier_field(input.context, "id") {
+        .Some(value) => value,
+        .None => { return nct_identity_failure(NCT_IDENTITY_ERROR.clone()) }
+    }
+    NctIdentityOut {
+        ok: true,
+        error: "",
+        sessionID: session_id,
+        messageID: message_id,
+        callID: call_id,
+    }
+}
+
+priv fn nct_input_failure(message: str) -> NctInputOut {
+    NctInputOut { ok: false, error: message.clone(), id: "" }
+}
+
+pub fn native_check_tools_input_value(input: NctInputIn) -> NctInputOut {
+    let keys = match input.input {
+        .Object { keys, values } => {
+            let _ = values
+            keys
+        },
+        _ => { return nct_input_failure(NCT_ARGUMENTS_ERROR.clone()) }
+    }
+    // JavaScript Object.keys counts unique own keys; JSON.parse keeps the last
+    // value when a raw document repeats a key.
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if !seen.contains(key.clone()) {
+            seen.push(key)
+        }
+    }
+    if seen.len() != 1u64 {
+        return nct_input_failure(NCT_ARGUMENTS_ERROR.clone())
+    }
+    let found = nct_object_last(input.input, input.key)
+    let value = match found {
+        .Some(value) => value,
+        .None => { return nct_input_failure(NCT_ARGUMENTS_ERROR.clone()) }
+    }
+    match value {
+        .Str { value: id } => {
+            if !workspace_check_uuid_text(id) {
+                return nct_input_failure(NCT_CHECK_IDENTITY_ERROR.clone())
+            }
+            NctInputOut { ok: true, error: "", id }
+        },
+        _ => nct_input_failure(NCT_CHECK_IDENTITY_ERROR.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool plan descriptors and schemas
+
+priv fn nct_string_schema() -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "string" })
+    b.finish()
+}
+
+priv fn nct_tool_schema(key: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "object" })
+    let props = std.json.object()
+    props.push(key, nct_string_schema())
+    b.push("properties", props.finish())
+    let required: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    required.push(.Str { value: key.clone() })
+    b.push("required", .List { items: required })
+    b.push("additionalProperties", .Bool { value: false })
+    b.finish()
+}
+
+pub fn native_check_tools_plan_value(input: NctPlanIn) -> NctPlanOut {
+    let writer = input.writer
+    let id: str = if writer { NCT_WRITER_PLUGIN_ID.clone() } else { NCT_CHECK_PLUGIN_ID.clone() }
+    let start_name: str = if writer { "native_writer_start" } else { "native_check_start" }
+    let result_name: str = if writer { "native_writer_result" } else { "native_check_result" }
+    let start_description: str = if writer {
+        NCT_WRITER_START_DESCRIPTION.clone()
+    } else {
+        NCT_CHECK_START_DESCRIPTION.clone()
+    }
+    let tools: Vec<NctToolDescriptorOut> = []
+    tools.push(NctToolDescriptorOut {
+        kind: "start",
+        name: start_name,
+        key: "revisionID",
+        description: start_description,
+        options: NctToolOptionsOut { codemode: true },
+        input: nct_tool_schema("revisionID"),
+    })
+    tools.push(NctToolDescriptorOut {
+        kind: "result",
+        name: result_name,
+        key: "requestID",
+        description: NCT_RESULT_DESCRIPTION.clone(),
+        options: NctToolOptionsOut { codemode: true },
+        input: nct_tool_schema("requestID"),
+    })
+    NctPlanOut { id, tools }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn native_check_tools_identity_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NctIdentityIn = try { std.json.decode_bytes<NctIdentityIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NctIdentityOut>(native_check_tools_identity_value(parsed)), mut out)
+}
+
+@export("native_check_tools_identity")
+pub fn wasm_native_check_tools_identity(input: [u8], mut out: [u8]) -> i32 {
+    native_check_tools_identity_abi(input, mut out)
+}
+
+pub fn native_check_tools_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NctInputIn = try { std.json.decode_bytes<NctInputIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NctInputOut>(native_check_tools_input_value(parsed)), mut out)
+}
+
+@export("native_check_tools_input")
+pub fn wasm_native_check_tools_input(input: [u8], mut out: [u8]) -> i32 {
+    native_check_tools_input_abi(input, mut out)
+}
+
+pub fn native_check_tools_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NctPlanIn = try { std.json.decode_bytes<NctPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NctPlanOut>(native_check_tools_plan_value(parsed)), mut out)
+}
+
+@export("native_check_tools_plan")
+pub fn wasm_native_check_tools_plan(input: [u8], mut out: [u8]) -> i32 {
+    native_check_tools_plan_abi(input, mut out)
+}

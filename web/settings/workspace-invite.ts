@@ -1,4 +1,4 @@
-import { validTenantID } from "../../src/tenancy"
+import { validTenantID } from "../shared/contracts/tenancy"
 
 export type Invitation = { workspaceID: string; invitationID: string; token: string }
 

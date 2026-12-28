@@ -1,0 +1,202 @@
+namespace aboiteau.backend
+
+// Pure Slack image model checks and image sniffing from src/slack-images.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ImageModelCheckOut {
+    status: str
+    modelIndex: i64
+    suggestionIndices: Vec<i64>
+}
+
+/// 0 = not an image, 1 = PNG, 2 = JPEG.
+pub fn sniff_image_mime(bytes: [u8]) -> i32 {
+    if bytes.len() >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47 &&
+        bytes[4] == 0x0d && bytes[5] == 0x0a && bytes[6] == 0x1a && bytes[7] == 0x0a {
+        return 1
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return 2
+    }
+    0
+}
+
+priv fn valid_image_capabilities(model: std.json.Cursor) -> bool {
+    let capabilities = match cursor_field(model, "capabilities") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if (capabilities.kind() ?? .Null) != .Object { return false }
+    let input = match cursor_field(capabilities, "input") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if (input.kind() ?? .Null) != .Array { return false }
+    let iter: std.json.Cursor = input
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if (item.kind() ?? .Null) != .Str { return false }
+    }
+    true
+}
+
+priv fn has_image_input(model: std.json.Cursor) -> bool {
+    let capabilities = match cursor_field(model, "capabilities") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let input = match cursor_field(capabilities, "input") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let iter: std.json.Cursor = input
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let text: str = try { item.as_str()? } catch { std.json.Bad { .. } => { return false } }
+        if text.starts_with("image") { return true }
+    }
+    false
+}
+
+/// model.enabled && (model.type === undefined || model.type === "chat")
+priv fn enabled_chat_model(model: std.json.Cursor) -> bool {
+    let enabled: bool = match cursor_field(model, "enabled") {
+        .Some(v) => cursor_truthy(v),
+        .None => false
+    }
+    if !enabled { return false }
+    match cursor_field(model, "type") {
+        .None => true,
+        .Some(v) => match v.kind() ?? .Null {
+            .Str => {
+                let text: str = try { v.as_str()? } catch { std.json.Bad { .. } => { return false } }
+                text == "chat"
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn is_enabled_chat_vision_model(model: std.json.Cursor) -> bool {
+    if !enabled_chat_model(model) { return false }
+    if !valid_image_capabilities(model) { return false }
+    has_image_input(model)
+}
+
+pub fn check_slack_image_model(
+    selected: Option<std.json.Cursor>,
+    models: Option<std.json.Cursor>,
+) -> ImageModelCheckOut {
+    let suggestions: Vec<i64> = []
+    let has_models_array: bool = match models {
+        .Some(cursor) => (cursor.kind() ?? .Null) is .Array,
+        .None => false,
+    }
+    if has_models_array {
+        let models_cursor = match models { .Some(v) => v, .None => std.json.Cursor.new(b"[]") }
+        let iter: std.json.Cursor = models_cursor
+        let index: i64 = 0
+        loop {
+            let item = match (iter.next_elem() ?? .None) {
+                .Some(v) => v,
+                .None => break
+            }
+            if suggestions.len() < 5 && is_enabled_chat_vision_model(item) {
+                suggestions.push(index)
+            }
+            index += 1
+        }
+    }
+    let selected_object: Option<std.json.Cursor> = match selected {
+        .Some(cursor) => if (cursor.kind() ?? .Null) == .Object { .Some(cursor) } else { .None },
+        .None => .None,
+    }
+    let selected_cursor = match selected_object {
+        .Some(v) => v,
+        .None => { return ImageModelCheckOut { status: "unknown", modelIndex: -1, suggestionIndices: suggestions } }
+    }
+    if !has_models_array {
+        return ImageModelCheckOut { status: "unknown", modelIndex: -1, suggestionIndices: suggestions }
+    }
+    let provider = cursor_string(selected_cursor, "providerID") ?? ""
+    let id = cursor_string(selected_cursor, "id") ?? ""
+    let models_cursor = match models { .Some(v) => v, .None => std.json.Cursor.new(b"[]") }
+    let iter: std.json.Cursor = models_cursor
+    let index: i64 = 0
+    let found: i64 = -1
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let item_provider = cursor_string(item, "providerID") ?? ""
+        let item_id = cursor_string(item, "id") ?? ""
+        if item_provider == provider && item_id == id {
+            found = index
+            break
+        }
+        index += 1
+    }
+    if found < 0 {
+        return ImageModelCheckOut { status: "unknown", modelIndex: -1, suggestionIndices: suggestions }
+    }
+    let models_cursor2 = match models { .Some(v) => v, .None => std.json.Cursor.new(b"[]") }
+    let model_option: Option<std.json.Cursor> = try { .Some(models_cursor2.index(found.to_u64())?) } catch { std.json.Bad { .. } => .None }
+    let model = match model_option {
+        .Some(v) => v,
+        .None => { return ImageModelCheckOut { status: "unknown", modelIndex: -1, suggestionIndices: suggestions } }
+    }
+    if !enabled_chat_model(model) {
+        return ImageModelCheckOut { status: "unknown", modelIndex: -1, suggestionIndices: suggestions }
+    }
+    if !valid_image_capabilities(model) {
+        return ImageModelCheckOut { status: "unknown", modelIndex: -1, suggestionIndices: suggestions }
+    }
+    if !has_image_input(model) {
+        return ImageModelCheckOut { status: "unsupported", modelIndex: found, suggestionIndices: suggestions }
+    }
+    ImageModelCheckOut { status: "compatible", modelIndex: found, suggestionIndices: suggestions }
+}
+
+/// Format "provider/id" for each model, joined by ", ".
+pub fn format_model_suggestions(input: [u8]) -> str {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Array { return "" }
+    let parts: Vec<str> = []
+    let iter: std.json.Cursor = root
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let provider = cursor_string(item, "providerID") ?? ""
+        let id = cursor_string(item, "id") ?? ""
+        parts.push("${provider}/${id}")
+    }
+    std.text.join(parts, ", ")
+}
+
+@export("sniff_image_mime")
+pub fn wasm_sniff_image_mime(bytes: [u8]) -> i32 {
+    sniff_image_mime(bytes)
+}
+
+@export("check_slack_image_model")
+pub fn wasm_check_slack_image_model(input: [u8], mut out: [u8]) -> i32 {
+    let root = std.json.Cursor.new(input)
+    let selected = cursor_field(root, "selected")
+    let models = cursor_field(root, "models")
+    let result = check_slack_image_model(selected, models)
+    write_text(std.json.encode<ImageModelCheckOut>(result), mut out)
+}
+
+@export("format_slack_image_model_suggestions")
+pub fn wasm_format_slack_image_model_suggestions(input: [u8], mut out: [u8]) -> i32 {
+    write_text(format_model_suggestions(input), mut out)
+}

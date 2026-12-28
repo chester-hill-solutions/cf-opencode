@@ -1,0 +1,49 @@
+namespace aboiteau.backend
+
+// Catalogue shape check from src/opencode-key-validation.ts.
+// The HTTP request, stream reads and timers stay in TypeScript.
+
+/// data must be an array (<= 2048) of objects with a non-empty id (<= 256 UTF-16 units).
+pub fn catalogue_value(input: std.json.Value) -> bool {
+    if !(input.is_object()) { return false }
+    let data = match json_property(input, "data") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let items = match data {
+        .List { items } => items,
+        _ => { return false }
+    }
+    if items.len() > 2048 { return false }
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if !(item.is_object()) { return false }
+        let id = match json_property(item, "id") {
+            .Some(v) => match v { .Str { value } => value, _ => { return false } },
+            .None => { return false }
+        }
+        let length = utf16_length(id)
+        if length == 0 || length > 256 { return false }
+    }
+    true
+}
+
+@export("valid_opencode_catalogue")
+pub fn wasm_valid_opencode_catalogue(input: [u8]) -> bool {
+    valid_catalogue_bytes(input)
+}
+
+priv fn valid_catalogue_bytes(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    catalogue_value(document)
+}
+
+@export("opencode_catalogue_result")
+pub fn opencode_catalogue_result(input: [u8], mut out: [u8]) -> i32 {
+    write_text(if valid_catalogue_bytes(input) { "true" } else { "false" }, mut out)
+}
+
+@export("opencode_issuer_policy")
+pub fn opencode_issuer_policy(mut out: [u8]) -> i32 {
+    write_text(r#"{"cap":1048576,"minMs":1,"maxMs":5000,"ok":200,"reject":[401,403],"rejected":{"ok":false,"status":400,"code":"OPENCODE_KEY_REJECTED","error":"OpenCode rejected this API key. Use an active OpenCode API key."},"unavailable":{"ok":false,"status":503,"code":"OPENCODE_KEY_UNAVAILABLE","error":"OpenCode key validation is unavailable. Try again shortly."}}"#, mut out)
+}

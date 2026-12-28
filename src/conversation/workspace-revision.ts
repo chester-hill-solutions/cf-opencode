@@ -1,38 +1,59 @@
 import type { ConversationState, ConversationStore } from "../state"
+import { workspaceRevisionBackend as backend } from "../blood/api-workspace-revision"
 import { newTurn, turnDigest, waitingKey } from "../turns"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { readWorkspaceRemoteHead } from "../workspace-publication"
-import { parseWorkspaceRevision, WorkspaceRevisionBlocked, type WorkspaceRevisionTurn } from "../workspace-revision"
+import { type WorkspaceRevisionSelection, WorkspaceRevisionBlocked, type WorkspaceRevisionTurn } from "../workspace-revision"
 import type { ConversationAdmissions, QueueAdmissionOutcome } from "./admissions"
 import type { MessageRequest } from "./requests"
 import { queueAcceptedReceipt, queueRefusalReceipt, refusedTurnReceipt } from "./turn-replies"
 import type { ConversationWorkspaceChecks } from "./workspace-checks"
 
-function revisionError(error: string, status: number, code: string): Response {
-  return Response.json({ ok: false, error, code }, { status, headers: { "cache-control": "no-store" } })
+type EnqueuedOutcome = Extract<QueueAdmissionOutcome, { kind: "enqueued" }>
+type RefusedQueueOutcome = Extract<QueueAdmissionOutcome, { kind: "replayed" | "conflict" | "expired" }>
+type RevisionReplyPlan = { error: string; status: number; code: string; cacheControl: string }
+
+function revisionError(plan: RevisionReplyPlan): Response {
+  return Response.json({ ok: false, error: plan.error, code: plan.code }, {
+    status: plan.status,
+    headers: { "cache-control": plan.cacheControl },
+  })
+}
+
+function revisionReceipt(store: ConversationStore, result: QueueAdmissionOutcome, turn: ReturnType<typeof newTurn>): Promise<Response> | Response {
+  const plan = backend.workspaceRevisionReceiptPlan({
+    kind: result.kind,
+    duplicate: result.kind === "enqueued" ? result.duplicate : null,
+    turn: result.kind === "enqueued" ? result.turn ?? null : null,
+  })
+  if (plan.action === "conflict") return revisionError(plan)
+  if (plan.action === "accepted") return queueAcceptedReceipt(result as EnqueuedOutcome, turn)
+  if (plan.action === "refused") return refusedTurnReceipt(store, result as RefusedQueueOutcome)
+  return queueRefusalReceipt(result as Exclude<QueueAdmissionOutcome, EnqueuedOutcome>)
 }
 
 export interface RevisionSubmission {
   key: string
-  review: ReturnType<typeof parseWorkspaceRevision>
+  review: WorkspaceRevisionSelection
   prompt: string
   digest: string
 }
 
 /** Both submission and read-only lookup use the original ordered, parsed selection. */
 export async function describeRevision(input: MessageRequest, prompt: string, key?: string): Promise<RevisionSubmission | Response> {
-  if (!key || input.replaceQueue || (input.delivery !== undefined && input.delivery !== "queue")) {
-    return revisionError("A revision requires an idempotency key and ordinary queue delivery.", 400, "INVALID_WORKSPACE_REVISION")
-  }
-  let review: RevisionSubmission["review"]
-  try { review = parseWorkspaceRevision(input.revision) }
-  catch { return revisionError("A revision requires the reviewed binding, base, commit, tree and expected remote head (SHA or null).", 400, "INVALID_WORKSPACE_REVISION") }
-  const digest = await turnDigest({ text: JSON.stringify([review, prompt]), delivery: "revision" })
-  return { key, review, prompt, digest }
+  // The caller already supplied the formatted prompt, including any user prefix.
+  const plan = backend.workspaceRevisionSubmitPlan({
+    text: prompt, key: key ?? null, replaceQueue: input.replaceQueue ?? null,
+    delivery: input.delivery === undefined ? "queue" : input.delivery ?? "",
+    user: null, revision: input.revision ?? null,
+  })
+  if (plan.action === "reply") return revisionError(plan)
+  const digest = await turnDigest({ text: plan.digestText, delivery: "revision" })
+  return { key: plan.key as string, review: plan.review, prompt, digest }
 }
 
 function revisionConflict() {
-  return revisionError("idempotency_conflict", 409, "WORKSPACE_REVISION_KEY_CONFLICT")
+  return revisionError({ error: "idempotency_conflict", status: 409, code: "WORKSPACE_REVISION_KEY_CONFLICT", cacheControl: "no-store" })
 }
 
 /** Legacy waiting entries can predate the turn key index. Never adopt an unproven one. */
@@ -42,34 +63,31 @@ export function waitingRevisionReceipt(store: ConversationStore, state: Conversa
   return prior.kind === "enqueued" ? revisionConflict() : refusedTurnReceipt(store, prior)
 }
 
-function revisionReceipt(store: ConversationStore, result: QueueAdmissionOutcome, turn: ReturnType<typeof newTurn>): Promise<Response> | Response {
-  if (result.kind === "enqueued") {
-    return result.duplicate && !result.turn
-      ? revisionConflict()
-      : queueAcceptedReceipt(result, turn)
-  }
-  if (result.kind === "replayed" || result.kind === "conflict" || result.kind === "expired") return refusedTurnReceipt(store, result)
-  return queueRefusalReceipt(result)
-}
-
 export async function submitWorkspaceRevision(
   deps: { store: ConversationStore; admissions: ConversationAdmissions },
   { key, review, prompt, digest }: RevisionSubmission,
 ): Promise<Response> {
   const state = await deps.store.get()
-  if (!state.sessionID) return revisionError("There is no existing conversation session to revise.", 409, "WORKSPACE_REVISION_SESSION_UNAVAILABLE")
-  const turn = { ...newTurn({ delivery: "queue", digest, state: "queued" }), revision: { ...review, sessionID: state.sessionID } }
-  const result = await deps.admissions.enqueue(prompt, undefined, { idempotencyKey: key, turn })
+  const session = backend.workspaceRevisionSessionPlan({ sessionID: state.sessionID ?? null })
+  if (session.action === "reply") return revisionError(session)
+  const turn = {
+    ...newTurn({ delivery: "queue", digest, state: "queued" }),
+    revision: { ...review, sessionID: session.sessionID },
+  }
+  const result = await deps.admissions.enqueue(prompt, undefined, {
+    idempotencyKey: key,
+    turn,
+  })
   return revisionReceipt(deps.store, result, turn)
 }
 
 function revisionBinding(state: ConversationState, revision: WorkspaceRevisionTurn): WorkspaceRepositoryReceipt {
-  if (state.sessionID !== revision.sessionID) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_SESSION_CHANGED")
-  const stored = state.workspaceRepository
-  if (stored?.status !== "bound" || stored.bindingID !== revision.bindingID || stored.baseCommit !== revision.base) {
-    throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_BINDING_CHANGED")
-  }
-  return parseWorkspaceRepositoryReceipt(stored)
+  const plan = backend.workspaceRevisionBindingGate({
+    state: { sessionID: state.sessionID, workspaceRepository: state.workspaceRepository },
+    revision,
+  })
+  if (plan.action !== "continue") throw new WorkspaceRevisionBlocked(plan.code)
+  return parseWorkspaceRepositoryReceipt(state.workspaceRepository)
 }
 
 export async function verifyWorkspaceRevision(
@@ -80,11 +98,16 @@ export async function verifyWorkspaceRevision(
 ): Promise<void> {
   const binding = revisionBinding(await store.get(), revision)
   const head = await checks.reviewHead(binding, revision.remoteHead ?? undefined)
-  if (!head) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_CHECKOUT_UNVERIFIED")
-  if (head.commit !== revision.commit || head.tree !== revision.tree) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_CHECKOUT_CHANGED")
-  let remote: string | null
+  const checkout = backend.workspaceRevisionCheckoutGate({ head: head ?? null, revision })
+  if (checkout.action !== "continue") throw new WorkspaceRevisionBlocked(checkout.code)
+  let remote: string | null | undefined
   try {
     remote = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.workingBranch, token: await credential(binding.repository) })
   } catch { throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_REMOTE_UNVERIFIED") }
-  if (remote !== revision.remoteHead) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_REMOTE_CHANGED")
+  const remoteGate = backend.workspaceRevisionRemoteGate({
+    remote: remote === undefined ? null : remote,
+    remotePresent: remote !== undefined,
+    revision,
+  })
+  if (remoteGate.action !== "continue") throw new WorkspaceRevisionBlocked(remoteGate.code)
 }

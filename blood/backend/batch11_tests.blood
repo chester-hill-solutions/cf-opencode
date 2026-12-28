@@ -1,0 +1,117 @@
+namespace aboiteau.backend
+
+test "rate limit client key picks the first available header" {
+    assert client_key_value("203.0.113.10", "198.51.100.4", "10.0.0.1, 10.0.0.2") == "203.0.113.10"
+    assert client_key_value("", "198.51.100.4", "10.0.0.1, 10.0.0.2") == "198.51.100.4"
+    assert client_key_value("", "", "10.0.0.1, 10.0.0.2") == "10.0.0.1"
+    assert client_key_value("", "", "  10.0.0.1 , 10.0.0.2") == "10.0.0.1"
+    assert client_key_value("", "", "") == "unknown"
+    assert client_key_value("", "", " ,10.0.0.2") == "unknown"
+}
+
+test "thread ownership request and row parsing" {
+    let valid = parse_thread_request_value(r#"{"action":"claim","channel":"C123","threadTs":"1700000000.000100"}"#)
+    assert valid.valid && valid.action == "claim" && valid.channel == "C123" && valid.threadTs == "1700000000.000100"
+    let lookup = parse_thread_request_value(r#"{"action":"lookup","channel":"G1","threadTs":"1.2"}"#)
+    assert lookup.valid && lookup.action == "lookup"
+    assert !parse_thread_request_value(r#"{"action":"claim","channel":"C123"}"#).valid
+    assert !parse_thread_request_value(r#"{"action":"claim","channel":"C123","threadTs":"1.2","extra":1}"#).valid
+    assert !parse_thread_request_value(r#"{"action":"other","channel":"C123","threadTs":"1.2"}"#).valid
+    assert !parse_thread_request_value(r#"{"action":"claim","channel":"c123","threadTs":"1.2"}"#).valid
+    assert !parse_thread_request_value(r#"{"action":"claim","channel":"C123","threadTs":"123"}"#).valid
+    assert !parse_thread_request_value(r#"{"action":"claim","channel":"C123","threadTs":".123"}"#).valid
+    assert !parse_thread_request_value(r#"{"action":"claim","channel":"C123","threadTs":"123."}"#).valid
+    assert !parse_thread_request_value(r#"{"action":"claim","channel":"C123","threadTs":"123.456.789"}"#).valid
+    assert !parse_thread_request_value("[]").valid
+    let long_channel = "C".repeat(65)
+    let long_request = "{\"action\":\"claim\",\"channel\":\"${long_channel}\",\"threadTs\":\"1.2\"}"
+    assert !parse_thread_request_value(long_request).valid
+    let twenty = "1".repeat(20)
+    let max_request = "{\"action\":\"claim\",\"channel\":\"C1\",\"threadTs\":\"${twenty}.${twenty}\"}"
+    assert parse_thread_request_value(max_request).valid
+
+    let row = std.json.Value.parse(r#"{"channel":"C1","threadTs":"1.2","claimedAt":5}"#) ?? .Null
+    assert valid_row_value(row, "C1", "1.2")
+    assert !valid_row_value(std.json.Value.parse(r#"{"channel":"C1","threadTs":"1.2"}"#) ?? .Null, "C1", "1.2")
+    assert !valid_row_value(std.json.Value.parse(r#"{"channel":"C1","threadTs":"1.2","claimedAt":5,"extra":1}"#) ?? .Null, "C1", "1.2")
+    assert !valid_row_value(std.json.Value.parse(r#"{"channel":"C1","threadTs":"1.2","claimedAt":-1}"#) ?? .Null, "C1", "1.2")
+    assert !valid_row_value(std.json.Value.parse(r#"{"channel":"C1","threadTs":"1.2","claimedAt":1.5}"#) ?? .Null, "C1", "1.2")
+    assert !valid_row_value(std.json.Value.parse(r#"{"channel":"C2","threadTs":"1.2","claimedAt":5}"#) ?? .Null, "C1", "1.2")
+    assert !valid_row_value(std.json.Value.parse("[]") ?? .Null, "C1", "1.2")
+}
+
+test "opencode catalogue validation" {
+    assert catalogue_value(std.json.Value.parse(r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","object":"model"}]}"#) ?? .Null)
+    assert catalogue_value(std.json.Value.parse(r#"{"data":[]}"#) ?? .Null)
+    assert catalogue_value(std.json.Value.parse("{\"data\":[{\"id\":\"${"a".repeat(256)}\"}]}") ?? .Null)
+    assert !catalogue_value(std.json.Value.parse("{\"data\":[{\"id\":\"${"a".repeat(257)}\"}]}") ?? .Null)
+    assert !catalogue_value(std.json.Value.parse(r#"{"data":null}"#) ?? .Null)
+    assert !catalogue_value(std.json.Value.parse(r#"{"ok":true}"#) ?? .Null)
+    assert !catalogue_value(std.json.Value.parse(r#"{"data":[{"id":""}]}"#) ?? .Null)
+    assert !catalogue_value(std.json.Value.parse(r#"{"data":[{"id":5}]}"#) ?? .Null)
+    assert !catalogue_value(std.json.Value.parse(r#"{"data":[{}]}"#) ?? .Null)
+    assert !catalogue_value(std.json.Value.parse("[1]") ?? .Null)
+}
+
+priv fn wr_base() -> str {
+    r#"{"status":"completed","attempt":{"collectorID":"collector"},"receipt":{"request":{"argv":["bun","test"],"imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111","timeoutMs":1000},"mode":"committed_only","provenance":"local_operator","platform":"linux/amd64","cleanupConfirmed":true,"freshness":{"before":"matched","after":"matched"},"outcome":"passed","exitCode":0}}"#
+}
+
+test "workspace review comparison profile" {
+    let ones = "1".repeat(64)
+    let expected = "[[\"bun\",\"test\"],\"sha256:${ones}\",1000,\"committed_only\",\"local_operator\",\"linux/amd64\",\"collector\",null]"
+    let baseline = comparison_profile_value(std.bytes.of_str(wr_base()))
+    assert baseline.ok && baseline.profile == expected
+    let failed = wr_base().replace("\"outcome\":\"passed\",\"exitCode\":0", "\"outcome\":\"failed\",\"exitCode\":1")
+    assert comparison_profile_value(std.bytes.of_str(failed)).profile == expected
+    let changed_argv = wr_base().replace("[\"bun\",\"test\"]", "[\"bun\",\"run\",\"test\"]")
+    assert comparison_profile_value(std.bytes.of_str(changed_argv)).profile != expected
+    let twos = "2".repeat(64)
+    let changed_image = wr_base().replace("sha256:1111111111111111111111111111111111111111111111111111111111111111", "sha256:${twos}")
+    assert comparison_profile_value(std.bytes.of_str(changed_image)).profile != expected
+    let changed_timeout = wr_base().replace("\"timeoutMs\":1000", "\"timeoutMs\":2000")
+    assert comparison_profile_value(std.bytes.of_str(changed_timeout)).profile != expected
+    let changed_platform = wr_base().replace("linux/amd64", "linux/arm64")
+    assert comparison_profile_value(std.bytes.of_str(changed_platform)).profile != expected
+    let changed_collector = wr_base().replace("\"collectorID\":\"collector\"", "\"collectorID\":\"other-collector\"")
+    assert comparison_profile_value(std.bytes.of_str(changed_collector)).profile != expected
+
+    let bad_freshness = wr_base().replace("\"after\":\"matched\"", "\"after\":\"unknown\"")
+    assert !comparison_profile_value(std.bytes.of_str(bad_freshness)).ok
+    let bad_cleanup = wr_base().replace("\"cleanupConfirmed\":true", "\"cleanupConfirmed\":false").replace("\"outcome\":\"passed\",\"exitCode\":0", "\"outcome\":\"cleanup_unknown\"")
+    assert !comparison_profile_value(std.bytes.of_str(bad_cleanup)).ok
+    let timeout = wr_base().replace("\"outcome\":\"passed\",\"exitCode\":0", "\"outcome\":\"timeout\"")
+    assert !comparison_profile_value(std.bytes.of_str(timeout)).ok
+    let null_exit = wr_base().replace("\"outcome\":\"passed\",\"exitCode\":0", "\"outcome\":\"failed\",\"exitCode\":null")
+    assert !comparison_profile_value(std.bytes.of_str(null_exit)).ok
+    let not_completed = wr_base().replace("\"status\":\"completed\"", "\"status\":\"queued\"")
+    assert !comparison_profile_value(std.bytes.of_str(not_completed)).ok
+    assert !comparison_profile_value(b"null").ok
+
+    let machine = "{\"state\":\"measured\",\"machineIdentitySHA256\":\"${twos}\",\"receiptSHA256\":\"3\",\"startedAt\":1,\"stoppedAt\":2}"
+    let with_machine = wr_base().replace("\"receipt\":{", "\"receipt\":{\"machineExecution\":${machine},")
+    assert !comparison_profile_value(std.bytes.of_str(with_machine)).ok
+    let pinned = wr_base().replace("{\"status\":\"completed\"", "{\"machineIdentitySHA256\":\"${twos}\",\"status\":\"completed\"").replace("\"receipt\":{", "\"receipt\":{\"machineExecution\":${machine},")
+    let pinned_result = comparison_profile_value(std.bytes.of_str(pinned))
+    assert pinned_result.ok && pinned_result.profile != expected
+    assert pinned_result.profile.ends_with(",\"${twos}\"]")
+}
+
+test "compare retained checks picks latest comparable per profile" {
+    let base = "a".repeat(40)
+    let head = "b".repeat(40)
+    let rows = "[{\"profile\":\"p1\",\"check\":{\"commit\":\"${base}\",\"tree\":\"t\",\"requestID\":\"base-old\",\"comparison\":\"base\",\"result\":{\"finishedAt\":5}}},{\"profile\":\"p1\",\"check\":{\"commit\":\"${base}\",\"tree\":\"t\",\"requestID\":\"base-req\",\"comparison\":\"base\",\"result\":{\"finishedAt\":10}}},{\"profile\":\"p1\",\"check\":{\"commit\":\"${head}\",\"tree\":\"t\",\"requestID\":\"cur-1\",\"comparison\":\"matches\",\"result\":{\"finishedAt\":20}}},{\"profile\":\"p1\",\"check\":{\"commit\":\"${head}\",\"tree\":\"t\",\"requestID\":\"cur-2\",\"comparison\":\"matches\",\"result\":{\"finishedAt\":30}}},{\"profile\":\"p2\",\"check\":{\"commit\":\"${head}\",\"tree\":\"t\",\"requestID\":\"cur-other\",\"comparison\":\"other\",\"result\":{\"finishedAt\":30}}},{\"profile\":\"p3\",\"check\":{\"commit\":\"${base}\",\"tree\":null,\"requestID\":\"base-null-tree\",\"comparison\":\"base\",\"result\":{\"finishedAt\":10}}},{\"profile\":\"p4\",\"check\":{\"commit\":\"${base}\",\"tree\":\"t\",\"requestID\":\"base-null-result\",\"comparison\":\"base\",\"result\":null}},{\"profile\":\"p5\",\"check\":{\"commit\":\"${base}\",\"tree\":\"t\",\"requestID\":\"base-no-current\",\"comparison\":\"base\",\"result\":{\"finishedAt\":10}}}]"
+    let input = "{\"rows\":${rows},\"baseCommit\":\"${base}\",\"head\":{\"commit\":\"${head}\"}}"
+    let result = compare_retained_checks_text(std.bytes.of_str(input))
+    assert result.baselineChecks == "recorded"
+    assert result.baselineComparisons.len() == 1
+    assert result.baselineComparisons[0].baseRequestID == "base-req"
+    assert result.baselineComparisons[0].headRequestID == "cur-2"
+
+    let no_head = compare_retained_checks_text(std.bytes.of_str("{\"rows\":${rows},\"baseCommit\":\"${base}\",\"head\":null}"))
+    assert no_head.baselineChecks == "recorded" && no_head.baselineComparisons.len() == 0
+    let same_head = compare_retained_checks_text(std.bytes.of_str("{\"rows\":${rows},\"baseCommit\":\"${base}\",\"head\":{\"commit\":\"${base}\"}}"))
+    assert same_head.baselineChecks == "recorded" && same_head.baselineComparisons.len() == 0
+    let no_base = compare_retained_checks_text(std.bytes.of_str("{\"rows\":${rows},\"baseCommit\":\"${"c".repeat(40)}\",\"head\":{\"commit\":\"${base}\"}}"))
+    assert no_base.baselineChecks == "not_run" && no_base.baselineComparisons.len() == 0
+}

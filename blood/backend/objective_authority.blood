@@ -1,0 +1,339 @@
+namespace aboiteau.backend
+
+// Pure objective authority decisions from src/objective-authority.ts.
+//
+// ABI exports:
+//   objective_authority_reason(input, out)
+//     frozen validated Facts -> JSON string | null (identity/grant/narrowing order)
+//   objective_budget_reason(input, out)
+//     frozen validated Facts -> JSON string | null
+//   objective_decision(input, out)
+//     {"reason": string|null, "operation": string, "fingerprint": string, "policyRevision": string}
+//     -> ObjectiveDecision JSON
+//   exceeds_objective_budget(admitted, limit) -> bool
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+struct OaActor {
+    tenantID: str
+    agentID: str
+}
+
+priv fn oa_record(value: std.json.Value) -> bool {
+    value.is_object()
+}
+
+priv fn oa_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn oa_object(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match oa_field(value, key) {
+        .Some(found) => if found.is_object() { .Some(found) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn oa_string(document: std.json.Value, key: str) -> Option<str> {
+    match oa_field(document, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn oa_bool(document: std.json.Value, key: str) -> bool {
+    match oa_field(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false
+    }
+}
+
+priv fn oa_number(value: std.json.Value, key: str) -> Option<f64> {
+    match oa_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None
+    }
+}
+
+priv fn oa_string_list(document: std.json.Value, key: str) -> Option<Vec<str>> {
+    let found = match oa_field(document, key) {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let out: Vec<str> = []
+    for i in 0..found.len() {
+        match found[i] {
+            .Str { value } => out.push(value.clone()),
+            _ => { return .None }
+        }
+    }
+    .Some(out)
+}
+
+priv fn oa_actor(value: std.json.Value) -> Option<OaActor> {
+    if !value.is_object() { return .None }
+    let tenant = match oa_string(value, "tenantID") { .Some(v) => v, .None => { return .None } }
+    let agent = match oa_string(value, "agentID") { .Some(v) => v, .None => { return .None } }
+    .Some(OaActor { tenantID: tenant, agentID: agent })
+}
+
+priv fn oa_same_actor(left: Option<OaActor>, right: Option<OaActor>) -> bool {
+    let a = match left { .Some(v) => v, .None => { return false } }
+    let b = match right { .Some(v) => v, .None => { return false } }
+    a.tenantID == b.tenantID && a.agentID == b.agentID
+}
+
+priv fn oa_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn oa_every_inner_in_outer(inner: Vec<str>, outer: Vec<str>) -> bool {
+    for i in 0..inner.len() {
+        if !oa_contains(outer, inner[i]) { return false }
+    }
+    true
+}
+
+pub fn objective_identity_reason_value(facts: std.json.Value) -> Option<str> {
+    let parent = match oa_object(facts, "parent") { .Some(v) => v, .None => { return .None } }
+    let grant = match oa_object(facts, "grant") { .Some(v) => v, .None => { return .None } }
+    let intent = match oa_object(facts, "intent") { .Some(v) => v, .None => { return .None } }
+    let actor = match oa_object(facts, "actor") { .Some(v) => v, .None => { return .None } }
+    let subject = match oa_string(facts, "subjectID") { .Some(v) => v, .None => { return .None } }
+    let policy = match oa_string(facts, "policyRevision") { .Some(v) => v, .None => { return .None } }
+    let now = match oa_number(facts, "now") { .Some(v) => v, .None => { return .None } }
+
+    if oa_bool(parent, "revoked") { return .Some("parent_revoked") }
+    if oa_bool(grant, "revoked") { return .Some("grant_revoked") }
+    let parent_expires = match oa_number(parent, "expiresAt") { .Some(v) => v, .None => { return .None } }
+    let grant_expires = match oa_number(grant, "expiresAt") { .Some(v) => v, .None => { return .None } }
+    let earliest = if parent_expires < grant_expires { parent_expires } else { grant_expires }
+    if earliest <= now { return .Some("expired") }
+    let parent_subject = match oa_string(parent, "subjectID") { .Some(v) => v, .None => { return .None } }
+    let grant_subject = match oa_string(grant, "subjectID") { .Some(v) => v, .None => { return .None } }
+    if parent_subject != subject || grant_subject != subject { return .Some("subject_mismatch") }
+    let parent_actor_raw = match oa_field(parent, "actor") { .Some(v) => v, .None => { return .None } }
+    let grant_actor_raw = match oa_field(grant, "actor") { .Some(v) => v, .None => { return .None } }
+    let left_actor = oa_actor(actor)
+    let parent_actor = oa_actor(parent_actor_raw)
+    let grant_actor = oa_actor(grant_actor_raw)
+    if !oa_same_actor(parent_actor, left_actor) || !oa_same_actor(grant_actor, left_actor) {
+        return .Some("actor_mismatch")
+    }
+    let grant_policy = match oa_string(grant, "policyRevision") { .Some(v) => v, .None => { return .None } }
+    let parent_policy = match oa_string(parent, "policyRevision") { .Some(v) => v, .None => { return .None } }
+    if grant_policy != policy || parent_policy != policy { return .Some("policy_changed") }
+
+    let parent_id = match oa_string(parent, "id") { .Some(v) => v, .None => { return .None } }
+    let grant_id = match oa_string(grant, "id") { .Some(v) => v, .None => { return .None } }
+    let grant_parent_id = match oa_string(grant, "parentID") { .Some(v) => v, .None => { return .None } }
+    let intent_grant_id = match oa_string(intent, "grantID") { .Some(v) => v, .None => { return .None } }
+    if grant_parent_id != parent_id || parent_id == grant_id || grant_id != intent_grant_id {
+        return .Some("grant_mismatch")
+    }
+    let parent_objective = match oa_string(parent, "objectiveID") { .Some(v) => v, .None => { return .None } }
+    let grant_objective = match oa_string(grant, "objectiveID") { .Some(v) => v, .None => { return .None } }
+    let intent_objective = match oa_string(intent, "objectiveID") { .Some(v) => v, .None => { return .None } }
+    if parent_objective != grant_objective || grant_objective != intent_objective {
+        return .Some("objective_mismatch")
+    }
+    let grant_task = match oa_string(grant, "taskID") { .Some(v) => v, .None => { return .None } }
+    let intent_task = match oa_string(intent, "taskID") { .Some(v) => v, .None => { return .None } }
+    let grant_digest = match oa_string(grant, "digest") { .Some(v) => v, .None => { return .None } }
+    let intent_digest = match oa_string(intent, "digest") { .Some(v) => v, .None => { return .None } }
+    if grant_task != intent_task || grant_digest != intent_digest { return .Some("task_mismatch") }
+    let parent_audience = match oa_string(parent, "audience") { .Some(v) => v, .None => { return .None } }
+    let grant_audience = match oa_string(grant, "audience") { .Some(v) => v, .None => { return .None } }
+    let intent_audience = match oa_string(intent, "audience") { .Some(v) => v, .None => { return .None } }
+    if grant_audience != parent_audience || intent_audience != grant_audience {
+        return .Some("audience_mismatch")
+    }
+
+    let parent_budget = match oa_number(parent, "budgetUSD") { .Some(v) => v, .None => { return .None } }
+    let grant_budget = match oa_number(grant, "budgetUSD") { .Some(v) => v, .None => { return .None } }
+    if grant_expires > parent_expires || grant_budget > parent_budget { return .Some("limit_expanded") }
+    let parent_operations = match oa_string_list(parent, "operations") { .Some(v) => v, .None => { return .None } }
+    let grant_operations = match oa_string_list(grant, "operations") { .Some(v) => v, .None => { return .None } }
+    if !oa_every_inner_in_outer(grant_operations, parent_operations) { return .Some("operation_expanded") }
+    let intent_operation = match oa_string(intent, "operation") { .Some(v) => v, .None => { return .None } }
+    if !oa_contains(grant_operations, intent_operation) { return .Some("operation_denied") }
+    let parent_slots = match oa_string_list(parent, "slots") { .Some(v) => v, .None => { return .None } }
+    let grant_slot = match oa_string(grant, "slot") { .Some(v) => v, .None => { return .None } }
+    let intent_slot = match oa_string(intent, "slot") { .Some(v) => v, .None => { return .None } }
+    if !oa_contains(parent_slots, grant_slot) || grant_slot != intent_slot {
+        return .Some("slot_denied")
+    }
+    .None
+}
+
+pub fn exceeds_objective_budget_value(admitted: f64, limit: f64) -> bool {
+    if !std.f64.is_finite(admitted) { return true }
+    let magnitude = if std.f64.is_nan(limit) { limit } else if admitted > limit { admitted } else { limit }
+    let tolerance = JS_EPSILON * magnitude * 2.0
+    admitted - limit > tolerance
+}
+
+pub fn objective_budget_reason_value(facts: std.json.Value) -> Option<str> {
+    let grant = match oa_object(facts, "grant") { .Some(v) => v, .None => { return .None } }
+    let intent = match oa_object(facts, "intent") { .Some(v) => v, .None => { return .None } }
+    let budget = match oa_object(facts, "budget") { .Some(v) => v, .None => { return .None } }
+    let operation = match oa_string(intent, "operation") { .Some(v) => v, .None => { return .None } }
+    let requested = match oa_number(budget, "requestedUSD") { .Some(v) => v, .None => { return .None } }
+    let spent = match oa_number(budget, "spentUSD") { .Some(v) => v, .None => { return .None } }
+    let reserved = match oa_number(budget, "reservedUSD") { .Some(v) => v, .None => { return .None } }
+    let limit = match oa_number(grant, "budgetUSD") { .Some(v) => v, .None => { return .None } }
+    if operation == "dispatch" && requested < 0.1 { return .Some("missing_bound") }
+    if requested == 0.0 { return .None }
+    if exceeds_objective_budget_value(spent + reserved + requested, limit) { return .Some("budget_exhausted") }
+    .None
+}
+
+pub fn objective_decision_value(
+    reason: std.json.Value,
+    operation: str,
+    fingerprint: str,
+    policy_revision: str,
+) -> str {
+    let reason_text: Option<str> = match reason {
+        .Str { value } => if value.len() > 0 { .Some(value.clone()) } else { .None },
+        _ => .None,
+    }
+    let decision: str = "allow"
+    let outcome_reason: str = "within_scope"
+    match reason_text {
+        .Some(found) => {
+            decision = "deny"
+            outcome_reason = found
+        },
+        .None => if operation == "publish" {
+            decision = "require_approval"
+            outcome_reason = "review_required"
+        } else {}
+    }
+    "{\"decision\":\"${decision}\",\"reason\":\"${outcome_reason}\",\"fingerprint\":${std.json.encode<str>(fingerprint)},\"policyRevision\":${std.json.encode<str>(policy_revision)}}"
+}
+
+// Tagged calls use the same ABI as validated facts (which have no step).
+// Null continues the check; slot returns the unique host index.
+priv fn oa_plan(step: str, input: std.json.Value) -> Option<str> {
+    if step == "scope" {
+        let .Some(now) = oa_number(input, "now") else { return .None }
+        let .Some(expiry) = oa_number(input, "expiresAt") else { return .None }
+        if expiry <= now { return .Some(r#""branch_expired""#) }
+        for key in ["run", "repository", "base", "commit"] {
+            let .Some(same) = ca_field_bool(input, key) else { return .None }
+            if !same { return .Some(r#""resource_mismatch""#) }
+        }
+        return .Some("null")
+    }
+    if step == "slot" {
+        let .Some(slot) = oa_string(input, "slot") else { return .None }
+        let .Some(slots) = oa_string_list(input, "slots") else { return .None }
+        let index = slots.len()
+        for i in 0..slots.len() {
+            if slots[i] == slot {
+                if index != slots.len() { return .Some(r#""slot_denied""#) }
+                index = i
+            }
+        }
+        if index == slots.len() { return .Some(r#""slot_denied""#) }
+        return .Some(std.json.encode<u64>(index))
+    }
+    if step == "key" || step == "selection" {
+        let .Some(same) = ca_field_bool(input, "same") else { return .None }
+        if same { return .Some("null") }
+        if step == "key" { return .Some(r#""actor_mismatch""#) }
+        return .Some(r#""resource_mismatch""#)
+    }
+    if step == "decision" {
+        for key in ["own", "scope", "budget"] {
+            match oa_field(input, key) {
+                .Some(.Str { value }) => { return .Some(std.json.encode<str>(value)) },
+                .Some(.Null) => {},
+                _ => { return .None },
+            }
+        }
+        return .Some("null")
+    }
+    .None
+}
+
+pub fn objective_identity_reason_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    if oa_string(document, "step") is .Some(step) {
+        let .Some(plan) = oa_plan(step, document) else { return -2 }
+        return write_text(plan, mut out)
+    }
+    match objective_identity_reason_value(document) {
+        .Some(reason) => write_text(std.json.encode<str>(reason), mut out),
+        .None => write_text("null", mut out),
+    }
+}
+
+pub fn objective_budget_reason_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    match objective_budget_reason_value(document) {
+        .Some(reason) => write_text(std.json.encode<str>(reason), mut out),
+        .None => write_text("null", mut out),
+    }
+}
+
+pub fn objective_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let reason = oa_field(document, "reason") ?? .Null
+    let operation = match oa_string(document, "operation") { .Some(v) => v, .None => { return -2 } }
+    let fingerprint = match oa_string(document, "fingerprint") { .Some(v) => v, .None => { return -2 } }
+    let policy = match oa_string(document, "policyRevision") { .Some(v) => v, .None => { return -2 } }
+    write_text(objective_decision_value(reason, operation, fingerprint, policy), mut out)
+}
+
+@export("objective_authority_reason")
+pub fn wasm_objective_authority_reason(input: [u8], mut out: [u8]) -> i32 {
+    objective_identity_reason_abi(input, mut out)
+}
+
+@export("objective_budget_reason")
+pub fn wasm_objective_budget_reason(input: [u8], mut out: [u8]) -> i32 {
+    objective_budget_reason_abi(input, mut out)
+}
+
+@export("objective_decision")
+pub fn wasm_objective_decision(input: [u8], mut out: [u8]) -> i32 {
+    objective_decision_abi(input, mut out)
+}
+
+@export("exceeds_objective_budget")
+pub fn wasm_exceeds_objective_budget(admitted: f64, limit: f64) -> bool {
+    exceeds_objective_budget_value(admitted, limit)
+}
+
+// The preflight reads the owner's current daily totals, never reserves spend.
+// Index 0 continues; the other indices select a refusal from the layout.
+@export("objective_live_layout")
+pub fn objective_live_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"pinned":"true","settings":"https://settings/get","usage":"https://settings/usage/today","branch":"branch_denied","unavailable":"authority_unavailable","slot":"slot_denied","owner":"subject_mismatch","budget":[null,"budget_unavailable","budget_exhausted"]}"#, mut out)
+}
+
+@export("objective_live_gate")
+pub fn objective_live_gate(stage: i32, fact: f64) -> bool {
+    match stage {
+        1 => fact == 503.0, // authority service unavailable
+        2 => fact != 0.0, // zero-cost recovery skips Settings
+        3 => std.f64.is_finite(fact) && fact >= 0.0, // daily cap
+        4 => fact == 0.0, // budget refusal cannot replace an existing denial
+        _ => false,
+    }
+}
+
+@export("objective_live_headroom")
+pub fn objective_live_headroom(limit: f64, admitted: f64, requested: f64, current: i32, reconciled: i32) -> i32 {
+    if current != 1 || reconciled != 1 || !std.f64.is_finite(admitted) || admitted < 0.0 { return 1 }
+    if limit > 0.0 && exceeds_objective_budget_value(admitted + requested, limit) { return 2 }
+    0
+}

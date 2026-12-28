@@ -1,0 +1,312 @@
+namespace aboiteau.backend
+
+// Permission policy shared by the Worker and the container, from src/permissions.ts.
+// OpenCode uses the last matching rule, so broad catch-all asks come first,
+// specific allow/ask exceptions follow, and hard denials come last.
+
+pub const DEFAULT_WORKSPACE: str = "/workspace"
+pub const DEFAULT_STATE_ROOT: str = "/var/lib/aboiteau/state"
+
+/// Read-only / build commands that do not need a Slack round trip.
+/// Only simple commands belong here: compound commands deliberately match no
+/// entry, because a trailing wildcard would let anything after a separator ride
+/// along and the deny list is anchored at the start of the command.
+pub const SAFE_COMMANDS: [str; 39] = [
+    "ls", "cat", "head", "tail", "rg", "find", "pwd", "jq", "wc", "file",
+    "stat", "du", "diff", "tree", "which", "command -v",
+    "git status", "git diff", "git log", "git show", "git branch", "git fetch",
+    "git rev-list", "git rev-parse", "git reflog", "git remote -v",
+    "git remote show", "git remote get-url", "git stash list", "git ls-files",
+    "git ls-tree", "git cat-file", "git describe", "git shortlog", "git blame",
+    "git grep", "bun test", "bun run typecheck", "node --version",
+]
+
+/// Commands that must never run, even with an "always allow".
+pub const DENY_COMMANDS: [str; 8] = [
+    "sudo *", "rm -rf *", "git push --force*", "git reset --hard*",
+    "chmod 777 *", "curl * | sh", "curl * | bash", "wget * | sh",
+]
+
+/// Quote-concatenation splits dotenv names while keeping ".env" out of the
+/// command string; the split forms are denied at each intra-name position.
+pub const DOTENV_SPLIT_PATTERNS: [str; 6] = [
+    "*''env*", "*.e''nv*", "*.en''v*", "*\"\"env*", "*.e\"\"nv*", "*.en\"\"v*",
+]
+
+pub const PERMISSION_INPUT_FIELDS: [str; 3] = ["lists", "workspace", "stateRoot"]
+pub const PERMISSION_LIST_FIELDS: [str; 3] = ["allow", "ask", "deny"]
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PermissionRule {
+    action: str
+    resource: str
+    effect: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PermissionLists {
+    allow: Vec<str>
+    ask: Vec<str>
+    deny: Vec<str>
+}
+
+priv struct StringListParse {
+    ok: bool
+    values: Vec<str>
+}
+
+priv struct OptionalText {
+    ok: bool
+    value: str
+}
+
+priv struct PermissionRequest {
+    lists: PermissionLists
+    workspace: str
+    stateRoot: str
+}
+
+/// stateRoot.replace(/\/+$/, "") || "/var/lib/aboiteau/state"
+pub fn normalize_state_root(state_root: str) -> str {
+    let end: u64 = state_root.len()
+    while end > 0 && state_root.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return DEFAULT_STATE_ROOT.clone() }
+    state_root[0..end].clone()
+}
+
+/// The fixed safe-command list in declaration order.
+pub fn safe_commands() -> Vec<str> {
+    let commands: Vec<str> = []
+    for command in SAFE_COMMANDS {
+        commands.push(command.clone())
+    }
+    commands
+}
+
+/// The fixed hard-deny list in declaration order.
+pub fn deny_commands() -> Vec<str> {
+    let commands: Vec<str> = []
+    for command in DENY_COMMANDS {
+        commands.push(command.clone())
+    }
+    commands
+}
+
+priv fn rule(action: str, resource: str, effect: str) -> PermissionRule {
+    PermissionRule { action: action.clone(), resource: resource.clone(), effect: effect.clone() }
+}
+
+/// Complete rule list for the container config.
+/// Order matters because OpenCode uses the last matching rule.
+pub fn build_permission_rules(
+    lists: PermissionLists,
+    workspace: str,
+    state_root: str,
+) -> Vec<PermissionRule> {
+    let state = normalize_state_root(state_root)
+    let shell_denies: Vec<str> = []
+    for pattern in lists.deny {
+        shell_denies.push(pattern.clone())
+    }
+    for command in DENY_COMMANDS {
+        if !shell_denies.contains(command.clone()) { shell_denies.push(command.clone()) }
+    }
+
+    let rules: Vec<PermissionRule> = []
+    // Broad baselines first; the specific exceptions below must follow them.
+    // `read /** ask` makes the outside-workspace default explicit instead of
+    // relying on the upstream pass-through, matching the edit baseline.
+    rules.push(rule("shell", "*", "ask"))
+    rules.push(rule(REPOSITORY_INSPECTION, "*", "ask"))
+    rules.push(rule("edit", "/**", "ask"))
+    rules.push(rule("read", "/**", "ask"))
+    rules.push(rule("read", "${workspace}/**", "allow"))
+    rules.push(rule("edit", "${workspace}/**", "allow"))
+    rules.push(rule("webfetch", "*", "allow"))
+    rules.push(rule("websearch", "*", "allow"))
+    for pattern in lists.allow {
+        rules.push(rule("shell", pattern, "allow"))
+    }
+    for pattern in lists.ask {
+        rules.push(rule("shell", pattern, "ask"))
+    }
+    for pattern in shell_denies {
+        rules.push(rule("shell", pattern, "deny"))
+    }
+
+    // The live state root holds OpenCode's config and provider credentials.
+    // The $HOME / ${HOME} pairs are literal env expressions in the rule
+    // text, as are the XDG variants; the tilde expands to the state root.
+    let state_shell_denies: [str; 8] = [
+        "*${state}*",
+        "*$$HOME*",
+        "*$${HOME}*",
+        "*$$XDG_CONFIG_HOME*",
+        "*$${XDG_CONFIG_HOME}*",
+        "*$$XDG_DATA_HOME*",
+        "*$${XDG_DATA_HOME}*",
+        "*~*",
+    ]
+    for pattern in state_shell_denies {
+        rules.push(rule("shell", pattern, "deny"))
+    }
+
+    rules.push(rule("shell", "*169.254.169.254*", "deny"))
+    rules.push(rule("shell", "*.state*", "deny"))
+    // Shell rules match command strings, so this covers dotenv arguments and
+    // also denies commands that merely mention a dotenv file.
+    rules.push(rule("shell", "*.env*", "deny"))
+    for pattern in DOTENV_SPLIT_PATTERNS {
+        rules.push(rule("shell", pattern, "deny"))
+    }
+    rules.push(rule("webfetch", "*169.254.169.254*", "deny"))
+    rules.push(rule("read", "**/.ssh/**", "deny"))
+    rules.push(rule("edit", "**/.ssh/**", "deny"))
+    rules.push(rule("read", "**/.env*", "deny"))
+    rules.push(rule("edit", "**/.env*", "deny"))
+    rules.push(rule("read", "${workspace}/.state/**", "deny"))
+    rules.push(rule("edit", "${workspace}/.state/**", "deny"))
+    rules.push(rule("read", "/**/.state/**", "deny"))
+    rules.push(rule("edit", "/**/.state/**", "deny"))
+    rules.push(rule("read", "${state}/**", "deny"))
+    rules.push(rule("edit", "${state}/**", "deny"))
+    rules
+}
+
+priv fn parse_string_array(array: std.json.Cursor) -> StringListParse {
+    let values: Vec<str> = []
+    let iter: std.json.Cursor = array
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let text = try { item.as_str()? } catch {
+            std.json.Bad { .. } => { return StringListParse { ok: false, values: [] } }
+        }
+        values.push(text)
+    }
+    StringListParse { ok: true, values }
+}
+
+/// A missing member or JSON null is the empty list; a non-array or a
+/// non-string element refuses the whole input.
+priv fn string_list_field(root: std.json.Cursor, key: str) -> StringListParse {
+    match cursor_field(root, key) {
+        .None => StringListParse { ok: true, values: [] },
+        .Some(field) => match field.kind() ?? .Null {
+            .Null => StringListParse { ok: true, values: [] },
+            .Array => parse_string_array(field),
+            _ => StringListParse { ok: false, values: [] },
+        },
+    }
+}
+
+priv fn parse_permission_lists(root: std.json.Cursor) -> Option<PermissionLists> {
+    let empty = PermissionLists { allow: [], ask: [], deny: [] }
+    let lists_cursor = match cursor_field(root, "lists") {
+        .None => return .Some(empty),
+        .Some(field) => field,
+    }
+    match lists_cursor.kind() ?? .Null {
+        .Null => return .Some(empty),
+        .Object => {}
+        _ => return .None,
+    }
+    if !cursor_only_fields(lists_cursor, PERMISSION_LIST_FIELDS) { return .None }
+    let allow = string_list_field(lists_cursor, "allow")
+    if !allow.ok { return .None }
+    let ask = string_list_field(lists_cursor, "ask")
+    if !ask.ok { return .None }
+    let deny = string_list_field(lists_cursor, "deny")
+    if !deny.ok { return .None }
+    .Some(PermissionLists { allow: allow.values, ask: ask.values, deny: deny.values })
+}
+
+/// A missing member or JSON null is the fallback; any other non-string refuses.
+priv fn optional_text_field(root: std.json.Cursor, key: str, fallback: str) -> OptionalText {
+    match cursor_field(root, key) {
+        .None => OptionalText { ok: true, value: fallback.clone() },
+        .Some(field) => match field.kind() ?? .Null {
+            .Null => OptionalText { ok: true, value: fallback.clone() },
+            .Str => match cursor_string(root, key) {
+                .Some(value) => OptionalText { ok: true, value },
+                .None => OptionalText { ok: false, value: "" },
+            },
+            _ => OptionalText { ok: false, value: "" },
+        },
+    }
+}
+
+/// Input JSON:
+/// { "lists"?: { "allow"?: [str], "ask"?: [str], "deny"?: [str] },
+///   "workspace"?: str, "stateRoot"?: str }
+/// Unknown keys, wrong types and malformed JSON are refusals.
+priv fn parse_permission_request(input: [u8]) -> Option<PermissionRequest> {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return .None }
+    if !cursor_only_fields(root, PERMISSION_INPUT_FIELDS) { return .None }
+    match cursor_field(root, "lists") {
+        .Some(field) => if (field.kind() ?? .Null) == .Object {
+            if !cursor_only_fields(field, PERMISSION_LIST_FIELDS) { return .None }
+        },
+        .None => {}
+    }
+    // Full-document validation (including trailing garbage and malformed UTF-8).
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !(document.is_object()) { return .None }
+    let lists = match parse_permission_lists(root) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let workspace = optional_text_field(root, "workspace", DEFAULT_WORKSPACE)
+    if !workspace.ok { return .None }
+    let state_root = optional_text_field(root, "stateRoot", DEFAULT_STATE_ROOT)
+    if !state_root.ok { return .None }
+    .Some(PermissionRequest { lists, workspace: workspace.value, stateRoot: state_root.value })
+}
+
+/// Output JSON: SAFE_COMMANDS as an array of strings.
+/// -1: output buffer too small.
+pub fn safe_commands_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<Vec<str>>(safe_commands()), mut out)
+}
+
+/// Output JSON: DENY_COMMANDS as an array of strings.
+/// -1: output buffer too small.
+pub fn deny_commands_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<Vec<str>>(deny_commands()), mut out)
+}
+
+/// Input JSON:
+/// { "lists"?: { "allow"?: [str], "ask"?: [str], "deny"?: [str] },
+///   "workspace"?: str, "stateRoot"?: str }
+/// Output JSON: [{"action": str, "resource": str, "effect": "allow"|"ask"|"deny"}]
+/// -2: malformed UTF-8/JSON, or non-object/unknown keys/wrong value types.
+/// -1: output buffer too small.
+pub fn build_permission_rules_abi(input: [u8], mut out: [u8]) -> i32 {
+    let request = match parse_permission_request(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let rules = build_permission_rules(request.lists, request.workspace, request.stateRoot)
+    write_text(std.json.encode<Vec<PermissionRule>>(rules), mut out)
+}
+
+@export("safe_commands")
+pub fn wasm_safe_commands(mut out: [u8]) -> i32 {
+    safe_commands_abi(mut out)
+}
+
+@export("deny_commands")
+pub fn wasm_deny_commands(mut out: [u8]) -> i32 {
+    deny_commands_abi(mut out)
+}
+
+@export("build_permission_rules")
+pub fn wasm_build_permission_rules(input: [u8], mut out: [u8]) -> i32 {
+    build_permission_rules_abi(input, mut out)
+}

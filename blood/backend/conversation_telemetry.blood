@@ -1,0 +1,314 @@
+namespace aboiteau.backend
+
+// Pure conversation lifecycle telemetry policy from
+// src/conversation/telemetry.ts.
+//
+// Event allowlist/component classification, identifier/runtime-generation/
+// reason-code/trace-id validation, result and numeric field validation, and the
+// ordered envelope field projection live here. TypeScript keeps the clock
+// (new Date().toISOString()), the optional trace getter with its try/catch,
+// sink/logEvent effects and the outer observational try/catch.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a non-object
+// plan wrapper returns -2, an output buffer that is too small returns -1):
+//   conversation_telemetry_plan
+//     ConversationTelemetryInput -> {"emit":false}
+//       | {"emit":true,"event":str,"component":str,"fields":[[key,value],...]}
+//     Fields are ordered conversationID, sessionID, turnID, jobID,
+//     runtimeGeneration, attempt, result, durationMs, bytes, count, reasonCode.
+//   conversation_telemetry_trace_id
+//     any JSON value -> {"present":false} | {"present":true,"traceId":str}
+//
+// Reuses conversation_admissions.blood JSON/field/string helpers and
+// abi.blood JSON decoding/number parsing instead of duplicating them.
+
+const CT_MAX_IDENTIFIER: u64 = 128
+const CT_MAX_REASON_CODE: u64 = 64
+
+// ---------------------------------------------------------------------------
+// Validation and classification
+
+priv fn ct_is_alpha_num(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+/// Matches /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.
+pub fn conversation_telemetry_safe_identifier(text: str) -> bool {
+    if text.len() == 0 || text.len() > CT_MAX_IDENTIFIER { return false }
+    if !ct_is_alpha_num(text.byte(0)) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let allowed: bool = ct_is_alpha_num(c) || c == '_' || c == '.' || c == ':' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Matches /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/.
+pub fn conversation_telemetry_safe_generation_text(text: str) -> bool {
+    if text.len() == 0 || text.len() > CT_MAX_IDENTIFIER { return false }
+    let first = text.byte(0)
+    if !(ct_is_alpha_num(first) || first == '_' || first == '-') { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let allowed: bool = ct_is_alpha_num(c) || c == '_' || c == '.' || c == ':' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Matches /^[a-z0-9][a-z0-9_.-]{0,63}$/.
+pub fn conversation_telemetry_safe_reason_code(text: str) -> bool {
+    if text.len() == 0 || text.len() > CT_MAX_REASON_CODE { return false }
+    let first = text.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let allowed: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '.' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Matches /^[a-fA-F0-9]{16,64}$/.
+pub fn conversation_telemetry_safe_trace_id(text: str) -> bool {
+    if text.len() < 16 || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed: bool = (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+            (c >= '0' && c <= '9')
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn ct_secure_integer(value: f64) -> bool {
+    std.f64.is_finite(value) && std.f64.floor(value) == value &&
+        std.f64.abs(value) <= 9_007_199_254_740_991.0
+}
+
+priv fn ct_nonnegative_integer(value: f64) -> bool {
+    ct_secure_integer(value) && value >= 0.0
+}
+
+/// Allowlisted lifecycle event to its owning component.
+pub fn conversation_telemetry_component(event: str) -> Option<str> {
+    match event {
+        "admission.started" => .Some("admission"),
+        "admission.settled" => .Some("admission"),
+        "queue.enqueued" => .Some("admission"),
+        "queue.capacity" => .Some("admission"),
+        "queue.failed" => .Some("admission"),
+        "queue.dispatch_ambiguous" => .Some("admission"),
+        "queue.drained" => .Some("admission"),
+        "turn.started" => .Some("turns"),
+        "turn.start.failed" => .Some("turns"),
+        "turn.settled" => .Some("turns"),
+        "checkpoint.started" => .Some("checkpoints"),
+        "checkpoint.saved" => .Some("checkpoints"),
+        "checkpoint.skipped" => .Some("checkpoints"),
+        "checkpoint.failed" => .Some("checkpoints"),
+        "checkpoint.retry" => .Some("checkpoints"),
+        "checkpoint.recovered" => .Some("checkpoints"),
+        "checkpoint.abandoned" => .Some("checkpoints"),
+        "checkpoint.pruned" => .Some("checkpoints"),
+        "checkpoint.missing" => .Some("checkpoints"),
+        "checkpoint.manifest.missing" => .Some("checkpoints"),
+        "recovery.started" => .Some("recovery"),
+        "recovery.scheduled" => .Some("recovery"),
+        "recovery.settled" => .Some("recovery"),
+        "recovery.blocked" => .Some("recovery"),
+        "lease.renewed" => .Some("leases"),
+        "lease.failed" => .Some("leases"),
+        "lease.released" => .Some("leases"),
+        "permission.requested" => .Some("permissions"),
+        "permission.resolved" => .Some("permissions"),
+        "permission.reply.blocked" => .Some("permissions"),
+        "permission.reply.failed" => .Some("permissions"),
+        "container.started" => .Some("runtime"),
+        "container.start.failed" => .Some("runtime"),
+        "container.stopped" => .Some("runtime"),
+        "container.stop.failed" => .Some("runtime"),
+        "usage.replay.missing_session" => .Some("turns"),
+        "idle.scheduled" => .Some("runtime"),
+        "idle.deferred" => .Some("runtime"),
+        "idle.skipped" => .Some("runtime"),
+        _ => .None,
+    }
+}
+
+/// Allowlisted lifecycle result outcome.
+pub fn conversation_telemetry_result_valid(result: str) -> bool {
+    match result {
+        "started" | "scheduled" | "settled" | "succeeded" | "failed" | "blocked" |
+        "skipped" | "renewed" | "released" | "requested" | "approved" | "denied" | "stopped" => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ordered field projection
+
+priv fn ct_add_field(current: str, key: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push("[")
+    out.push(ca_str_json(key))
+    out.push(",")
+    out.push(value_json)
+    out.push("]")
+    out
+}
+
+priv fn ct_projected_fields(input: std.json.Value) -> str {
+    let fields: str = "["
+    match ca_field_string(input, "conversationID") {
+        .Some(value) => if conversation_telemetry_safe_identifier(value) {
+            fields = ct_add_field(fields, "conversationID", ca_str_json(value))
+        },
+        .None => {}
+    }
+    match ca_field_string(input, "sessionID") {
+        .Some(value) => if conversation_telemetry_safe_identifier(value) {
+            fields = ct_add_field(fields, "sessionID", ca_str_json(value))
+        },
+        .None => {}
+    }
+    match ca_field_string(input, "turnID") {
+        .Some(value) => if conversation_telemetry_safe_identifier(value) {
+            fields = ct_add_field(fields, "turnID", ca_str_json(value))
+        },
+        .None => {}
+    }
+    match ca_field_string(input, "jobID") {
+        .Some(value) => if conversation_telemetry_safe_identifier(value) {
+            fields = ct_add_field(fields, "jobID", ca_str_json(value))
+        },
+        .None => {}
+    }
+    match ca_opt_field(input, "runtimeGeneration") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(value) => if ct_nonnegative_integer(value) {
+                fields = ct_add_field(fields, "runtimeGeneration", ca_num_json(value))
+            },
+            .None => {}
+        },
+        .Some(.Str { value }) => if conversation_telemetry_safe_generation_text(value) {
+            fields = ct_add_field(fields, "runtimeGeneration", ca_str_json(value))
+        },
+        _ => {}
+    }
+    match ca_field_number(input, "attempt") {
+        .Some(value) => if ct_nonnegative_integer(value) {
+            fields = ct_add_field(fields, "attempt", ca_num_json(value))
+        },
+        .None => {}
+    }
+    match ca_field_string(input, "result") {
+        .Some(value) => if conversation_telemetry_result_valid(value) {
+            fields = ct_add_field(fields, "result", ca_str_json(value))
+        },
+        .None => {}
+    }
+    match ca_opt_field(input, "durationMs") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(value) => if std.f64.is_finite(value) && value >= 0.0 {
+                fields = ct_add_field(fields, "durationMs", ca_num_json(value))
+            },
+            .None => {}
+        },
+        _ => {}
+    }
+    match ca_field_number(input, "bytes") {
+        .Some(value) => if ct_nonnegative_integer(value) {
+            fields = ct_add_field(fields, "bytes", ca_num_json(value))
+        },
+        .None => {}
+    }
+    match ca_field_number(input, "count") {
+        .Some(value) => if ct_nonnegative_integer(value) {
+            fields = ct_add_field(fields, "count", ca_num_json(value))
+        },
+        .None => {}
+    }
+    match ca_field_string(input, "reasonCode") {
+        .Some(value) => if conversation_telemetry_safe_reason_code(value) {
+            fields = ct_add_field(fields, "reasonCode", ca_str_json(value))
+        },
+        .None => {}
+    }
+    let out = fields.clone()
+    out.push("]")
+    out
+}
+
+/// Project an input into an ordered emit/field plan, or refuse malformed shapes.
+pub fn conversation_telemetry_plan_value(input: std.json.Value) -> Option<str> {
+    if !input.is_object() { return .None }
+    let event = match ca_field_string(input, "event") {
+        .Some(value) => value,
+        .None => { return .Some("{\"emit\":false}") }
+    }
+    let component = match conversation_telemetry_component(event) {
+        .Some(value) => value,
+        .None => { return .Some("{\"emit\":false}") }
+    }
+    let fields = ct_projected_fields(input)
+    let out: str = "{\"emit\":true,\"event\":"
+    out.push(ca_str_json(event))
+    out.push(",\"component\":")
+    out.push(ca_str_json(component))
+    out.push(",\"fields\":")
+    out.push(fields)
+    out.push("}")
+    .Some(out)
+}
+
+pub fn conversation_telemetry_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    match conversation_telemetry_plan_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("conversation_telemetry_plan")
+pub fn wasm_conversation_telemetry_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_telemetry_plan_abi(input, mut out)
+}
+
+/// Validate an optional trace getter result without throwing for wrong JSON types.
+pub fn conversation_telemetry_trace_id_value(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => if conversation_telemetry_safe_trace_id(text) {
+            "{\"present\":true,\"traceId\":${ca_str_json(text)}}"
+        } else {
+            "{\"present\":false}"
+        },
+        _ => "{\"present\":false}",
+    }
+}
+
+pub fn conversation_telemetry_trace_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    let value = match read_json(input) {
+        .Some(parsed) => parsed,
+        .None => { return -2 }
+    }
+    write_text(conversation_telemetry_trace_id_value(value), mut out)
+}
+
+@export("conversation_telemetry_trace_id")
+pub fn wasm_conversation_telemetry_trace_id(input: [u8], mut out: [u8]) -> i32 {
+    conversation_telemetry_trace_id_abi(input, mut out)
+}
+
+// Worker spans exclude only the zero sentinel. Lifecycle envelopes apply
+// the stricter hex policy above. Keep raw span identifiers in the host.
+@export("worker_trace_sentinel")
+pub fn wasm_worker_trace_sentinel(mut out: [u8]) -> i32 {
+    write_text(r"^0+$", mut out)
+}

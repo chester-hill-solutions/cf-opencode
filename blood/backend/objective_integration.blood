@@ -1,0 +1,109 @@
+namespace aboiteau.backend
+
+@derive(std.Json, std.Eq)
+priv struct IntegrationCandidate {
+    commit: str
+    tree: str
+    consumerTree: str
+    contractSHA256: str
+    checkerSHA256: str
+}
+
+@derive(std.Json)
+priv struct IntegrationCheck {
+    candidate: IntegrationCandidate
+    consumerInputSHA256: str
+    accepted: bool
+    findings: u64
+}
+
+@derive(std.Json)
+priv struct IntegrationReview {
+    current: IntegrationCandidate
+    checks: Vec<IntegrationCheck>
+}
+
+@derive(std.Json)
+priv struct IntegrationDecision {
+    status: str
+    reason: str
+    path: Vec<str>
+    cause: Option<str>
+}
+
+priv const INTEGRATION_MISSING: str = "{\"status\":\"unknown\",\"reason\":\"missing_evidence\",\"path\":[]}"
+
+priv fn integration_valid(candidate: IntegrationCandidate) -> bool {
+    workspace_repository_valid_base_commit_text(candidate.commit) &&
+        workspace_repository_valid_base_commit_text(candidate.tree) &&
+        workspace_repository_valid_base_commit_text(candidate.consumerTree) &&
+        branch_token_sha256_text(candidate.contractSHA256) &&
+        branch_token_sha256_text(candidate.checkerSHA256)
+}
+
+priv fn integration_history(checks: Vec<IntegrationCheck>) -> Vec<ObjectiveEvidenceReceipt> {
+    let history: Vec<ObjectiveEvidenceReceipt> = []
+    for i in 0..checks.len() {
+        let check = checks[i].clone()
+        let source: str = if check.accepted && check.findings == 0 { "verified" } else { "observed" }
+        let consumer = ObjectiveEvidenceRevision { id: "consumer", revision: check.candidate.consumerTree }
+        history.push(ObjectiveEvidenceReceipt {
+            id: "consumer-$i", source: source.clone(), output: consumer.clone(),
+            builtFrom: [ObjectiveEvidenceRevision { id: "contract", revision: check.consumerInputSHA256 }],
+        })
+        history.push(ObjectiveEvidenceReceipt {
+            id: "integration-$i", source,
+            output: ObjectiveEvidenceRevision { id: "integration", revision: check.candidate.tree },
+            builtFrom: [consumer],
+        })
+    }
+    history
+}
+
+// Validate every receipt before comparing any checker, then compare only the newest candidate.
+pub fn objective_integration_result(input: [u8]) -> str {
+    let review = try { std.json.decode_bytes<IntegrationReview>(input)? } catch {
+        std.json.Bad { .. } => { return INTEGRATION_MISSING.clone() }
+    }
+    let current = review.current
+    let checks = review.checks
+    if !integration_valid(current) || checks.len() == 0 || checks.len() > 4 {
+        return INTEGRATION_MISSING.clone()
+    }
+    for check in checks {
+        if !integration_valid(check.candidate) || !branch_token_sha256_text(check.consumerInputSHA256) || check.findings > 16 {
+            return INTEGRATION_MISSING.clone()
+        }
+    }
+    for check in checks {
+        if check.candidate.checkerSHA256 != current.checkerSHA256 {
+            return "{\"status\":\"unknown\",\"reason\":\"checker_changed\",\"path\":[]}"
+        }
+    }
+    if checks[checks.len() - 1].candidate != current {
+        return "{\"status\":\"stale\",\"reason\":\"candidate_changed\",\"path\":[\"integration\"]}"
+    }
+    let snapshot = ObjectiveEvidenceSnapshot {
+        facts: [
+            ObjectiveEvidenceFact { id: "contract", kind: "input", revision: .Some(current.contractSHA256) },
+            ObjectiveEvidenceFact { id: "consumer", kind: "output", revision: .Some(current.consumerTree) },
+            ObjectiveEvidenceFact { id: "integration", kind: "output", revision: .Some(current.tree) },
+        ],
+        history: integration_history(checks),
+    }
+    let report = assess_objective_evidence_value(snapshot)
+    for output in report.outputs {
+        if output.id == "integration" {
+            return std.json.encode<IntegrationDecision>(IntegrationDecision {
+                status: output.status.clone(), reason: output.reason.clone(),
+                path: output.path.clone(), cause: output.causeReceiptID.clone(),
+            })
+        }
+    }
+    "\"objective_missing_integration\""
+}
+
+@export("review_objective_integration")
+pub fn wasm_review_objective_integration(input: [u8], mut out: [u8]) -> i32 {
+    write_text(objective_integration_result(input), mut out)
+}

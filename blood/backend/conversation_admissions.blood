@@ -1,0 +1,508 @@
+namespace aboiteau.backend
+
+// Pure conversation admission policy from src/conversation/admissions.ts.
+//
+// Enqueue recovery gates, queue-entry construction, blocked/branch/waiting
+// ordering, branch-task conflict/replay/expiry decisions, begin-turn and
+// stored-result plans, accepted queue notices and Slack notices, queued retry
+// state patches, wake-head job timing and revision-block effects live here.
+// Storage transactions, locks, UUID/SHA-256 work, clocks (Date.now),
+// error message extraction, delivery/telemetry emission and async
+// orchestration stay in TypeScript. Runtime drain/dispatch/accept decisions
+// live in conversation_admission_runtime.blood.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   admission_is_busy_phase
+//     {"phase":str|null} -> bool
+//   admission_existing_branch
+//     {"state":obj,"turn":obj,"bindingID":str} -> outcome | null
+//   admission_enqueue_gate
+//     {"recoveryActive":any,"pendingUpgrade":any}
+//     -> {"action":"continue"}
+//        | {"action":"unavailable","outcome":{"kind":"unavailable","message":str}}
+//   admission_enqueue_prepare
+//     {"id":str,"planNow":number,"entryNow":number,"text":str,"slack":any,
+//      "options":obj,"queueLimit":number}
+//     -> {"plan":{"nextAttemptAt":number,"queueLimit":number},"entry":Entry}
+//   admission_enqueue_blocked_gate
+//     {"pendingMaintenance":any,"replace":any,"admitting":any}
+//     -> {"action":"continue"}
+//        | {"action":"need-state"}
+//        | {"action":"outcome","outcome":Unavailable}
+//   admission_enqueue_blocked_state
+//     {"state":obj,"limit":number}
+//     -> {"kind":"admission_in_progress","depth":number,"limit":number}
+//   admission_branch_gate
+//     {"state":obj,"options":obj}
+//     -> {"action":"outcome","outcome":Outcome}
+//        | {"action":"continue","patch":{"branchTask":{bindingID,turnID,digest}}}
+//   admission_waiting_decision
+//     {"state":obj,"options":obj,"limit":number} -> outcome | null
+//   admission_begin_plan
+//     {"entry":obj,"options":obj}
+//     -> {"action":"store"} | {"action":"begin","turn":TurnRecord}
+//   admission_store_job
+//     {"result":obj,"entryID":str,"replace":any,"nextAttemptAt":number}
+//     -> {"job":Job|null}
+//   admission_begin_after_store
+//     {"result":obj,"begun":obj}
+//     -> {"action":"abandon"|"complete","outcome":Outcome}
+//   admission_accepted_effect
+//     {"outcome":obj}
+//     -> {"announce":bool,"count"?:str,"telemetry"?:Telemetry}
+//   admission_queued_notice
+//     {"position":number,"state":any} -> {"text":str,"blocks":[...]}
+//   admission_schedule_retry_plan
+//     {"queued":obj,"retryAt":number,"updates":any,"reason":str}
+//     -> {"updates":obj,"job":Job}
+//   admission_wake_head_target
+//     {"state":obj,"reason":str}
+//     -> {"action":"none"} | {"action":"schedule",queueID,nextAttemptAt,reason}
+//   admission_wake_head_plan
+//     {"queueID"?:any,"nextAttemptAt":number,"reason":str,"now":number}
+//     -> {"kind":"admission:retry","at":number,"payload":{queueID?,reason}}
+//   admission_block_revision_plan
+//     {"code":str}
+//     -> {"telemetry":Telemetry,"wakeReason":"queued-after-revision-block"}
+
+const CA_ENQUEUE_RETRY_MS: f64 = 5_000.0
+const CA_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+
+// ---------------------------------------------------------------------------
+// JSON helpers (shared with conversation_admission_runtime.blood)
+
+pub fn ca_bool_json(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+pub fn ca_num_json(value: f64) -> str {
+    js_number_to_string(value)
+}
+
+pub fn ca_str_json(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+pub fn ca_raw_json(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+pub fn ca_opt_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+pub fn ca_field_string(document: std.json.Value, key: str) -> Option<str> {
+    match ca_opt_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn ca_field_bool(document: std.json.Value, key: str) -> Option<bool> {
+    match ca_opt_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn ca_field_number(document: std.json.Value, key: str) -> Option<f64> {
+    match ca_opt_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+pub fn ca_truthy_field(document: std.json.Value, key: str) -> bool {
+    match ca_opt_field(document, key) {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+pub fn ca_truthy_option(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(found) => json_truthy(found),
+        .None => false,
+    }
+}
+
+pub fn ca_input_object(input: [u8]) -> Option<std.json.Value> {
+    let document = match read_json(input) { .Some(v) => v, .None => { return .None } }
+    if !document.is_object() { return .None }
+    .Some(document)
+}
+
+pub fn ca_empty_object() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .Object { keys, values }
+}
+
+/// JS assignment/spread into an ordered key/value object: existing keys keep
+/// their position and update in place; new keys append.
+pub fn ca_set_field(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+pub fn ca_set(base: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match base {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                keys.push(old_keys[i].clone())
+                values.push(old_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    ca_set_field(mut keys, mut values, key, value)
+    .Object { keys, values }
+}
+
+pub fn ca_member(current: str, name: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push(ca_str_json(name))
+    out.push(":")
+    out.push(value_json)
+    out
+}
+
+pub fn ca_list_length_option(value: Option<std.json.Value>) -> u64 {
+    match value {
+        .Some(.List { items }) => items.len(),
+        _ => 0,
+    }
+}
+
+pub fn ca_queue_length(state: std.json.Value) -> u64 {
+    if !state.is_object() { return 0 }
+    ca_list_length_option(json_get(state, "queue"))
+}
+
+pub fn ca_turns_length(state: std.json.Value) -> u64 {
+    if !state.is_object() { return 0 }
+    ca_list_length_option(json_get(state, "turns"))
+}
+
+pub fn ca_strict_json_eq(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => match right { .Null => true, _ => false },
+        .Bool { value: a } => match right {
+            .Bool { value: b } => a == b,
+            _ => false,
+        },
+        .Str { value: a } => match right {
+            .Str { value: b } => a == b,
+            _ => false,
+        },
+        .Number { value: a } => match right {
+            .Number { value: b } => match number_as_f64(a) {
+                .Some(af) => match number_as_f64(b) {
+                    .Some(bf) => af == bf,
+                    .None => false,
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn ca_strict_option_eq(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => match right {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(a) => match right {
+            .Some(b) => ca_strict_json_eq(a, b),
+            .None => false,
+        },
+    }
+}
+
+pub fn ca_undefined_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push(CA_UNDEFINED_KEY.clone())
+    values.push(.Bool { value: true })
+    .Object { keys, values }
+}
+
+pub fn ca_js_string_option(candidate: Option<std.json.Value>) -> str {
+    match candidate {
+        .None => "undefined",
+        .Some(.Null) => "null",
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Bool { value }) => if value { "true" } else { "false" },
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => "NaN",
+        },
+        .Some(_) => "undefined",
+    }
+}
+
+priv fn ca_string_list_contains(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Busy phase and branch task decisions
+
+pub fn ca_is_busy_phase_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let busy = match ca_opt_field(document, "phase") {
+        .Some(.Str { value }) => ca_string_list_contains(["admitting", "running", "settling", "queued"], value),
+        _ => false,
+    }
+    .Some(ca_bool_json(busy))
+}
+
+pub fn admission_is_busy_phase_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match ca_is_busy_phase_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_is_busy_phase")
+pub fn wasm_admission_is_busy_phase(input: [u8], mut out: [u8]) -> i32 {
+    admission_is_busy_phase_abi(input, mut out)
+}
+
+priv fn ca_expired_outcome() -> std.json.Value {
+    let outcome = ca_empty_object()
+    ca_set(outcome, "kind", .Str { value: "expired" })
+}
+
+priv fn ca_turns_find(state: std.json.Value, id: Option<std.json.Value>) -> Option<std.json.Value> {
+    let turns = match ca_opt_field(state, "turns") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    for i in 0..turns.len() {
+        let record = turns[i].clone()
+        if !record.is_object() { continue }
+        if ca_strict_option_eq(ca_opt_field(record, "id"), id) {
+            return .Some(record)
+        }
+    }
+    .None
+}
+
+pub fn ca_existing_branch_outcome(
+    state: std.json.Value,
+    turn: std.json.Value,
+    binding: Option<std.json.Value>,
+) -> std.json.Value {
+    let task = match ca_opt_field(state, "branchTask") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    if json_truthy(task) && task.is_object() {
+        let task_binding = ca_opt_field(task, "bindingID")
+        if !ca_strict_option_eq(task_binding, binding) {
+            return ca_expired_outcome()
+        }
+        let task_digest = ca_opt_field(task, "digest")
+        let turn_digest = ca_opt_field(turn, "digest")
+        if !ca_strict_option_eq(task_digest, turn_digest) {
+            let conflict = ca_empty_object()
+            let conflict = ca_set(conflict, "kind", .Str { value: "conflict" })
+            let conflict = match ca_opt_field(task, "turnID") {
+                .Some(value) => ca_set(conflict, "turnID", value),
+                .None => conflict,
+            }
+            return conflict
+        }
+        let prior = ca_turns_find(state, ca_opt_field(task, "turnID"))
+        match prior {
+            .Some(record) => {
+                let replayed = ca_empty_object()
+                let replayed = ca_set(replayed, "kind", .Str { value: "replayed" })
+                ca_set(replayed, "turn", record)
+            },
+            .None => ca_expired_outcome(),
+        }
+    } else {
+        if ca_turns_length(state) > 0 || ca_queue_length(state) > 0 {
+            return ca_expired_outcome()
+        }
+        .Null
+    }
+}
+
+pub fn admission_existing_branch_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let state = match ca_opt_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let turn = match ca_opt_field(document, "turn") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let binding: Option<std.json.Value> = match ca_opt_field(document, "bindingID") {
+        .Some(value) => Option.Some(value),
+        .None => { return .None }
+    }
+    .Some(ca_raw_json(ca_existing_branch_outcome(state, turn, binding)))
+}
+
+pub fn admission_existing_branch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_existing_branch_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_existing_branch")
+pub fn wasm_admission_existing_branch(input: [u8], mut out: [u8]) -> i32 {
+    admission_existing_branch_abi(input, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Enqueue recovery gate and entry construction
+
+pub fn admission_enqueue_gate_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let recovery_active = ca_truthy_field(document, "recoveryActive")
+    if recovery_active {
+        return .Some("{\"action\":\"unavailable\",\"outcome\":{\"kind\":\"unavailable\",\"message\":\"conversation recovery is active\"}}")
+    }
+    match ca_opt_field(document, "pendingUpgrade") {
+        .None => return .Some("{\"action\":\"check-upgrade\"}"),
+        .Some(value) => if json_truthy(value) {
+            return .Some("{\"action\":\"unavailable\",\"outcome\":{\"kind\":\"unavailable\",\"message\":\"runtime upgrade is pending\"}}")
+        },
+    }
+    .Some("{\"action\":\"continue\"}")
+}
+
+pub fn admission_enqueue_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_enqueue_gate_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_enqueue_gate")
+pub fn wasm_admission_enqueue_gate(input: [u8], mut out: [u8]) -> i32 {
+    admission_enqueue_gate_abi(input, mut out)
+}
+
+pub fn admission_enqueue_prepare_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let id = match ca_field_string(document, "id") { .Some(v) => v, .None => { return .None } }
+    let plan_now = match ca_field_number(document, "planNow") { .Some(v) => v, .None => { return .None } }
+    let entry_now = match ca_field_number(document, "entryNow") { .Some(v) => v, .None => { return .None } }
+    let text = match ca_field_string(document, "text") { .Some(v) => v, .None => { return .None } }
+    let queue_limit = match ca_field_number(document, "queueLimit") { .Some(v) => v, .None => { return .None } }
+    let slack = match ca_opt_field(document, "slack") { .Some(v) => v, .None => std.json.Value.Null }
+    let options = match ca_opt_field(document, "options") {
+        .Some(v) if v.is_object() => v,
+        _ => ca_empty_object(),
+    }
+    let next_attempt_at = plan_now + CA_ENQUEUE_RETRY_MS
+    let entry_json = "{"
+    let entry_json = ca_member(entry_json, "id", ca_str_json(id))
+    let entry_json = ca_member(entry_json, "enqueuedAt", ca_num_json(entry_now))
+    let source = if json_truthy(slack) { "slack" } else { "http" }
+    let entry_json = ca_member(entry_json, "source", ca_str_json(source))
+    let entry_json = ca_member(entry_json, "text", ca_str_json(text))
+    let entry_json = match ca_opt_field(options, "idempotencyKey") {
+        .Some(value) => if json_truthy(value) { ca_member(entry_json, "idempotencyKey", ca_raw_json(value)) } else { entry_json },
+        .None => entry_json,
+    }
+    let entry_json = match ca_opt_field(options, "turn") {
+        .Some(turn) => if json_truthy(turn) {
+            match ca_opt_field(turn, "id") {
+                .Some(value) => ca_member(entry_json, "turnID", ca_raw_json(value)),
+                .None => entry_json,
+            }
+        } else { entry_json },
+        .None => entry_json,
+    }
+    let entry_json = if json_truthy(slack) { ca_member(entry_json, "slack", ca_raw_json(slack)) } else { entry_json }
+    let entry_json = match ca_opt_field(options, "automation") {
+        .Some(value) => if json_truthy(value) { ca_member(entry_json, "automation", ca_raw_json(value)) } else { entry_json },
+        .None => entry_json,
+    }
+    let entry_json = ca_member(entry_json, "attempts", "0")
+    let entry_json = ca_member(entry_json, "nextAttemptAt", ca_num_json(next_attempt_at))
+    let entry_json = "${entry_json}}"
+    let plan_json = "{\"nextAttemptAt\":${ca_num_json(next_attempt_at)},\"queueLimit\":${ca_num_json(queue_limit)}}"
+    .Some("{\"plan\":${plan_json},\"entry\":${entry_json}}")
+}
+
+pub fn admission_enqueue_prepare_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_enqueue_prepare_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_enqueue_prepare")
+pub fn wasm_admission_enqueue_prepare(input: [u8], mut out: [u8]) -> i32 {
+    admission_enqueue_prepare_abi(input, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Blocked-gate, branch-gate and waiting-key decisions
+
+pub fn admission_enqueue_blocked_gate_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    if ca_truthy_field(document, "pendingMaintenance") {
+        return .Some("{\"action\":\"outcome\",\"outcome\":{\"kind\":\"unavailable\",\"message\":\"workspace maintenance is pending\"}}")
+    }
+    if ca_truthy_field(document, "replace") && ca_truthy_field(document, "admitting") {
+        return .Some("{\"action\":\"need-state\"}")
+    }
+    .Some("{\"action\":\"continue\"}")
+}
+
+pub fn admission_enqueue_blocked_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_enqueue_blocked_gate_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_enqueue_blocked_gate")
+pub fn wasm_admission_enqueue_blocked_gate(input: [u8], mut out: [u8]) -> i32 {
+    admission_enqueue_blocked_gate_abi(input, mut out)
+}
+
+pub fn admission_enqueue_blocked_state_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let state = match ca_opt_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let limit = match ca_field_number(document, "limit") { .Some(v) => v, .None => { return .None } }
+    let depth = ca_queue_length(state).to_f64()
+    .Some("{\"kind\":\"admission_in_progress\",\"depth\":${ca_num_json(depth)},\"limit\":${ca_num_json(limit)}}")
+}
+
+pub fn admission_enqueue_blocked_state_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_enqueue_blocked_state_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_enqueue_blocked_state")
+pub fn wasm_admission_enqueue_blocked_state(input: [u8], mut out: [u8]) -> i32 {
+    admission_enqueue_blocked_state_abi(input, mut out)
+}

@@ -1,0 +1,79 @@
+namespace aboiteau.backend
+
+// The host matches exact public paths. No URL, header, token or user data enters Wasm.
+@export("email_layout")
+pub fn email_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{
+      "signup":"/api/auth/sign-up/email",
+      "verify":"/api/auth/verify-email",
+      "limited":["/api/auth/sign-in/email","/api/auth/request-password-reset","/api/auth/reset-password","/api/auth/send-verification-email"],
+      "ratePrefix":"auth:",
+      "redirects":["callbackURL","redirectTo","errorCallbackURL","newUserCallbackURL"],
+      "blocked":["/api/auth","/login"],
+      "claimPrefix":"auth-verify-claim:","ttl":86400000,
+      "routes":[[],["configure","sanitize","forward"],["limit","configure","sanitize","forward"],["configure","sanitize","forward"],["limit","configure","sanitize","forward"],["verify"]],
+      "session":["provision","bind"],"bindingFailure":"auth.binding.failed",
+      "configuration":{"body":{"error":"authentication is temporarily unavailable"},"headers":{"cache-control":"no-store"}},
+      "unavailable":{"body":{"error":"verification is unavailable"},"status":503},
+      "spent":{"body":{"error":"verification link has already been used"},"status":400},
+      "pending":{"body":{"pendingVerification":true},"status":200}
+    }"#, mut out)
+}
+
+priv const EMAIL_FORWARD: i32 = 1
+priv const EMAIL_LIMIT_FORWARD: i32 = 2
+priv const EMAIL_SIGNUP: i32 = 3
+priv const EMAIL_LIMIT_SIGNUP: i32 = 4
+priv const EMAIL_VERIFY: i32 = 5
+
+@export("email_route")
+pub fn email_route(post: i32, signup: i32, verify: i32, limited: i32) -> i32 {
+    if verify == 1 { return EMAIL_VERIFY }
+    if signup == 1 { return if post == 1 { EMAIL_LIMIT_SIGNUP } else { EMAIL_SIGNUP } }
+    if post == 1 && limited == 1 { EMAIL_LIMIT_FORWARD } else { EMAIL_FORWARD }
+}
+
+@export("email_pending")
+pub fn email_pending(route: i32, status: i32) -> bool {
+    (route == EMAIL_SIGNUP || route == EMAIL_LIMIT_SIGNUP) && status == 200
+}
+
+@export("email_sanitize")
+pub fn email_sanitize(get: i32, head: i32, json: i32) -> bool { get == 0 && head == 0 && json == 1 }
+
+// 0 leave, 1 delete, 2 replace with CHS result.
+@export("email_redirect")
+pub fn email_redirect(unsafe_target: i32, same: i32) -> i32 {
+    if unsafe_target == 1 { return 1 }
+    if same == 1 { 0 } else { 2 }
+}
+
+@export("email_claim")
+pub fn email_claim(db: i32, token: i32) -> bool { db == 1 && token == 1 }
+
+// 1 forward, 2 spent, 3 unavailable. A failed insert never reaches auth.
+@export("email_insert")
+pub fn email_insert(failed: i32, changed: i32) -> i32 {
+    if failed == 1 { return 3 }
+    if changed == 1 { 1 } else { 2 }
+}
+
+// 1 keep, 2 release, 3 inspect Location, 4 inspect JSON.
+// Malformed or absent evidence retains the claim.
+@export("email_probe")
+pub fn email_probe(threw: i32, status: i32, location: i32, json: i32) -> i32 {
+    if threw == 1 || status >= 400 { return 2 }
+    if location == 1 { return 3 }
+    if json == 1 { 4 } else { 1 }
+}
+
+@export("email_release")
+pub fn email_release(probe: i32, parsed: i32, signal: i32) -> bool {
+    probe == 2 || (parsed == 1 && ((probe == 3 && signal == 1) || (probe == 4 && signal == 0)))
+}
+
+@export("email_config_error")
+pub fn email_config_error(known: i32) -> i32 { if known == 1 { 503 } else { 0 } }
+
+@export("email_user_created")
+pub fn email_user_created(db: i32) -> bool { db == 1 }

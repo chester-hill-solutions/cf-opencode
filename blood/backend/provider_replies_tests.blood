@@ -1,0 +1,46 @@
+namespace aboiteau.backend
+
+priv fn prv(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn pr_out(input: str) -> std.json.Value {
+    let raw = provider_serialize_reply_value(prv(input)) ?? "null"
+    prv(raw)
+}
+
+priv fn pr_field_value(value: std.json.Value, key: str) -> std.json.Value {
+    json_get(value, key) ?? .Null
+}
+
+test "provider_replies classifies errors and builds chat and response JSON bodies" {
+    let pending = pr_out(r#"{"record":{"id":"r","alias":"a","kind":"chat","status":"in_progress","created":1,"background":false,"store":false},"streaming":false}"#)
+    assert pr_field_value(pending, "kind") == .Str { value: "error" }
+    assert pr_field_value(pending, "status") == .Number { value: std.json.Number { text: "409" } }
+    let chat = pr_out(r#"{"record":{"id":"resp_123","alias":"m","kind":"chat","status":"completed","created":123,"background":false,"store":false,"result":{"content":"ok","finishReason":"stop","usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}},"streaming":false}"#)
+    assert pr_field_value(chat, "kind") == .Str { value: "json" }
+    let body = pr_field_value(chat, "body")
+    assert pr_field_value(body, "object") == .Str { value: "chat.completion" }
+    let choices = pr_field_value(body, "choices")
+    assert choices.is_array()
+    let response = pr_out(r#"{"record":{"id":"resp_123","alias":"m","kind":"responses","status":"completed","created":123,"background":false,"store":true,"result":{"content":"ok","finishReason":"stop","usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}},"streaming":false}"#)
+    let response_body = pr_field_value(response, "body")
+    assert pr_field_value(response_body, "object") == .Str { value: "response" }
+    assert pr_field_value(pr_field_value(response_body, "usage"), "input_tokens") == .Number { value: std.json.Number { text: "2" } }
+}
+
+test "provider_replies builds chat and sequenced response streams" {
+    let chat = pr_out(r#"{"record":{"id":"resp_123","alias":"m","kind":"chat","status":"completed","created":123,"background":false,"store":false,"includeUsage":true,"result":{"content":null,"finishReason":"tool_calls","toolCalls":[{"id":"call_1","type":"function","function":{"name":"status","arguments":"{}"}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}},"streaming":true}"#)
+    assert pr_field_value(chat, "kind") == .Str { value: "stream" }
+    let chat_text = match pr_field_value(chat, "text") { .Str { value } => value, _ => "" }
+    assert chat_text.contains("\"object\":\"chat.completion.chunk\"")
+    assert chat_text.ends_with("data: [DONE]\n\n")
+    let response = pr_out(r#"{"record":{"id":"resp_123","alias":"m","kind":"responses","status":"completed","created":123,"background":false,"store":true,"result":{"content":"line\nsecond","toolCalls":[{"id":"call_1","type":"function","function":{"name":"status","arguments":"{}"}}],"finishReason":"tool_calls","usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}},"streaming":true}"#)
+    assert pr_field_value(response, "kind") == .Str { value: "stream" }
+    let response_text = match pr_field_value(response, "text") { .Str { value } => value, _ => "" }
+    assert response_text.contains("event: response.created\n")
+    assert response_text.contains("event: response.output_text.delta\n")
+    assert response_text.contains("event: response.function_call_arguments.delta\n")
+    assert response_text.contains("event: response.completed\n")
+    assert response_text.contains("\"sequence_number\":0")
+}

@@ -1,0 +1,79 @@
+namespace aboiteau.backend
+
+// Minimal SSE frame parser (src/sse.ts). The caller keeps the remainder between
+// chunks; this function parses every complete frame in the combined text.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SseMessage {
+    event: Option<str>
+    data: Option<str>
+    id: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SseParseResult {
+    messages: Vec<SseMessage>
+    rest: str
+}
+
+priv fn parse_sse_frame(frame: str, begin: u64, limit: u64) -> Option<SseMessage> {
+    let event: Option<str> = .None
+    let id: Option<str> = .None
+    let data = ""
+    let has_data = false
+    let start = begin
+    while start < limit {
+        let end = start
+        while end < limit && frame.byte(end) != '\n' { end += 1 }
+        let line = frame[start..end]
+        start = end + 1
+        if line == "data" || line.starts_with("data:") {
+            if has_data { data.push("\n") }
+            has_data = true
+            if line.len() > 5 {
+                let from: u64 = if line.byte(5) == ' ' { 6 } else { 5 }
+                data.push(line[from..line.len()])
+            }
+        } else if line.starts_with("event:") || line.starts_with("id:") {
+            let is_id = line.byte(0) == 'i'
+            let from: u64 = if is_id { 3 } else { 6 }
+            if from < line.len() && line.byte(from) == ' ' { from += 1 }
+            let value = line[from..line.len()].clone()
+            if is_id { id = .Some(value) }
+            else { event = .Some(value) }
+        }
+    }
+    if !has_data && (event ?? "") == "" { return .None }
+    .Some(SseMessage { event, data: if has_data { .Some(data) } else { .None }, id })
+}
+
+// Advance through one normalized buffer. Copying the suffix after each frame
+// or rebuilding the full data string on each line makes large batches quadratic.
+priv fn parse_sse_frames(text: str) -> SseParseResult {
+    let messages: Vec<SseMessage> = []
+    let start: u64 = 0
+    loop {
+        let end = start
+        while end + 1 < text.len() && !(text.byte(end) == '\n' && text.byte(end + 1) == '\n') { end += 1 }
+        if end + 1 >= text.len() { break }
+        if parse_sse_frame(text, start, end) is .Some(message) { messages.push(message) }
+        start = end + 2
+    }
+    SseParseResult { messages, rest: text[start..text.len()].clone() }
+}
+
+pub fn parse_sse(buffer: str, chunk: str) -> SseParseResult {
+    if buffer.is_empty() && !chunk.contains("\r\n") { return parse_sse_frames(chunk) }
+    let text = buffer.clone()
+    text.push(chunk)
+    if text.contains("\r\n") { return parse_sse_frames(text.replace("\r\n", "\n")) }
+    parse_sse_frames(text)
+}
+
+@export("sse_parse")
+pub fn wasm_sse_parse(buffer: [u8], chunk: [u8], mut out: [u8]) -> i32 {
+    let left = match read_text(buffer) { .Some(t) => t, .None => { return -2 } }
+    let right = match read_text(chunk) { .Some(t) => t, .None => { return -2 } }
+    let result = parse_sse(left, right)
+    write_text(std.json.encode<SseParseResult>(result), mut out)
+}

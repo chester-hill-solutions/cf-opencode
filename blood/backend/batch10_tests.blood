@@ -1,0 +1,142 @@
+namespace aboiteau.backend
+
+priv fn image_check(selected_json: str, models_json: str) -> ImageModelCheckOut {
+    let text = "{\"selected\":${selected_json},\"models\":${models_json}}"
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    check_slack_image_model(cursor_field(root, "selected"), cursor_field(root, "models"))
+}
+
+test "slack image model compatibility" {
+    let vision = r#"{"id":"vision","modelID":"vision","providerID":"provider","name":"Vision","type":"chat","enabled":true,"capabilities":{"tools":true,"input":["text","image"],"output":["text"]}}"#
+    let disabled = r#"{"id":"disabled","modelID":"disabled","providerID":"provider","type":"chat","enabled":false,"capabilities":{"tools":true,"input":["text","image"],"output":["text"]}}"#
+    let text_only = r#"{"id":"text","modelID":"text","providerID":"provider","type":"chat","enabled":true,"capabilities":{"tools":true,"input":["text"],"output":["text"]}}"#
+    let image_task = r#"{"id":"image-task","modelID":"image-task","providerID":"provider","type":"image","enabled":true,"capabilities":{"tools":true,"input":["text","image"],"output":["text"]}}"#
+    let malformed = r#"{"id":"malformed","modelID":"malformed","providerID":"provider","type":"chat","enabled":true,"capabilities":{"tools":true,"output":["text"]}}"#
+    let wrong_type = r#"{"id":"wrong","modelID":"wrong","providerID":"provider","type":"decision","enabled":true,"capabilities":{"tools":true,"input":["image"],"output":["text"]}}"#
+    let selected = r#"{"providerID":"provider","id":"vision"}"#
+
+    let compatible = image_check(selected, "[${vision}]")
+    assert compatible.status == "compatible" && compatible.modelIndex == 0 && compatible.suggestionIndices == [0]
+    assert image_check("null", "[${vision}]").status == "unknown"
+    assert image_check("null", "null").status == "unknown"
+    assert image_check(selected, "null").status == "unknown"
+    assert image_check(r#"{"providerID":"provider","id":"missing"}"#, "[${vision}]").status == "unknown"
+    assert image_check(r#"{"providerID":"provider","id":"disabled"}"#, "[${disabled},${vision}]").status == "unknown"
+    assert image_check(r#"{"providerID":"provider","id":"wrong"}"#, "[${wrong_type},${vision}]").status == "unknown"
+    assert image_check(r#"{"providerID":"provider","id":"malformed"}"#, "[${malformed},${vision}]").status == "unknown"
+
+    let selected_text = r#"{"providerID":"provider","id":"text"}"#
+    let candidates = "[${vision},${disabled},${text_only},${image_task}]"
+    let unsupported = image_check(selected_text, candidates)
+    assert unsupported.status == "unsupported" && unsupported.suggestionIndices == [0]
+    assert format_model_suggestions(std.bytes.of_str("[${vision}]")) == "provider/vision"
+    assert format_model_suggestions(std.bytes.of_str(candidates)) == "provider/vision, provider/disabled, provider/text, provider/image-task"
+    assert format_model_suggestions(std.bytes.of_str("[]")) == ""
+
+    let many: str = ""
+    for i in 0..8 {
+        if i > 0 { many.push(",") }
+        many.push(r#"{"id":"vision-__I__","providerID":"provider","type":"chat","enabled":true,"capabilities":{"input":["image"]}}"#.replace("__I__", format_number(i.to_f64())))
+    }
+    let limited = image_check(selected_text, "[${many},${text_only}]")
+    assert limited.status == "unsupported" && limited.suggestionIndices.len() == 5
+    assert limited.suggestionIndices[0] == 0 && limited.suggestionIndices[4] == 4
+    assert format_model_suggestions(std.bytes.of_str("[${many}]")) == "provider/vision-0, provider/vision-1, provider/vision-2, provider/vision-3, provider/vision-4, provider/vision-5, provider/vision-6, provider/vision-7"
+
+    assert sniff_image_mime([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]) == 1
+    assert sniff_image_mime([0xff, 0xd8, 0xff, 1, 2, 3]) == 2
+    assert sniff_image_mime([0x89, 0x50, 0x4e]) == 0
+    assert sniff_image_mime([0xff, 0xd8]) == 0
+    assert sniff_image_mime([1, 2, 3]) == 0
+}
+
+test "conversation job vocabulary" {
+    let kinds: [str; 13] = ["turn:observe", "admission:retry", "checkpoint:retry", "recovery:wake", "legacy:bootstrap",
+        "lease:renew", "container:idle", "check:notify", "reply:deliver", "workspace:sync",
+        "automation:run", "github-review:run", "harness-feedback:verify"]
+    let fns: [str; 13] = ["turnObserve", "admissionRetry", "checkpointRetry", "recoveryWake", "legacyBootstrap",
+        "leaseRenew", "idleClose", "checkNotify", "replyDeliver", "workspaceSync",
+        "automationRun", "githubReviewRun", "harnessFeedbackVerify"]
+    for i in 0..13 {
+        assert job_fn(kinds[i]) == .Some(fns[i].clone())
+        assert job_kind_for_fn(fns[i]) == .Some(kinds[i].clone())
+    }
+    assert job_fn("unknown").is_none()
+    assert job_kind_for_fn("removedLegacyHandler").is_none()
+    assert conversation_job_descriptor_value("turn:observe") == .Some(JobDescriptorOut { id: "turn:observe", fn_name: "turnObserve" })
+    assert conversation_job_descriptor_value("unknown").is_none()
+}
+
+priv fn parsed_payload(text: str) -> JobPayloadOut {
+    let bytes = std.bytes.of_str(text)
+    payload_from_cursor(std.json.Cursor.new(bytes))
+}
+
+test "conversation job payload parsing and owner comparison" {
+    let filtered = parsed_payload(r#"{"sessionID":"s-1","dueAt":123,"epoch":-1,"prompt":"drop"}"#)
+    assert filtered.sessionID == .Some("s-1") && filtered.dueAt == .Some(123.0) && filtered.epoch == .None
+    assert filtered.idleID == .None && filtered.claimID == .None && filtered.reason == .None
+    let empty = parsed_payload("null")
+    assert empty.sessionID == .None && empty.epoch == .None
+    let empty_array = parsed_payload("[]")
+    assert empty_array.sessionID == .None
+    let full = parsed_payload(r#"{"epoch":0,"idleID":"i","claimID":"c","admissionID":"a","queueID":"q","reservationID":"res","reservationDate":"2026-01-01","sessionID":"s","runtimeGeneration":"g","automationRuleID":"r","automationRevision":2,"dueAt":9,"reason":"why","extra":1}"#)
+    assert full.epoch == .Some(0.0) && full.idleID == .Some("i") && full.claimID == .Some("c") && full.admissionID == .Some("a")
+    assert full.queueID == .Some("q") && full.reservationID == .Some("res") && full.reservationDate == .Some("2026-01-01")
+    assert full.sessionID == .Some("s") && full.runtimeGeneration == .Some("g") && full.automationRuleID == .Some("r")
+    assert full.automationRevision == .Some(2.0) && full.dueAt == .Some(9.0) && full.reason == .Some("why")
+    let fractional = parsed_payload(r#"{"dueAt":1.5,"automationRevision":-2,"epoch":1.5}"#)
+    assert fractional.dueAt == .None && fractional.automationRevision == .None && fractional.epoch == .None
+    let empty_string = parsed_payload(r#"{"sessionID":""}"#)
+    assert empty_string.sessionID == .Some("")
+}
+
+priv fn same_owner(left_json: str, right_json: str) -> bool {
+    let text = "[${left_json},${right_json}]"
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let first: Option<std.json.Cursor> = try { .Some(root.index(0)?) } catch { std.json.Bad { .. } => .None }
+    let second: Option<std.json.Cursor> = try { .Some(root.index(1)?) } catch { std.json.Bad { .. } => .None }
+    same_owner_cursors(
+        first ?? std.json.Cursor.new(b"null"),
+        second ?? std.json.Cursor.new(b"null"),
+    )
+}
+
+test "conversation job owner comparison and coalescing" {
+    assert same_owner(r#"{"sessionID":"s-1","epoch":3}"#, r#"{"sessionID":"s-1","epoch":3}"#)
+    assert !same_owner(r#"{"sessionID":"s-1"}"#, r#"{"sessionID":"s-2"}"#)
+    assert !same_owner(r#"{"epoch":3}"#, r#"{"epoch":null}"#)
+    assert !same_owner(r#"{}"#, r#"{"sessionID":null}"#)
+    assert same_owner(r#"{}"#, r#"{"dueAt":123,"reason":"x"}"#)
+    assert same_owner(r#"{"epoch":3}"#, r#"{"epoch":3,"reason":"different"}"#)
+
+    let query = r#"{"prior":{"fn":"turnObserve","time":500,"payload":{"sessionID":"s-1","epoch":3,"dueAt":500}},"next":{"fn":"turnObserve","time":800,"payload":{"sessionID":"s-1","epoch":3}},"now":100}"#
+    let input: CoalesceInput = try { std.json.decode_bytes<CoalesceInput>(std.bytes.of_str(query))? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert coalesced_time_value(input) == 500.0
+
+    let sooner = r#"{"prior":{"fn":"turnObserve","time":500,"payload":{"sessionID":"s-1","epoch":3}},"next":{"fn":"turnObserve","time":300,"payload":{"sessionID":"s-1","epoch":3}},"now":100}"#
+    let sooner_input: CoalesceInput = try { std.json.decode_bytes<CoalesceInput>(std.bytes.of_str(sooner))? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert coalesced_time_value(sooner_input) == 300.0
+
+    let other_owner = r#"{"prior":{"fn":"turnObserve","time":500,"payload":{"sessionID":"s-1","epoch":3}},"next":{"fn":"turnObserve","time":800,"payload":{"sessionID":"s-2","epoch":3}},"now":100}"#
+    let other_input: CoalesceInput = try { std.json.decode_bytes<CoalesceInput>(std.bytes.of_str(other_owner))? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert coalesced_time_value(other_input) == 800.0
+
+    let other_fn = r#"{"prior":{"fn":"turnObserve","time":500,"payload":{"sessionID":"s-1","epoch":3}},"next":{"fn":"admissionRetry","time":800,"payload":{"sessionID":"s-1","epoch":3}},"now":100}"#
+    let fn_input: CoalesceInput = try { std.json.decode_bytes<CoalesceInput>(std.bytes.of_str(other_fn))? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert coalesced_time_value(fn_input) == 800.0
+
+    let past = r#"{"prior":{"fn":"turnObserve","time":500,"payload":{"sessionID":"s-1","epoch":3}},"next":{"fn":"turnObserve","time":800,"payload":{"sessionID":"s-1","epoch":3}},"now":500}"#
+    let past_input: CoalesceInput = try { std.json.decode_bytes<CoalesceInput>(std.bytes.of_str(past))? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert coalesced_time_value(past_input) == 800.0
+
+    let filtered_prior = r#"{"prior":{"fn":"turnObserve","time":500,"payload":{"sessionID":"s-1","epoch":-1}},"next":{"fn":"turnObserve","time":800,"payload":{"sessionID":"s-1"}},"now":100}"#
+    let filtered_input: CoalesceInput = try { std.json.decode_bytes<CoalesceInput>(std.bytes.of_str(filtered_prior))? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert coalesced_time_value(filtered_input) == 500.0
+
+    let no_prior = r#"{"prior":null,"next":{"fn":"turnObserve","time":800,"payload":{}},"now":100}"#
+    let no_prior_input: CoalesceInput = try { std.json.decode_bytes<CoalesceInput>(std.bytes.of_str(no_prior))? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert coalesced_time_value(no_prior_input) == 800.0
+}

@@ -1,0 +1,42 @@
+namespace aboiteau.backend
+
+test "agent choice routes keep grants shared and sessions scoped" {
+    assert choice_route(std.bytes.of_str("team/"), 0, 0) == 1
+    let grant = choice_route(std.bytes.of_str("grant"), 0, 1)
+    assert choice_authorize(grant, 1, 1) == 2
+    assert choice_authorize(grant, 0, 1) == -1
+    assert choice_authorize(grant, 1, 0) == -1
+    let head = std.bytes.of_str("session/")
+    assert choice_route(head, 0, 1) == -1
+    assert choice_route(head, 1, 1) == 3
+    assert choice_route(head, 128, 1) == 3
+    assert choice_route(head, 129, 1) == -1
+    assert choice_route(head, 1, 0) == -1
+    assert choice_authorize(3, 0, 1) == -1
+    assert choice_authorize(3, 1, 0) == 3
+}
+
+test "agent choice preserves null revision and validates storage before method" {
+    assert choice_valid(0, 1, -2)
+    assert choice_valid(1, 1, 1)
+    assert !choice_valid(-2, 1, 1)
+    assert !choice_valid(1, 0, 1)
+    assert !choice_valid(1, 1, 0)
+    assert !choice_valid(1, 1, -1)
+    assert choice_current(access_store(std.bytes.of_str("GET")), 1, 0) == 4
+    assert choice_current(access_store(std.bytes.of_str("POST")), 0, 1) == 5
+    assert choice_current(9, 0, 0) == -2
+    assert choice_current(9, 0, 1) == -3
+}
+
+test "agent choice checks shape then scope then all binding facts before writing" {
+    assert choice_compare(0, 0) == -4
+    assert choice_compare(1, 0) == -5
+    assert choice_compare(1, 1) == 6
+    assert choice_bound(0, 0, 1, 1, 1) == -6
+    assert choice_bound(1, 1, 1, 1, 1) == -6
+    assert choice_bound(1, 0, 0, 1, 1) == -6
+    assert choice_bound(1, 0, 1, 0, 1) == -6
+    assert choice_bound(1, 0, 1, 1, 0) == -6
+    assert choice_bound(1, 0, 1, 1, 1) == 7
+}

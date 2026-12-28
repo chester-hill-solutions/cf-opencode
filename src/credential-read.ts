@@ -10,6 +10,7 @@
  * The caller supplies the Settings DO: an agent conversation passes its own
  * agent-scoped one, never the legacy global DO.
  */
+import { credential } from "./blood/api-vault-access"
 import { parseGithubCodeConnection } from "./agent-github-contract"
 import { logEvent } from "./log"
 import type { ReviewEvidenceCapability } from "./workspace-review-evidence"
@@ -25,22 +26,23 @@ export async function readCredential(
       method: "POST",
       body: JSON.stringify({ key }),
     })
-    if (!res.ok) {
+    if (credential.refused(res.ok)) {
       const body = (await res.json().catch(() => ({}))) as { error?: string }
-      logEvent("credential.read.failed", {
-        key,
-        status: res.status,
-        ...(body.error ? { reason: body.error } : {}),
-      })
+      const status = res.status
+      const { event, fields } = credential.failure(false, Boolean(body.error))
+      fields.key = key
+      fields.status = status
+      if (Object.hasOwn(fields, "reason")) fields.reason = body.error
+      logEvent(event, fields)
       return undefined
     }
     const body = (await res.json()) as { value?: string | null }
     return body.value ?? undefined
   } catch (error) {
-    logEvent("credential.read.failed", {
-      key,
-      reason: error instanceof Error ? error.message : "unavailable",
-    })
+    const { event, fields } = credential.failure(true, error instanceof Error)
+    fields.key = key
+    fields.reason ??= (error as Error).message
+    logEvent(event, fields)
     return undefined
   }
 }
@@ -60,9 +62,12 @@ export async function writeCredential(
     method: "POST",
     body: JSON.stringify({ key, value }),
   })
-  if (response.ok) return
-  logEvent("credential.write.failed", { key, status: response.status })
-  throw new Error("The vault did not accept the credential.")
+  const failure = credential.write(response.ok)
+  if (!failure) return
+  failure.fields.key = key
+  failure.fields.status = response.status
+  logEvent(failure.event, failure.fields)
+  throw new Error(failure.message)
 }
 
 /**

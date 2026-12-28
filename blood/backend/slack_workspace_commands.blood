@@ -1,0 +1,541 @@
+namespace aboiteau.backend
+
+// Pure Slack workspace-command logic from src/slack-workspace-commands.ts.
+//
+// Blood owns every pure decision:
+//   - decodeSlackCommandEntities (one-pass &amp; &lt; &gt; decode, never recursive)
+//   - command allowlist and unavailable reply
+//   - stable request-ID canonical input and UUIDv8 formatting (SHA-256 runs in
+//     Blood through std.crypto.sha256; the TypeScript functions stay async)
+//   - describeWorkspaceProfile and the status/retention replies
+//   - workspace control argument parsing, name validation and discard replies
+//   - repo argument parsing (including <url|label> autolinks) and reply text
+//   - check argv parsing (default argv, --base, JSON argv, validation)
+//   - explicit publication argument parsing and publication/refusal replies
+//   - publish preview, status and now replies
+//   - readSlackWorkspaceProfile's response envelope check
+//
+// Slack HTTP/workspace service calls, Response objects, JSON.parse-style
+// orchestration, thrown service errors and the async command flow stay in
+// TypeScript.
+//
+// ABI exports (input is UTF-8 JSON; malformed JSON or wrong top-level shape
+// returns -2, an output buffer that is too small returns -1):
+//   decode_slack_command_entities(input, out)
+//     JSON string -> JSON string
+//   slack_workspace_command_entry(input, out)
+//     {"name":str,"servicesAvailable":bool}
+//     -> {ok,error,value:{command,handled,reply}}
+//   slack_workspace_command_request_input(input, out)
+//     {"command":"discard"|"publish","conversationKey":str,"eventID":str}
+//     -> {ok,error,value:string}
+//   slack_workspace_command_request_id(input, out)
+//     same input -> {ok,error,value:uuid-v8-hex}
+//   slack_workspace_discard_request_id(input, out)
+//     {"conversationKey":str,"eventID":str} -> {ok,error,value:uuid-v8-hex}
+//   slack_workspace_publish_request_id(input, out)
+//     {"conversationKey":str,"eventID":str} -> {ok,error,value:uuid-v8-hex}
+//   describe_workspace_profile(input, out)
+//     WorkspaceProfile -> {ok,error,value:text}
+//   slack_workspace_status_reply(input, out)
+//     WorkspaceProfile -> {ok,error,value:text}
+//   slack_workspace_retention_reply(input, out)
+//     WorkspaceProfile -> {ok,error,value:text}
+//   parse_slack_workspace_command(input, out)
+//     JSON string rawArgs -> {ok,error,value:{kind,retention,name,message}}
+//   slack_workspace_publish_control_kind(input, out)
+//     JSON string rawArgs -> JSON string ("status"|"preview"|"now"|"explicit")
+//   slack_workspace_discard_reply(input, out)
+//     {"outcome":str,"priorPresent"?:bool,"profileRetention"?:string|null}
+//     -> {ok,error,value:text}
+//   parse_slack_repo_command(input, out)
+//     JSON string rawArgs
+//     -> {ok,error,value:{kind,repository,baseBranch,workingBranch,message}}
+//   slack_workspace_repo_reply(input, out)
+//     {"status":number,"ok":bool,"hasWorkspaceRepository":bool,
+//      "workspaceRepository":<binding|null>,"selection":<selection|null>}
+//     -> {ok,error,value:text}
+//   parse_slack_check_command(input, out)
+//     {"name":"check"|"checks","rawArgs":str}
+//     -> {ok,error,value:{kind,argv,target,message}}
+//   parse_slack_publication(input, out)
+//     JSON string args
+//     -> {ok,error,value:{requestID,revision,title}}
+//   describe_publication_reply(input, out)
+//     {"ok":bool,"body":<any>} -> {ok,error,value:text}
+//   slack_workspace_publish_status_reply(input, out)
+//     {"statusOk":bool,"body":<any>} -> {ok,error,value:text}
+//   slack_workspace_publish_preview_reply(input, out)
+//     {"reviewAvailable":bool,"reviewReadOk":bool,"review":<SlackWorkspaceReview|null>}
+//     -> {ok,error,value:text}
+//   slack_workspace_publish_now_reply(input, out)
+//     {"available":bool,"callOk":bool,"responseOk":bool,"body":<any>}
+//     -> {ok,error,value:text}
+//   slack_workspace_profile_response(input, out)
+//     {"ok":bool,"body":<any>} -> {ok,error,value:<WorkspaceProfile|null>}
+//   slack_workspace_message(input, out)
+//     JSON string key -> {ok,error,value:text}
+
+pub const SLACK_COMMANDS: [str; 5] = ["workspace", "repo", "check", "checks", "publish"]
+pub const SLACK_COMMANDS_UNAVAILABLE: str = "Workspace controls are unavailable here. No repository, check or prompt was started."
+pub const SLACK_PUBLISH_USAGE: str = "Copy the reviewed revision from Work, then use `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`. Or use `!publish` in this thread to preview the server-resolved reviewed revision and `!publish now` to publish it as a draft pull request. Use `!publish status` to find a pending request and `!publish retry <requestID>` to resume it."
+pub const SLACK_REPO_USAGE: str = "To register an optional root repository before work starts, use `!repo https://github.com/owner/repo main aboiteau/task-123`. Use `!repo` to inspect this workspace."
+pub const SLACK_CARRY_WORK: str = "You can explicitly ask me to check out a repository in a new subfolder, copy only chosen files, preserve originals, exclude workspace/runtime metadata, and ask before overwriting conflicts. A private repository needs its root binding (`!repo`), because my own Git commands carry no credential. That checkout does not change the registered root repository or make the subfolder eligible for `!check`."
+pub const SLACK_WORKSPACE_USAGE: str = "Use `!workspace` for status, `!workspace persistent [name]` to keep work, `!workspace disposable [name]` for an explicitly disposable workspace, or `!workspace discard` to discard a disposable workspace."
+pub const SLACK_REQUEST_ID_ERROR: str = "Stable workspace command identity unavailable"
+pub const SLACK_CHECK_INVALID: str = "Use `!check` for Bun tests, or an explicit JSON argv array such as `!check [\"bun\",\"test\",\"test/example.test.ts\"]`. Add `--base` after `!check` to check the bound base commit. No check was requested."
+pub const SLACK_CHECKS_INVALID: str = "Use `!checks` to inspect this thread's checks."
+pub const SLACK_PROFILE_ENVELOPE_ERROR: str = "Workspace status unavailable"
+pub const SLACK_WORKSPACE_CONTROLS_UNAVAILABLE: str = "Workspace retention controls are unavailable here. No retention change or discard was requested."
+pub const SLACK_WORKSPACE_NAME_INVALID: str = "Workspace names must be 1–80 characters without control characters. Use `!workspace` for status, `!workspace persistent [name]` to keep work, `!workspace disposable [name]` for an explicitly disposable workspace, or `!workspace discard` to discard a disposable workspace."
+pub const SLACK_RETENTION_PRESERVED: str = "Existing files and session state were preserved. No runtime or model was started by this command."
+pub const SLACK_RETENTION_NOT_CONFIRMED: str = "Retention change was not confirmed. Inspect `!workspace` before retrying; no discard was requested."
+pub const SLACK_PUBLISH_UNAVAILABLE: str = "Publishing is unavailable here. No push or pull request was attempted."
+pub const SLACK_PUBLISH_READ_FAILED: str = "The reviewed revision could not be read. No push or pull request was attempted."
+pub const SLACK_PUBLISH_UNCONFIRMED: str = "Publication could not be confirmed. Use `!publish status` to check for a pending request."
+pub const SLACK_PUBLISH_STATUS_UNAVAILABLE: str = "Publication status is unavailable."
+pub const SLACK_PUBLISH_NO_RETAINED: str = "There is no retained publication for this repository. Copy the reviewed revision from Work, then use `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`. Or use `!publish` in this thread to preview the server-resolved reviewed revision and `!publish now` to publish it as a draft pull request. Use `!publish status` to find a pending request and `!publish retry <requestID>` to resume it."
+pub const SLACK_PUBLISH_PR_UNVERIFIED: str = "The push completed but the pull request could not be verified. Inspect `!repo` before retrying."
+pub const SLACK_PUBLICATION_REFUSED_FALLBACK: str = "Publication was refused."
+pub const SLACK_REPO_CONFLICT: str = "Keep this workspace, preserving its files and history. An existing root selection or prior work prevents registering a new root here. You can explicitly ask me to check out a repository in a new subfolder, copy only chosen files, preserve originals, exclude workspace/runtime metadata, and ask before overwriting conflicts. A private repository needs its root binding (`!repo`), because my own Git commands carry no credential. That checkout does not change the registered root repository or make the subfolder eligible for `!check`. This command started no checkout, copy, or model request."
+pub const SLACK_REPO_UNAVAILABLE: str = "Repository binding is unavailable or could not be saved. No prompt or runtime was started. To register an optional root repository before work starts, use `!repo https://github.com/owner/repo main aboiteau/task-123`. Use `!repo` to inspect this workspace."
+pub const SLACK_REPO_UNVERIFIED: str = "Repository binding could not be verified. No prompt or runtime was started."
+pub const SLACK_REPO_UNBOUND: str = "Your general workspace is ready to use; a repository is optional. Ask me to create or edit files here. You can explicitly ask me to check out a repository in a new subfolder, copy only chosen files, preserve originals, exclude workspace/runtime metadata, and ask before overwriting conflicts. A private repository needs its root binding (`!repo`), because my own Git commands carry no credential. That checkout does not change the registered root repository or make the subfolder eligible for `!check`. To register an optional root repository before work starts, use `!repo https://github.com/owner/repo main aboiteau/task-123`. Use `!repo` to inspect this workspace."
+pub const SLACK_REPO_PENDING: str = "Selection saved. The first normal message will attempt checkout and start the agent; this command started no runtime or provider."
+pub const SLACK_REPO_MATERIALIZED_PREFIX: str = "Binding is materialized at original base `"
+pub const SLACK_REPO_MATERIALIZED_SUFFIX: str = "`. This does not establish that checks passed."
+pub const SLACK_REPO_UNSUPPORTED_PREFIX: str = "Repository or branch is unsupported. Use a GitHub HTTPS URL without credentials and distinct plain branch names. "
+pub const SLACK_DISCARD_IDENTITY_INVALID: str = "Discard requires a stable command identity. No discard was requested."
+pub const SLACK_DISCARD_PRIOR_UNAVAILABLE: str = "Discard status could not be verified. No new discard was requested; inspect `!workspace`."
+pub const SLACK_DISCARD_PRIOR_COMPLETE: str = "Previously completed discard acknowledged. No new workspace was discarded. Slack conversation and financial records are retained."
+pub const SLACK_DISCARD_PENDING_UNAVAILABLE: str = "Pending discard could not be verified. No new discard was requested; inspect `!workspace`."
+pub const SLACK_DISCARD_NOT_CONFIRMED_PERSISTENT: str = "Discard was not confirmed. This workspace is persistent: explicitly mark it disposable first with `!workspace disposable`, then use `!workspace discard`."
+pub const SLACK_DISCARD_NOT_CONFIRMED: str = "Discard was not confirmed. The workspace may have changed or have unfinished work; inspect `!workspace` and `!status` before retrying."
+pub const SLACK_DISCARD_COMPLETE: str = "Disposable workspace discarded. Slack conversation and financial records are retained."
+pub const SLACK_DISCARD_PENDING: str = "Discard is pending; cleanup is not yet confirmed. Inspect `!workspace` for status."
+pub const SLACK_PROFILE_LINE_1: str = "Workspace: unnamed"
+pub const SLACK_PROFILE_LINE_3_DISCARDING: str = "An explicit discard is pending; cleanup is not yet confirmed."
+pub const SLACK_PROFILE_LINE_3_DISPOSABLE: str = "Recovery checkpoints remain in use until explicit `!workspace discard`. Finishing work or going idle does not discard it."
+pub const SLACK_PROFILE_LINE_3_PERSISTENT: str = "Files and sessions are retained when work finishes or goes idle. Promotion to persistent preserves existing work."
+pub const SLACK_PROFILE_LINE_4: str = "Durable projects, scripts, analysis, documents and prototypes may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote."
+pub const SLACK_PREVIEW_NO_REPO: str = "No repository is bound in this thread, so there is no reviewed revision to publish. Register one with `!repo`, or use the explicit form. Copy the reviewed revision from Work, then use `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`. Or use `!publish` in this thread to preview the server-resolved reviewed revision and `!publish now` to publish it as a draft pull request. Use `!publish status` to find a pending request and `!publish retry <requestID>` to resume it."
+pub const SLACK_PREVIEW_NO_HEAD: str = "The reviewed checkout head could not be verified yet, so there is nothing to publish. Continue work in Work, then try `!publish` again. Copy the reviewed revision from Work, then use `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`. Or use `!publish` in this thread to preview the server-resolved reviewed revision and `!publish now` to publish it as a draft pull request. Use `!publish status` to find a pending request and `!publish retry <requestID>` to resume it."
+pub const SLACK_PREVIEW_TITLE: str = "Reviewed revision in this thread:"
+pub const SLACK_PREVIEW_CANDIDATE_EQUALS_BASE: str = "Candidate equals the base commit; there is nothing to publish."
+pub const SLACK_PREVIEW_PUBLISH_NOW: str = "Reply `!publish now` to publish this exact reviewed revision as a draft pull request. The selection and remote head are resolved and fenced again at publish time; a moved head or remote is reported stale."
+pub const SLACK_PREVIEW_CHECKS_NONE: str = "Checks: none recorded for this commit (unverified)."
+pub const SLACK_ALREADY_PUBLISHED_GENERIC: str = "This reviewed revision was already published. Use `!publish status` for details."
+pub const SLACK_EVIDENCE_PENDING: str = "\nReview evidence is pending delivery."
+pub const SLACK_EVIDENCE_FAILED_PREFIX: str = "\nReview evidence was not delivered."
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackTextOut {
+    ok: bool
+    error: str
+    value: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct SlackRepoReplyDecision {
+    status: f64
+    ok: bool
+    hasWorkspaceRepository: bool
+    binding: Option<WorkspaceRepositoryBindingOut>
+    bindingInvalid: bool
+    selectionPresent: bool
+    selectionValid: bool
+    selectionRepository: str
+    selectionBaseBranch: str
+    selectionWorkingBranch: str
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPublishNowInput {
+    available: bool
+    callOk: bool
+    responseOk: bool
+    body: std.json.Value
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackCommandEntryOut {
+    command: str
+    handled: bool
+    reply: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackCommandEntryEnvelope {
+    ok: bool
+    error: str
+    value: SlackCommandEntryOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackWorkspaceParseOut {
+    kind: str
+    retention: str
+    name: Option<str>
+    message: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackWorkspaceParseEnvelope {
+    ok: bool
+    error: str
+    value: SlackWorkspaceParseOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackRepoParseOut {
+    kind: str
+    repository: str
+    baseBranch: str
+    workingBranch: str
+    message: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackRepoParseEnvelope {
+    ok: bool
+    error: str
+    value: SlackRepoParseOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackCheckParseOut {
+    kind: str
+    argv: Vec<str>
+    target: str
+    message: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackCheckParseEnvelope {
+    ok: bool
+    error: str
+    value: SlackCheckParseOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackPublicationValueOut {
+    requestID: Option<str>
+    revision: Option<PublicationRevisionOut>
+    title: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackPublicationParseEnvelope {
+    ok: bool
+    error: str
+    value: SlackPublicationValueOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackProfileResponseEnvelope {
+    ok: bool
+    error: str
+    value: Option<WorkspaceProfileOut>
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewPull {
+    url: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewPublication {
+    commit: str
+    pullRequest: Option<SlackPreviewPull> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewPending {
+    requestID: str
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewPublicationReview {
+    pending: Option<SlackPreviewPending> = .None
+    publication: Option<SlackPreviewPublication> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewHead {
+    commit: str
+    tree: str
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewResult {
+    outcome: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewCheck {
+    argv: Vec<str> = []
+    commit: str
+    status: str
+    result: Option<SlackPreviewResult> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewRepository {
+    repository: str
+    baseBranch: str
+    workingBranch: str
+    baseCommit: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewReview {
+    repository: Option<SlackPreviewRepository> = .None
+    head: Option<SlackPreviewHead> = .None
+    checks: Vec<SlackPreviewCheck> = []
+    coverage: std.json.Value
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewWorkspaceReview {
+    review: SlackPreviewReview
+    publication: Option<SlackPreviewPublicationReview> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlackPreviewInput {
+    reviewAvailable: bool
+    reviewReadOk: bool
+    review: Option<SlackPreviewWorkspaceReview> = .None
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+
+priv fn sw_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn sw_string_field(value: std.json.Value, key: str) -> Option<str> {
+    match sw_get(value, key) {
+        .Some(field) => match field {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn sw_bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    match sw_get(value, key) {
+        .Some(field) => match field {
+            .Bool { value: flag } => .Some(flag),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn sw_number_field(value: std.json.Value, key: str) -> Option<f64> {
+    match sw_get(value, key) {
+        .Some(field) => match field {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slack entity decoding
+
+/// Slack escapes these three entities. Decode once, never reinterpret recursively.
+pub fn decode_slack_command_entities_text(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '&' {
+            if i + 5 <= text.len() && text[i..i + 5].clone() == "&amp;" {
+                out.push("&")
+                i += 5
+                continue
+            }
+            if i + 4 <= text.len() && text[i..i + 4].clone() == "&lt;" {
+                out.push("<")
+                i += 4
+                continue
+            }
+            if i + 4 <= text.len() && text[i..i + 4].clone() == "&gt;" {
+                out.push(">")
+                i += 4
+                continue
+            }
+        }
+        let decoded = std.text.decode_char(text, i)
+        out.push_scalar(decoded.c)
+        i += decoded.len
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Command entry and request identity
+
+pub fn slack_command_name(name: str) -> bool {
+    for i in 0..SLACK_COMMANDS.len() {
+        if SLACK_COMMANDS[i] == name { return true }
+    }
+    false
+}
+
+pub fn slack_workspace_command_entry_value(name: str, services_available: bool) -> SlackCommandEntryOut {
+    if !slack_command_name(name) {
+        return SlackCommandEntryOut { command: "", handled: false, reply: "" }
+    }
+    if !services_available {
+        return SlackCommandEntryOut {
+            command: name.clone(),
+            handled: true,
+            reply: SLACK_COMMANDS_UNAVAILABLE.clone(),
+        }
+    }
+    SlackCommandEntryOut { command: name.clone(), handled: true, reply: "" }
+}
+
+pub fn slack_workspace_command_identity_valid(command: str, conversation_key: str, event_id: str) -> bool {
+    if command != "discard" && command != "publish" { return false }
+    if conversation_key.len() == 0 || event_id.len() == 0 { return false }
+    if utf16_length(conversation_key) > 512 || utf16_length(event_id) > 512 { return false }
+    true
+}
+
+pub fn slack_workspace_command_request_input_value(command: str, conversation_key: str, event_id: str) -> SlackTextOut {
+    if !slack_workspace_command_identity_valid(command, conversation_key, event_id) {
+        return SlackTextOut { ok: false, error: SLACK_REQUEST_ID_ERROR.clone(), value: "" }
+    }
+    let prefix = "aboiteau.slack.workspace.${command}.v1"
+    let text: str = "["
+    text.push(std.json.encode<str>(prefix))
+    text.push(",")
+    text.push(std.json.encode<str>(conversation_key))
+    text.push(",")
+    text.push(std.json.encode<str>(event_id))
+    text.push("]")
+    SlackTextOut { ok: true, error: "", value: text }
+}
+
+pub fn slack_workspace_command_request_id_value(command: str, conversation_key: str, event_id: str) -> SlackTextOut {
+    let canonical = slack_workspace_command_request_input_value(command, conversation_key, event_id)
+    if !canonical.ok {
+        return canonical
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(canonical.value))
+    let hex: str = ""
+    for index in 0..16 {
+        let byte = digest[index]
+        if index == 6 { byte = (byte & 15) | 128 }
+        if index == 8 { byte = (byte & 63) | 128 }
+        hex.push_scalar(std.enc.hex_digit_lower((byte >> 4).to_u64()).to_u32())
+        hex.push_scalar(std.enc.hex_digit_lower((byte & 15).to_u64()).to_u32())
+    }
+    let result = "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+    SlackTextOut { ok: true, error: "", value: result }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace profile replies
+
+pub fn describe_workspace_profile_text(profile: WorkspaceProfileOut) -> str {
+    let name_line: str = match profile.name {
+        .Some(name) => if name.len() > 0 {
+            "Workspace: ${mrkdwn_escape(name)}"
+        } else {
+            SLACK_PROFILE_LINE_1.clone()
+        },
+        .None => SLACK_PROFILE_LINE_1.clone(),
+    }
+    let retention_line = if profile.retention == "persistent" {
+        "Retention: ${profile.retention} (the default)."
+    } else {
+        "Retention: ${profile.retention}."
+    }
+    let detail_line = if profile.status == "discarding" {
+        SLACK_PROFILE_LINE_3_DISCARDING.clone()
+    } else if profile.retention == "disposable" {
+        SLACK_PROFILE_LINE_3_DISPOSABLE.clone()
+    } else {
+        SLACK_PROFILE_LINE_3_PERSISTENT.clone()
+    }
+    "${name_line}\n${retention_line}\n${detail_line}\n${SLACK_PROFILE_LINE_4}"
+}
+
+pub fn slack_workspace_status_reply_text(profile: WorkspaceProfileOut) -> str {
+    "${describe_workspace_profile_text(profile)}\n${SLACK_WORKSPACE_USAGE}"
+}
+
+pub fn slack_workspace_retention_reply_text(profile: WorkspaceProfileOut) -> str {
+    "${describe_workspace_profile_text(profile)}\n${SLACK_RETENTION_PRESERVED}"
+}
+
+// ---------------------------------------------------------------------------
+// Workspace control parsing and discard replies
+
+pub fn parse_slack_workspace_command_value(raw_args: str) -> SlackWorkspaceParseOut {
+    let args = trim_js(decode_slack_command_entities_text(raw_args))
+    if args.len() == 0 || args == "status" {
+        return SlackWorkspaceParseOut { kind: "status", retention: "", name: .None, message: "" }
+    }
+    if args == "discard" {
+        return SlackWorkspaceParseOut { kind: "discard", retention: "", name: .None, message: "" }
+    }
+    let retention: str = if args.starts_with("persistent") {
+        "persistent"
+    } else if args.starts_with("disposable") {
+        "disposable"
+    } else {
+        return SlackWorkspaceParseOut {
+            kind: "usage", retention: "", name: .None, message: SLACK_WORKSPACE_USAGE.clone(),
+        }
+    }
+    let rest_start = retention.len()
+    if rest_start < args.len() {
+        let decoded = std.text.decode_char(args, rest_start)
+        if !is_js_whitespace(decoded.c) {
+            return SlackWorkspaceParseOut {
+                kind: "usage", retention: "", name: .None, message: SLACK_WORKSPACE_USAGE.clone(),
+            }
+        }
+    }
+    let name_raw_start = rest_start
+    while name_raw_start < args.len() {
+        let decoded = std.text.decode_char(args, name_raw_start)
+        if !is_js_whitespace(decoded.c) { break }
+        name_raw_start += decoded.len
+    }
+    if name_raw_start == rest_start {
+        // "persistent" / "disposable" with no name
+        return SlackWorkspaceParseOut {
+            kind: "retention", retention, name: .None, message: "",
+        }
+    }
+    let name_raw = args[name_raw_start..args.len()].clone()
+    let name = trim_js(name_raw)
+    let invalid_name = name.len() == 0 || utf16_length(name) > 80
+    if !invalid_name {
+        for c in name.chars() {
+            if c <= 0x1F || c == 0x7F {
+                return SlackWorkspaceParseOut {
+                    kind: "invalid_name", retention: "", name: .None, message: SLACK_WORKSPACE_NAME_INVALID.clone(),
+                }
+            }
+        }
+    }
+    if invalid_name {
+        return SlackWorkspaceParseOut {
+            kind: "invalid_name", retention: "", name: .None, message: SLACK_WORKSPACE_NAME_INVALID.clone(),
+        }
+    }
+    SlackWorkspaceParseOut {
+        kind: "retention", retention, name: .Some(name), message: "",
+    }
+}

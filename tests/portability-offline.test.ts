@@ -77,6 +77,9 @@ test("a new transitive package or mismatch requires a license decision", () => {
 test("unknown compiled inputs, external packages and native libraries need review", () => {
   const path = fixture()
   const inputs = {
+    "src/blood/api-job-descriptors.ts": { imports: [] },
+    "src/blood/runtime.ts": { imports: [] },
+    "blood/backend/aboiteau_backend.wasm": { imports: [] },
     "scripts/portability/offline-child.ts": { imports: [{ external: true, path: "unreviewed" }] },
     "scripts/standalone-conversation-storage.ts": { imports: [] },
     "scripts/standalone-ledger-migration.ts": { imports: [] },

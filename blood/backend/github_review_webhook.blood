@@ -1,0 +1,437 @@
+namespace aboiteau.backend
+
+// Pure webhook ingress policy from src/github-review-webhook.ts.
+//
+// Route construction and canonical route identity decoding, key/UUID/master/
+// content-type/signature validation, request-gate precedence, event/delivery
+// normalization and forward/response status plans live here. TypeScript keeps
+// Request/Response, bounded body reading, UTF-8 decoding/JSON.parse, WebCrypto
+// HMAC secret derivation and signature verification, TypeError mapping and
+// async orchestration.
+//
+// Reuses abi.blood JSON/UTF-16/JS-trim helpers, conversation_admissions.blood
+// ordered-object helpers, conversation_key.blood safe_decode_text,
+// work_turn_link.blood is_conversation_key, publication_contract.blood
+// is_publication_uuid (with ASCII lowercasing for the case-insensitive UUID
+// pattern), workspace_profile.blood encode_uri_component and
+// github_review_trigger.blood parse_review_event.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a wrong
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   github_review_webhook_constants {} -> constants
+//   github_review_webhook_path {key,ruleID} -> {ok:true,path}|{ok:false,error}
+//   github_review_webhook_secret_plan {master,key,ruleID}
+//     -> {ok:true,message}|{ok:false,error}
+//   github_review_webhook_route {pathname} -> {ok:true,key,ruleID}|{ok:false}
+//   github_review_webhook_signature_valid {signature} -> bool
+//   github_review_webhook_content_type_valid {contentType} -> bool
+//   github_review_webhook_request_plan {method,pathname,master,contentType,
+//     signature} -> {kind:"response",status}|{kind:"ok",key,ruleID,signature}
+//   github_review_webhook_delivery_plan {ruleID,deliveryID,eventName,
+//     bodyParsed,payload} -> {kind:"response",status}
+//     | {kind:"delivery",delivery:{ruleID,deliveryID,event}}
+//   github_review_webhook_forward_status {ok} -> number
+
+pub const GRW_DELIVERY_PATH: str = "/github/review-delivery"
+pub const GRW_MAX_BODY_BYTES: f64 = 1048576.0
+pub const GRW_BODY_READ_TIMEOUT_MS: f64 = 5000.0
+pub const GRW_SECRET_PREFIX: str = "cf-opencode:github-review-webhook:v1"
+pub const GRW_ROUTE_ERROR: str = "Invalid GitHub review webhook route"
+pub const GRW_MASTER_ERROR: str = "GitHub review webhook master must be at least 32 bytes"
+pub const GRW_IDENTITY_ERROR: str = "Invalid GitHub review webhook identity"
+
+priv struct GrwRoute {
+    key: str
+    ruleID: str
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+priv fn grw_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn grw_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn grw_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn grw_obj() -> std.json.Value {
+    ca_empty_object()
+}
+
+// ---------------------------------------------------------------------------
+// Constants, validation and route plans
+
+pub fn github_review_webhook_constants_value() -> std.json.Value {
+    let out = grw_obj()
+    let out = ca_set(out, "deliveryPath", grw_str(GRW_DELIVERY_PATH))
+    let out = ca_set(out, "maxBodyBytes", grw_num(GRW_MAX_BODY_BYTES))
+    ca_set(out, "bodyReadTimeoutMs", grw_num(GRW_BODY_READ_TIMEOUT_MS))
+}
+
+/// Case-insensitive UUID pattern version 1-8, variant 8/9/a/b (no sentinels).
+priv fn grw_uuid_text(text: str) -> bool {
+    is_publication_uuid(std.text.ascii_lower_str(text))
+}
+
+priv fn grw_failed(error: str) -> std.json.Value {
+    let out = grw_obj()
+    let out = ca_set(out, "ok", grw_bool(false))
+    ca_set(out, "error", grw_str(error))
+}
+
+pub fn github_review_webhook_path_value(document: std.json.Value) -> Option<std.json.Value> {
+    let key = match ca_field_string(document, "key") { .Some(value) => value, .None => { return .None } }
+    let rule_id = match ca_field_string(document, "ruleID") { .Some(value) => value, .None => { return .None } }
+    if !is_conversation_key(key) || !grw_uuid_text(rule_id) {
+        return .Some(grw_failed(GRW_ROUTE_ERROR))
+    }
+    let path: str = "/api/webhooks/github/"
+    path.push(encode_uri_component(key))
+    path.push("/")
+    path.push(encode_uri_component(rule_id))
+    let out = grw_obj()
+    let out = ca_set(out, "ok", grw_bool(true))
+    .Some(ca_set(out, "path", grw_str(path)))
+}
+
+pub fn github_review_webhook_secret_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let master = match ca_field_string(document, "master") { .Some(value) => value, .None => { return .None } }
+    let key = match ca_field_string(document, "key") { .Some(value) => value, .None => { return .None } }
+    let rule_id = match ca_field_string(document, "ruleID") { .Some(value) => value, .None => { return .None } }
+    if master.len() < 32 { return .Some(grw_failed(GRW_MASTER_ERROR)) }
+    if !is_conversation_key(key) || !grw_uuid_text(rule_id) {
+        return .Some(grw_failed(GRW_IDENTITY_ERROR))
+    }
+    let message: str = GRW_SECRET_PREFIX.clone()
+    message.push("\0")
+    message.push(key)
+    message.push("\0")
+    message.push(std.text.ascii_lower_str(rule_id))
+    let out = grw_obj()
+    let out = ca_set(out, "ok", grw_bool(true))
+    .Some(ca_set(out, "message", grw_str(message)))
+}
+
+priv fn grw_split_slash(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '/' {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(text[start..text.len()].clone())
+    parts
+}
+
+priv fn grw_route_identity(pathname: str) -> Option<GrwRoute> {
+    let segments = grw_split_slash(pathname)
+    if segments.len() != 6 { return .None }
+    if segments[1] != "api" || segments[2] != "webhooks" ||
+        segments[3] != "github" {
+        return .None
+    }
+    let encoded_key = segments[4].clone()
+    let encoded_rule = segments[5].clone()
+    let key = match safe_decode_text(encoded_key) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    let rule_id = match safe_decode_text(encoded_rule) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    if key.len() == 0 || rule_id.len() == 0 { return .None }
+    if !is_conversation_key(key) { return .None }
+    if !grw_uuid_text(rule_id) { return .None }
+    // Require one canonical encoding, preventing encoded slashes and aliases.
+    if encode_uri_component(key) != encoded_key { return .None }
+    if encode_uri_component(rule_id) != encoded_rule { return .None }
+    .Some(GrwRoute { key, ruleID: rule_id })
+}
+
+pub fn github_review_webhook_route_value(document: std.json.Value) -> Option<std.json.Value> {
+    let pathname = match ca_field_string(document, "pathname") {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    let route = match grw_route_identity(pathname) {
+        .Some(found) => found,
+        .None => {
+            let out = grw_obj()
+            return .Some(ca_set(out, "ok", grw_bool(false)))
+        },
+    }
+    let out = grw_obj()
+    let out = ca_set(out, "ok", grw_bool(true))
+    let out = ca_set(out, "key", grw_str(route.key))
+    .Some(ca_set(out, "ruleID", grw_str(route.ruleID)))
+}
+
+// ---------------------------------------------------------------------------
+// Header gates and request plan
+
+priv fn grw_signature_valid_option(signature: Option<str>) -> bool {
+    let text = match signature { .Some(value) => value, .None => { return false } }
+    if utf16_length(text) != 71 { return false }
+    let prefix = "sha256="
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+pub fn github_review_webhook_signature_valid_value(document: std.json.Value) -> bool {
+    let signature: Option<str> = match ca_opt_field(document, "signature") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    grw_signature_valid_option(signature)
+}
+
+priv fn grw_content_type_first(raw: str) -> str {
+    for i in 0..raw.len() {
+        if raw.byte(i) == ';' { return raw[0..i].clone() }
+    }
+    raw.clone()
+}
+
+priv fn grw_content_type_valid_option(content_type: Option<str>) -> bool {
+    let raw = match content_type { .Some(value) => value, .None => { return false } }
+    let normalized = std.text.ascii_lower_str(trim_js(grw_content_type_first(raw)))
+    normalized == "application/json"
+}
+
+pub fn github_review_webhook_content_type_valid_value(document: std.json.Value) -> bool {
+    let content_type: Option<str> = match ca_opt_field(document, "contentType") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    grw_content_type_valid_option(content_type)
+}
+
+priv fn grw_optional_string(document: std.json.Value, key: str) -> Option<str> {
+    match ca_opt_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn grw_response(status: f64) -> std.json.Value {
+    let out = grw_obj()
+    let out = ca_set(out, "kind", grw_str("response"))
+    ca_set(out, "status", grw_num(status))
+}
+
+pub fn github_review_webhook_request_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let method = match ca_field_string(document, "method") { .Some(value) => value, .None => { return .None } }
+    let pathname = match ca_field_string(document, "pathname") { .Some(value) => value, .None => { return .None } }
+    if method != "POST" { return .Some(grw_response(405.0)) }
+    let route = match grw_route_identity(pathname) {
+        .Some(found) => found,
+        .None => { return .Some(grw_response(404.0)) },
+    }
+    let master = match grw_optional_string(document, "master") { .Some(value) => value, .None => "" }
+    if master.len() < 32 { return .Some(grw_response(503.0)) }
+    let content_type = grw_optional_string(document, "contentType")
+    if !grw_content_type_valid_option(content_type) { return .Some(grw_response(400.0)) }
+    let signature = grw_optional_string(document, "signature")
+    if !grw_signature_valid_option(signature) { return .Some(grw_response(401.0)) }
+    let signature_text = match signature { .Some(value) => value, .None => "" }
+    let out = grw_obj()
+    let out = ca_set(out, "kind", grw_str("ok"))
+    let out = ca_set(out, "key", grw_str(route.key))
+    let out = ca_set(out, "ruleID", grw_str(route.ruleID))
+    .Some(ca_set(out, "signature", grw_str(signature_text)))
+}
+
+// ---------------------------------------------------------------------------
+// Delivery normalization and forward status
+
+priv fn grw_review_requested(payload: std.json.Value) -> bool {
+    match payload {
+        .Object { .. } => match ca_opt_field(payload, "action") {
+            .Some(.Str { value }) => value == "review_requested",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn github_review_webhook_delivery_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let rule_id = match ca_field_string(document, "ruleID") { .Some(value) => value, .None => { return .None } }
+    let delivery_id = match ca_field_string(document, "deliveryID") { .Some(value) => value, .None => { return .None } }
+    let event_name = match ca_field_string(document, "eventName") { .Some(value) => value, .None => { return .None } }
+    let body_parsed = match ca_opt_field(document, "bodyParsed") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => { return .None },
+    }
+    let payload = match ca_opt_field(document, "payload") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    if !grw_uuid_text(delivery_id) || event_name.len() == 0 {
+        return .Some(grw_response(400.0))
+    }
+    if !body_parsed { return .Some(grw_response(400.0)) }
+    if event_name == "ping" || event_name != "pull_request" {
+        return .Some(grw_response(204.0))
+    }
+    let parsed = parse_review_event(payload)
+    if !parsed.ok {
+        if grw_review_requested(payload) { return .Some(grw_response(400.0)) }
+        return .Some(grw_response(204.0))
+    }
+    let labels: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..parsed.event.labels.len() {
+        labels.push(grw_str(parsed.event.labels[i].clone()))
+    }
+    let reviewer = grw_obj()
+    let reviewer = ca_set(reviewer, "kind", grw_str(parsed.event.reviewer.kind))
+    let reviewer = ca_set(reviewer, "id", grw_num(parsed.event.reviewer.id))
+    let event = grw_obj()
+    let event = ca_set(event, "repository", grw_str(parsed.event.repository))
+    let event = ca_set(event, "repositoryID", grw_num(parsed.event.repositoryID))
+    let event = ca_set(event, "pullNumber", grw_num(parsed.event.pullNumber))
+    let event = ca_set(event, "baseBranch", grw_str(parsed.event.baseBranch))
+    let event = ca_set(event, "baseRepositoryID", grw_num(parsed.event.baseRepositoryID))
+    let event = ca_set(event, "headSHA", grw_str(parsed.event.headSHA))
+    let event = ca_set(event, "draft", grw_bool(parsed.event.draft))
+    let event = ca_set(event, "labels", .List { items: labels })
+    let event = ca_set(event, "state", grw_str(parsed.event.state))
+    let event = ca_set(event, "reviewer", reviewer)
+    let delivery = grw_obj()
+    let delivery = ca_set(delivery, "ruleID", grw_str(rule_id))
+    let delivery = ca_set(delivery, "deliveryID", grw_str(delivery_id))
+    let delivery = ca_set(delivery, "event", event)
+    let out = grw_obj()
+    let out = ca_set(out, "kind", grw_str("delivery"))
+    .Some(ca_set(out, "delivery", delivery))
+}
+
+pub fn github_review_webhook_forward_status_value(document: std.json.Value) -> Option<f64> {
+    let ok = match ca_opt_field(document, "ok") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => { return .None },
+    }
+    .Some(if ok { 202.0 } else { 503.0 })
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn grw_write_value(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => -2,
+    }
+}
+
+priv fn grw_write_bool(flag: bool, mut out: [u8]) -> i32 {
+    write_text(if flag { "true" } else { "false" }, mut out)
+}
+
+priv fn grw_write_number(value: Option<f64>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(number) => write_text(js_number_to_string(number), mut out),
+        .None => -2,
+    }
+}
+
+pub fn github_review_webhook_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(github_review_webhook_constants_value()), mut out)
+}
+
+pub fn github_review_webhook_path_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grw_write_value(github_review_webhook_path_value(document), mut out)
+}
+
+pub fn github_review_webhook_secret_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grw_write_value(github_review_webhook_secret_plan_value(document), mut out)
+}
+
+pub fn github_review_webhook_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grw_write_value(github_review_webhook_route_value(document), mut out)
+}
+
+pub fn github_review_webhook_signature_valid_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grw_write_bool(github_review_webhook_signature_valid_value(document), mut out)
+}
+
+pub fn github_review_webhook_content_type_valid_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grw_write_bool(github_review_webhook_content_type_valid_value(document), mut out)
+}
+
+pub fn github_review_webhook_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grw_write_value(github_review_webhook_request_plan_value(document), mut out)
+}
+
+pub fn github_review_webhook_delivery_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grw_write_value(github_review_webhook_delivery_plan_value(document), mut out)
+}
+
+pub fn github_review_webhook_forward_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grw_write_number(github_review_webhook_forward_status_value(document), mut out)
+}
+
+@export("github_review_webhook_constants")
+pub fn wasm_github_review_webhook_constants(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_constants_abi(input, mut out)
+}
+
+@export("github_review_webhook_path")
+pub fn wasm_github_review_webhook_path(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_path_abi(input, mut out)
+}
+
+@export("github_review_webhook_secret_plan")
+pub fn wasm_github_review_webhook_secret_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_secret_plan_abi(input, mut out)
+}
+
+@export("github_review_webhook_route")
+pub fn wasm_github_review_webhook_route(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_route_abi(input, mut out)
+}
+
+@export("github_review_webhook_signature_valid")
+pub fn wasm_github_review_webhook_signature_valid(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_signature_valid_abi(input, mut out)
+}
+
+@export("github_review_webhook_content_type_valid")
+pub fn wasm_github_review_webhook_content_type_valid(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_content_type_valid_abi(input, mut out)
+}
+
+@export("github_review_webhook_request_plan")
+pub fn wasm_github_review_webhook_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_request_plan_abi(input, mut out)
+}
+
+@export("github_review_webhook_delivery_plan")
+pub fn wasm_github_review_webhook_delivery_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_delivery_plan_abi(input, mut out)
+}
+
+@export("github_review_webhook_forward_status")
+pub fn wasm_github_review_webhook_forward_status(input: [u8], mut out: [u8]) -> i32 {
+    github_review_webhook_forward_status_abi(input, mut out)
+}

@@ -1,0 +1,743 @@
+namespace aboiteau.backend
+
+// Pure source-recovery and checkpoint-display policy from
+// src/workspace-source-checkpoint.ts.
+//
+// Restore-failure record parsing/validation, legacy enum compatibility,
+// bounded cause/commit validation, display/message projection, restore-result
+// proof validation, checkpoint failure labels and display, and the static
+// path/version/label tables live here. SHA-256 hashing (WebCrypto), clocks
+// (Date.now), Error construction/throw mapping and all storage/network I/O stay
+// in TypeScript. Patch limits reuse workspace_patch.blood; JS number formatting
+// reuses slack_forms.blood; unsafe-integer bounds reuse shared constants.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON returns -2, an
+// output buffer that is too small returns -1). Optional values use the shared
+// {"__aboiteauUndefined__":true} marker so TypeScript restores undefined.
+
+pub const WSC_SOURCE_CHECKPOINT_PATH: str = "/workspace/review/source-checkpoint"
+pub const WSC_SOURCE_RESTORE_PATH: str = "/workspace/review/source-restore"
+pub const WSC_PATCH_LIMIT: u64 = WORKSPACE_PATCH_MAX_BYTES + WORKSPACE_PATCH_HEADER_MAX_BYTES
+pub const WSC_RECOVERY_TERM: str = "Source recovery"
+pub const WSC_FAILURE_VERSION: f64 = 1.0
+pub const WSC_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+pub const WSC_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+pub const WSC_INVALID_RESTORE: str = "Invalid source restore result."
+
+pub const WSC_RESTORE_FAILURES: [str; 3] = ["unavailable", "conflict", "head_mismatch"]
+pub const WSC_FAILURE_CODES: [str; 8] = [
+    "network", "timeout", "invalid_proof", "tree_mismatch",
+    "checkpoint_invalid", "checkpoint_missing", "checkpoint_unavailable", "checkpoint_corrupt",
+]
+pub const WSC_CHECKPOINT_ERRORS: [str; 4] = [
+    "source_checkpoint_missing", "source_checkpoint_changed",
+    "source_checkpoint_corrupt", "source_checkpoint_unavailable",
+]
+pub const WSC_SKIP_REASONS: [str; 1] = ["head_mismatch"]
+pub const WSC_SKIP_CODES: [str; 1] = ["tree_mismatch"]
+pub const WSC_FAILURE_PHASES: [str; 5] = ["source", "prepare", "workspace", "state", "publish"]
+pub const WSC_FAILURE_REASONS: [str; 3] = ["timeout", "unavailable", "size_limit"]
+
+const WSC_LABEL_UNAVAILABLE: str = "The source checkpoint or reconciliation is unavailable."
+const WSC_LABEL_CONFLICT: str = "The restored workspace conflicts with the source checkpoint."
+const WSC_LABEL_HEAD_MISMATCH: str = "The restored checkout is not at the source checkpoint commit."
+
+const WSC_NEXT_UNAVAILABLE: str = "Retry the recovery; if it keeps failing, download the source checkpoint and recover the workspace manually."
+const WSC_NEXT_CONFLICT: str = "Resolve the workspace conflict manually and retry, or start a new conversation."
+const WSC_NEXT_HEAD_MISMATCH: str = "Reset the checkout to the expected commit, or start a new conversation."
+
+const WSC_CODE_LABEL_NETWORK: str = "The runtime could not be reached."
+const WSC_CODE_LABEL_TIMEOUT: str = "The runtime did not answer in time."
+const WSC_CODE_LABEL_INVALID_PROOF: str = "The runtime returned an unreadable reconciliation result."
+const WSC_CODE_LABEL_TREE_MISMATCH: str = "The checkout tree does not match the source checkpoint."
+const WSC_CODE_LABEL_CHECKPOINT_INVALID: str = "The saved source checkpoint is invalid."
+const WSC_CODE_LABEL_CHECKPOINT_MISSING: str = "The saved source checkpoint is missing."
+const WSC_CODE_LABEL_CHECKPOINT_UNAVAILABLE: str = "The saved source checkpoint could not be read."
+const WSC_CODE_LABEL_CHECKPOINT_CORRUPT: str = "The saved source checkpoint failed verification."
+
+const WSC_ERROR_LABEL_MISSING: str = "The saved source checkpoint is missing. Capture a new checkpoint or start a new conversation."
+const WSC_ERROR_LABEL_CHANGED: str = "The saved source checkpoint changed. Refresh Work and download it again."
+const WSC_ERROR_LABEL_CORRUPT: str = "The saved source checkpoint failed verification. Capture a new checkpoint or start a new conversation."
+const WSC_ERROR_LABEL_UNAVAILABLE: str = "The saved source checkpoint could not be read. Retry; if it keeps failing, start a new conversation."
+
+const WSC_PHASE_LABEL_SOURCE: str = "Source capture"
+const WSC_PHASE_LABEL_PREPARE: str = "Workspace preparation"
+const WSC_PHASE_LABEL_WORKSPACE: str = "Workspace capture"
+const WSC_PHASE_LABEL_STATE: str = "Conversation state"
+const WSC_PHASE_LABEL_PUBLISH: str = "Publication"
+
+const WSC_REASON_LABEL_TIMEOUT: str = "timed out"
+const WSC_REASON_LABEL_UNAVAILABLE: str = "unavailable"
+const WSC_REASON_LABEL_SIZE_LIMIT: str = "exceeded the size limit"
+
+// ---------------------------------------------------------------------------
+// JSON/text helpers
+
+priv fn wsc_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn wsc_json_str(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn wsc_num_text(value: f64) -> str {
+    if std.f64.is_finite(value) { js_number_to_string(value) } else { "null" }
+}
+
+priv fn wsc_undefined_json() -> str {
+    "{\"${WSC_UNDEFINED_KEY}\":true}"
+}
+
+priv fn wsc_value_json(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: b } => wsc_bool_text(b),
+        .Number { value: number_text } => match number_as_f64(number_text) {
+            .Some(parsed) => wsc_num_text(parsed),
+            .None => "null",
+        },
+        .Str { value: text } => wsc_json_str(text),
+        .List { .. } => std.json.encode<std.json.Value>(value),
+        .Object { .. } => std.json.encode<std.json.Value>(value),
+    }
+}
+
+priv fn wsc_str_list_json(list: [str]) -> str {
+    let out: str = "["
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        out.push(wsc_json_str(list[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn wsc_in_list(value: str, list: [str]) -> bool {
+    for i in 0..list.len() {
+        if value == list[i] { return true }
+    }
+    false
+}
+
+priv fn wsc_field_value(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    json_get(document, key)
+}
+
+priv fn wsc_safe_integer(value: f64) -> bool {
+    std.f64.is_finite(value) && std.f64.floor(value) == value &&
+        std.f64.abs(value) <= WSC_MAX_SAFE_INTEGER
+}
+
+priv fn wsc_nonneg_safe_integer(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number_text } => match number_as_f64(number_text) {
+            .Some(parsed) => if wsc_safe_integer(parsed) && parsed >= 0.0 { .Some(parsed) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn wsc_is_commit(text: str) -> bool {
+    if text.len() != 40 && text.len() != 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit = c >= '0' && c <= '9'
+        let lower = c >= 'a' && c <= 'f'
+        let upper = c >= 'A' && c <= 'F'
+        if !digit && !lower && !upper { return false }
+    }
+    true
+}
+
+priv fn wsc_short_commit(text: str) -> Option<str> {
+    if !wsc_is_commit(text) { return .None }
+    .Some(text[0..7].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Labels and lookups
+
+priv fn wsc_failure_label(reason: str) -> str {
+    if reason == "unavailable" { return WSC_LABEL_UNAVAILABLE.clone() }
+    if reason == "conflict" { return WSC_LABEL_CONFLICT.clone() }
+    WSC_LABEL_HEAD_MISMATCH.clone()
+}
+
+priv fn wsc_failure_next(reason: str) -> str {
+    if reason == "unavailable" { return WSC_NEXT_UNAVAILABLE.clone() }
+    if reason == "conflict" { return WSC_NEXT_CONFLICT.clone() }
+    WSC_NEXT_HEAD_MISMATCH.clone()
+}
+
+priv fn wsc_code_label(code: str) -> Option<str> {
+    if code == "network" { return .Some(WSC_CODE_LABEL_NETWORK.clone()) }
+    if code == "timeout" { return .Some(WSC_CODE_LABEL_TIMEOUT.clone()) }
+    if code == "invalid_proof" { return .Some(WSC_CODE_LABEL_INVALID_PROOF.clone()) }
+    if code == "tree_mismatch" { return .Some(WSC_CODE_LABEL_TREE_MISMATCH.clone()) }
+    if code == "checkpoint_invalid" { return .Some(WSC_CODE_LABEL_CHECKPOINT_INVALID.clone()) }
+    if code == "checkpoint_missing" { return .Some(WSC_CODE_LABEL_CHECKPOINT_MISSING.clone()) }
+    if code == "checkpoint_unavailable" { return .Some(WSC_CODE_LABEL_CHECKPOINT_UNAVAILABLE.clone()) }
+    if code == "checkpoint_corrupt" { return .Some(WSC_CODE_LABEL_CHECKPOINT_CORRUPT.clone()) }
+    .None
+}
+
+priv fn wsc_checkpoint_error_label(code: str) -> Option<str> {
+    if code == "source_checkpoint_missing" { return .Some(WSC_ERROR_LABEL_MISSING.clone()) }
+    if code == "source_checkpoint_changed" { return .Some(WSC_ERROR_LABEL_CHANGED.clone()) }
+    if code == "source_checkpoint_corrupt" { return .Some(WSC_ERROR_LABEL_CORRUPT.clone()) }
+    if code == "source_checkpoint_unavailable" { return .Some(WSC_ERROR_LABEL_UNAVAILABLE.clone()) }
+    .None
+}
+
+priv fn wsc_phase_label(phase: str) -> Option<str> {
+    if phase == "source" { return .Some(WSC_PHASE_LABEL_SOURCE.clone()) }
+    if phase == "prepare" { return .Some(WSC_PHASE_LABEL_PREPARE.clone()) }
+    if phase == "workspace" { return .Some(WSC_PHASE_LABEL_WORKSPACE.clone()) }
+    if phase == "state" { return .Some(WSC_PHASE_LABEL_STATE.clone()) }
+    if phase == "publish" { return .Some(WSC_PHASE_LABEL_PUBLISH.clone()) }
+    .None
+}
+
+priv fn wsc_reason_label(reason: str) -> Option<str> {
+    if reason == "timeout" { return .Some(WSC_REASON_LABEL_TIMEOUT.clone()) }
+    if reason == "unavailable" { return .Some(WSC_REASON_LABEL_UNAVAILABLE.clone()) }
+    if reason == "size_limit" { return .Some(WSC_REASON_LABEL_SIZE_LIMIT.clone()) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Constant tables
+
+priv fn wsc_failure_labels_json() -> str {
+    "{\"unavailable\":${wsc_json_str(WSC_LABEL_UNAVAILABLE.clone())},\"conflict\":${wsc_json_str(WSC_LABEL_CONFLICT.clone())},\"head_mismatch\":${wsc_json_str(WSC_LABEL_HEAD_MISMATCH.clone())}}"
+}
+
+priv fn wsc_failure_next_steps_json() -> str {
+    "{\"unavailable\":${wsc_json_str(WSC_NEXT_UNAVAILABLE.clone())},\"conflict\":${wsc_json_str(WSC_NEXT_CONFLICT.clone())},\"head_mismatch\":${wsc_json_str(WSC_NEXT_HEAD_MISMATCH.clone())}}"
+}
+
+priv fn wsc_failure_code_labels_json() -> str {
+    "{\"network\":${wsc_json_str(WSC_CODE_LABEL_NETWORK.clone())},\"timeout\":${wsc_json_str(WSC_CODE_LABEL_TIMEOUT.clone())},\"invalid_proof\":${wsc_json_str(WSC_CODE_LABEL_INVALID_PROOF.clone())},\"tree_mismatch\":${wsc_json_str(WSC_CODE_LABEL_TREE_MISMATCH.clone())},\"checkpoint_invalid\":${wsc_json_str(WSC_CODE_LABEL_CHECKPOINT_INVALID.clone())},\"checkpoint_missing\":${wsc_json_str(WSC_CODE_LABEL_CHECKPOINT_MISSING.clone())},\"checkpoint_unavailable\":${wsc_json_str(WSC_CODE_LABEL_CHECKPOINT_UNAVAILABLE.clone())},\"checkpoint_corrupt\":${wsc_json_str(WSC_CODE_LABEL_CHECKPOINT_CORRUPT.clone())}}"
+}
+
+priv fn wsc_checkpoint_error_labels_json() -> str {
+    "{\"source_checkpoint_missing\":${wsc_json_str(WSC_ERROR_LABEL_MISSING.clone())},\"source_checkpoint_changed\":${wsc_json_str(WSC_ERROR_LABEL_CHANGED.clone())},\"source_checkpoint_corrupt\":${wsc_json_str(WSC_ERROR_LABEL_CORRUPT.clone())},\"source_checkpoint_unavailable\":${wsc_json_str(WSC_ERROR_LABEL_UNAVAILABLE.clone())}}"
+}
+
+priv fn wsc_phase_labels_json() -> str {
+    "{\"source\":${wsc_json_str(WSC_PHASE_LABEL_SOURCE.clone())},\"prepare\":${wsc_json_str(WSC_PHASE_LABEL_PREPARE.clone())},\"workspace\":${wsc_json_str(WSC_PHASE_LABEL_WORKSPACE.clone())},\"state\":${wsc_json_str(WSC_PHASE_LABEL_STATE.clone())},\"publish\":${wsc_json_str(WSC_PHASE_LABEL_PUBLISH.clone())}}"
+}
+
+priv fn wsc_reason_labels_json() -> str {
+    "{\"timeout\":${wsc_json_str(WSC_REASON_LABEL_TIMEOUT.clone())},\"unavailable\":${wsc_json_str(WSC_REASON_LABEL_UNAVAILABLE.clone())},\"size_limit\":${wsc_json_str(WSC_REASON_LABEL_SIZE_LIMIT.clone())}}"
+}
+
+pub fn workspace_source_checkpoint_constants_value() -> str {
+    let out: str = "{\"sourceCheckpointPath\":${wsc_json_str(WSC_SOURCE_CHECKPOINT_PATH.clone())}"
+    out.push(",\"sourceRestorePath\":${wsc_json_str(WSC_SOURCE_RESTORE_PATH.clone())}")
+    out.push(",\"patchLimit\":${wsc_num_text(WSC_PATCH_LIMIT.to_f64())}")
+    out.push(",\"recoveryTerm\":${wsc_json_str(WSC_RECOVERY_TERM.clone())}")
+    out.push(",\"restoreFailureVersion\":${wsc_num_text(WSC_FAILURE_VERSION)}")
+    out.push(",\"restoreFailures\":${wsc_str_list_json(WSC_RESTORE_FAILURES)}")
+    out.push(",\"restoreFailureLabels\":${wsc_failure_labels_json()}")
+    out.push(",\"restoreFailureNextSteps\":${wsc_failure_next_steps_json()}")
+    out.push(",\"restoreFailureCodes\":${wsc_str_list_json(WSC_FAILURE_CODES)}")
+    out.push(",\"restoreFailureCodeLabels\":${wsc_failure_code_labels_json()}")
+    out.push(",\"checkpointErrors\":${wsc_str_list_json(WSC_CHECKPOINT_ERRORS)}")
+    out.push(",\"checkpointErrorLabels\":${wsc_checkpoint_error_labels_json()}")
+    out.push(",\"restoreSkipReasons\":${wsc_str_list_json(WSC_SKIP_REASONS)}")
+    out.push(",\"restoreSkipCodes\":${wsc_str_list_json(WSC_SKIP_CODES)}")
+    out.push(",\"checkpointFailurePhases\":${wsc_str_list_json(WSC_FAILURE_PHASES)}")
+    out.push(",\"checkpointFailureReasons\":${wsc_str_list_json(WSC_FAILURE_REASONS)}")
+    out.push(",\"checkpointPhaseLabels\":${wsc_phase_labels_json()}")
+    out.push(",\"checkpointReasonLabels\":${wsc_reason_labels_json()}")
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Restore failure parsing and projection
+
+priv struct WscFailure {
+    reason: str
+    at: f64
+    has_code: bool
+    code_number: bool
+    code_value: f64
+    code_text: str
+    has_base: bool
+    base: str
+    has_head: bool
+    head: str
+}
+
+priv fn wsc_legacy_failure(reason: str) -> WscFailure {
+    WscFailure {
+        reason: reason.clone(), at: 0.0, has_code: false, code_number: false, code_value: 0.0, code_text: "",
+        has_base: false, base: "", has_head: false, head: "",
+    }
+}
+
+priv fn wsc_parse_failure(value: std.json.Value) -> Option<WscFailure> {
+    match value {
+        .Str { value: text } => if wsc_in_list(text, WSC_RESTORE_FAILURES) {
+            .Some(wsc_legacy_failure(text))
+        } else {
+            .None
+        },
+        .Object { .. } => {
+            let version_ok = match wsc_field_value(value, "schemaVersion") {
+                .Some(.Number { value: number_text }) => match number_as_f64(number_text) {
+                    .Some(parsed) => parsed == WSC_FAILURE_VERSION,
+                    .None => false,
+                },
+                _ => false,
+            }
+            if !version_ok { return .None }
+            let reason = match wsc_field_value(value, "reason") {
+                .Some(.Str { value: text }) => if wsc_in_list(text, WSC_RESTORE_FAILURES) { text } else { return .None },
+                _ => { return .None }
+            }
+            let at = match wsc_field_value(value, "at") {
+                .Some(field) => match wsc_nonneg_safe_integer(field) {
+                    .Some(parsed) => parsed,
+                    .None => { return .None }
+                },
+                .None => { return .None }
+            }
+            let has_code: bool = false
+            let code_number: bool = false
+            let code_value: f64 = 0.0
+            let code_text: str = ""
+            match wsc_field_value(value, "code") {
+                .None => {},
+                .Some(.Number { value: number_text }) => match number_as_f64(number_text) {
+                    .Some(parsed) => {
+                        if !wsc_safe_integer(parsed) || parsed < 100.0 || parsed > 599.0 { return .None }
+                        has_code = true
+                        code_number = true
+                        code_value = parsed
+                    },
+                    .None => { return .None }
+                },
+                .Some(.Str { value: text }) => {
+                    if !wsc_in_list(text, WSC_FAILURE_CODES) { return .None }
+                    has_code = true
+                    code_text = text
+                },
+                .Some(_) => { return .None }
+            }
+            let has_base: bool = false
+            let base: str = ""
+            match wsc_field_value(value, "base") {
+                .None => {},
+                .Some(.Str { value: text }) => {
+                    if !wsc_is_commit(text) { return .None }
+                    has_base = true
+                    base = text
+                },
+                .Some(_) => { return .None }
+            }
+            let has_head: bool = false
+            let head: str = ""
+            match wsc_field_value(value, "head") {
+                .None => {},
+                .Some(.Str { value: text }) => {
+                    if !wsc_is_commit(text) { return .None }
+                    has_head = true
+                    head = text
+                },
+                .Some(_) => { return .None }
+            }
+            .Some(WscFailure {
+                reason, at, has_code, code_number, code_value, code_text,
+                has_base, base, has_head, head,
+            })
+        },
+        _ => .None,
+    }
+}
+
+pub fn source_restore_is_failure_value(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => wsc_in_list(text, WSC_RESTORE_FAILURES),
+        _ => false,
+    }
+}
+
+pub fn source_checkpoint_is_error_value(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => wsc_in_list(text, WSC_CHECKPOINT_ERRORS),
+        _ => false,
+    }
+}
+
+pub fn source_checkpoint_error_label_value(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => match wsc_checkpoint_error_label(text) {
+            .Some(label) => wsc_json_str(label),
+            .None => wsc_undefined_json(),
+        },
+        _ => wsc_undefined_json(),
+    }
+}
+
+pub fn source_restore_failure_record_value(input: WscRecordInput) -> str {
+    let out: str = "{\"schemaVersion\":1,\"reason\":${wsc_json_str(input.reason)},\"at\":${wsc_num_text(input.at)}"
+    match input.detail {
+        .Object { keys: detail_keys, values: detail_values } => {
+            let n = std.num.min<u64>(detail_keys.len(), detail_values.len())
+            for i in 0..n {
+                out.push(",")
+                out.push(wsc_json_str(detail_keys[i].clone()))
+                out.push(":")
+                out.push(wsc_value_json(detail_values[i].clone()))
+            }
+        },
+        _ => {},
+    }
+    out.push("}")
+    out
+}
+
+priv fn wsc_failure_record_json(failure: WscFailure) -> str {
+    let out: str = "{\"schemaVersion\":1,\"reason\":${wsc_json_str(failure.reason)},\"at\":${wsc_num_text(failure.at)}"
+    if failure.has_code {
+        out.push(",\"code\":")
+        if failure.code_number {
+            out.push(wsc_num_text(failure.code_value))
+        } else {
+            out.push(wsc_json_str(failure.code_text))
+        }
+    }
+    if failure.has_base {
+        out.push(",\"base\":${wsc_json_str(failure.base)}")
+    }
+    if failure.has_head {
+        out.push(",\"head\":${wsc_json_str(failure.head)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn parse_source_restore_failure_value(value: std.json.Value) -> str {
+    match wsc_parse_failure(value) {
+        .Some(failure) => wsc_failure_record_json(failure),
+        .None => wsc_undefined_json(),
+    }
+}
+
+pub fn short_commit_value(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => match wsc_short_commit(text) {
+            .Some(short) => wsc_json_str(short),
+            .None => wsc_undefined_json(),
+        },
+        _ => wsc_undefined_json(),
+    }
+}
+
+priv fn wsc_detail_code_from_value(value: std.json.Value) -> Option<str> {
+    match wsc_field_value(value, "code") {
+        .Some(.Number { value: number_text }) => match number_as_f64(number_text) {
+            .Some(parsed) => .Some("The runtime answered HTTP ${js_number_to_string(parsed)}."),
+            .None => .None,
+        },
+        .Some(.Str { value: text }) => if text.len() == 0 {
+            .None
+        } else {
+            wsc_code_label(text)
+        },
+        _ => .None,
+    }
+}
+
+priv fn wsc_detail_short_from_value(value: std.json.Value, key: str) -> Option<str> {
+    match wsc_field_value(value, key) {
+        .Some(.Str { value: text }) => wsc_short_commit(text),
+        _ => .None,
+    }
+}
+
+priv fn wsc_format_detail(reason: str, code: Option<str>, base: Option<str>, head: Option<str>) -> Option<str> {
+    let has_code: bool = false
+    let code_text: str = ""
+    match code {
+        .Some(text) => {
+            has_code = true
+            code_text = text.clone()
+        },
+        .None => {},
+    }
+    let has_base: bool = false
+    let base_text: str = ""
+    match base {
+        .Some(text) => {
+            has_base = true
+            base_text = text.clone()
+        },
+        .None => {},
+    }
+    let has_head: bool = false
+    let head_text: str = ""
+    match head {
+        .Some(text) => {
+            has_head = true
+            head_text = text.clone()
+        },
+        .None => {},
+    }
+    if reason == "head_mismatch" && has_base && has_head {
+        if base_text == head_text {
+            if has_code {
+                return .Some("The checkout is at ${head_text}. ${code_text}")
+            }
+            return .Some("The checkout is at ${head_text}.")
+        }
+        return .Some("Expected commit ${base_text}; the checkout is at ${head_text}.")
+    }
+    if has_code { .Some(code_text) } else { .None }
+}
+
+priv fn wsc_detail_from_failure(failure: WscFailure) -> Option<str> {
+    let code: Option<str> = if failure.has_code {
+        if failure.code_number {
+            .Some("The runtime answered HTTP ${js_number_to_string(failure.code_value)}.")
+        } else if failure.code_text.len() == 0 {
+            .None
+        } else {
+            wsc_code_label(failure.code_text)
+        }
+    } else {
+        .None
+    }
+    let base: Option<str> = if failure.has_base {
+        wsc_short_commit(failure.base)
+    } else {
+        .None
+    }
+    let head: Option<str> = if failure.has_head {
+        wsc_short_commit(failure.head)
+    } else {
+        .None
+    }
+    wsc_format_detail(failure.reason, code, base, head)
+}
+
+pub fn workspace_source_restore_failure_detail_value(value: std.json.Value) -> str {
+    let reason: str = match wsc_field_value(value, "reason") {
+        .Some(.Str { value: text }) => text,
+        _ => "",
+    }
+    let code = wsc_detail_code_from_value(value)
+    let base = wsc_detail_short_from_value(value, "base")
+    let head = wsc_detail_short_from_value(value, "head")
+    match wsc_format_detail(reason, code, base, head) {
+        .Some(detail) => wsc_json_str(detail),
+        .None => wsc_undefined_json(),
+    }
+}
+
+pub fn source_restore_failure_message_value(value: std.json.Value) -> str {
+    match wsc_parse_failure(value) {
+        .None => wsc_json_str("${WSC_RECOVERY_TERM} is blocked."),
+        .Some(failure) => {
+            let reason = failure.reason.clone()
+            let detail = wsc_detail_from_failure(failure)
+            let label = wsc_failure_label(reason)
+            let next = wsc_failure_next(reason)
+            let message: str = "${WSC_RECOVERY_TERM} is blocked. ${label} ${next}"
+            match detail {
+                .Some(text) => message.push(" ${text}"),
+                .None => {},
+            }
+            wsc_json_str(message)
+        },
+    }
+}
+
+pub fn source_restore_failure_display_value(value: std.json.Value) -> str {
+    match wsc_parse_failure(value) {
+        .None => "null",
+        .Some(failure) => {
+            let reason = failure.reason.clone()
+            let at = failure.at
+            let has_base = failure.has_base
+            let base = failure.base.clone()
+            let has_head = failure.has_head
+            let head = failure.head.clone()
+            let detail = wsc_detail_from_failure(failure)
+            let label = wsc_failure_label(reason)
+            let next = wsc_failure_next(reason)
+            let out: str = "{\"label\":${wsc_json_str(label)},\"nextStep\":${wsc_json_str(next)}"
+            match detail {
+                .Some(text) => {
+                    out.push(",\"detail\":")
+                    out.push(wsc_json_str(text))
+                },
+                .None => {},
+            }
+            out.push(",\"at\":${wsc_num_text(at)}")
+            if has_base && base.len() > 0 {
+                out.push(",\"base\":${wsc_json_str(base)}")
+            }
+            if has_head && head.len() > 0 {
+                out.push(",\"head\":${wsc_json_str(head)}")
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restore-result proof validation
+
+pub fn parse_source_restore_value(value: std.json.Value) -> str {
+    match value {
+        .Object { .. } => {
+            let created = match wsc_restore_count(value, "created") {
+                .Some(parsed) => parsed,
+                .None => { return wsc_restore_invalid_value() }
+            }
+            let updated = match wsc_restore_count(value, "updated") {
+                .Some(parsed) => parsed,
+                .None => { return wsc_restore_invalid_value() }
+            }
+            let removed = match wsc_restore_count(value, "removed") {
+                .Some(parsed) => parsed,
+                .None => { return wsc_restore_invalid_value() }
+            }
+            let unchanged = match wsc_restore_count(value, "unchanged") {
+                .Some(parsed) => parsed,
+                .None => { return wsc_restore_invalid_value() }
+            }
+            let reconciled = match wsc_field_value(value, "status") {
+                .Some(.Str { value: text }) => text == "reconciled",
+                _ => false,
+            }
+            if reconciled {
+                if wsc_field_value(value, "reason").is_some() ||
+                    wsc_field_value(value, "base").is_some() ||
+                    wsc_field_value(value, "head").is_some() ||
+                    wsc_field_value(value, "code").is_some() {
+                    return wsc_restore_invalid_value()
+                }
+                let out: str = "{\"ok\":true,\"error\":\"\",\"result\":{\"status\":\"reconciled\",\"created\":${wsc_num_text(created)},\"updated\":${wsc_num_text(updated)},\"removed\":${wsc_num_text(removed)},\"unchanged\":${wsc_num_text(unchanged)}}}"
+                return out
+            }
+            let status_ok = match wsc_field_value(value, "status") {
+                .Some(.Str { value: text }) => text == "skipped",
+                _ => false,
+            }
+            let reason_ok = match wsc_field_value(value, "reason") {
+                .Some(.Str { value: text }) => text == "head_mismatch",
+                _ => false,
+            }
+            if !status_ok || !reason_ok { return wsc_restore_invalid_value() }
+            let base: Option<str> = match wsc_field_value(value, "base") {
+                .None => .None,
+                .Some(.Str { value: text }) => if wsc_is_commit(text) { .Some(text) } else { return wsc_restore_invalid_value() },
+                .Some(_) => { return wsc_restore_invalid_value() }
+            }
+            let head: Option<str> = match wsc_field_value(value, "head") {
+                .None => .None,
+                .Some(.Str { value: text }) => if wsc_is_commit(text) { .Some(text) } else { return wsc_restore_invalid_value() },
+                .Some(_) => { return wsc_restore_invalid_value() }
+            }
+            let code: Option<str> = match wsc_field_value(value, "code") {
+                .None => .None,
+                .Some(.Str { value: text }) => if text == "tree_mismatch" { .Some(text) } else { return wsc_restore_invalid_value() },
+                .Some(_) => { return wsc_restore_invalid_value() }
+            }
+            let out: str = "{\"ok\":true,\"error\":\"\",\"result\":{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"created\":${wsc_num_text(created)},\"updated\":${wsc_num_text(updated)},\"removed\":${wsc_num_text(removed)},\"unchanged\":${wsc_num_text(unchanged)}"
+            match base {
+                .Some(text) => {
+                    out.push(",\"base\":")
+                    out.push(wsc_json_str(text))
+                },
+                .None => {},
+            }
+            match head {
+                .Some(text) => {
+                    out.push(",\"head\":")
+                    out.push(wsc_json_str(text))
+                },
+                .None => {},
+            }
+            match code {
+                .Some(text) => {
+                    out.push(",\"code\":")
+                    out.push(wsc_json_str(text))
+                },
+                .None => {},
+            }
+            out.push("}}")
+            out
+        },
+        _ => wsc_restore_invalid_value(),
+    }
+}
+
+priv fn wsc_restore_count(value: std.json.Value, key: str) -> Option<f64> {
+    match wsc_field_value(value, key) {
+        .Some(field) => wsc_nonneg_safe_integer(field),
+        .None => .None,
+    }
+}
+
+priv fn wsc_restore_invalid_value() -> str {
+    "{\"ok\":false,\"error\":${wsc_json_str(WSC_INVALID_RESTORE.clone())},\"result\":null}"
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint failure display
+
+pub fn checkpoint_failure_display_value(value: std.json.Value) -> str {
+    let truthy = match value {
+        .Null => false,
+        .Bool { value: b } => b,
+        .Number { value: number_text } => match number_as_f64(number_text) {
+            .Some(parsed) => parsed != 0.0,
+            .None => true,
+        },
+        .Str { value: text } => text.len() > 0,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+    if !truthy { return "null" }
+    let phase_json = match wsc_field_value(value, "phase") {
+        .Some(.Str { value: text }) => match wsc_phase_label(text) {
+            .Some(label) => wsc_json_str(label),
+            .None => wsc_undefined_json(),
+        },
+        _ => wsc_undefined_json(),
+    }
+    let reason_json = match wsc_field_value(value, "reason") {
+        .Some(.Str { value: text }) => match wsc_reason_label(text) {
+            .Some(label) => wsc_json_str(label),
+            .None => wsc_undefined_json(),
+        },
+        _ => wsc_undefined_json(),
+    }
+    let at_json = match wsc_field_value(value, "at") {
+        .Some(field) => wsc_value_json(field),
+        .None => wsc_undefined_json(),
+    }
+    "{\"phase\":${phase_json},\"reason\":${reason_json},\"at\":${at_json}}"
+}
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct WscRecordInput {
+    reason: str = ""
+    detail: std.json.Value = .Null
+    at: f64 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

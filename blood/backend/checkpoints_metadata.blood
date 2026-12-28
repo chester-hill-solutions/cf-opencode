@@ -1,0 +1,286 @@
+namespace aboiteau.backend
+
+priv fn cp_keep_keys(keys: Vec<str>, active: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    let keep_count: u64 = if keys.len() > 5u64 { 5u64 } else { keys.len() }
+    let start = keys.len() - keep_count
+    for i in start..keys.len() { kept.push(keys[i].clone()) }
+    for key in keys {
+        if cp_contains(active, key) && !cp_contains(kept, key) {
+            kept.push(key.clone())
+        }
+    }
+    kept
+}
+
+pub fn checkpoints_upload_gate_value(input: CpUploadGateIn) -> str {
+    if !input.hasBody {
+        return "{\"ok\":false,\"error\":${cp_json_str(CP_NO_BODY)},\"mode\":\"\",\"fixedLength\":0}"
+    }
+    let length = match input.contentLength {
+        .Some(text) => js_number(text),
+        .None => 0.0,
+    }
+    let fixed = std.f64.is_finite(length) && length > 0.0
+    let mode = if input.encrypted {
+        if fixed { "encrypted-stream" } else { "encrypted-buffer" }
+    } else {
+        if fixed { "plain-stream" } else { "plain-buffer" }
+    }
+    let fixed_out = if fixed { cp_num_text(length) } else { "0" }
+    "{\"ok\":true,\"error\":\"\",\"mode\":\"${mode}\",\"fixedLength\":${fixed_out}}"
+}
+
+pub fn checkpoints_archive_metadata_value(input: CpArchiveMetadataIn) -> str {
+    let encrypted = if input.encrypted { "1" } else { "0" }
+    let out = "{\"customMetadata\":{\"encrypted\":${cp_json_str(encrypted)}"
+    let fields = out
+    match input.keyId {
+        .Some(key) => if key.len() > 0 {
+            fields.push(",\"keyId\":${cp_json_str(key)}")
+        },
+        .None => {},
+    }
+    fields.push("}}")
+    fields
+}
+
+pub fn checkpoints_upload_head_value(input: CpUploadHeadIn) -> str {
+    if !input.present {
+        return "{\"action\":\"throw\",\"error\":${cp_json_str(CP_UPLOAD_GONE)}}"
+    }
+    if input.storedSize != input.bytes {
+        let error = "checkpoint size mismatch: ${cp_num_text(input.storedSize)} != ${cp_num_text(input.bytes)}"
+        return "{\"action\":\"delete-throw\",\"error\":${cp_json_str(error)}}"
+    }
+    "{\"action\":\"ok\",\"error\":\"\"}"
+}
+
+pub fn checkpoints_require_part_lookup_value(input: CpRequirePartLookupIn) -> str {
+    match input.partKey {
+        .Some(key) => "{\"needHead\":true,\"key\":${cp_json_str(key)}}",
+        .None => "{\"needHead\":false,\"key\":\"\"}",
+    }
+}
+
+pub fn checkpoints_require_part_miss_value(input: CpRequirePartMissIn) -> str {
+    if input.headPresent {
+        return "{\"ok\":true,\"event\":\"\",\"reasonCode\":\"\",\"patch\":null,\"error\":\"\"}"
+    }
+    if input.kind == "workspace" {
+        let patch = "{\"checkpointFingerprint\":${cp_undefined_json()},\"checkpointKey\":${cp_undefined_json()}}"
+        return "{\"ok\":false,\"event\":\"checkpoint.missing\",\"reasonCode\":\"workspace_archive_missing\",\"patch\":${patch},\"error\":${cp_json_str(CP_SKIPPED_MISSING)}}"
+    }
+    let patch = "{\"checkpointStateFingerprint\":${cp_undefined_json()}}"
+    "{\"ok\":false,\"event\":\"checkpoint.missing\",\"reasonCode\":\"state_archive_missing\",\"patch\":${patch},\"error\":${cp_json_str(CP_SKIPPED_MISSING)}}"
+}
+
+pub fn checkpoints_legacy_response_value(input: CpLegacyResponseIn) -> str {
+    if input.status == 204.0 {
+        let existing: Option<str> = match input.checkpointKey {
+            .Some(key) => if key.len() > 0 { Option.Some(key.clone()) } else { Option.None },
+            .None => Option.None,
+        }
+        return "{\"action\":\"skip\",\"existingKey\":${cp_opt_str_json(existing)},\"error\":\"\"}"
+    }
+    if !input.ok {
+        let error = cp_archive_error("workspace", input.status)
+        return "{\"action\":\"error\",\"existingKey\":null,\"error\":${cp_json_str(error)}}"
+    }
+    "{\"action\":\"upload\",\"existingKey\":null,\"error\":\"\"}"
+}
+
+pub fn checkpoints_legacy_patch_value(input: CpLegacyPatchIn) -> str {
+    let out = "{\"checkpointSize\":${cp_num_text(input.bytes)},\"checkpointKey\":${cp_json_str(input.key)},\"checkpointManifest\":${cp_undefined_json()},\"checkpointEncrypted\":${cp_bool_text(input.encrypted)}"
+    match input.fingerprint {
+        .Some(value) => if value.len() > 0 {
+            out.push(",\"checkpointFingerprint\":${cp_json_str(value)}")
+        },
+        .None => {},
+    }
+    out.push("}")
+    out
+}
+
+pub fn checkpoints_state_part_value(input: CpStatePartIn) -> str {
+    let fingerprint: Option<str> = match input.stateHeader {
+        .Some(header) => Option.Some(header.clone()),
+        .None => input.manifestStateFingerprint.clone(),
+    }
+    if input.status == 204.0 {
+        if !input.manifestStatePresent {
+            let patch = "{\"checkpointStateFingerprint\":${cp_undefined_json()}}"
+            return "{\"action\":\"skipped-no-archive\",\"error\":${cp_json_str(CP_STATE_NO_ARCHIVE)},\"fingerprint\":${cp_opt_str_json(fingerprint)},\"patch\":${patch}}"
+        }
+        return "{\"action\":\"existing\",\"error\":\"\",\"fingerprint\":${cp_opt_str_json(fingerprint)},\"patch\":null}"
+    }
+    if input.status == 404.0 {
+        return "{\"action\":\"absent\",\"error\":\"\",\"fingerprint\":${cp_opt_str_json(fingerprint)},\"patch\":null}"
+    }
+    if !input.ok {
+        let error = cp_archive_error("state", input.status)
+        return "{\"action\":\"error\",\"error\":${cp_json_str(error)},\"fingerprint\":${cp_opt_str_json(fingerprint)},\"patch\":null}"
+    }
+    "{\"action\":\"upload\",\"error\":\"\",\"fingerprint\":${cp_opt_str_json(fingerprint)},\"patch\":null}"
+}
+
+pub fn checkpoints_workspace_part_value(input: CpWorkspacePartIn) -> str {
+    if input.status == 204.0 {
+        if !input.currentPresent {
+            let patch = "{\"checkpointFingerprint\":${cp_undefined_json()}}"
+            return "{\"action\":\"no-current\",\"error\":${cp_json_str(CP_NO_MANIFEST)},\"patch\":${patch}}"
+        }
+        return "{\"action\":\"reuse\",\"error\":\"\",\"patch\":null}"
+    }
+    if !input.ok {
+        let error = cp_archive_error("workspace", input.status)
+        return "{\"action\":\"error\",\"error\":${cp_json_str(error)},\"patch\":null}"
+    }
+    "{\"action\":\"upload\",\"error\":\"\",\"patch\":null}"
+}
+
+pub fn checkpoints_archive_mode_value(input: CpArchiveModeIn) -> str {
+    match input.header {
+        .Some(value) => if value == "split" {
+            "{\"mode\":\"split\"}"
+        } else {
+            "{\"mode\":\"legacy\"}"
+        },
+        .None => "{\"mode\":\"legacy\"}",
+    }
+}
+
+pub fn checkpoints_archive_skipped_value(input: CpArchiveSkippedIn) -> bool {
+    input.workspaceStatus == 204.0 && !input.uploadedState
+}
+
+pub fn checkpoints_publish_split_value(input: CpPublishSplitIn) -> str {
+    let state_bytes = if input.statePresent { input.stateSize } else { 0.0 }
+    let bytes = input.workspaceSize + state_bytes
+    let selected_fp: Option<str> = match input.workspaceHeader {
+        .Some(header) => Option.Some(header.clone()),
+        .None => input.manifestFingerprint.clone(),
+    }
+    let manifest = "{\"workspace\":{\"key\":${cp_json_str(input.workspaceKey)},\"size\":${cp_num_text(input.workspaceSize)},\"encrypted\":${cp_bool_text(input.workspaceEncrypted)}},\"createdAt\":${cp_num_text(input.now)}"
+    if input.statePresent {
+        manifest.push(",\"state\":{\"key\":${cp_json_str(input.stateKey)},\"size\":${cp_num_text(input.stateSize)},\"encrypted\":${cp_bool_text(input.stateEncrypted)}}")
+    }
+    match selected_fp {
+        .Some(value) => if value.len() > 0 {
+            manifest.push(",\"fingerprint\":${cp_json_str(value)}")
+        },
+        .None => {},
+    }
+    match input.stateFingerprint {
+        .Some(value) => if value.len() > 0 {
+            manifest.push(",\"stateFingerprint\":${cp_json_str(value)}")
+        },
+        .None => {},
+    }
+    manifest.push("}")
+    let patch = "{\"checkpointManifest\":${manifest},\"checkpointKey\":${cp_json_str(input.workspaceKey)},\"checkpointSize\":${cp_num_text(bytes)},\"checkpointEncrypted\":${cp_bool_text(input.encrypted)}"
+    match selected_fp {
+        .Some(value) => if value.len() > 0 {
+            patch.push(",\"checkpointFingerprint\":${cp_json_str(value)}")
+        },
+        .None => {},
+    }
+    match input.stateFingerprint {
+        .Some(value) => if value.len() > 0 {
+            patch.push(",\"checkpointStateFingerprint\":${cp_json_str(value)}")
+        },
+        .None => {},
+    }
+    patch.push("}")
+    "{\"manifest\":${manifest},\"patch\":${patch},\"bytes\":${cp_num_text(bytes)}}"
+}
+
+pub fn checkpoints_retry_gate_value(input: CpRetryGateIn) -> str {
+    let state = input.state
+    let attempts = match cp_field(state, "checkpointAttempts") {
+        .Some(.Number { value }) => number_as_f64(value) ?? 0.0,
+        _ => 0.0,
+    }
+    let pending = cp_truthy_field(state, "checkpointPending")
+    let idle = match cp_field(state, "phase") {
+        .None => true,
+        .Some(.Null) => true,
+        .Some(.Str { value }) => value == "idle",
+        .Some(_) => false,
+    }
+    let action = if !pending || !idle {
+        "noop"
+    } else if attempts >= CP_RETRY_LIMIT {
+        "abandon"
+    } else {
+        "capture"
+    }
+    "{\"action\":\"${action}\",\"attempts\":${cp_num_text(attempts)}}"
+}
+
+pub fn checkpoints_retry_abandon_value(input: CpRetryAttemptsIn) -> str {
+    let patch = cp_clear_retry_fields_json(false)
+    let input_json = "{\"event\":\"checkpoint.abandoned\",\"attempt\":${cp_num_text(input.attempts)},\"result\":\"blocked\",\"reasonCode\":\"retry_limit\"}"
+    "{\"effects\":[{\"kind\":\"patch\",\"patch\":${patch}},{\"kind\":\"retry-cancel\"},{\"kind\":\"telemetry\",\"input\":${input_json}},{\"kind\":\"deliver-error\",\"message\":${cp_json_str(CP_RETRY_DELIVER_ERROR)}}],\"result\":false}"
+}
+
+pub fn checkpoints_retry_result_value(input: CpRetryResultIn) -> str {
+    if input.saved {
+        let patch = cp_clear_retry_fields_json(false)
+        let input_json = "{\"event\":\"checkpoint.recovered\",\"attempt\":${cp_num_text(input.attempts)},\"result\":\"succeeded\"}"
+        return "{\"effects\":[{\"kind\":\"patch\",\"patch\":${patch}},{\"kind\":\"retry-cancel\"},{\"kind\":\"telemetry\",\"input\":${input_json}}],\"result\":false}"
+    }
+    let next = input.attempts + 1.0
+    let patch = "{\"checkpointAttempts\":${cp_num_text(next)}}"
+    let input_json = "{\"event\":\"checkpoint.retry\",\"attempt\":${cp_num_text(next)},\"reasonCode\":\"retry_scheduled\"}"
+    "{\"effects\":[{\"kind\":\"patch\",\"patch\":${patch}},{\"kind\":\"telemetry\",\"input\":${input_json}}],\"result\":false}"
+}
+
+pub fn checkpoints_capture_success_plan_value(input: CpCaptureSuccessIn) -> str {
+    let patch = cp_clear_retry_fields_json(true)
+    match input.bytes {
+        .Some(bytes) => {
+            "{\"outcome\":\"saved\",\"spanBytes\":${cp_num_text(bytes)},\"effects\":[{\"kind\":\"count\",\"name\":\"checkpoint.saved\"},{\"kind\":\"patch\",\"patch\":${patch}}],\"result\":true}"
+        },
+        .None => {
+            "{\"outcome\":\"skipped\",\"spanBytes\":null,\"effects\":[{\"kind\":\"count\",\"name\":\"checkpoint.skipped\"},{\"kind\":\"patch\",\"patch\":${patch}}],\"result\":true}"
+        },
+    }
+}
+
+pub fn checkpoints_capture_success_telemetry_value(input: CpCaptureSuccessTelemetryIn) -> str {
+    let duration = input.now - input.startedAt
+    match input.bytes {
+        .Some(bytes) => {
+            "{\"event\":\"checkpoint.saved\",\"result\":\"succeeded\",\"durationMs\":${cp_num_text(duration)},\"bytes\":${cp_num_text(bytes)}}"
+        },
+        .None => {
+            "{\"event\":\"checkpoint.skipped\",\"result\":\"skipped\",\"durationMs\":${cp_num_text(duration)}}"
+        },
+    }
+}
+
+pub fn checkpoints_capture_failure_intro_value() -> str {
+    "{\"count\":\"checkpoint.failed\"}"
+}
+
+pub fn checkpoints_capture_failure_telemetry_value(input: CpCaptureFailureTelemetryIn) -> str {
+    let duration = input.now - input.startedAt
+    "{\"event\":\"checkpoint.failed\",\"result\":\"failed\",\"reasonCode\":\"capture_failed\",\"durationMs\":${cp_num_text(duration)}}"
+}
+
+pub fn checkpoints_retry_timing_value(input: CpRetryTimingIn) -> str {
+    let at = input.now + CP_RETRY_MS
+    "{\"at\":${cp_num_text(at)},\"reason\":\"checkpoint-upload-retry\"}"
+}
+
+pub fn checkpoints_capture_failure_patch_value(input: CpCaptureFailurePatchIn) -> str {
+    "{\"checkpointPending\":true,\"checkpointRetryAt\":${cp_num_text(input.retryAt)},\"workspaceCheckpointFailure\":${cp_encode_value(input.failure)}}"
+}
+
+pub fn checkpoints_decrypt_gate_value(input: CpDecryptGateIn) -> bool {
+    input.encrypted
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

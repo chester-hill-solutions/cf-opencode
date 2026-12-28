@@ -1,0 +1,557 @@
+namespace aboiteau.backend
+
+// Pure turn-execution policy from src/conversation/turn-execution.ts.
+//
+// Streaming event classification and gates, pump latch/phase/observe gates,
+// requested-stop and continuation plans, stalled-settlement detection,
+// settlement pause/close plans, turn-completion/prelude/outcome/failure/
+// telemetry plans, trace attributes, budget-release gates, permission
+// notification decisions, Slack question card/prepare/post/retry/announce
+// plans and fixed messages live here. Storage/store/DO reads and writes,
+// transactions and locks, OpenCode/container/workspace network I/O, streams,
+// clocks (Date.now), error extraction/classes, logging/counters/delivery
+// orchestration stay in TypeScript. Reuses abi.blood, conversation_admissions
+// helpers, slack_forms, messages failure keys, turns verified-stop,
+// workspace_review_evidence UTF-16 slicing and settlement backoff.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1).
+
+const TPE_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+const TPE_POLL_MS: f64 = 2_000.0
+const TPE_OBSERVE_TIMEOUT_MS: f64 = 30_000.0
+const TPE_PUMP_LATCH_MS: f64 = 600_000.0
+const TPE_STREAM_TIMEOUT_MS: f64 = 600_000.0
+const TPE_STREAM_STOP_WAIT_MS: f64 = 10_000.0
+const TPE_DELIVERY_RETRY_BASE_MS: f64 = 5_000.0
+const TPE_DELIVERY_RETRY_MAX_MS: f64 = 300_000.0
+const TPE_PAUSED_SETTLEMENT_POLL_MS: f64 = 60_000.0
+const TPE_STALLED_SETTLEMENT_MS: f64 = 3_600_000.0
+const TPE_DELIVERY_RETRY_MAX_ATTEMPTS: f64 = 32.0
+const TPE_ANNOUNCED_FORMS_LIMIT: f64 = 100.0
+const TPE_QUESTION_TEXT_LIMIT: u64 = 2_800
+const TPE_QUESTION_ACTION_VALUE_LIMIT: u64 = 2_000
+
+const TPE_NO_PUBLIC_ANSWER: str = "The run finished without a public answer. Send a follow-up to continue."
+const TPE_PAUSE_TERMINAL_USAGE: str = "terminal current-turn assistant usage is unavailable; reservation retained"
+const TPE_PAUSE_USAGE_CONTEXT: str = "terminal usage context is unavailable; reservation retained"
+const TPE_PAUSE_USAGE_REPORT_PREFIX: str = "usage report failed: "
+const TPE_PAUSE_WORKSPACE: str = "workspace revision is unverified; reservation retained"
+const TPE_PAUSE_TIMEOUT_USAGE: str = "turn timed out without terminal usage context; reservation retained"
+const TPE_PAUSE_RELEASE: str = "reservation release was not acknowledged; reservation retained"
+const TPE_SETTLEMENT_PAUSED_PREFIX: str = "Settlement paused: "
+const TPE_STALLED_EVENT_MESSAGE: str = "This turn could not be settled within an hour; its reservation is retained for an operator."
+const TPE_CHECKPOINT_FAILED_MESSAGE: str = "workspace checkpoint failed; retrying in the background"
+const TPE_PERMISSION_FAILED_MESSAGE: str = "Permission notification failed; retrying with backoff."
+const TPE_QUESTION_FAILED_PREFIX: str = "Slack question delivery failed; retrying with backoff: "
+const TPE_TIMED_OUT_MESSAGE: str = "turn timed out"
+const TPE_PUMP_LATCH_COUNTER: str = "pump.latch_expired"
+const TPE_SETTLEMENT_PAUSED_COUNTER: str = "settlement.paused"
+const TPE_SETTLEMENT_EXPIRED_COUNTER: str = "settlement.expired"
+const TPE_PERMISSION_FAILED_COUNTER: str = "permission.notification.failed"
+const TPE_QUESTION_FAILED_COUNTER: str = "slack.form.failed"
+const TPE_TURN_SETTLED_COUNTER: str = "turn.settled"
+const TPE_TURN_FAILED_COUNTER: str = "turn.failed"
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+
+priv fn tpe_marker() -> std.json.Value {
+    ca_undefined_value()
+}
+
+priv fn tpe_is_marker(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 { return false }
+            if keys[0] != TPE_UNDEFINED_KEY { return false }
+            match values[0] {
+                .Bool { value: b } => b,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn tpe_truthy(value: std.json.Value) -> bool {
+    if tpe_is_marker(value) { return false }
+    json_truthy(value)
+}
+
+priv fn tpe_opt_truthy(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(item) => tpe_truthy(item),
+        .None => false,
+    }
+}
+
+priv fn tpe_str_value(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn tpe_bool_value(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn tpe_num_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn tpe_list(items: buf<std.json.Value>) -> std.json.Value {
+    .List { items: items.clone() }
+}
+
+priv fn tpe_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn tpe_field_or_marker(document: std.json.Value, key: str) -> std.json.Value {
+    match tpe_field(document, key) {
+        .Some(value) => value,
+        .None => tpe_marker(),
+    }
+}
+
+priv fn tpe_field_or_null(document: std.json.Value, key: str) -> std.json.Value {
+    match tpe_field(document, key) {
+        .Some(value) => value,
+        .None => .Null,
+    }
+}
+
+priv fn tpe_string_field(document: std.json.Value, key: str) -> Option<str> {
+    match tpe_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn tpe_number_field(document: std.json.Value, key: str) -> Option<f64> {
+    match tpe_field(document, key) {
+        .Some(.Number { value }) => number_as_f64(value),
+        _ => .None,
+    }
+}
+
+priv fn tpe_bool_field(document: std.json.Value, key: str) -> Option<bool> {
+    match tpe_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn tpe_number_or(value: Option<std.json.Value>, fallback: f64) -> f64 {
+    match value {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? fallback,
+        _ => fallback,
+    }
+}
+
+priv fn tpe_non_nullish(value: Option<std.json.Value>, fallback: std.json.Value) -> std.json.Value {
+    match value {
+        .Some(item) => {
+            if tpe_is_marker(item) { return fallback.clone() }
+            match item {
+                .Null => fallback.clone(),
+                _ => item.clone(),
+            }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn tpe_object_member(object: std.json.Value, key: str) -> Option<std.json.Value> {
+    match object {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn tpe_string_field_equals(document: std.json.Value, key: str, expected: str) -> bool {
+    match tpe_field(document, key) {
+        .Some(.Str { value }) => value == expected,
+        _ => false,
+    }
+}
+
+priv fn tpe_option_string_equals(value: Option<std.json.Value>, expected: str) -> bool {
+    match value {
+        .Some(.Str { value: text }) => text == expected,
+        _ => false,
+    }
+}
+
+priv fn tpe_required_object(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    match ca_opt_field(document, key) {
+        .Some(value) if value.is_object() => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn tpe_required_string(document: std.json.Value, key: str) -> Option<str> {
+    tpe_string_field(document, key)
+}
+
+priv fn tpe_required_number(document: std.json.Value, key: str) -> Option<f64> {
+    tpe_number_field(document, key)
+}
+
+priv fn tpe_cap_upper(value: f64, ceiling: f64) -> f64 {
+    if value > ceiling { ceiling } else { value }
+}
+
+priv fn tpe_delivery_delay(attempts: f64) -> f64 {
+    if attempts >= 7.0 { return TPE_DELIVERY_RETRY_MAX_MS }
+    if attempts <= 1.0 { return TPE_DELIVERY_RETRY_BASE_MS }
+    let delay = TPE_DELIVERY_RETRY_BASE_MS
+    let step = 1.0
+    while step < attempts && delay < TPE_DELIVERY_RETRY_MAX_MS {
+        delay = delay * 2.0
+        step += 1.0
+    }
+    if delay > TPE_DELIVERY_RETRY_MAX_MS { TPE_DELIVERY_RETRY_MAX_MS } else { delay }
+}
+
+priv fn tpe_reservation_field(state: std.json.Value, key: str) -> Option<std.json.Value> {
+    match tpe_field(state, "budgetReservation") {
+        .Some(reservation) if reservation.is_object() => tpe_field(reservation, key),
+        _ => .None,
+    }
+}
+
+priv fn tpe_reservation_dispatched_strict(state: std.json.Value) -> bool {
+    match tpe_field(state, "budgetReservation") {
+        .Some(reservation) if reservation.is_object() => {
+            match tpe_field(reservation, "dispatched") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn tpe_reservation_dispatched_truthy(state: std.json.Value) -> bool {
+    match tpe_field(state, "budgetReservation") {
+        .Some(reservation) if reservation.is_object() => tpe_opt_truthy(tpe_field(reservation, "dispatched")),
+        _ => false,
+    }
+}
+
+priv fn tpe_finite_positive(value: Option<std.json.Value>) -> f64 {
+    match value {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) && parsed > 0.0 { parsed } else { 0.0 },
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+
+pub fn turn_execution_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "pollMs", tpe_num_value(TPE_POLL_MS))
+    let out = ca_set(out, "observeTimeoutMs", tpe_num_value(TPE_OBSERVE_TIMEOUT_MS))
+    let out = ca_set(out, "pumpLatchMs", tpe_num_value(TPE_PUMP_LATCH_MS))
+    let out = ca_set(out, "streamTimeoutMs", tpe_num_value(TPE_STREAM_TIMEOUT_MS))
+    let out = ca_set(out, "streamStopWaitMs", tpe_num_value(TPE_STREAM_STOP_WAIT_MS))
+    let out = ca_set(out, "deliveryRetryBaseMs", tpe_num_value(TPE_DELIVERY_RETRY_BASE_MS))
+    let out = ca_set(out, "deliveryRetryMaxMs", tpe_num_value(TPE_DELIVERY_RETRY_MAX_MS))
+    let out = ca_set(out, "pausedSettlementPollMs", tpe_num_value(TPE_PAUSED_SETTLEMENT_POLL_MS))
+    let out = ca_set(out, "stalledSettlementMs", tpe_num_value(TPE_STALLED_SETTLEMENT_MS))
+    let out = ca_set(out, "deliveryRetryMaxAttempts", tpe_num_value(TPE_DELIVERY_RETRY_MAX_ATTEMPTS))
+    let out = ca_set(out, "announcedFormsLimit", tpe_num_value(TPE_ANNOUNCED_FORMS_LIMIT))
+    let out = ca_set(out, "questionSectionChars", tpe_num_value(TPE_QUESTION_TEXT_LIMIT.to_f64()))
+    let out = ca_set(out, "questionActionValueLimit", tpe_num_value(TPE_QUESTION_ACTION_VALUE_LIMIT.to_f64()))
+    let out = ca_set(out, "messageNoPublicAnswer", tpe_str_value(TPE_NO_PUBLIC_ANSWER.clone()))
+    let out = ca_set(out, "messageTerminalUsageUnavailable", tpe_str_value(TPE_PAUSE_TERMINAL_USAGE.clone()))
+    let out = ca_set(out, "messageUsageContextUnavailable", tpe_str_value(TPE_PAUSE_USAGE_CONTEXT.clone()))
+    let out = ca_set(out, "messageUsageReportFailedPrefix", tpe_str_value(TPE_PAUSE_USAGE_REPORT_PREFIX.clone()))
+    let out = ca_set(out, "messageWorkspaceUnverified", tpe_str_value(TPE_PAUSE_WORKSPACE.clone()))
+    let out = ca_set(out, "messageTimeoutUsageUnavailable", tpe_str_value(TPE_PAUSE_TIMEOUT_USAGE.clone()))
+    let out = ca_set(out, "messageReleaseUnacknowledged", tpe_str_value(TPE_PAUSE_RELEASE.clone()))
+    let out = ca_set(out, "messageSettlementPausedPrefix", tpe_str_value(TPE_SETTLEMENT_PAUSED_PREFIX.clone()))
+    let out = ca_set(out, "messageSettlementExpired", tpe_str_value(TPE_STALLED_EVENT_MESSAGE.clone()))
+    let out = ca_set(out, "messageWorkspaceCheckpointFailed", tpe_str_value(TPE_CHECKPOINT_FAILED_MESSAGE.clone()))
+    let out = ca_set(out, "messagePermissionFailure", tpe_str_value(TPE_PERMISSION_FAILED_MESSAGE.clone()))
+    let out = ca_set(out, "messageQuestionFailurePrefix", tpe_str_value(TPE_QUESTION_FAILED_PREFIX.clone()))
+    let out = ca_set(out, "messageTimedOut", tpe_str_value(TPE_TIMED_OUT_MESSAGE.clone()))
+    ca_set(out, "counterPumpLatchExpired", tpe_str_value(TPE_PUMP_LATCH_COUNTER.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Streaming decisions
+
+pub fn turn_execution_stream_start_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let has_owner = tpe_bool_field(document, "hasOwner") ?? false
+    let has_open = tpe_bool_field(document, "hasOpenStream") ?? false
+    .Some(tpe_bool_value(!has_owner && has_open))
+}
+
+pub fn turn_execution_stream_settings_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let owned = tpe_bool_field(document, "owned") ?? false
+    let present = tpe_bool_field(document, "settingsPresent") ?? false
+    let streaming = tpe_bool_field(document, "streaming") ?? false
+    .Some(tpe_bool_value(owned && present && streaming))
+}
+
+priv fn tpe_stream_trigger_event(name: str) -> bool {
+    name == "session.execution.succeeded" || name == "session.execution.failed" ||
+        name == "session.execution.interrupted" || name == "form.created" ||
+        name == "form.replied" || name == "form.cancelled"
+}
+
+priv fn tpe_stream_usage_event(name: str) -> bool {
+    name == "session.step.ended" || name == "session.step.failed" ||
+        name == "session.usage.recorded" || name == "session.usage.updated"
+}
+
+pub fn turn_execution_stream_event_value(document: std.json.Value) -> Option<std.json.Value> {
+    let owned = tpe_bool_field(document, "owned") ?? false
+    let event_text = tpe_string_field(document, "event") ?? ""
+    let data_text = tpe_string_field(document, "data") ?? ""
+    let owner_session = tpe_string_field(document, "sessionID") ?? ""
+    let seen_doc = tpe_field_or_null(document, "seen")
+    if !owned {
+        let ignored = ca_set(ca_empty_object(), "record", tpe_bool_value(false))
+        let ignored = ca_set(ignored, "name", tpe_str_value(""))
+        let ignored = ca_set(ignored, "count", tpe_num_value(0.0))
+        let ignored = ca_set(ignored, "pump", tpe_bool_value(false))
+        return .Some(ca_set(ignored, "usageRefresh", tpe_bool_value(false)))
+    }
+    let parsed_type: Option<str> = .None
+    let parsed_data_session: Option<str> = .None
+    if data_text.len() > 0 {
+        match read_json(std.bytes.of_str(data_text)) {
+            .Some(parsed) => {
+                if parsed.is_object() {
+                    match tpe_field(parsed, "type") {
+                        .Some(.Str { value }) => { parsed_type = .Some(value) },
+                        _ => {}
+                    }
+                    match tpe_field(parsed, "data") {
+                        .Some(data_value) => {
+                            if data_value.is_object() {
+                                match tpe_field(data_value, "sessionID") {
+                                    .Some(.Str { value }) => { parsed_data_session = .Some(value) },
+                                    _ => {}
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    let name_opt: Option<str> = if event_text.len() > 0 && event_text != "message" {
+        .Some(event_text.clone())
+    } else {
+        parsed_type
+    }
+    let name = match name_opt {
+        .Some(value) => if value.len() > 0 { value } else { "" },
+        .None => "",
+    }
+    if name.len() == 0 {
+        let out = ca_empty_object()
+        let out = ca_set(out, "record", tpe_bool_value(false))
+        let out = ca_set(out, "name", tpe_str_value(""))
+        let out = ca_set(out, "count", tpe_num_value(0.0))
+        let out = ca_set(out, "pump", tpe_bool_value(false))
+        return .Some(ca_set(out, "usageRefresh", tpe_bool_value(false)))
+    }
+    let prior: Option<std.json.Value> = match seen_doc {
+        .Object { .. } => tpe_object_member(seen_doc, name),
+        _ => Option.None,
+    }
+    let prior_number = match prior {
+        .Some(.Number { value }) => number_as_f64(value) ?? 0.0,
+        _ => 0.0,
+    }
+    let count = prior_number + 1.0
+    let pump = tpe_stream_trigger_event(name)
+    let parsed_session_matches = match parsed_data_session {
+        .Some(value) => value == owner_session,
+        .None => false,
+    }
+    let usage = tpe_stream_usage_event(name) && parsed_session_matches
+    let out = ca_empty_object()
+    let out = ca_set(out, "record", tpe_bool_value(true))
+    let out = ca_set(out, "name", tpe_str_value(name))
+    let out = ca_set(out, "count", tpe_num_value(count))
+    let out = ca_set(out, "pump", tpe_bool_value(pump))
+    .Some(ca_set(out, "usageRefresh", tpe_bool_value(usage)))
+}
+
+pub fn turn_execution_stream_state_value(document: std.json.Value) -> Option<std.json.Value> {
+    let ok = tpe_bool_field(document, "ok") ?? false
+    let has_body = tpe_bool_field(document, "hasBody") ?? false
+    let status = tpe_number_field(document, "status") ?? 0.0
+    let state = if !ok || !has_body { "http ${js_number_to_string(status)}" } else { "opened" }
+    .Some(ca_set(ca_empty_object(), "state", tpe_str_value(state)))
+}
+
+pub fn turn_execution_stream_end_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let session_id = tpe_string_field(document, "sessionID") ?? ""
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    if !tpe_reservation_dispatched_truthy(state) {
+        let out = ca_empty_object()
+        let out = ca_set(out, "schedule", tpe_bool_value(false))
+        let out = ca_set(out, "kind", .Null)
+        let out = ca_set(out, "at", .Null)
+        return .Some(ca_set(out, "payload", .Null))
+    }
+    let payload = ca_empty_object()
+    let payload = ca_set(payload, "reservationID", tpe_reservation_field(state, "reservationID") ?? tpe_marker())
+    let payload = ca_set(payload, "reservationDate", tpe_reservation_field(state, "date") ?? tpe_marker())
+    let payload = ca_set(payload, "sessionID", tpe_str_value(session_id))
+    let payload = ca_set(payload, "reason", tpe_str_value("stream-ended"))
+    let out = ca_empty_object()
+    let out = ca_set(out, "schedule", tpe_bool_value(true))
+    let out = ca_set(out, "kind", tpe_str_value("turn:observe"))
+    let out = ca_set(out, "at", tpe_num_value(now + TPE_POLL_MS))
+    .Some(ca_set(out, "payload", payload))
+}
+
+// ---------------------------------------------------------------------------
+// Pump and observation gates
+
+pub fn turn_execution_pump_latch_value(document: std.json.Value) -> Option<std.json.Value> {
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let started_opt = tpe_field(document, "startedAt")
+    let started_present: Option<f64> = match started_opt {
+        .Some(.Number { value }) => number_as_f64(value),
+        .Some(.Null) => Option.None,
+        .Some(v) => if tpe_is_marker(v) { Option.None } else { Option.Some(now) },
+        .None => Option.None,
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "blocked", tpe_bool_value(false))
+    let out = ca_set(out, "expired", tpe_bool_value(false))
+    let out = ca_set(out, "counter", .Null)
+    match started_present {
+        .Some(started) => {
+            if now - started < TPE_PUMP_LATCH_MS {
+                return .Some(ca_set(ca_set(ca_set(ca_empty_object(),
+                    "blocked", tpe_bool_value(true)), "expired", tpe_bool_value(false)), "counter", .Null))
+            }
+            let out = ca_set(ca_empty_object(), "blocked", tpe_bool_value(false))
+            let out = ca_set(out, "expired", tpe_bool_value(true))
+            .Some(ca_set(out, "counter", tpe_str_value(TPE_PUMP_LATCH_COUNTER)))
+        },
+        .None => .Some(out),
+    }
+}
+
+pub fn turn_execution_pump_phase_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let session_field = tpe_field(state, "sessionID")
+    let session_text = tpe_string_field(state, "sessionID")
+    if !tpe_opt_truthy(session_field) {
+        let out = ca_set(ca_empty_object(), "action", tpe_str_value("advance-idle"))
+        return .Some(ca_set(out, "sessionID", .Null))
+    }
+    let observe = match tpe_field(state, "phase") {
+        .Some(.Str { value }) => value == "running" || value == "settling",
+        _ => false,
+    }
+    let action = if observe { "observe" } else { "skip" }
+    let out = ca_set(ca_empty_object(), "action", tpe_str_value(action))
+    let session_value: std.json.Value = match session_text {
+        .Some(value) => tpe_str_value(value),
+        .None => .Null,
+    }
+    .Some(ca_set(out, "sessionID", session_value))
+}
+
+pub fn turn_execution_observe_slack_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let slack = tpe_field_or_null(document, "slack")
+    .Some(tpe_bool_value(tpe_truthy(slack)))
+}
+
+pub fn turn_execution_observe_tool_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let session_id = tpe_string_field(document, "sessionID") ?? ""
+    let settled = tpe_bool_field(document, "settled") ?? false
+    let failure = tpe_bool_field(document, "failurePresent") ?? false
+    let tool = tpe_bool_field(document, "toolActivityPresent") ?? false
+    let running = tpe_string_field_equals(state, "phase", "running")
+    let has_turn = tpe_opt_truthy(tpe_field(state, "turnID"))
+    let same_session = tpe_string_field_equals(state, "sessionID", session_id)
+    .Some(tpe_bool_value(running && has_turn && same_session && !settled && !failure && tool))
+}
+
+pub fn turn_execution_requested_stop_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let turn_id = tpe_field(document, "turnID")
+    let turn_id_truthy = tpe_opt_truthy(turn_id)
+    if !turn_id_truthy { return .Some(tpe_bool_value(false)) }
+    let turn = match tpe_required_object(document, "turn") { .Some(v) => v, .None => { return .Some(tpe_bool_value(false)) } }
+    let cancellation = match tpe_field(turn, "cancellation") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .Some(tpe_bool_value(false)) },
+    }
+    if !tpe_opt_truthy(tpe_field(cancellation, "requested")) {
+        return .Some(tpe_bool_value(false))
+    }
+    if tpe_opt_truthy(tpe_field(cancellation, "verified")) {
+        return .Some(tpe_bool_value(false))
+    }
+    .Some(tpe_bool_value(true))
+}
+
+pub fn turn_execution_pump_continuation_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let observed = match tpe_required_object(document, "observed") { .Some(v) => v, .None => { return .None } }
+    let reply = tpe_string_field(observed, "reply") ?? ""
+    let settled = tpe_bool_field(observed, "settled") ?? false
+    let failure = tpe_bool_field(observed, "failurePresent") ?? false
+    let pending = tpe_field_or_null(observed, "pending")
+    let same_reply = tpe_option_string_equals(tpe_field(state, "lastReply"), reply)
+    let emit = reply.len() > 0 && !same_reply
+    let event_value: std.json.Value = if emit {
+        let event = ca_set(ca_empty_object(), "type", tpe_str_value("assistant"))
+        ca_set(event, "text", tpe_str_value(reply))
+    } else { .Null }
+    let patch_value: std.json.Value = if emit {
+        ca_set(ca_empty_object(), "lastReply", tpe_str_value(reply))
+    } else { .Null }
+    let out = ca_empty_object()
+    let out = ca_set(out, "emitAssistant", tpe_bool_value(emit))
+    let out = ca_set(out, "event", event_value)
+    let out = ca_set(out, "patch", patch_value)
+    let out = ca_set(out, "pollPermissions", tpe_bool_value(tpe_truthy(pending)))
+    .Some(ca_set(out, "terminal", tpe_bool_value(settled || failure)))
+}
+
+// ---------------------------------------------------------------------------
+// Settlement pause and close
+
+pub fn turn_execution_stalled_settlement_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    if !tpe_reservation_dispatched_strict(state) { return .Some(tpe_bool_value(false)) }
+    let started_opt = tpe_field(state, "runStartedAt")
+    let started = match started_opt {
+        .Some(.Number { value }) => match number_as_f64(value) {
+            .Some(parsed) => if std.f64.is_finite(parsed) && parsed > 0.0 { parsed } else { 0.0 },
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+    if started <= 0.0 { return .Some(tpe_bool_value(false)) }
+    .Some(tpe_bool_value(now - started > TPE_STALLED_SETTLEMENT_MS))
+}

@@ -1,0 +1,47 @@
+namespace aboiteau.backend
+
+test "browser launch defaults and argument order" {
+    let plan = browser_launch()
+    assert plan.mode == "headless" && plan.uid == 1001 && plan.gid == 1001
+    assert plan.memory == "4g" && plan.cpus == "2" && plan.pidsLimit == 512
+    assert plan.identity[0][0] == "locale" && plan.identity[3][1] == "--proxy"
+    assert plan.status[2] == "{{.State.Status}}"
+}
+
+test "browser references and limits" {
+    assert browser_error("conversation", "c.1-_", 0.0, false) == ""
+    assert browser_error("conversation", "_abc", 0.0, false) == "conversation key is invalid"
+    assert browser_error("image", "ghcr.io/a@sha256:0", 0.0, false) == ""
+    assert browser_error("uid", "", 2147483647.0, true) == ""
+    assert browser_error("gid", "", 2147483648.0, true) == "browser gid is invalid"
+    assert browser_error("pidsLimit", "", 16.0, true) == ""
+    assert browser_error("pidsLimit", "", 16.5, false) == "browser pids limit is invalid"
+    assert browser_error("cpus", "1.00", 0.0, false) == ""
+    assert browser_error("cpus", "1.", 0.0, false) != ""
+    assert browser_error("memory", "04g", 0.0, false) != ""
+}
+
+test "browser identity and URL policy" {
+    assert browser_error("locale", "eng-CA-123", 0.0, false) == ""
+    assert browser_error("locale", "en-", 0.0, false) != ""
+    assert browser_error("timezone", "Etc/GMT+4", 0.0, false) == ""
+    assert browser_error("timezone", "A//B", 0.0, false) != ""
+    assert browser_error("userAgentLength", "", 513.0, true) != ""
+    assert browser_error("origin", "https:", 1.0, true) != ""
+    assert browser_error("origin", "https:", 0.0, true) == ""
+    assert browser_error("origin", "socks4:", 0.0, true) != ""
+    assert browser_error("proxy", "socks4:", 0.0, true) == ""
+    assert browser_error("proxy", "http:", 0.0, false) == "browser proxy must not contain inline credentials"
+}
+
+test "browser image names and conversation names have distinct boundaries" {
+    let image = "ghcr.io/a@sha256:0"
+    assert browser_error("conversation", image, 0.0, false) != ""
+    assert browser_error("image", image, 0.0, false) == ""
+    let name = "a"
+    for _ in 0..127 { name.push("0") }
+    assert browser_error("conversation", name, 0.0, false) == ""
+    name.push("x")
+    assert browser_error("conversation", name, 0.0, false) != ""
+    assert browser_error("image", name, 0.0, false) == ""
+}

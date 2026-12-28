@@ -1,0 +1,223 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/conversation_internet.blood.
+
+priv fn cit_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { conversation_internet_constants_abi(data, mut out) }
+    else if kind == "key" { conversation_internet_key_plan_abi(data, mut out) }
+    else if kind == "browser" { conversation_internet_browser_plan_abi(data, mut out) }
+    else if kind == "support" { conversation_internet_support_gate_abi(data, mut out) }
+    else if kind == "startup" { conversation_internet_startup_plan_abi(data, mut out) }
+    else if kind == "filter" { conversation_internet_filter_plan_abi(data, mut out) }
+    else if kind == "brokerGate" { conversation_internet_broker_gate_abi(data, mut out) }
+    else if kind == "brokerVerify" { conversation_internet_broker_verify_gate_abi(data, mut out) }
+    else if kind == "runningGate" { conversation_internet_running_gate_abi(data, mut out) }
+    else if kind == "runningVerify" { conversation_internet_running_verify_abi(data, mut out) }
+    else if kind == "mismatch" { conversation_internet_label_mismatch_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn cit_code(kind: str, input: str) -> i32 {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    if kind == "key" { conversation_internet_key_plan_abi(data, mut out) }
+    else if kind == "browser" { conversation_internet_browser_plan_abi(data, mut out) }
+    else if kind == "support" { conversation_internet_support_gate_abi(data, mut out) }
+    else if kind == "startup" { conversation_internet_startup_plan_abi(data, mut out) }
+    else if kind == "filter" { conversation_internet_filter_plan_abi(data, mut out) }
+    else if kind == "brokerGate" { conversation_internet_broker_gate_abi(data, mut out) }
+    else if kind == "brokerVerify" { conversation_internet_broker_verify_gate_abi(data, mut out) }
+    else if kind == "runningGate" { conversation_internet_running_gate_abi(data, mut out) }
+    else if kind == "runningVerify" { conversation_internet_running_verify_abi(data, mut out) }
+    else if kind == "mismatch" { conversation_internet_label_mismatch_abi(data, mut out) }
+    else { 0 }
+}
+
+priv fn cit_tiny(kind: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    let data = std.bytes.of_str(input)
+    if kind == "constants" { conversation_internet_constants_abi(data, mut out) }
+    else if kind == "key" { conversation_internet_key_plan_abi(data, mut out) }
+    else if kind == "browser" { conversation_internet_browser_plan_abi(data, mut out) }
+    else if kind == "support" { conversation_internet_support_gate_abi(data, mut out) }
+    else if kind == "startup" { conversation_internet_startup_plan_abi(data, mut out) }
+    else if kind == "filter" { conversation_internet_filter_plan_abi(data, mut out) }
+    else if kind == "brokerGate" { conversation_internet_broker_gate_abi(data, mut out) }
+    else if kind == "brokerVerify" { conversation_internet_broker_verify_gate_abi(data, mut out) }
+    else if kind == "runningGate" { conversation_internet_running_gate_abi(data, mut out) }
+    else if kind == "runningVerify" { conversation_internet_running_verify_abi(data, mut out) }
+    else if kind == "mismatch" { conversation_internet_label_mismatch_abi(data, mut out) }
+    else { 0 }
+}
+
+test "conversation internet constants project exact labels entrypoint and errors" {
+    let expected = r#"{"policyLabel":"internet-policy","brokerLabel":"provider-broker","caPath":"/etc/cloudflare/certs/cloudflare-containers-ca.crt","filteredEntrypoint":["/bin/sh","-ec","cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-containers-ca.crt && update-ca-certificates && exec /app/entrypoint.sh"],"filterHandler":"WorkspaceEgress","brokerHandler":"BrokerEgress","httpsHost":"*","brokerEnvKey":"CONTROL_TOKEN","supportError":"Restricted Internet requires native Cloudflare Container enforcement","filterError":"Internet filtering unsupported on this runtime","brokerError":"Native provider isolation unavailable","policyChangedError":"Workspace Internet policy changed","brokerRunningError":"Running provider isolation unavailable","browserRequiredError":"A required Crab browser is incompatible with restricted workspace Internet","cannotVerifyError":"Cannot verify running workspace Internet policy","restartRequiredError":"Workspace Internet changed. Restart required."}"#
+    assert cit_out("constants", "{}") == expected
+    assert conversation_internet_constants_value().filteredEntrypoint.len() == 3
+    assert conversation_internet_constants_value().policyLabel == "internet-policy"
+    assert conversation_internet_constants_value().restartRequiredError == "Workspace Internet changed. Restart required."
+}
+
+test "conversation internet key plan classifies workspace broker and provider accounts" {
+    let agent_json = r#"{"tenantID":"t1","agentID":"a1"}"#
+    assert cit_out("key", r#"{"key":"tenant:t1:agent:a1:slack:C1"}"#) ==
+        "{\"workspace\":true,\"broker\":false,\"providerAccount\":false,\"agent\":${agent_json}}"
+    assert cit_out("key", r#"{"key":"tenant:t1:agent:a1:/provider-account"}"#) ==
+        r#"{"workspace":false,"broker":false,"providerAccount":true,"agent":null}"#
+    assert cit_out("key", r#"{"key":"tenant:t1:agent:a1:/broker-turn-chatcmpl-x.y"}"#) ==
+        "{\"workspace\":true,\"broker\":true,\"providerAccount\":false,\"agent\":${agent_json}}"
+    assert cit_out("key", r#"{"key":"tenant:t1:agent:a1:/broker-turn-"}"#) ==
+        "{\"workspace\":true,\"broker\":true,\"providerAccount\":false,\"agent\":${agent_json}}"
+    assert cit_out("key", r#"{"key":"tenant:t1:agent:a1:/provider-account2"}"#) ==
+        "{\"workspace\":true,\"broker\":false,\"providerAccount\":false,\"agent\":${agent_json}}"
+    assert cit_out("key", r#"{"key":"tenant:t1:agent:a1:slack:/broker-turn-x"}"#) ==
+        "{\"workspace\":true,\"broker\":false,\"providerAccount\":false,\"agent\":${agent_json}}"
+
+    let none = r#"{"workspace":false,"broker":false,"providerAccount":false,"agent":null}"#
+    assert cit_out("key", r#"{"key":"C1:dm"}"#) == none
+    assert cit_out("key", r#"{"key":"tenant::agent:a1:C1"}"#) == none
+    assert cit_out("key", r#"{"key":"tenant:t1:agent::C1"}"#) == none
+    assert cit_out("key", r#"{"key":"primitive"}"#) == none
+    assert cit_out("key", r#"{"key":"tenant:t1:agent:a1:/other-turn-x"}"#) ==
+        "{\"workspace\":true,\"broker\":false,\"providerAccount\":false,\"agent\":${agent_json}}"
+    assert cit_out("key", r#"{"key":null}"#) == none
+    assert cit_out("key", r#"{"key":5}"#) == none
+    assert cit_out("key", r#"{"key":true}"#) == none
+    assert cit_out("key", r#"{"key":[]}"#) == none
+    assert cit_out("key", r#"{"key":{}}"#) == none
+    assert cit_out("key", r#"{}"#) == none
+    assert cit_out("key", r#"{"key":"tenant:t1:agent:a1:slack:/broker-turn-x"}"#) ==
+        "{\"workspace\":true,\"broker\":false,\"providerAccount\":false,\"agent\":${agent_json}}"
+}
+
+test "conversation internet browser plan gates required browser and preserves kept key order" {
+    let unchanged = r#"{"action":"unchanged","error":"","keys":[]}"#
+    let error = r#"{"action":"error","error":"A required Crab browser is incompatible with restricted workspace Internet","keys":[]}"#
+    assert cit_out("browser", r#"{"envPresent":false,"envKeys":["A"],"required":"1","names":["A"]}"#) == unchanged
+    assert cit_out("browser", r#"{"envPresent":true,"envKeys":["CRAB_BROWSER_REQUIRED"],"required":"1","names":["CRAB_BROWSER_REQUIRED"]}"#) == error
+    assert cit_out("browser", r#"{"envPresent":true,"envKeys":["CRAB_BROWSER_REQUIRED"],"required":"0","names":["CRAB_BROWSER_REQUIRED"]}"#) ==
+        r#"{"action":"strip","error":"","keys":[]}"#
+    assert cit_out("browser", r#"{"envPresent":true,"envKeys":["CRAB_BROWSER_REQUIRED"],"required":1,"names":["CRAB_BROWSER_REQUIRED"]}"#) ==
+        r#"{"action":"strip","error":"","keys":[]}"#
+    assert cit_out("browser", r#"{"envPresent":true,"envKeys":["CRAB_BROWSER_REQUIRED"],"required":null,"names":["CRAB_BROWSER_REQUIRED"]}"#) ==
+        r#"{"action":"strip","error":"","keys":[]}"#
+    assert cit_out("browser", r#"{"envPresent":true,"envKeys":["CONTROL_TOKEN","CRAB_BROWSER_MCP","KEEP","CRAB_BROWSER_TCP_TOKEN","TAIL"],"required":"0","names":["CRAB_BROWSER_ENABLED","CRAB_BROWSER_REQUIRED","CRAB_BROWSER_MODE","CRAB_BROWSER_MCP","CRAB_BROWSER_SUPPORT_DIR","CRAB_BROWSER_TCP","CRAB_BROWSER_TOKEN_FILE","CRAB_BROWSER_TUNNEL_HOSTNAME","CRAB_BROWSER_TUNNEL_PORT","CRAB_BROWSER_ACCESS_CLIENT_ID","CRAB_BROWSER_ACCESS_CLIENT_SECRET","CRAB_BROWSER_TCP_TOKEN"]}"#) ==
+        r#"{"action":"strip","error":"","keys":["CONTROL_TOKEN","KEEP","TAIL"]}"#
+    assert cit_out("browser", r#"{"envPresent":true,"envKeys":[],"required":null,"names":["X"]}"#) ==
+        r#"{"action":"strip","error":"","keys":[]}"#
+    assert cit_out("browser", r#"{"envPresent":true,"envKeys":["A","B"],"required":"0","names":[]}"#) ==
+        r#"{"action":"strip","error":"","keys":["A","B"]}"#
+}
+
+test "conversation internet support gate requires a native inspect-capable container" {
+    let ok = r#"{"error":""}"#
+    let error = r#"{"error":"Restricted Internet requires native Cloudflare Container enforcement"}"#
+    assert cit_out("support", r#"{"containerPresent":true,"hosted":false,"inspectIsFunction":true}"#) == ok
+    assert cit_out("support", r#"{"containerPresent":false,"hosted":false,"inspectIsFunction":true}"#) == error
+    assert cit_out("support", r#"{"containerPresent":true,"hosted":true,"inspectIsFunction":true}"#) == error
+    assert cit_out("support", r#"{"containerPresent":true,"hosted":false,"inspectIsFunction":false}"#) == error
+    assert cit_out("support", r#"{"containerPresent":false,"hosted":true,"inspectIsFunction":false}"#) == error
+}
+
+test "conversation internet startup plan selects broker unchanged and restricted branches" {
+    let entry = r#"["/bin/sh","-ec","cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-containers-ca.crt && update-ca-certificates && exec /app/entrypoint.sh"]"#
+    let broker_off = "{\"action\":\"broker\",\"hasOff\":true,\"policyLabel\":\"internet-policy\",\"enableInternet\":false,\"entrypoint\":${entry}}"
+    assert cit_out("startup", r#"{"broker":true,"policies":[{"mode":"off","hosts":[]}]}"#) == broker_off
+    let broker_empty = "{\"action\":\"broker\",\"hasOff\":false,\"policyLabel\":\"internet-policy\",\"enableInternet\":false,\"entrypoint\":${entry}}"
+    assert cit_out("startup", r#"{"broker":true,"policies":[]}"#) == broker_empty
+    assert cit_out("startup", r#"{"broker":true}"#) == broker_empty
+
+    let unchanged = "{\"action\":\"unchanged\",\"hasOff\":false,\"policyLabel\":\"internet-policy\",\"enableInternet\":false,\"entrypoint\":${entry}}"
+    assert cit_out("startup", r#"{"broker":false,"policies":[]}"#) == unchanged
+    assert cit_out("startup", r#"{"broker":false}"#) == unchanged
+
+    let restricted_filtered = "{\"action\":\"restricted\",\"hasOff\":false,\"policyLabel\":\"internet-policy\",\"enableInternet\":false,\"entrypoint\":${entry}}"
+    assert cit_out("startup", r#"{"broker":false,"policies":[{"mode":"filtered","hosts":["a.*"]}]}"#) == restricted_filtered
+    let restricted_off = "{\"action\":\"restricted\",\"hasOff\":true,\"policyLabel\":\"internet-policy\",\"enableInternet\":false,\"entrypoint\":${entry}}"
+    assert cit_out("startup", r#"{"broker":false,"policies":[{"mode":"off","hosts":[]}]}"#) == restricted_off
+    assert cit_out("startup", r#"{"broker":false,"policies":[{"mode":"filtered","hosts":["a.*"]},{"mode":"off","hosts":[]}]}"#) == restricted_off
+    assert cit_out("startup", r#"{"broker":false,"policies":[{"mode":"on","hosts":[]}]}"#) == restricted_filtered
+}
+
+test "conversation internet filter plan owns unsupported precedence and ordered effects" {
+    let ok = r#"{"error":"","handler":"WorkspaceEgress","httpsHost":"*","effects":["interceptor","intercept_all","intercept_https"]}"#
+    let error = r#"{"error":"Internet filtering unsupported on this runtime","handler":"","httpsHost":"","effects":[]}"#
+    assert cit_out("filter", r#"{"handlerIsFunction":true,"interceptAll":true,"interceptHttps":true}"#) == ok
+    assert cit_out("filter", r#"{"handlerIsFunction":false,"interceptAll":true,"interceptHttps":true}"#) == error
+    assert cit_out("filter", r#"{"handlerIsFunction":true,"interceptAll":false,"interceptHttps":true}"#) == error
+    assert cit_out("filter", r#"{"handlerIsFunction":true,"interceptAll":true,"interceptHttps":false}"#) == error
+    assert cit_out("filter", r#"{}"#) == error
+}
+
+test "conversation internet broker gate checks token policies handler and interceptor precedence" {
+    let ok = r#"{"error":"","handler":"BrokerEgress","envKey":"CONTROL_TOKEN","brokerLabel":"provider-broker","enableInternet":false}"#
+    let error = r#"{"error":"Native provider isolation unavailable","handler":"BrokerEgress","envKey":"CONTROL_TOKEN","brokerLabel":"provider-broker","enableInternet":false}"#
+    assert cit_out("brokerGate", r#"{"token":"secret","policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == ok
+    assert cit_out("brokerGate", r#"{"token":" ","policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == ok
+    assert cit_out("brokerGate", r#"{"token":true,"policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == ok
+    assert cit_out("brokerGate", r#"{"token":5,"policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == ok
+    assert cit_out("brokerGate", r#"{"token":null,"policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == error
+    assert cit_out("brokerGate", r#"{"token":"","policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == error
+    assert cit_out("brokerGate", r#"{"token":false,"policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == error
+    assert cit_out("brokerGate", r#"{"token":0,"policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == error
+    assert cit_out("brokerGate", r#"{"token":"secret","policyCount":1,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == error
+    assert cit_out("brokerGate", r#"{"token":"secret","policyCount":0,"handlerIsFunction":false,"interceptOutboundHttp":true}"#) == error
+    assert cit_out("brokerGate", r#"{"token":"secret","policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":false}"#) == error
+    assert cit_out("brokerGate", r#"{}"#) == error
+}
+
+test "conversation internet broker verify and running gates enforce policy precedence" {
+    assert cit_out("brokerVerify", r#"{"policyCount":0}"#) == r#"{"error":""}"#
+    assert cit_out("brokerVerify", r#"{"policyCount":1}"#) == r#"{"error":"Workspace Internet policy changed"}"#
+    assert cit_out("brokerVerify", r#"{}"#) == r#"{"error":""}"#
+
+    assert cit_out("runningGate", r#"{"containerPresent":true,"running":true,"inspectPresent":true}"#) == r#"{"action":"inspect"}"#
+    assert cit_out("runningGate", r#"{"containerPresent":false,"running":true,"inspectPresent":true}"#) == r#"{"action":"return_false"}"#
+    assert cit_out("runningGate", r#"{"containerPresent":true,"running":false,"inspectPresent":true}"#) == r#"{"action":"return_false"}"#
+    assert cit_out("runningGate", r#"{"containerPresent":true,"running":true,"inspectPresent":false}"#) == r#"{"action":"return_false"}"#
+    assert cit_out("runningGate", r#"{}"#) == r#"{"action":"return_false"}"#
+
+    assert cit_out("runningVerify", r#"{"currentTruthy":true,"policyCount":1}"#) == r#"{"error":"","hashRequired":true}"#
+    assert cit_out("runningVerify", r#"{"currentTruthy":true,"policyCount":0}"#) == r#"{"error":"","hashRequired":false}"#
+    assert cit_out("runningVerify", r#"{"currentTruthy":false,"policyCount":1}"#) ==
+        r#"{"error":"Cannot verify running workspace Internet policy","hashRequired":false}"#
+    assert cit_out("runningVerify", r#"{"currentTruthy":false,"policyCount":0}"#) == r#"{"error":"","hashRequired":false}"#
+    assert cit_out("runningVerify", r#"{}"#) == r#"{"error":"","hashRequired":false}"#
+}
+
+test "conversation internet label mismatch uses strict JavaScript inequality" {
+    assert cit_out("mismatch", r#"{"observedPresent":false,"expectedPresent":false}"#) == r#"{"mismatch":false}"#
+    assert cit_out("mismatch", r#"{"observedPresent":false,"expectedPresent":true,"expected":"h"}"#) == r#"{"mismatch":true}"#
+    assert cit_out("mismatch", r#"{"observedPresent":true,"observed":"h","expectedPresent":true,"expected":"h"}"#) == r#"{"mismatch":false}"#
+    assert cit_out("mismatch", r#"{"observedPresent":true,"observed":"x","expectedPresent":true,"expected":"h"}"#) == r#"{"mismatch":true}"#
+    assert cit_out("mismatch", r#"{"observedPresent":true,"observed":"h","expectedPresent":false}"#) == r#"{"mismatch":true}"#
+    assert cit_out("mismatch", r#"{"observedPresent":true,"observed":null,"expectedPresent":false}"#) == r#"{"mismatch":true}"#
+    assert cit_out("mismatch", r#"{"observedPresent":true,"observed":null,"expectedPresent":true,"expected":"h"}"#) == r#"{"mismatch":true}"#
+    assert cit_out("mismatch", r#"{"observedPresent":true,"observed":1,"expectedPresent":true,"expected":"1"}"#) == r#"{"mismatch":true}"#
+    assert cit_out("mismatch", r#"{"observedPresent":true,"observed":true,"expectedPresent":true,"expected":"true"}"#) == r#"{"mismatch":true}"#
+    assert cit_out("mismatch", r#"{}"#) == r#"{"mismatch":false}"#
+}
+
+test "conversation internet ABI wrappers refuse malformed input and tiny buffers" {
+    for kind in ["key", "browser", "support", "startup", "filter", "brokerGate", "brokerVerify", "runningGate", "runningVerify", "mismatch"] {
+        assert cit_code(kind, "{") == -2
+        assert cit_code(kind, "") == -2
+        assert cit_code(kind, "[]") == -2
+        assert cit_code(kind, "null") == -2
+    }
+    assert cit_tiny("constants", "{}") == -1
+    assert cit_tiny("key", r#"{"key":"tenant:t1:agent:a1:C1"}"#) == -1
+    assert cit_tiny("browser", r#"{"envPresent":false}"#) == -1
+    assert cit_tiny("support", r#"{"containerPresent":true,"hosted":false,"inspectIsFunction":true}"#) == -1
+    assert cit_tiny("startup", r#"{"broker":false}"#) == -1
+    assert cit_tiny("filter", r#"{"handlerIsFunction":true,"interceptAll":true,"interceptHttps":true}"#) == -1
+    assert cit_tiny("brokerGate", r#"{"token":"secret","policyCount":0,"handlerIsFunction":true,"interceptOutboundHttp":true}"#) == -1
+    assert cit_tiny("brokerVerify", r#"{"policyCount":0}"#) == -1
+    assert cit_tiny("runningGate", r#"{"containerPresent":true,"running":true,"inspectPresent":true}"#) == -1
+    assert cit_tiny("runningVerify", r#"{"currentTruthy":true,"policyCount":1}"#) == -1
+    assert cit_tiny("mismatch", r#"{"observedPresent":false}"#) == -1
+}

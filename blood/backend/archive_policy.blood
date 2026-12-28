@@ -1,0 +1,25 @@
+namespace aboiteau.backend
+
+/// True only when the deployment has explicitly opted out of encryption.
+pub fn plaintext_allowed(master_present: bool, allow_plaintext: str) -> bool {
+    if master_present { return false }
+    allow_plaintext == "1"
+}
+
+/// True when a checkpoint or account seed must not be written without a key.
+pub fn encryption_required_policy(master_present: bool, allow_plaintext: str) -> bool {
+    if master_present { return false }
+    !plaintext_allowed(master_present, allow_plaintext)
+}
+
+@export("plaintext_archives_allowed")
+pub fn wasm_plaintext_archives_allowed(master_present: bool, allow_plaintext: [u8]) -> bool {
+    let text = match read_text(allow_plaintext) { .Some(t) => t, .None => { return false } }
+    plaintext_allowed(master_present, text)
+}
+
+@export("encryption_required")
+pub fn wasm_encryption_required(master_present: bool, allow_plaintext: [u8]) -> bool {
+    let text = match read_text(allow_plaintext) { .Some(t) => t, .None => { return false } }
+    encryption_required_policy(master_present, text)
+}

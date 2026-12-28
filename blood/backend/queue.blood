@@ -1,0 +1,63 @@
+namespace aboiteau.backend
+
+/// Error raised when the container lease cap has no free slot.
+pub const CAPACITY_ERROR: str = "container capacity reached"
+/// Retry cadence while the cap is full.
+pub const CAPACITY_RETRY_MS: f64 = 30_000.0
+/// Retry cadence while a dispatched turn still holds the conversation.
+pub const BLOCKED_QUEUE_RETRY_MS: f64 = 60_000.0
+/// Maximum configurable FIFO depth.
+pub const DEFAULT_QUEUE_CAPACITY: f64 = 10.0
+pub const MAX_QUEUE_CAPACITY: f64 = 100.0
+
+/// A dispatched reservation blocks every drain until its own turn settles, and
+/// settlement schedules the next admission wake.
+pub fn retry_delay(dispatched: bool, poll_ms: f64) -> f64 {
+    if dispatched { BLOCKED_QUEUE_RETRY_MS } else { poll_ms }
+}
+
+/// Validity and bounds of the FIFO depth; the caller has already applied
+/// JavaScript's number coercion.
+pub fn capacity(value: f64) -> f64 {
+    if std.f64.is_finite(value) && std.f64.floor(value) == value && value >= 1.0 && value <= MAX_QUEUE_CAPACITY {
+        value
+    } else { DEFAULT_QUEUE_CAPACITY }
+}
+
+/// Is this failure "no container slot right now" rather than a broken prompt?
+pub fn capacity_rejection(text: str) -> bool {
+    text.contains(CAPACITY_ERROR)
+}
+
+@export("capacity_error")
+pub fn wasm_capacity_error(mut out: [u8]) -> i32 { write_text(CAPACITY_ERROR, mut out) }
+
+@export("capacity_retry_ms")
+pub fn wasm_capacity_retry_ms() -> f64 { CAPACITY_RETRY_MS }
+
+@export("blocked_queue_retry_ms")
+pub fn wasm_blocked_queue_retry_ms() -> f64 { BLOCKED_QUEUE_RETRY_MS }
+
+@export("default_queue_capacity")
+pub fn wasm_default_queue_capacity() -> f64 { DEFAULT_QUEUE_CAPACITY }
+
+@export("max_queue_capacity")
+pub fn wasm_max_queue_capacity() -> f64 { MAX_QUEUE_CAPACITY }
+
+@export("queue_retry_delay")
+pub fn wasm_queue_retry_delay(dispatched: bool, poll_ms: f64) -> f64 {
+    retry_delay(dispatched, poll_ms)
+}
+
+@export("queue_capacity")
+pub fn wasm_queue_capacity(value: f64) -> f64 {
+    capacity(value)
+}
+
+@export("is_capacity_rejection")
+pub fn wasm_is_capacity_rejection(message: [u8]) -> bool {
+    match read_text(message) {
+        .Some(text) => capacity_rejection(text),
+        .None => false,
+    }
+}

@@ -1,0 +1,564 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/workspace_preflight.blood.
+
+priv fn wpft_out(input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let n: i32 = workspace_preflight_parse_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wpft_err(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)},\"value\":null}"
+}
+
+priv fn wpft_ok(report: str) -> str {
+    "{\"ok\":true,\"error\":\"\",\"value\":${report}}"
+}
+
+priv fn wpft_base() -> str {
+    r#"{"schemaVersion":1,"mode":"read_only","status":"needs_verification","repository":{"kind":"git","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"main","dirty":null},"tools":[{"name":"bun","available":true}],"project":{"packageManager":"bun","scripts":["test"],"manifests":["package.json"],"guidance":[],"dependencies":"present"},"suggestions":[],"findings":[{"code":"worktree_changes_unverified","severity":"warning","message":"Local changes were not inspected."}],"verification":{"setup":"not_run","checks":"not_run"},"feedback":null}"#
+}
+
+priv fn wpft_r(value: str, from: str, to: str) -> str {
+    value.replace(from, to)
+}
+
+priv fn wpft_list_of(item: str, count: i64) -> str {
+    let out: str = "["
+    for i in 0..count {
+        if i > 0 { out.push(",") }
+        out.push(item)
+    }
+    out.push("]")
+    out
+}
+
+test "workspace preflight canonical projection and extra-field stripping" {
+    let base = wpft_base()
+    assert wpft_out(base) == wpft_ok(base)
+    let extra = wpft_r(base, "\"schemaVersion\":1", "\"secret\":\"not retained\",\"schemaVersion\":1")
+    assert wpft_out(extra) == wpft_ok(base)
+    let head64 = wpft_r(base, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert wpft_out(head64) == wpft_ok(head64)
+    let nulls = wpft_r(wpft_r(wpft_r(base,
+        "\"kind\":\"git\"", "\"kind\":\"none\""),
+        "\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"head\":null"),
+        "\"branch\":\"main\"", "\"branch\":null")
+    assert wpft_out(nulls) == wpft_ok(nulls)
+    for dirty in ["true", "false"] {
+        let report = wpft_r(base, "\"dirty\":null", "\"dirty\":${dirty}")
+        assert wpft_out(report) == wpft_ok(report)
+    }
+    let unavailable = wpft_r(base, "\"kind\":\"git\"", "\"kind\":\"unavailable\"")
+    assert wpft_out(unavailable) == wpft_ok(unavailable)
+}
+
+test "workspace preflight repository metadata boundaries" {
+    let base = wpft_base()
+    let head_null = wpft_r(base, "\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"head\":null")
+    assert wpft_out(head_null) == wpft_ok(head_null)
+    let head_missing = wpft_r(base, "\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",", "")
+    assert wpft_out(head_missing) == wpft_err("invalid workspace preflight string")
+    let head_number = wpft_r(base, "\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"head\":5")
+    assert wpft_out(head_number) == wpft_err("invalid workspace preflight string")
+    let head_empty = wpft_r(base, "\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"head\":\"\"")
+    assert wpft_out(head_empty) == wpft_err("invalid workspace preflight string")
+    let head_control = wpft_r(base, "\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"head\":\"a\\nb\"")
+    assert wpft_out(head_control) == wpft_err("invalid workspace preflight string")
+    let head_long_text = "a".repeat(65)
+    let head_long = wpft_r(base, "\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"head\":\"${head_long_text}\"")
+    assert wpft_out(head_long) == wpft_err("invalid workspace preflight string")
+    let head_upper = wpft_r(base, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert wpft_out(head_upper) == wpft_err("invalid workspace repository metadata")
+    let head_short = wpft_r(base, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert wpft_out(head_short) == wpft_err("invalid workspace repository metadata")
+    let head_nonhex = wpft_r(base, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert wpft_out(head_nonhex) == wpft_err("invalid workspace repository metadata")
+
+    let branch_null = wpft_r(base, "\"branch\":\"main\"", "\"branch\":null")
+    assert wpft_out(branch_null) == wpft_ok(branch_null)
+    let branch_missing = wpft_r(base, "\"branch\":\"main\",", "")
+    assert wpft_out(branch_missing) == wpft_err("invalid workspace preflight string")
+    let branch_control = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\"ma\\tin\"")
+    assert wpft_out(branch_control) == wpft_err("invalid workspace preflight string")
+    let branch_del = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\"ma\\u007fin\"")
+    assert wpft_out(branch_del) == wpft_err("invalid workspace preflight string")
+    let branch_long_text = "b".repeat(201)
+    let branch_long = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\"${branch_long_text}\"")
+    assert wpft_out(branch_long) == wpft_err("invalid workspace preflight string")
+    let branch_200_value = "b".repeat(200)
+    let branch_200 = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\"${branch_200_value}\"")
+    assert wpft_out(branch_200) == wpft_ok(branch_200)
+    let branch_ok = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\"A0._/x-y\"")
+    assert wpft_out(branch_ok) == wpft_ok(branch_ok)
+    let branch_dot = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\".hidden\"")
+    assert wpft_out(branch_dot) == wpft_err("invalid workspace repository metadata")
+    let branch_dash = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\"-main\"")
+    assert wpft_out(branch_dash) == wpft_err("invalid workspace repository metadata")
+    let branch_at = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\"main@head\"")
+    assert wpft_out(branch_at) == wpft_err("invalid workspace repository metadata")
+    let branch_unicode = wpft_r(base, "\"branch\":\"main\"", "\"branch\":\"café\"")
+    assert wpft_out(branch_unicode) == wpft_err("invalid workspace repository metadata")
+
+    let dirty_missing = wpft_r(base, ",\"dirty\":null", "")
+    assert wpft_out(dirty_missing) == wpft_err("invalid workspace repository metadata")
+    let dirty_string = wpft_r(base, "\"dirty\":null", "\"dirty\":\"true\"")
+    assert wpft_out(dirty_string) == wpft_err("invalid workspace repository metadata")
+    let dirty_number = wpft_r(base, "\"dirty\":null", "\"dirty\":1")
+    assert wpft_out(dirty_number) == wpft_err("invalid workspace repository metadata")
+    let kind_missing = wpft_r(base, "\"kind\":\"git\",", "")
+    assert wpft_out(kind_missing) == wpft_err("invalid workspace preflight choice")
+    let kind_bad = wpft_r(base, "\"kind\":\"git\"", "\"kind\":\"svn\"")
+    assert wpft_out(kind_bad) == wpft_err("invalid workspace preflight choice")
+    let repo_value = "\"repository\":{\"kind\":\"git\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"branch\":\"main\",\"dirty\":null}"
+    let repo_null = wpft_r(base, repo_value, "\"repository\":null")
+    assert wpft_out(repo_null) == wpft_err("invalid workspace preflight")
+}
+
+test "workspace preflight top-level and verification gates" {
+    assert wpft_out("null") == wpft_err("invalid workspace preflight")
+    assert wpft_out("[]") == wpft_err("invalid workspace preflight")
+    assert wpft_out("\"x\"") == wpft_err("invalid workspace preflight")
+    assert wpft_out("1") == wpft_err("invalid workspace preflight")
+    let base = wpft_base()
+    let repo_empty = wpft_r(base, "\"repository\":", "\"repository\":[],\"ignored\":")
+    assert wpft_out(repo_empty) == wpft_err("invalid workspace preflight")
+    for bad_schema in ["0", "2", "1.5", "\"1\"", "true", "null"] {
+        let value = wpft_r(base, "\"schemaVersion\":1", "\"schemaVersion\":${bad_schema}")
+        assert wpft_out(value) == wpft_err("workspace preflight must remain unverified and read only")
+    }
+    let no_schema = wpft_r(base, "\"schemaVersion\":1,", "")
+    assert wpft_out(no_schema) == wpft_err("workspace preflight must remain unverified and read only")
+    let bad_mode = wpft_r(base, "\"mode\":\"read_only\"", "\"mode\":\"execute\"")
+    assert wpft_out(bad_mode) == wpft_err("workspace preflight must remain unverified and read only")
+    let missing_mode = wpft_r(base, "\"mode\":\"read_only\",", "")
+    assert wpft_out(missing_mode) == wpft_err("workspace preflight must remain unverified and read only")
+    let setup_done = wpft_r(base, "\"setup\":\"not_run\"", "\"setup\":\"done\"")
+    assert wpft_out(setup_done) == wpft_err("workspace preflight must remain unverified and read only")
+    let checks_done = wpft_r(base, "\"checks\":\"not_run\"", "\"checks\":\"done\"")
+    assert wpft_out(checks_done) == wpft_err("workspace preflight must remain unverified and read only")
+    let project_value = "\"project\":{\"packageManager\":\"bun\",\"scripts\":[\"test\"],\"manifests\":[\"package.json\"],\"guidance\":[],\"dependencies\":\"present\"}"
+    let project_null = wpft_r(base, project_value, "\"project\":null")
+    assert wpft_out(project_null) == wpft_err("invalid workspace preflight")
+    let verification_value = "\"verification\":{\"setup\":\"not_run\",\"checks\":\"not_run\"}"
+    let verification_null = wpft_r(base, verification_value, "\"verification\":[]")
+    assert wpft_out(verification_null) == wpft_err("invalid workspace preflight")
+}
+
+test "workspace preflight names and pattern boundaries" {
+    let base = wpft_base()
+    let scripts_missing = wpft_r(base, "\"scripts\":[\"test\"],", "")
+    assert wpft_out(scripts_missing) == wpft_err("invalid workspace preflight list")
+    let scripts_not_list = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":\"test\"")
+    assert wpft_out(scripts_not_list) == wpft_err("invalid workspace preflight list")
+    let scripts_number = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[1]")
+    assert wpft_out(scripts_number) == wpft_err("invalid workspace preflight string")
+    let scripts_empty = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[\"\"]")
+    assert wpft_out(scripts_empty) == wpft_err("invalid workspace preflight string")
+    let scripts_control = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[\"a\\u0001b\"]")
+    assert wpft_out(scripts_control) == wpft_err("invalid workspace preflight string")
+    let script81 = "a".repeat(81)
+    let scripts_81 = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[\"${script81}\"]")
+    assert wpft_out(scripts_81) == wpft_err("invalid workspace preflight string")
+    let script65 = "a".repeat(65)
+    let scripts_65_chars = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[\"${script65}\"]")
+    assert wpft_out(scripts_65_chars) == wpft_err("invalid workspace preflight name")
+    let script64 = "a".repeat(64)
+    let scripts_64_chars = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[\"${script64}\"]")
+    assert wpft_out(scripts_64_chars) == wpft_ok(scripts_64_chars)
+    let scripts_ok = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[\"a:b_c-1\"]")
+    assert wpft_out(scripts_ok) == wpft_ok(scripts_ok)
+    let scripts_dot = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[\"bad.name\"]")
+    assert wpft_out(scripts_dot) == wpft_err("invalid workspace preflight name")
+    let scripts_digit = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[\"1test\"]")
+    assert wpft_out(scripts_digit) == wpft_err("invalid workspace preflight name")
+    let scripts64 = wpft_list_of("\"test\"", 64)
+    let scripts_64_list = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":${scripts64}")
+    assert wpft_out(scripts_64_list) == wpft_ok(scripts_64_list)
+    let scripts65 = wpft_list_of("\"test\"", 65)
+    let scripts_65_list = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":${scripts65}")
+    assert wpft_out(scripts_65_list) == wpft_err("invalid workspace preflight list")
+
+    let manifests_missing = wpft_r(base, "\"manifests\":[\"package.json\"],", "")
+    assert wpft_out(manifests_missing) == wpft_err("invalid workspace preflight list")
+    let manifests_ok = wpft_r(base, "\"manifests\":[\"package.json\"]", "\"manifests\":[\"a.b_c-D\"]")
+    assert wpft_out(manifests_ok) == wpft_ok(manifests_ok)
+    let manifests_bad = wpft_r(base, "\"manifests\":[\"package.json\"]", "\"manifests\":[\"bad/name\"]")
+    assert wpft_out(manifests_bad) == wpft_err("invalid workspace preflight name")
+    let manifests_digit = wpft_r(base, "\"manifests\":[\"package.json\"]", "\"manifests\":[\"1pkg\"]")
+    assert wpft_out(manifests_digit) == wpft_err("invalid workspace preflight name")
+    let m80 = "a".repeat(80)
+    let manifests_80 = wpft_r(base, "\"manifests\":[\"package.json\"]", "\"manifests\":[\"${m80}\"]")
+    assert wpft_out(manifests_80) == wpft_ok(manifests_80)
+    let m81 = "a".repeat(81)
+    let manifests_81 = wpft_r(base, "\"manifests\":[\"package.json\"]", "\"manifests\":[\"${m81}\"]")
+    assert wpft_out(manifests_81) == wpft_err("invalid workspace preflight string")
+    let guidance_ok = wpft_r(base, "\"guidance\":[]", "\"guidance\":[\"README.md\"]")
+    assert wpft_out(guidance_ok) == wpft_ok(guidance_ok)
+    let guidance_bad = wpft_r(base, "\"guidance\":[]", "\"guidance\":[\"README:md\"]")
+    assert wpft_out(guidance_bad) == wpft_err("invalid workspace preflight name")
+    let guidance_missing = wpft_r(base, "\"guidance\":[],", "")
+    assert wpft_out(guidance_missing) == wpft_err("invalid workspace preflight list")
+}
+
+test "workspace preflight package manager, dependencies, tools and limits" {
+    let base = wpft_base()
+    let pm_null = wpft_r(base, "\"packageManager\":\"bun\"", "\"packageManager\":null")
+    assert wpft_out(pm_null) == wpft_ok(pm_null)
+    let pm_missing = wpft_r(base, "\"packageManager\":\"bun\",", "")
+    assert wpft_out(pm_missing) == wpft_err("invalid workspace preflight choice")
+    let pm_bad = wpft_r(base, "\"packageManager\":\"bun\"", "\"packageManager\":\"deno\"")
+    assert wpft_out(pm_bad) == wpft_err("invalid workspace preflight choice")
+    for deps in ["present", "missing", "unknown"] {
+        let report = wpft_r(base, "\"dependencies\":\"present\"", "\"dependencies\":\"${deps}\"")
+        assert wpft_out(report) == wpft_ok(report)
+    }
+    let deps_bad = wpft_r(base, "\"dependencies\":\"present\"", "\"dependencies\":\"broken\"")
+    assert wpft_out(deps_bad) == wpft_err("invalid workspace preflight choice")
+    let deps_missing = wpft_r(base, ",\"dependencies\":\"present\"", "")
+    assert wpft_out(deps_missing) == wpft_err("invalid workspace preflight choice")
+
+    let tools_missing = wpft_r(base, "\"tools\":[{\"name\":\"bun\",\"available\":true}],", "")
+    assert wpft_out(tools_missing) == wpft_err("invalid workspace preflight list")
+    let tools_not_list = wpft_r(base, "\"tools\":[{\"name\":\"bun\",\"available\":true}]", "\"tools\":null")
+    assert wpft_out(tools_not_list) == wpft_err("invalid workspace preflight list")
+    let tool = "{\"name\":\"bun\",\"available\":true}"
+    let tools16 = wpft_list_of(tool, 16)
+    let tools_16 = wpft_r(base, "\"tools\":[{\"name\":\"bun\",\"available\":true}]", "\"tools\":${tools16}")
+    assert wpft_out(tools_16) == wpft_ok(tools_16)
+    let tools17 = wpft_list_of(tool, 17)
+    let tools_17 = wpft_r(base, "\"tools\":[{\"name\":\"bun\",\"available\":true}]", "\"tools\":${tools17}")
+    assert wpft_out(tools_17) == wpft_err("invalid workspace preflight list")
+    let tool_item = "\"tools\":[{\"name\":\"bun\",\"available\":true}]"
+    let tools_number = wpft_r(base, tool_item, "\"tools\":[1]")
+    assert wpft_out(tools_number) == wpft_err("invalid workspace preflight")
+    let tools_empty_name = wpft_r(base, tool_item, "\"tools\":[{\"name\":\"\",\"available\":true}]")
+    assert wpft_out(tools_empty_name) == wpft_err("invalid workspace preflight string")
+    let tool33 = "a".repeat(33)
+    let tools_long_name = wpft_r(base, tool_item, "\"tools\":[{\"name\":\"${tool33}\",\"available\":true}]")
+    assert wpft_out(tools_long_name) == wpft_err("invalid workspace preflight string")
+    let tools_upper = wpft_r(base, tool_item, "\"tools\":[{\"name\":\"Bun\",\"available\":true}]")
+    assert wpft_out(tools_upper) == wpft_err("invalid workspace tool")
+    let tools_underscore = wpft_r(base, tool_item, "\"tools\":[{\"name\":\"a_b\",\"available\":true}]")
+    assert wpft_out(tools_underscore) == wpft_err("invalid workspace tool")
+    let tools_ok_name = wpft_r(base, tool_item, "\"tools\":[{\"name\":\"b-a1\",\"available\":false}]")
+    assert wpft_out(tools_ok_name) == wpft_ok(tools_ok_name)
+    let tools_available_string = wpft_r(base, tool_item, "\"tools\":[{\"name\":\"bun\",\"available\":\"true\"}]")
+    assert wpft_out(tools_available_string) == wpft_err("invalid workspace tool")
+    let tools_available_missing = wpft_r(base, tool_item, "\"tools\":[{\"name\":\"bun\"}]")
+    assert wpft_out(tools_available_missing) == wpft_err("invalid workspace tool")
+}
+
+test "workspace preflight findings, codes and status consistency" {
+    let base = wpft_base()
+    let status_bad = wpft_r(base, "\"status\":\"needs_verification\"", "\"status\":\"ready\"")
+    assert wpft_out(status_bad) == wpft_err("invalid workspace preflight choice")
+    let status_missing = wpft_r(base, "\"status\":\"needs_verification\",", "")
+    assert wpft_out(status_missing) == wpft_err("invalid workspace preflight choice")
+    let findings_value = "\"findings\":[{\"code\":\"worktree_changes_unverified\",\"severity\":\"warning\",\"message\":\"Local changes were not inspected.\"}]"
+    let findings_with_comma = "${findings_value},"
+    let findings_missing = wpft_r(base, findings_with_comma, "")
+    assert wpft_out(findings_missing) == wpft_err("invalid workspace preflight list")
+    let findings_null = wpft_r(base, findings_value, "\"findings\":null")
+    assert wpft_out(findings_null) == wpft_err("invalid workspace preflight list")
+    let finding_item = "\"findings\":[{\"code\":\"worktree_changes_unverified\",\"severity\":\"warning\",\"message\":\"Local changes were not inspected.\"}]"
+    let findings_item_number = wpft_r(base, finding_item, "\"findings\":[1]")
+    assert wpft_out(findings_item_number) == wpft_err("invalid workspace preflight")
+    let code_empty = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"\",\"severity\":\"warning\",\"message\":\"m\"}]")
+    assert wpft_out(code_empty) == wpft_err("invalid workspace preflight string")
+    let code_control = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"a\\u0001b\",\"severity\":\"warning\",\"message\":\"m\"}]")
+    assert wpft_out(code_control) == wpft_err("invalid workspace preflight string")
+    let code65 = "a".repeat(65)
+    let code_long = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"${code65}\",\"severity\":\"warning\",\"message\":\"m\"}]")
+    assert wpft_out(code_long) == wpft_err("invalid workspace preflight string")
+    let code_upper = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"Upper\",\"severity\":\"warning\",\"message\":\"m\"}]")
+    assert wpft_out(code_upper) == wpft_err("invalid preflight code")
+    let code_dash = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"a-b\",\"severity\":\"warning\",\"message\":\"m\"}]")
+    assert wpft_out(code_dash) == wpft_err("invalid preflight code")
+    let code_digit = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"1a\",\"severity\":\"warning\",\"message\":\"m\"}]")
+    assert wpft_out(code_digit) == wpft_err("invalid preflight code")
+    let severity_bad = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"a_b\",\"severity\":\"fatal\",\"message\":\"m\"}]")
+    assert wpft_out(severity_bad) == wpft_err("invalid workspace preflight choice")
+    let message_missing = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"a_b\",\"severity\":\"warning\"}]")
+    assert wpft_out(message_missing) == wpft_err("invalid workspace preflight string")
+    let message_control = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"a_b\",\"severity\":\"warning\",\"message\":\"a\\nm\"}]")
+    assert wpft_out(message_control) == wpft_err("invalid workspace preflight string")
+    let m240 = "m".repeat(240)
+    let message_240 = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"a_b\",\"severity\":\"info\",\"message\":\"${m240}\"}]")
+    assert wpft_out(message_240) == wpft_ok(message_240)
+    let m241 = "m".repeat(241)
+    let message_241 = wpft_r(base, finding_item, "\"findings\":[{\"code\":\"a_b\",\"severity\":\"info\",\"message\":\"${m241}\"}]")
+    assert wpft_out(message_241) == wpft_err("invalid workspace preflight string")
+
+    let blocked_warning = wpft_r(base, "\"status\":\"needs_verification\"", "\"status\":\"blocked\"")
+    assert wpft_out(blocked_warning) == wpft_err("inconsistent workspace preflight status")
+    let needs_blocker = wpft_r(base, "\"severity\":\"warning\"", "\"severity\":\"blocker\"")
+    assert wpft_out(needs_blocker) == wpft_err("inconsistent workspace preflight status")
+    let blocked_blocker = wpft_r(needs_blocker, "\"status\":\"needs_verification\"", "\"status\":\"blocked\"")
+    assert wpft_out(blocked_blocker) == wpft_ok(blocked_blocker)
+    let info_finding = wpft_r(base, "\"severity\":\"warning\"", "\"severity\":\"info\"")
+    assert wpft_out(info_finding) == wpft_ok(info_finding)
+
+    let finding = "{\"code\":\"a_b\",\"severity\":\"info\",\"message\":\"m\"}"
+    let findings64 = wpft_list_of(finding, 64)
+    let findings_64 = wpft_r(base, finding_item, "\"findings\":${findings64}")
+    assert wpft_out(findings_64) == wpft_ok(findings_64)
+    let findings65 = wpft_list_of(finding, 65)
+    let findings_65 = wpft_r(base, finding_item, "\"findings\":${findings65}")
+    assert wpft_out(findings_65) == wpft_err("invalid workspace preflight list")
+}
+
+test "workspace preflight suggestions setup and check policy" {
+    let base = wpft_base()
+    let setup_bun = "{\"purpose\":\"setup\",\"argv\":[\"bun\",\"install\",\"--frozen-lockfile\"],\"requiresApproval\":true}"
+    let report_bun = wpft_r(base, "\"suggestions\":[]", "\"suggestions\":[${setup_bun}]")
+    assert wpft_out(report_bun) == wpft_ok(report_bun)
+    let npm_base = wpft_r(base, "\"packageManager\":\"bun\"", "\"packageManager\":\"npm\"")
+    let setup_npm = "{\"purpose\":\"setup\",\"argv\":[\"npm\",\"ci\"],\"requiresApproval\":true}"
+    let report_npm = wpft_r(npm_base, "\"suggestions\":[]", "\"suggestions\":[${setup_npm}]")
+    assert wpft_out(report_npm) == wpft_ok(report_npm)
+    let pnpm_base = wpft_r(base, "\"packageManager\":\"bun\"", "\"packageManager\":\"pnpm\"")
+    let setup_pnpm = "{\"purpose\":\"setup\",\"argv\":[\"pnpm\",\"install\",\"--frozen-lockfile\"],\"requiresApproval\":true}"
+    let report_pnpm = wpft_r(pnpm_base, "\"suggestions\":[]", "\"suggestions\":[${setup_pnpm}]")
+    assert wpft_out(report_pnpm) == wpft_ok(report_pnpm)
+    let yarn_base = wpft_r(base, "\"packageManager\":\"bun\"", "\"packageManager\":\"yarn\"")
+    for argv in ["[\"yarn\",\"install\",\"--immutable\"]", "[\"yarn\",\"install\",\"--frozen-lockfile\"]"] {
+        let setup_yarn = "{\"purpose\":\"setup\",\"argv\":${argv},\"requiresApproval\":true}"
+        let report_yarn = wpft_r(yarn_base, "\"suggestions\":[]", "\"suggestions\":[${setup_yarn}]")
+        assert wpft_out(report_yarn) == wpft_ok(report_yarn)
+    }
+    let check = "{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"test\"],\"requiresApproval\":true}"
+    let report_check = wpft_r(base, "\"suggestions\":[]", "\"suggestions\":[${check}]")
+    assert wpft_out(report_check) == wpft_ok(report_check)
+
+    let suggestions = "\"suggestions\":[]"
+    let bad_purpose = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"test\",\"argv\":[\"bun\",\"run\",\"test\"],\"requiresApproval\":true}]")
+    assert wpft_out(bad_purpose) == wpft_err("invalid workspace preflight choice")
+    let missing_argv = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"requiresApproval\":true}]")
+    assert wpft_out(missing_argv) == wpft_err("invalid workspace preflight list")
+    let argv_not_list = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":\"bun run test\",\"requiresApproval\":true}]")
+    assert wpft_out(argv_not_list) == wpft_err("invalid workspace preflight list")
+    let argv7 = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"test\",\"a\",\"b\",\"c\",\"d\"],\"requiresApproval\":true}]")
+    assert wpft_out(argv7) == wpft_err("invalid workspace preflight list")
+    let arg81 = "a".repeat(81)
+    let argv_bad_text = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"${arg81}\"],\"requiresApproval\":false}]")
+    assert wpft_out(argv_bad_text) == wpft_err("invalid workspace preflight string")
+    for approved in ["false", "\"true\"", "1", "null"] {
+        let unapproved = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"test\"],\"requiresApproval\":${approved}}]")
+        assert wpft_out(unapproved) == wpft_err("unsafe workspace suggestion")
+    }
+    let approval_missing = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"test\"]}]")
+    assert wpft_out(approval_missing) == wpft_err("unsafe workspace suggestion")
+    let null_pm_base = wpft_r(base, "\"packageManager\":\"bun\"", "\"packageManager\":null")
+    let null_manager = wpft_r(null_pm_base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"test\"],\"requiresApproval\":true}]")
+    assert wpft_out(null_manager) == wpft_err("unsafe workspace suggestion")
+    let empty_argv = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[],\"requiresApproval\":true}]")
+    assert wpft_out(empty_argv) == wpft_err("unsafe workspace suggestion")
+    let wrong_manager = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[\"npm\",\"run\",\"test\"],\"requiresApproval\":true}]")
+    assert wpft_out(wrong_manager) == wpft_err("unsafe workspace suggestion")
+    for argv in [
+        "[\"bun\",\"install\"]",
+        "[\"bun\",\"install\",\"--no-save\"]",
+        "[\"bun\",\"ci\"]",
+        "[\"yarn\",\"install\",\"--cache\"]",
+    ] {
+        let bad_setup = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"setup\",\"argv\":${argv},\"requiresApproval\":true}]")
+        assert wpft_out(bad_setup) == wpft_err("unsafe workspace suggestion")
+    }
+    let check_args = [
+        "[\"bun\",\"run\"]",
+        "[\"bun\",\"run\",\"test\",\"extra\"]",
+        "[\"bun\",\"exec\",\"test\"]",
+        "[\"bun\",\"run\",\"bad.name\"]",
+        "[\"bun\",\"run\",\"missing\"]",
+    ]
+    for argv in check_args {
+        let bad_check = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":${argv},\"requiresApproval\":true}]")
+        assert wpft_out(bad_check) == wpft_err("unsafe workspace suggestion")
+    }
+    let long_script = "a".repeat(65)
+    let bad_long_script = wpft_r(base, suggestions, "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"${long_script}\"],\"requiresApproval\":true}]")
+    assert wpft_out(bad_long_script) == wpft_err("unsafe workspace suggestion")
+    let suggestion_item = "{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"test\"],\"requiresApproval\":true}"
+    let suggestions16 = wpft_list_of(suggestion_item, 16)
+    let suggestions_16 = wpft_r(base, suggestions, "\"suggestions\":${suggestions16}")
+    assert wpft_out(suggestions_16) == wpft_ok(suggestions_16)
+    let suggestions17 = wpft_list_of(suggestion_item, 17)
+    let suggestions_17 = wpft_r(base, suggestions, "\"suggestions\":${suggestions17}")
+    assert wpft_out(suggestions_17) == wpft_err("invalid workspace preflight list")
+    let suggestion_number = wpft_r(base, suggestions, "\"suggestions\":[1]")
+    assert wpft_out(suggestion_number) == wpft_err("invalid workspace preflight")
+}
+
+test "workspace preflight feedback capability projection" {
+    let base = wpft_base()
+    let fb_null = "\"feedback\":null"
+    let available = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"available\",\"reason\":\"enabled\",\"supervisor\":null,\"optIn\":null,\"secret\":\"not retained\"}")
+    let available_expected = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"available\",\"reason\":\"enabled\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(available) == wpft_ok(available_expected)
+    let supervisor = "{\"path\":\"/api/harness-feedback/report\",\"receipts\":{\"created\":\"issue.url\",\"unconfirmed\":\"reference\",\"extra\":1},\"extra\":2}"
+    let opt_in = "{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"channel:thread\",\"missing\":[],\"secret\":\"x\"}"
+    let feedback_full = "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":${supervisor},\"optIn\":${opt_in}}"
+    let full = wpft_r(base, fb_null, feedback_full)
+    let expected_full = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":{\"path\":\"/api/harness-feedback/report\",\"receipts\":{\"created\":\"issue.url\",\"unconfirmed\":\"reference\"}},\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"channel:thread\",\"missing\":[]}}")
+    assert wpft_out(full) == wpft_ok(expected_full)
+
+    let supervisor_only = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":${supervisor},\"optIn\":null}")
+    let expected_supervisor = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":{\"path\":\"/api/harness-feedback/report\",\"receipts\":{\"created\":\"issue.url\",\"unconfirmed\":\"reference\"}},\"optIn\":null}")
+    assert wpft_out(supervisor_only) == wpft_ok(expected_supervisor)
+
+    let missing_vars = "[\"HARNESS_FEEDBACK_REPOSITORY\",\"HARNESS_FEEDBACK_ORIGIN\",\"HARNESS_FEEDBACK_GITHUB_TOKEN\"]"
+    let opt_in_only = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"configuration_incomplete\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"channel:thread\",\"missing\":${missing_vars}}}")
+    let expected_opt_in = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"configuration_incomplete\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"channel:thread\",\"missing\":${missing_vars}}}")
+    assert wpft_out(opt_in_only) == wpft_ok(expected_opt_in)
+
+    let no_feedback = wpft_r(base, ",\"feedback\":null", "")
+    assert wpft_out(no_feedback) == wpft_ok(base)
+    let key256 = "k".repeat(256)
+    let optin_key_256 = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"${key256}\",\"missing\":[]}}")
+    assert wpft_out(optin_key_256) == wpft_ok(optin_key_256)
+}
+
+test "workspace preflight feedback errors and fallback consistency" {
+    let base = wpft_base()
+    let fb_null = "\"feedback\":null"
+    let feedback_invalid_array = wpft_r(base, fb_null, "\"feedback\":[]")
+    assert wpft_out(feedback_invalid_array) == wpft_err("invalid workspace preflight")
+    let feedback_invalid_string = wpft_r(base, fb_null, "\"feedback\":\"yes\"")
+    assert wpft_out(feedback_invalid_string) == wpft_err("invalid workspace preflight")
+    let reporting_bad = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"maybe\",\"reason\":\"enabled\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(reporting_bad) == wpft_err("invalid workspace preflight choice")
+    let reporting_missing = wpft_r(base, fb_null,
+        "\"feedback\":{\"reason\":\"enabled\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(reporting_missing) == wpft_err("invalid workspace preflight choice")
+    let reason_bad = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"available\",\"reason\":\"maybe\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(reason_bad) == wpft_err("invalid workspace preflight choice")
+    let reason_missing = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"available\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(reason_missing) == wpft_err("invalid workspace preflight choice")
+    let available_not_opted = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"available\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(available_not_opted) == wpft_err("inconsistent workspace feedback")
+    let available_incomplete = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"available\",\"reason\":\"configuration_incomplete\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(available_incomplete) == wpft_err("inconsistent workspace feedback")
+    let unavailable_enabled = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"enabled\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(unavailable_enabled) == wpft_err("inconsistent workspace feedback")
+    let supervisor = "{\"path\":\"/api/harness-feedback/report\",\"receipts\":{\"created\":\"issue.url\",\"unconfirmed\":\"reference\"}}"
+    let opt_in = "{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"c\",\"missing\":[]}"
+    let available_supervisor = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"available\",\"reason\":\"enabled\",\"supervisor\":${supervisor},\"optIn\":null}")
+    assert wpft_out(available_supervisor) == wpft_err("inconsistent workspace feedback fallback")
+    let available_optin = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"available\",\"reason\":\"enabled\",\"supervisor\":null,\"optIn\":${opt_in}}")
+    assert wpft_out(available_optin) == wpft_err("inconsistent workspace feedback fallback")
+    let missing_fallback = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(missing_fallback) == wpft_err("missing workspace feedback fallback")
+    let missing_fallback_absent = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\"}")
+    assert wpft_out(missing_fallback_absent) == wpft_err("missing workspace feedback fallback")
+    let supervisor_record = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":{\"path\":\"/api/harness-feedback/report\"},\"optIn\":null}")
+    assert wpft_out(supervisor_record) == wpft_err("invalid workspace preflight")
+    let supervisor_path = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":{\"path\":\"/api/other\",\"receipts\":{\"created\":\"issue.url\",\"unconfirmed\":\"reference\"}},\"optIn\":null}")
+    assert wpft_out(supervisor_path) == wpft_err("invalid workspace feedback fallback")
+    let supervisor_created = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":{\"path\":\"/api/harness-feedback/report\",\"receipts\":{\"created\":\"issue.url2\",\"unconfirmed\":\"reference\"}},\"optIn\":null}")
+    assert wpft_out(supervisor_created) == wpft_err("invalid workspace feedback fallback")
+    let supervisor_unconfirmed = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":{\"path\":\"/api/harness-feedback/report\",\"receipts\":{\"created\":\"issue.url\",\"unconfirmed\":\"ref\"}},\"optIn\":null}")
+    assert wpft_out(supervisor_unconfirmed) == wpft_err("invalid workspace feedback fallback")
+    let optin_variable = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"OTHER\",\"conversationKey\":\"c\",\"missing\":[]}}")
+    assert wpft_out(optin_variable) == wpft_err("invalid workspace feedback opt-in")
+    let optin_key_empty = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"\",\"missing\":[]}}")
+    assert wpft_out(optin_key_empty) == wpft_err("invalid workspace preflight string")
+    let key257 = "k".repeat(257)
+    let optin_key_long = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"${key257}\",\"missing\":[]}}")
+    assert wpft_out(optin_key_long) == wpft_err("invalid workspace preflight string")
+    let optin_missing_list = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"c\",\"missing\":\"x\"}}")
+    assert wpft_out(optin_missing_list) == wpft_err("invalid workspace preflight list")
+    let missing9 = wpft_list_of("\"HARNESS_FEEDBACK_ORIGIN\"", 9)
+    let optin_missing_9 = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"c\",\"missing\":${missing9}}}")
+    assert wpft_out(optin_missing_9) == wpft_err("invalid workspace preflight list")
+    let optin_missing_bad = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"c\",\"missing\":[\"OTHER\"]}}")
+    assert wpft_out(optin_missing_bad) == wpft_err("invalid workspace feedback opt-in variable")
+    let optin_missing_digit = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"c\",\"missing\":[\"HARNESS_FEEDBACK_A1\"]}}")
+    assert wpft_out(optin_missing_digit) == wpft_err("invalid workspace feedback opt-in variable")
+    let optin_missing_empty = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"c\",\"missing\":[\"HARNESS_FEEDBACK_\"]}}")
+    assert wpft_out(optin_missing_empty) == wpft_err("invalid workspace feedback opt-in variable")
+    let optin_missing_number = wpft_r(base, fb_null,
+        "\"feedback\":{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":{\"variable\":\"HARNESS_FEEDBACK_REPORTERS\",\"conversationKey\":\"c\",\"missing\":[1]}}")
+    assert wpft_out(optin_missing_number) == wpft_err("invalid workspace preflight string")
+}
+
+test "workspace preflight evaluation precedence and ABI refusals" {
+    let base = wpft_base()
+    let scripts_number = wpft_r(base, "\"scripts\":[\"test\"]", "\"scripts\":[1]")
+    let scripts_before_pm = wpft_r(scripts_number, "\"packageManager\":\"bun\"", "\"packageManager\":\"deno\"")
+    assert wpft_out(scripts_before_pm) == wpft_err("invalid workspace preflight string")
+    let head_upper = wpft_r(base, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    let metadata_before_scripts = wpft_r(head_upper, "\"scripts\":[\"test\"]", "\"scripts\":[1]")
+    assert wpft_out(metadata_before_scripts) == wpft_err("invalid workspace repository metadata")
+    let findings_number = wpft_r(base,
+        "\"findings\":[{\"code\":\"worktree_changes_unverified\",\"severity\":\"warning\",\"message\":\"Local changes were not inspected.\"}]",
+        "\"findings\":[1]")
+    let findings_before_status = wpft_r(findings_number, "\"status\":\"needs_verification\"", "\"status\":\"ready\"")
+    assert wpft_out(findings_before_status) == wpft_err("invalid workspace preflight")
+    let blocked_warning = wpft_r(base, "\"status\":\"needs_verification\"", "\"status\":\"blocked\"")
+    let status_before_kind = wpft_r(blocked_warning, "\"kind\":\"git\"", "\"kind\":\"svn\"")
+    assert wpft_out(status_before_kind) == wpft_err("inconsistent workspace preflight status")
+    let kind_bad = wpft_r(base, "\"kind\":\"git\"", "\"kind\":\"svn\"")
+    let kind_before_tools = wpft_r(kind_bad, "\"tools\":[{\"name\":\"bun\",\"available\":true}]", "\"tools\":null")
+    assert wpft_out(kind_before_tools) == wpft_err("invalid workspace preflight choice")
+    let tools_upper = wpft_r(base, "\"tools\":[{\"name\":\"bun\",\"available\":true}]", "\"tools\":[{\"name\":\"Bun\",\"available\":true}]")
+    let tools_before_manifests = wpft_r(tools_upper, "\"manifests\":[\"package.json\"]", "\"manifests\":[1]")
+    assert wpft_out(tools_before_manifests) == wpft_err("invalid workspace tool")
+    let manifests_before_guidance = wpft_r(base, "\"manifests\":[\"package.json\"]", "\"manifests\":[1]")
+    let manifests_before_guidance = wpft_r(manifests_before_guidance, "\"guidance\":[]", "\"guidance\":[\"bad/name\"]")
+    assert wpft_out(manifests_before_guidance) == wpft_err("invalid workspace preflight string")
+    let guidance_before_deps = wpft_r(base, "\"guidance\":[]", "\"guidance\":[\"bad/name\"]")
+    let guidance_before_deps = wpft_r(guidance_before_deps, "\"dependencies\":\"present\"", "\"dependencies\":\"broken\"")
+    assert wpft_out(guidance_before_deps) == wpft_err("invalid workspace preflight name")
+    let suggestion_unsafe = wpft_r(base, "\"suggestions\":[]",
+        "\"suggestions\":[{\"purpose\":\"check\",\"argv\":[\"bun\",\"run\",\"test\"],\"requiresApproval\":false}]")
+    let suggestions_before_feedback = wpft_r(suggestion_unsafe, "\"feedback\":null",
+        "\"feedback\":{\"reporting\":\"maybe\",\"reason\":\"enabled\",\"supervisor\":null,\"optIn\":null}")
+    assert wpft_out(suggestions_before_feedback) == wpft_err("unsafe workspace suggestion")
+    let deps_bad = wpft_r(base, "\"dependencies\":\"present\"", "\"dependencies\":\"broken\"")
+    let deps_before_feedback = wpft_r(deps_bad, "\"feedback\":null", "\"feedback\":[]")
+    assert wpft_out(deps_before_feedback) == wpft_err("invalid workspace preflight choice")
+
+    let out: [u8; 131072] = [0; 131072]
+    assert workspace_preflight_parse_abi(b"{", mut out) == -2
+    let invalid_utf8: [u8; 3] = [123, 255, 125]
+    assert workspace_preflight_parse_abi(invalid_utf8, mut out) == -2
+    let small: [u8; 8] = [0; 8]
+    assert workspace_preflight_parse_abi(std.bytes.of_str(wpft_base()), mut small) == -1
+}

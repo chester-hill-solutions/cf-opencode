@@ -7,7 +7,7 @@ import { parseNativeCheckGrant, type MessageRequest } from "./requests"
 import type { ConversationEvent } from "../events"
 import type { HarnessSettings } from "../settings"
 import { ConversationStore, type KeyValueStorage, type Transport, type SlackTarget, type BudgetReservation, type ConversationState } from "../state"
-import { isTerminalTurn, newTurn, publicTurn, turnByID, turnDigest, waitingKey, TURN_KEY_WINDOW_MS, TURN_RETENTION_COUNT, TURN_RETENTION_MS, type TurnBeginResult, type TurnRecord } from "../turns"
+import { isTerminalTurn, publicTurn, turnByID, turnDigest, waitingKey, TURN_KEY_WINDOW_MS, TURN_RETENTION_COUNT, TURN_RETENTION_MS, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
 import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-order"
@@ -27,6 +27,11 @@ import {
   refusedTurnReceipt,
   turnConflictReceipt,
 } from "./turn-replies"
+
+import { messagePipelineBackend as backend } from "../blood/api-message-pipeline"
+import type { MessageEffectJson, MessageMaintenanceGateJson } from "../blood/api-message-pipeline"
+
+type EnqueueOptions = NonNullable<Parameters<ConversationAdmissions["enqueue"]>[2]>
 
 type MessageDelivery = NonNullable<MessageRequest["delivery"]>
 
@@ -115,8 +120,10 @@ export class ConversationMessagePipeline {
     if (!identity.ok) return identity.response
     const message = identity.value
     if (!message.idempotencyKey) return Response.json({ ok: false, error: "idempotencyKey is required" }, { status: 400 })
-    return (await this.priorMessage(message)) ??
-      Response.json({ ok: false, error: "submission_key_missing", disposition: "missing" }, { status: 410 })
+    const prior = await this.priorMessage(message)
+    if (prior) return prior
+    const plan = backend.messageReplayMissingResponse({})
+    return Response.json(plan.body, { status: plan.status })
   }
 
   private async parseIdentity(input: MessageRequest): Promise<Parsed<TurnMessage>> {
@@ -132,16 +139,19 @@ export class ConversationMessagePipeline {
 
   /** Gate new work and runtime controls. An accepted queue receipt remains readable. */
   private async maintenance(delivery: MessageDelivery): Promise<Response | undefined> {
-    if (await this.options.recovery.providerRepairPending()) {
-      return Response.json({ error: "provider repair pending", code: "PROVIDER_REPAIR_PENDING" }, { status: 409 })
-    }
-    if (delivery !== "queue" && await this.options.recovery.workspacePending()) {
-      return Response.json({ error: "workspace maintenance pending", code: "WORKSPACE_DISCARD_PENDING" }, { status: 409 })
-    }
-    if (await this.options.recovery.upgradePending()) {
-      return Response.json({ ok: false, error: "runtime upgrade is pending; no message was queued" }, { status: 409 })
-    }
-    return undefined
+    return this.nextGate(backend.messageMaintenancePlan({ delivery }).gates, 0)
+  }
+
+  private async nextGate(gates: readonly MessageMaintenanceGateJson[], index: number): Promise<Response | undefined> {
+    const gate = gates[index]
+    if (!gate) return undefined
+    const pending = gate.kind === "provider_repair"
+      ? await this.options.recovery.providerRepairPending()
+      : gate.kind === "workspace"
+        ? await this.options.recovery.workspacePending()
+        : await this.options.recovery.upgradePending()
+    if (pending) return Response.json(gate.body, { status: gate.status })
+    return this.nextGate(gates, index + 1)
   }
 
   private async priorMessage(message: TurnMessage): Promise<Response | undefined> {
@@ -185,7 +195,8 @@ export class ConversationMessagePipeline {
       if (!keyed) turn = await this.activeTurn()
       else if (result.turnID) turn = await this.options.store.getTurn(result.turnID).catch(() => undefined)
     }
-    return Response.json({ ...result, ...(turn ? { turn: publicTurn(turn) } : {}) }, { status: result.status })
+    const response = backend.messageDeliveryResponse({ result, publicTurn: turn ? publicTurn(turn) : null })
+    return Response.json(response.body, { status: response.status })
   }
 
   private async activeTurn(): Promise<TurnRecord | undefined> {
@@ -208,7 +219,11 @@ export class ConversationMessagePipeline {
       }
     }
     // Structured orders, delegations and explicit model preparation use a durable queue receipt first.
-    if (message.input.replaceQueue || message.model || message.workOrder || message.delegation) {
+    const action = backend.messageQueuePlan({
+      priorPresent: false,
+      replaceQueue: message.input.replaceQueue, model: message.model, workOrder: message.workOrder,
+    }).action
+    if (action === "queued" || message.delegation) {
       return this.queuedReceipt(message, caller)
     }
     return this.admitImmediately(message)
@@ -223,35 +238,65 @@ export class ConversationMessagePipeline {
     const decision: { refused?: Exclude<TurnBeginResult, { kind: "created" }> } = {}
     const claimed = await this.options.admissions.claim(async scope => {
       const begun = await scope.store.beginTurn(turn, { key, active: true })
-      if (begun.kind === "created") {
-        if (message.input.nativeCheckGrant && message.idempotencyKey) {
-          await this.options.nativeCheckGrants?.reserveAdmission(turn.id, message.idempotencyKey, message.input.nativeCheckGrant, scope)
-        }
-        return true
+      const claim = backend.messageClaimDecision({
+        begunKind: begun.kind,
+        ...(message.input.nativeCheckGrant !== undefined ? { hasGrant: message.input.nativeCheckGrant } : {}),
+        ...(key !== undefined ? { key } : {}),
+      })
+      if (claim.action !== "created") {
+        if (begun.kind !== "created") decision.refused = begun
+        return false
       }
-      decision.refused = begun
-      return false
+      if (claim.reserveGrant && message.input.nativeCheckGrant && key) {
+        await this.options.nativeCheckGrants?.reserveAdmission(turn.id, key, message.input.nativeCheckGrant, scope)
+      }
+      return true
     })
     if (decision.refused) return refusedTurnReceipt(this.options.store, decision.refused, this.options.nativeUsage)
-    if (message.input.nativeCheckGrant && !claimed) {
-      return Response.json({ ok: false, error: "native check grant requires an immediately admitted turn" }, { status: 409 })
-    }
-    return claimed ? this.dispatch(message, turn) : this.queuedReceipt(message)
+    const outcome = backend.messageAdmitOutcome({
+      refused: false,
+      hasGrant: message.input.nativeCheckGrant ?? null,
+      claimed,
+    })
+    if (outcome.action === "grant-refusal") return this.grantRefusal("admit")
+    if (outcome.action === "dispatch") return this.dispatch(message, turn)
+    return this.queuedReceipt(message)
+  }
+
+  private grantRefusal(kind: "admit" | "replay"): Response {
+    const plan = backend.messageGrantRefusalResponse({ kind })
+    return Response.json(plan.body, { status: plan.status })
   }
 
   private async replayMessage(message: TurnMessage, key: string | undefined,
     prior: Exclude<TurnBeginResult, { kind: "created" }>): Promise<Response> {
-    if (message.input.nativeCheckGrant && prior.kind === "replayed" && key &&
-      !await this.options.nativeCheckGrants?.hasAdmissionGrant(prior.turn.id, key, message.input.nativeCheckGrant)) {
-      return Response.json({ ok: false, error: "native check grant receipt is unavailable" }, { status: 503 })
+    const gateInput = {
+      hasGrant: Boolean(message.input.nativeCheckGrant),
+      priorKind: prior.kind,
+      ...(key !== undefined ? { key } : {}),
     }
+    let gate = backend.messageReplayGate({ ...gateInput, checked: false })
+    if (gate.action === "check-grant" && prior.kind === "replayed" && key && message.input.nativeCheckGrant) {
+      const allowed = await this.options.nativeCheckGrants?.hasAdmissionGrant(
+        prior.turn.id, key, message.input.nativeCheckGrant,
+      )
+      gate = backend.messageReplayGate({ ...gateInput, checked: true, allowed: Boolean(allowed) })
+    }
+    if (gate.action === "grant-unavailable") return Response.json(gate.body, { status: gate.status })
     return refusedTurnReceipt(this.options.store, prior, this.options.nativeUsage, this.options.storage)
   }
 
   private messageTurn(message: TurnMessage, state: "accepted" | "queued"): TurnRecord {
-    const turn = newTurn({ delivery: "queue", digest: message.digest, state, model: message.model })
+    const turn = backend.messageTurn<TurnRecord>({
+      id: crypto.randomUUID(),
+      now: Date.now(),
+      state,
+      digest: message.digest,
+      ...(message.model !== undefined ? { model: message.model } : {}),
+      nativeUsage: Boolean(this.options.nativeUsage),
+      grant: message.input.nativeCheckGrant ?? null,
+    })
     if (message.input.browserCreator && message.idempotencyKey) turn.browserCreator = message.input.browserCreator
-    if (this.options.nativeUsage && !message.input.nativeCheckGrant) turn.nativeExecutionExcluded = true
     return turn
   }
 
@@ -272,14 +317,15 @@ export class ConversationMessagePipeline {
   private enqueueQueued(message: TurnMessage, queuedTurn: TurnRecord, delegation?: DelegationRecord): Promise<QueueAdmissionOutcome> {
     const prune = delegation && this.options.storage
       ? pruneExpiredDelegationRecords(this.options.storage).catch(() => undefined) : Promise.resolve()
-    return prune.then(() => this.options.admissions.enqueue(message.prompt, undefined, {
-      ...(message.input.branchBindingID ? { branchBindingID: message.input.branchBindingID } : {}),
-      replace: message.input.replaceQueue,
-      ...(message.idempotencyKey ? { idempotencyKey: message.idempotencyKey } : {}),
+    const options = backend.messageEnqueueOptions<EnqueueOptions>({
+      ...(message.input.branchBindingID !== undefined ? { branchBindingID: message.input.branchBindingID } : {}),
+      ...(message.input.replaceQueue !== undefined ? { replaceQueue: message.input.replaceQueue } : {}),
+      ...(message.idempotencyKey !== undefined ? { idempotencyKey: message.idempotencyKey } : {}),
       turn: queuedTurn,
-      workOrder: message.workOrder,
-      ...(delegation ? { delegation } : {}),
-    }))
+      ...(message.workOrder !== undefined ? { workOrder: message.workOrder } : {}),
+    })
+    if (delegation) options.delegation = delegation
+    return prune.then(() => this.options.admissions.enqueue(message.prompt, undefined, options))
   }
 
   private async queuedReceiptResponse(
@@ -288,10 +334,12 @@ export class ConversationMessagePipeline {
     queuedTurn: TurnRecord,
     delegation?: DelegationRecord,
   ): Promise<Response> {
-    if (result.kind === "replayed" || result.kind === "conflict" || result.kind === "expired") {
+    const { action } = backend.messageQueueResultAction({ kind: result.kind })
+    if (action === "refused" && isRefusedTurn(result)) {
       return refusedTurnReceipt(this.options.store, result, this.options.nativeUsage, this.options.storage)
     }
     if (result.kind !== "enqueued") return queueRefusalReceipt(result)
+    if (action !== "accepted") throw new Error("Inconsistent queue admission action")
     // The admission lock may have found a legacy entry after the initial lookup.
     if (result.duplicate && !result.turn) return turnConflictReceipt("")
     const state = delegation ? await this.options.store.get() : undefined
@@ -334,13 +382,9 @@ export class ConversationMessagePipeline {
     const reservation = await this.options.budget.acquire()
     if (reservation.kind !== "granted") return this.refuseReservation(reservation, message, turn)
     if (!(await this.options.budget.dispatch(reservation.reservation, session.baseline))) {
-      this.options.admissions.finishLocal()
-      await this.options.store.advance("idle")
-      await this.abandon(message, turn)
-      return Response.json(
-        { ok: false, error: "could not persist budget dispatch state", reservation: "unavailable" },
-        { status: 503 },
-      )
+      const plan = backend.messageDispatchFailurePlan()
+      await this.runEffects(plan.effects, message, turn)
+      return Response.json(plan.response.body, { status: plan.response.status })
     }
     return this.promptTurn(message.prompt, {
       ...session, generation, turnID: turn.id, detachOnAmbiguity: true,
@@ -357,25 +401,30 @@ export class ConversationMessagePipeline {
       )
       return { sessionID, baseline: await this.options.sessions.baseline(sessionID) }
     } catch (error) {
-      this.options.admissions.finishLocal()
-      void this.options.count("admission.failed")
-      logEvent("admission.failed", { transport: "http" })
-      await this.options.store.patch({ phase: "idle", admissionID: undefined, admissionStartedAt: undefined })
-      // The turn never started: release it so the queued retry owns its own turn.
-      await this.abandon(message, turn)
-      if (error instanceof WorkspaceRepositoryConflictError) {
-        const detail = repositoryConflictDetail(error)
-        return Response.json(
-          { ok: false, error: "workspace repository verification failed; no message was queued", code: "WORKSPACE_REPOSITORY_CONFLICT", ...(detail ? { detail } : {}) },
-          { status: 409 },
-        )
-      }
-      if (error instanceof WorkspaceRepositoryImportUnavailableError) {
-        return Response.json({ ok: false, error: error.message, code: error.code }, { status: 503 })
-      }
+      const plan = this.sessionFailurePlan(error)
+      await this.runEffects(plan.effects, message, turn)
+      if (plan.response) return Response.json(plan.response.body, { status: plan.response.status })
       if (error instanceof LeaseQuotaRefusedError) return quotaRefusalResponse(error.refusal)
       return this.queuedReceipt(message)
     }
+  }
+
+  private sessionFailurePlan(error: unknown) {
+    if (error instanceof WorkspaceRepositoryConflictError) {
+      const detail = repositoryConflictDetail(error)
+      return backend.messageSessionFailurePlan({
+        kind: "repository_conflict",
+        ...(detail === undefined ? {} : { detail }),
+      })
+    }
+    if (error instanceof WorkspaceRepositoryImportUnavailableError) {
+      return backend.messageSessionFailurePlan({
+        kind: "repository_unavailable",
+        message: error.message,
+        code: error.code,
+      })
+    }
+    return backend.messageSessionFailurePlan({ kind: "other" })
   }
 
   /** A refused hold leaves no turn behind: the key stays reusable for a retry. */
@@ -384,16 +433,8 @@ export class ConversationMessagePipeline {
     message: TurnMessage,
     turn: TurnRecord,
   ): Promise<Response> {
-    if (result.kind === "already-dispatched") {
-      await this.options.admissions.resumeDispatched()
-      return Response.json(
-        { ok: false, error: result.message, reservation: result.kind },
-        { status: 503 },
-      )
-    }
-    this.options.admissions.finishLocal()
-    await this.options.store.advance("idle")
-    await this.abandon(message, turn)
+    const plan = backend.messageBudgetRefusalPlan({ result })
+    await this.runEffects(plan.effects, message, turn)
     if (result.kind === "quota_refused") return quotaRefusalResponse(result.refusal)
     if (result.kind === "quota_unavailable") return quotaUnavailableResponse()
     if (result.kind === "denied") {
@@ -410,7 +451,7 @@ export class ConversationMessagePipeline {
         { status: 429, headers: refusal.headers },
       )
     }
-    return Response.json({ ok: false, error: result.message, reservation: result.kind }, { status: 503 })
+    return Response.json(plan.response.body, { status: plan.response.status })
   }
 
   /**
@@ -449,7 +490,8 @@ export class ConversationMessagePipeline {
       }
     }
     const turn = await this.receiptTurn(owner.turnID, current !== false)
-    return Response.json({ ok: true, replayed: false, sessionID: owner.sessionID, turn })
+    const response = backend.messageAcceptedResponse({ sessionID: owner.sessionID, publicTurn: turn ?? null })
+    return Response.json(response.body, { status: response.status })
   }
 
   /** A late callback still answers for its own turn, even if another turn now owns the hold. */
@@ -465,9 +507,30 @@ export class ConversationMessagePipeline {
     })
   }
 
-  private async abandon(message: TurnMessage, turn: TurnRecord): Promise<void> {
-    await this.options.store.abandonTurn(turn.id, message.idempotencyKey).catch(() => {})
+  private async runEffects(effects: readonly MessageEffectJson[], message: TurnMessage, turn: TurnRecord): Promise<void> {
+    // A failed admission must return to idle before its key becomes reusable.
+    await effects.reduce(async (previous, effect) => {
+      await previous
+      await this.runEffect(effect, message, turn)
+    }, Promise.resolve())
   }
+
+  private async runEffect(effect: MessageEffectJson, message: TurnMessage, turn: TurnRecord): Promise<void> {
+    switch (effect.type) {
+      case "finish_local": this.options.admissions.finishLocal(); break
+      case "advance_idle": await this.options.store.advance("idle"); break
+      case "abandon": await this.options.store.abandonTurn(turn.id, message.idempotencyKey).catch(() => {}); break
+      case "resume_dispatched": await this.options.admissions.resumeDispatched(); break
+      case "count": void this.options.count(effect.name); break
+      case "log_event": logEvent(effect.name, effect.fields); break
+      case "patch": await this.options.store.patch(effect.patch as Partial<ConversationState>); break
+      default: throw new Error("unexpected pre-dispatch effect")
+    }
+  }
+}
+
+function isRefusedTurn(result: QueueAdmissionOutcome): result is Extract<QueueAdmissionOutcome, { kind: "replayed" | "conflict" | "expired" }> {
+  return result.kind === "replayed" || result.kind === "conflict" || result.kind === "expired"
 }
 
 /** Body shape is not guaranteed by the route; reject anything non-string early. */

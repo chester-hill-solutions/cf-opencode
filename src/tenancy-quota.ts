@@ -50,12 +50,12 @@ import {
 import {
   ACQUIRE_LEASE_SQL,
   MINUTE_USAGE_SQL,
-  POLICY_CONTEXT_SQL,
+  POLICY_COUNTS_SQL,
   RECORD_INTERVAL_SQL,
   RELEASE_DELETE_SQL,
   RELEASE_METER_SQL,
   RENEW_LEASE_SQL,
-  SCOPE_COUNTS_SQL,
+  LEASE_COUNTS_SQL,
   SWEEP_DELETE_SQL,
   SWEEP_METER_SQL,
   type QuotaAccountPolicyRow,
@@ -271,20 +271,12 @@ async function readLeaseRow(db: QuotaDatabase, leaseID: string): Promise<QuotaLe
   ).bind(leaseID).first<QuotaLeaseRow>()
 }
 
-async function readActiveCounts(
-  db: QuotaDatabase,
-  identity: LeaseIdentity,
-  now: number,
-): Promise<ActiveScopeCounts> {
-  const row = await db.prepare(SCOPE_COUNTS_SQL)
-    .bind(identity.tenantID, identity.agentID, now)
-    .first<QuotaScopeCountsRow>()
-  if (!row) throw new Error("quota scope counts are unavailable")
-  return { agent: row.agent_used, tenant: row.tenant_used, account: row.account_used }
+function sameOwner(row: QuotaLeaseRow, identity: LeaseIdentity): boolean {
+  return row.tenant_id === identity.tenantID && row.agent_id === identity.agentID
 }
 
 function projectedOwnIntervalMs(row: QuotaLeaseRow | null, identity: LeaseIdentity, now: number): number {
-  if (!row || row.tenant_id !== identity.tenantID || row.agent_id !== identity.agentID) return 0
+  if (!row || !sameOwner(row, identity)) return 0
   return Math.max(0, Math.min(now, row.expires_at) - row.metered_until)
 }
 
@@ -349,10 +341,10 @@ interface MinuteDiagnosisInput {
   now: number
 }
 
-function diagnoseMinutes(input: MinuteDiagnosisInput): Diagnosed | undefined {
+function diagnoseMinutes(input: MinuteDiagnosisInput): Diagnosed {
   const { minuteLimit, minuteUsedMs, identity, existing, now } = input
   const totalMs = minuteUsedMs + projectedOwnIntervalMs(existing, identity, now)
-  if (totalMs < minuteLimit * MS_PER_MINUTE) return undefined
+  if (totalMs < minuteLimit * MS_PER_MINUTE) return { kind: "clear" }
   const window = utcDayWindow(now)
   return {
     kind: "refused",
@@ -363,18 +355,17 @@ function diagnoseMinutes(input: MinuteDiagnosisInput): Diagnosed | undefined {
   }
 }
 
-interface DiagnoseInput {
-  context: QuotaPolicyContextRow
-  counts: QuotaScopeCountsRow
-  minuteUsedMs: number
-  identity: LeaseIdentity
-  existing: QuotaLeaseRow | null
-  now: number
-}
-
-function diagnoseRefusal(input: DiagnoseInput): Diagnosed {
-  const { context, counts, identity, existing, now } = input
-  if (existing && (existing.tenant_id !== identity.tenantID || existing.agent_id !== identity.agentID)) {
+async function diagnoseStatementFailure(
+  db: QuotaDatabase,
+  identity: LeaseIdentity,
+  now: number,
+): Promise<Diagnosed> {
+  const context = await db.prepare(POLICY_COUNTS_SQL)
+    .bind(identity.tenantID, identity.agentID, now)
+    .first<QuotaPolicyContextRow & QuotaScopeCountsRow>()
+  if (!context) return { kind: "unavailable", reason: "tenant or agent is not registered" }
+  const existing = await readLeaseRow(db, identity.leaseID)
+  if (existing && !sameOwner(existing, identity)) {
     return { kind: "conflict" }
   }
   const tenantCap = context.tenant_cap
@@ -386,41 +377,20 @@ function diagnoseRefusal(input: DiagnoseInput): Diagnosed {
     agent: explicitAgentCap(context.agent_cap, tenantCap),
     tenant: tenantCap,
     account: accountCap,
-  }, counts)
+  }, context)
   if (concurrency) return concurrency
   if (context.container_minutes_daily === null) return { kind: "clear" }
-  return diagnoseMinutes({
-    minuteLimit: context.container_minutes_daily,
-    minuteUsedMs: input.minuteUsedMs,
-    identity,
-    existing,
-    now,
-  }) ?? { kind: "clear" }
-}
-
-async function diagnoseStatementFailure(
-  db: QuotaDatabase,
-  identity: LeaseIdentity,
-  now: number,
-): Promise<Diagnosed> {
-  const context = await db.prepare(POLICY_CONTEXT_SQL)
-    .bind(identity.tenantID, identity.agentID)
-    .first<QuotaPolicyContextRow>()
-  if (!context) return { kind: "unavailable", reason: "tenant or agent is not registered" }
-  const existing = await readLeaseRow(db, identity.leaseID)
-  if (existing && (existing.tenant_id !== identity.tenantID || existing.agent_id !== identity.agentID)) {
-    return { kind: "conflict" }
-  }
-  const counts = await db.prepare(SCOPE_COUNTS_SQL)
-    .bind(identity.tenantID, identity.agentID, now)
-    .first<QuotaScopeCountsRow>()
-  if (!counts) return { kind: "unavailable", reason: "quota scope counts are unavailable" }
   const window = utcDayWindow(now)
   const minuteRow = await db.prepare(MINUTE_USAGE_SQL)
     .bind(identity.tenantID, window.startMs, window.endMs)
     .first<QuotaMinuteUsageRow>()
-  const minuteUsedMs = minuteRow?.used_ms ?? 0
-  return diagnoseRefusal({ context, counts, minuteUsedMs, identity, existing, now })
+  return diagnoseMinutes({
+    minuteLimit: context.container_minutes_daily,
+    minuteUsedMs: minuteRow?.used_ms ?? 0,
+    identity,
+    existing,
+    now,
+  })
 }
 
 interface LeaseDecisionInput {
@@ -444,15 +414,8 @@ async function leaseDecision(input: LeaseDecisionInput): Promise<LeaseDecisionRe
     identity.leaseID, identity.tenantID, identity.agentID,
     now, expiresAt, window.startMs, window.endMs,
   ).run()
-  const refreshed = Boolean(existing && existing.tenant_id === identity.tenantID &&
-    existing.agent_id === identity.agentID && existing.expires_at > now)
+  const refreshed = isOwnedActiveLease(existing, identity, now)
   return { changes: changedRows(result), refreshed }
-}
-
-async function readLeaseOrThrow(db: QuotaDatabase, leaseID: string): Promise<QuotaLeaseRecord> {
-  const row = await readLeaseRow(db, leaseID)
-  if (!row) throw new Error("lease disappeared after mutation")
-  return rowToLease(row)
 }
 
 function parseLeaseRequest(
@@ -479,8 +442,7 @@ type LeaseOperationResult =
   | { kind: "unavailable"; reason: string }
 
 function isOwnedActiveLease(existing: QuotaLeaseRow | null, input: LeaseIdentity, now: number): boolean {
-  return Boolean(existing && existing.tenant_id === input.tenantID &&
-    existing.agent_id === input.agentID && existing.expires_at > now)
+  return Boolean(existing && sameOwner(existing, input) && existing.expires_at > now)
 }
 
 interface LeaseMutationInput {
@@ -511,11 +473,11 @@ async function runLeaseMutation(request: LeaseMutationInput): Promise<LeaseOpera
     sql: mode === "acquire" ? ACQUIRE_LEASE_SQL : RENEW_LEASE_SQL, existing,
   })
   if (decision.changes < 1) return diagnoseFailedMutation(request)
-  const [lease, active] = await Promise.all([
-    readLeaseOrThrow(db, input.leaseID),
-    readActiveCounts(db, input, now),
-  ])
-  return { kind: "granted", lease, refreshed: decision.refreshed, active }
+  const row = await db.prepare(LEASE_COUNTS_SQL).bind(input.tenantID, input.agentID, now, input.leaseID)
+    .first<QuotaLeaseRow & QuotaScopeCountsRow>()
+  if (!row) throw new Error("lease disappeared after mutation")
+  const active = { agent: row.agent_used, tenant: row.tenant_used, account: row.account_used }
+  return { kind: "granted", lease: rowToLease(row), refreshed: decision.refreshed, active }
 }
 
 async function leaseOperation(

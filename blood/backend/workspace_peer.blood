@@ -1,0 +1,50 @@
+namespace aboiteau.backend
+
+// Registries require canonical ports. Private peers also accept leading
+// zeroes and one trailing slash; both require the literal loopback host.
+pub fn workspace_loopback(text: str, peer: bool) -> bool {
+    let prefix = "http://127.0.0.1:"
+    if !text.starts_with(prefix) { return false }
+    let start = prefix.len()
+    let end = if peer && text.ends_with("/") { text.len() - 1 } else { text.len() }
+    if end <= start || end - start > 5 { return false }
+    if !peer && text.byte(start) == '0' { return false }
+    let port: u64 = 0
+    for i in start..end {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    port > 0 && port <= 65535
+}
+
+@derive(std.Json)
+priv struct PeerRequest {
+    method: str
+    path: str
+    query: bool
+    origin: str
+    configured: bool
+    fileLimit: u64
+}
+
+priv fn peer_plan(req: PeerRequest) -> str {
+    if req.method != "POST" || req.query { return r#"{"status":404}"# }
+    let importing = req.path == "/workspace/repository/import"
+    let limit = match req.path {
+        "/workspace/repository/import" => 8192u64,
+        "/workspace-head" | "/workspace-file" | "/workspace-edit" | "/workspace-inspect" => req.fileLimit,
+        _ => { return r#"{"status":404}"# }
+    }
+    let status: i32 = if req.configured && workspace_loopback(req.origin, true) { 0 } else { 503 }
+    let auth: i32 = if importing { 401 } else { 0 }
+    "{\"status\":${status},\"authFailure\":${auth},\"limit\":${limit},\"timeout\":5000,\"bodyFailure\":413}"
+}
+
+@export("workspace_peer_plan")
+pub fn wasm_workspace_peer_plan(input: [u8], mut out: [u8]) -> i32 {
+    let req = try { std.json.decode_bytes<PeerRequest>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(peer_plan(req), mut out)
+}

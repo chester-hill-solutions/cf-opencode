@@ -1,3 +1,5 @@
+import { transactionalEmail as backend } from "./blood/api-auth-email"
+
 /**
  * Transactional email.
  *
@@ -33,62 +35,24 @@ export const VERIFY_EMAIL_PATH = "/verify-email"
 /** Path the password-reset link points at; the token rides in the query. */
 export const RESET_PASSWORD_PATH = "/reset-password"
 
-/** Configured From identity; a missing address is a config error, not a placeholder domain. */
-export function emailFrom(env: EmailEnv): { address: string; name: string } {
-  const address = env.EMAIL_FROM?.trim()
-  if (!address) throw new Error("EMAIL_FROM is required to send email")
-  return { address, name: env.EMAIL_FROM_NAME ?? "Aboiteau" }
+type EmailConfig = Pick<EmailEnv, "EMAIL_FROM" | "EMAIL_FROM_NAME" | "APP_ORIGIN">
+
+function emailConfig(env: EmailEnv): EmailConfig {
+  return { EMAIL_FROM: env.EMAIL_FROM, EMAIL_FROM_NAME: env.EMAIL_FROM_NAME, APP_ORIGIN: env.APP_ORIGIN }
 }
 
-/** Origin without a trailing slash, or a config error when it is missing. */
-function appOrigin(env: EmailEnv): string {
-  const origin = env.APP_ORIGIN?.trim().replace(/\/+$/, "")
-  if (!origin) throw new Error("APP_ORIGIN is required to build email links")
-  return origin
+/** Configured From identity; a missing address is a config error, not a placeholder domain. */
+export function emailFrom(env: EmailEnv): { address: string; name: string } {
+  const result = backend.emailFrom(emailConfig(env))
+  if (!result.ok) throw new Error(result.error)
+  return { address: result.address, name: result.name }
 }
 
 /** Absolute link for `path` carrying `token` in the query string. */
 export function emailLink(env: EmailEnv, path: string, token: string): string {
-  return `${appOrigin(env)}${path}?token=${encodeURIComponent(token)}`
-}
-
-const HTML_ESCAPES: Record<string, string> = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (char) => HTML_ESCAPES[char] ?? char)
-}
-
-/** The copy both body formats share, so text and HTML can never drift apart. */
-interface EmailCopy {
-  heading: string
-  intro: string
-  action: string
-  url: string
-  outro: string
-}
-
-function renderText(copy: EmailCopy): string {
-  return [copy.heading, "", copy.intro, "", `${copy.action}: ${copy.url}`, "", copy.outro].join("\n")
-}
-
-function renderHtml(copy: EmailCopy): string {
-  return [
-    "<!doctype html>",
-    "<html>",
-    "<body>",
-    `<h1>${escapeHtml(copy.heading)}</h1>`,
-    `<p>${escapeHtml(copy.intro)}</p>`,
-    `<p><a href="${escapeHtml(copy.url)}">${escapeHtml(copy.action)}</a></p>`,
-    `<p>${escapeHtml(copy.outro)}</p>`,
-    "</body>",
-    "</html>",
-  ].join("\n")
+  const result = backend.emailLink(emailConfig(env), path, token)
+  if (!result.ok) throw new Error(result.error)
+  return result.url
 }
 
 export interface VerificationEmailOptions {
@@ -97,18 +61,14 @@ export interface VerificationEmailOptions {
   name?: string
 }
 
+function emailMessage(result: { ok: boolean; error: string; to: string; subject: string; text: string; html: string }): EmailMessage {
+  if (!result.ok) throw new Error(result.error)
+  return { to: result.to, subject: result.subject, text: result.text, html: result.html }
+}
+
 /** Verification message; the token appears only in the link. */
 export function verificationEmail(env: EmailEnv, options: VerificationEmailOptions): EmailMessage {
-  const copy: EmailCopy = {
-    heading: "Verify your email address",
-    intro: options.name
-      ? `Hi ${options.name}, confirm this address to finish setting up your account.`
-      : "Confirm this address to finish setting up your account.",
-    action: "Verify email",
-    url: emailLink(env, VERIFY_EMAIL_PATH, options.token),
-    outro: "If you did not request this, you can ignore this message.",
-  }
-  return { to: options.to, subject: copy.heading, text: renderText(copy), html: renderHtml(copy) }
+  return emailMessage(backend.verificationEmail(emailConfig(env), options.to, options.token, options.name))
 }
 
 export interface PasswordResetEmailOptions {
@@ -119,16 +79,7 @@ export interface PasswordResetEmailOptions {
 
 /** Password-reset message; the token appears only in the link. */
 export function passwordResetEmail(env: EmailEnv, options: PasswordResetEmailOptions): EmailMessage {
-  const copy: EmailCopy = {
-    heading: "Reset your password",
-    intro: options.name
-      ? `Hi ${options.name}, use the link below to choose a new password.`
-      : "Use the link below to choose a new password.",
-    action: "Reset password",
-    url: emailLink(env, RESET_PASSWORD_PATH, options.token),
-    outro: "If you did not request this, you can ignore this message; your password stays the same.",
-  }
-  return { to: options.to, subject: copy.heading, text: renderText(copy), html: renderHtml(copy) }
+  return emailMessage(backend.passwordResetEmail(emailConfig(env), options.to, options.token, options.name))
 }
 
 /**

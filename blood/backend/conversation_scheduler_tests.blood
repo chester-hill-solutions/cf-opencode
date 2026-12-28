@@ -1,0 +1,34 @@
+namespace aboiteau.backend
+
+priv fn cst(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+test "conversation_scheduler classifies bounded job failures" {
+    assert job_failure_reason_text("Session not found for agent") == "session_missing"
+    assert job_failure_reason_text("CAPACITY full") == "lease_capacity"
+    assert job_failure_reason_text("lease authority unavailable") == "lease_authority"
+    assert job_failure_reason_text("stow sync failed") == "workspace_unavailable"
+    assert job_failure_reason_text("native workspace unavailable") == "workspace_unavailable"
+    assert job_failure_reason_text("quiescence unproven") == "quiescence_unproven"
+    assert job_failure_reason_text("turn is not terminal") == "execution_not_terminal"
+    assert job_failure_reason_text("usage ledger failed") == "accounting_refused"
+    assert job_failure_reason_text("provider timed out") == "timeout"
+    assert job_failure_reason_text("something else") == "unclassified"
+}
+
+test "conversation_scheduler observes only dispatched, running or settling work" {
+    assert scheduler_observation_has_work_value(.Null) == false
+    assert scheduler_observation_has_work_value(cst(r#"{"phase":"running"}"#))
+    assert scheduler_observation_has_work_value(cst(r#"{"phase":"settling"}"#))
+    assert scheduler_observation_has_work_value(cst(r#"{"phase":"queued","budgetReservation":{"dispatched":true}}"#))
+    assert !scheduler_observation_has_work_value(cst(r#"{"phase":"queued","budgetReservation":{"dispatched":false}}"#))
+    assert !scheduler_needs_observation_value(cst(r#"{"phase":"running","closedTurn":true}"#))
+    assert !scheduler_needs_observation_value(cst(r#"{"phase":"running","settlementError":"x"}"#))
+    assert scheduler_needs_observation_value(cst(r#"{"phase":"running"}"#))
+    assert scheduler_owned_work_value(cst(r#"{"queue":[{},{}],"pending":{"a":1,"b":2},"checkpointPending":true}"#)) == .Some(r#"{"queueDepth":2,"prompts":2,"checkpointPending":true}"#)
+    assert scheduler_observation_retry_value("turn:observe", "session_missing", cst(r#"{"phase":"running"}"#)) == false
+    assert scheduler_observation_retry_value("turn:observe", "timeout", cst(r#"{"phase":"idle"}"#)) == false
+    assert scheduler_observation_retry_value("turn:observe", "timeout", cst(r#"{"phase":"running"}"#)) == true
+    assert scheduler_observation_retry_value("admission:retry", "timeout", .Null) == true
+}

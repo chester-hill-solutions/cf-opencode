@@ -1,0 +1,486 @@
+namespace aboiteau.backend
+
+// Pure policy for src/conversation/workspace-offline-setup-report-store.ts.
+//
+// The durable-object storage reads/writes/deletes, admission lock, clock and
+// SHA-256 hashing stay in TypeScript. This module owns the store key/prefix
+// formatting, stale/config/conflict/capacity/list-row decisions, replay and
+// save/clear plans and their exact status codes and error precedence. It
+// reuses workspace_offline_setup_report.blood report/ack/record parsers and
+// constants, workspace_check.blood request parsing/equality, workspace
+// repository validation inside those parsers and abi.blood helpers.
+//
+// All store outputs are UTF-8 JSON. Malformed JSON or a wrong top-level shape
+// returns -2; a too-small output buffer returns -1.
+
+pub const WORS_PREFIX: str = "workspaceOfflineSetupReport:"
+pub const WORS_STALE_STATUS: f64 = 409.0
+pub const WORS_STALE_CODE: str = "WORKSPACE_OFFLINE_SETUP_STALE"
+pub const WORS_CONFIG_ROTATED_STATUS: f64 = 409.0
+pub const WORS_CONFIG_ROTATED_CODE: str = "OFFLINE_SETUP_REPORT_CONFIG_ROTATED"
+pub const WORS_CONFLICT_STATUS: f64 = 409.0
+pub const WORS_CONFLICT_CODE: str = "WORKSPACE_OFFLINE_SETUP_CONFLICT"
+pub const WORS_LIMIT_STATUS: f64 = 429.0
+pub const WORS_LIMIT_CODE: str = "WORKSPACE_OFFLINE_SETUP_LIMIT"
+pub const WORS_UNAVAILABLE_STATUS: f64 = 503.0
+pub const WORS_UNAVAILABLE_CODE: str = "WORKSPACE_OFFLINE_SETUP_STATE_UNAVAILABLE"
+
+@derive(std.Json)
+pub struct WorsConstantsOut {
+    prefix: str
+    limit: f64
+    scanLimit: f64
+    staleStatus: f64
+    staleCode: str
+    rotatedStatus: f64
+    rotatedCode: str
+    conflictStatus: f64
+    conflictCode: str
+    limitStatus: f64
+    limitCode: str
+    unavailableStatus: f64
+    unavailableCode: str
+}
+
+@derive(std.Json)
+pub struct WorsGateOut {
+    ok: bool
+    status: f64
+    code: str
+}
+
+@derive(std.Json)
+pub struct WorsRetainGateOut {
+    ok: bool
+    status: f64
+    code: str
+    kind: str
+    requestID: str
+}
+
+@derive(std.Json, Copy)
+pub struct WorsConfigIn {
+    configCurrent: bool = false
+}
+
+@derive(std.Json)
+pub struct WorsRetainPlanIn {
+    requestID: str = ""
+    reportedAt: f64 = 0.0
+    reportSHA256: str = ""
+}
+
+@derive(std.Json)
+pub struct WorsReplayIn {
+    ack: std.json.Value = .Null
+    reportSHA256: str = ""
+}
+
+@derive(std.Json)
+pub struct WorsActionOut {
+    action: str
+    status: f64
+    code: str
+}
+
+@derive(std.Json, Copy)
+pub struct WorsCountIn {
+    rowCount: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WorsListRowIn {
+    key: str = ""
+    ack: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorsSaveIn {
+    ack: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorsKeysIn {
+    keys: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct WorsClearOut {
+    action: str
+    keys: Vec<str>
+}
+
+priv fn wors_json_text(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn wors_key(request_id: str) -> str {
+    let key: str = WORS_PREFIX.clone()
+    key.push(request_id)
+    key
+}
+
+priv fn wors_ack_json(request_id: str, report_sha: str, reported_at: f64) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(request_id.clone()))
+    text.push(",\"reportSHA256\":")
+    text.push(std.json.encode<str>(report_sha.clone()))
+    text.push(",\"reportedAt\":")
+    text.push(format_number(reported_at))
+    text.push("}")
+    text
+}
+
+pub fn workspace_offline_setup_report_store_constants_value() -> WorsConstantsOut {
+    WorsConstantsOut {
+        prefix: WORS_PREFIX.clone(),
+        limit: WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT,
+        scanLimit: WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT + 1.0,
+        staleStatus: WORS_STALE_STATUS,
+        staleCode: WORS_STALE_CODE.clone(),
+        rotatedStatus: WORS_CONFIG_ROTATED_STATUS,
+        rotatedCode: WORS_CONFIG_ROTATED_CODE.clone(),
+        conflictStatus: WORS_CONFLICT_STATUS,
+        conflictCode: WORS_CONFLICT_CODE.clone(),
+        limitStatus: WORS_LIMIT_STATUS,
+        limitCode: WORS_LIMIT_CODE.clone(),
+        unavailableStatus: WORS_UNAVAILABLE_STATUS,
+        unavailableCode: WORS_UNAVAILABLE_CODE.clone(),
+    }
+}
+
+priv fn wors_gate_ok() -> WorsGateOut {
+    WorsGateOut { ok: true, status: 0.0, code: "" }
+}
+
+priv fn wors_gate_error(status: f64, code: str) -> WorsGateOut {
+    WorsGateOut { ok: false, status, code: code.clone() }
+}
+
+priv fn wors_retain_gate_stale() -> WorsRetainGateOut {
+    WorsRetainGateOut {
+        ok: false,
+        status: WORS_STALE_STATUS,
+        code: WORS_STALE_CODE.clone(),
+        kind: "stale",
+        requestID: "",
+    }
+}
+
+priv fn wors_retain_gate_invalid() -> WorsRetainGateOut {
+    WorsRetainGateOut {
+        ok: false,
+        status: 0.0,
+        code: "",
+        kind: "invalid",
+        requestID: "",
+    }
+}
+
+pub fn workspace_offline_setup_report_store_retain_gate_value(document: std.json.Value) -> Option<WorsRetainGateOut> {
+    if !document.is_object() { return .None }
+    let report: std.json.Value = match ca_opt_field(document, "report") {
+        .Some(value) => value,
+        .None => std.json.Value.Null
+    }
+    let expected: std.json.Value = match ca_opt_field(document, "expected") {
+        .Some(value) => value,
+        .None => std.json.Value.Null
+    }
+    let current: std.json.Value = match ca_opt_field(document, "current") {
+        .Some(value) => value,
+        .None => std.json.Value.Null
+    }
+    let repository = ca_opt_field(document, "workspaceRepository")
+    if !json_truthy(current) { return .Some(wors_retain_gate_stale()) }
+    let exported = match ca_field_string(current, "status") {
+        .Some(status) => status == "exported",
+        .None => false
+    }
+    if !exported { return .Some(wors_retain_gate_stale()) }
+    // JSON.stringify compares object key order as well as values; decoded JSON
+    // values preserve the property order produced by the TypeScript caller.
+    let current_text = wors_json_text(current)
+    let expected_text = wors_json_text(expected)
+    if current_text != expected_text {
+        return .Some(wors_retain_gate_stale())
+    }
+    let expected_binding: Option<std.json.Value> = if expected.is_object() {
+        ca_opt_field(expected, "binding")
+    } else {
+        .None
+    }
+    let binding_equal = match repository {
+        .None => match expected_binding {
+            .None => true,
+            .Some(_) => false
+        },
+        .Some(left) => match expected_binding {
+            .Some(right) => wors_json_text(left) == wors_json_text(right),
+            .None => false
+        }
+    }
+    if !binding_equal { return .Some(wors_retain_gate_stale()) }
+    let current_root = std.json.Cursor.new(std.bytes.of_str(current_text))
+    let current_request = match workspace_check_request_from_cursor(current_root) {
+        .Some(request) => request,
+        .None => { return .Some(wors_retain_gate_invalid()) }
+    }
+    let report_root = std.json.Cursor.new(std.bytes.of_str(wors_json_text(report)))
+    let receipt_cursor = match cursor_field(report_root, "receipt") {
+        .Some(value) => value,
+        .None => { return .Some(wors_retain_gate_invalid()) }
+    }
+    let request_cursor = match cursor_field(receipt_cursor, "request") {
+        .Some(value) => value,
+        .None => { return .Some(wors_retain_gate_invalid()) }
+    }
+    let report_request = match workspace_check_request_from_cursor(request_cursor) {
+        .Some(request) => request,
+        .None => { return .Some(wors_retain_gate_invalid()) }
+    }
+    if !workspace_check_same_requests(current_request, report_request) {
+        return .Some(wors_retain_gate_stale())
+    }
+    .Some(WorsRetainGateOut {
+        ok: true,
+        status: 0.0,
+        code: "",
+        kind: "ok",
+        requestID: current_request.requestID.clone(),
+    })
+}
+
+pub fn workspace_offline_setup_report_store_config_gate_value(config_current: bool) -> WorsGateOut {
+    if !config_current {
+        return wors_gate_error(WORS_CONFIG_ROTATED_STATUS, WORS_CONFIG_ROTATED_CODE.clone())
+    }
+    wors_gate_ok()
+}
+
+pub fn workspace_offline_setup_report_store_retain_plan_json(request_id: str, reported_at: f64, report_sha: str) -> str {
+    let text: str = "{\"action\":\"lookup\",\"status\":0.0,\"code\":\"\",\"key\":"
+    text.push(std.json.encode<str>(wors_key(request_id)))
+    text.push(",\"ack\":")
+    text.push(wors_ack_json(request_id, report_sha, reported_at))
+    text.push("}")
+    text
+}
+
+pub fn workspace_offline_setup_report_store_replay_value(input: WorsReplayIn) -> WorsActionOut {
+    let encoded = wors_json_text(input.ack)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let ack = workspace_offline_setup_parse_ack_cursor(root)
+    if !ack.ok {
+        return WorsActionOut { action: "invalid", status: 0.0, code: ack.error }
+    }
+    let retained_sha = match cursor_string(root, "reportSHA256") {
+        .Some(value) => value,
+        .None => {
+            return WorsActionOut {
+                action: "invalid",
+                status: 0.0,
+                code: WORKSPACE_OFFLINE_SETUP_REPORT_ERROR.clone(),
+            }
+        }
+    }
+    if retained_sha != input.reportSHA256 {
+        return WorsActionOut {
+            action: "conflict",
+            status: WORS_CONFLICT_STATUS,
+            code: WORS_CONFLICT_CODE.clone(),
+        }
+    }
+    WorsActionOut { action: "return", status: 0.0, code: "" }
+}
+
+pub fn workspace_offline_setup_report_store_retain_capacity_value(row_count: f64) -> WorsGateOut {
+    if row_count >= WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT {
+        return wors_gate_error(WORS_LIMIT_STATUS, WORS_LIMIT_CODE.clone())
+    }
+    wors_gate_ok()
+}
+
+pub fn workspace_offline_setup_report_store_list_gate_value(row_count: f64) -> WorsGateOut {
+    if row_count > WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT {
+        return wors_gate_error(WORS_UNAVAILABLE_STATUS, WORS_UNAVAILABLE_CODE.clone())
+    }
+    wors_gate_ok()
+}
+
+pub fn workspace_offline_setup_report_store_list_row_value(input: WorsListRowIn) -> WorsGateOut {
+    let encoded = wors_json_text(input.ack)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let ack = workspace_offline_setup_parse_ack_cursor(root)
+    if !ack.ok {
+        return wors_gate_error(WORS_UNAVAILABLE_STATUS, WORS_UNAVAILABLE_CODE.clone())
+    }
+    if input.key != wors_key(ack.requestID) {
+        return wors_gate_error(WORS_UNAVAILABLE_STATUS, WORS_UNAVAILABLE_CODE.clone())
+    }
+    wors_gate_ok()
+}
+
+pub fn workspace_offline_setup_report_store_save_plan_json(ack_value: std.json.Value) -> str {
+    let encoded = wors_json_text(ack_value)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let ack = workspace_offline_setup_parse_ack_cursor(root)
+    if !ack.ok {
+        let text: str = "{\"action\":\"invalid\",\"status\":0.0,\"code\":"
+        text.push(std.json.encode<str>(ack.error))
+        text.push(",\"key\":\"\"}")
+        return text
+    }
+    let text: str = "{\"action\":\"put\",\"status\":0.0,\"code\":\"\",\"key\":"
+    text.push(std.json.encode<str>(wors_key(ack.requestID)))
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn workspace_offline_setup_report_store_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<WorsConstantsOut>(workspace_offline_setup_report_store_constants_value()), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_retain_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let result = match workspace_offline_setup_report_store_retain_gate_value(document) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<WorsRetainGateOut>(result), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_config_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WorsConfigIn = try { std.json.decode_bytes<WorsConfigIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorsGateOut>(workspace_offline_setup_report_store_config_gate_value(parsed.configCurrent)), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_retain_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WorsRetainPlanIn = try { std.json.decode_bytes<WorsRetainPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_offline_setup_report_store_retain_plan_json(parsed.requestID, parsed.reportedAt, parsed.reportSHA256), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_replay_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WorsReplayIn = try { std.json.decode_bytes<WorsReplayIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorsActionOut>(workspace_offline_setup_report_store_replay_value(parsed)), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_retain_capacity_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WorsCountIn = try { std.json.decode_bytes<WorsCountIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorsGateOut>(workspace_offline_setup_report_store_retain_capacity_value(parsed.rowCount)), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_list_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WorsCountIn = try { std.json.decode_bytes<WorsCountIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorsGateOut>(workspace_offline_setup_report_store_list_gate_value(parsed.rowCount)), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_list_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WorsListRowIn = try { std.json.decode_bytes<WorsListRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorsGateOut>(workspace_offline_setup_report_store_list_row_value(parsed)), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_save_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WorsSaveIn = try { std.json.decode_bytes<WorsSaveIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_offline_setup_report_store_save_plan_json(parsed.ack), mut out)
+}
+
+pub fn workspace_offline_setup_report_store_clear_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WorsKeysIn = try { std.json.decode_bytes<WorsKeysIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorsClearOut>(WorsClearOut {
+        action: "delete",
+        keys: parsed.keys,
+    }), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("workspace_offline_setup_report_store_constants")
+pub fn wasm_workspace_offline_setup_report_store_constants(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_constants_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_retain_gate")
+pub fn wasm_workspace_offline_setup_report_store_retain_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_retain_gate_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_config_gate")
+pub fn wasm_workspace_offline_setup_report_store_config_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_config_gate_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_retain_plan")
+pub fn wasm_workspace_offline_setup_report_store_retain_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_retain_plan_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_replay")
+pub fn wasm_workspace_offline_setup_report_store_replay(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_replay_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_retain_capacity")
+pub fn wasm_workspace_offline_setup_report_store_retain_capacity(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_retain_capacity_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_list_gate")
+pub fn wasm_workspace_offline_setup_report_store_list_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_list_gate_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_list_row")
+pub fn wasm_workspace_offline_setup_report_store_list_row(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_list_row_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_save_plan")
+pub fn wasm_workspace_offline_setup_report_store_save_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_save_plan_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_store_clear_plan")
+pub fn wasm_workspace_offline_setup_report_store_clear_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_store_clear_plan_abi(input, mut out)
+}

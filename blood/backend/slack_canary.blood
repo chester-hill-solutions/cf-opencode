@@ -1,0 +1,121 @@
+namespace aboiteau.backend
+
+// Only validated ASCII identifiers and timestamps are interpolated below.
+priv const SC_IGNORE: str = r#"{"action":"ignore"}"#
+priv const SC_BAD: str = r#"{"action":"invalid"}"#
+priv const SC_FAIL: str = r#"{"action":"unavailable"}"#
+priv const SC_OK: str = r#"{"action":"canary"}"#
+priv const SC_LEGACY: str = r#"{"action":"legacy"}"#
+
+priv fn sc_timestamp(ts: str) -> bool {
+    ts.len() >= 16 && ts.len() <= 20 && ts.byte(0) != '0' &&
+        ts.byte(ts.len() - 7) == '.' && valid_thread_ts(ts)
+}
+
+priv fn sc_channel(channel: str) -> bool {
+    channel.len() >= 2 && (channel.starts_with("C") || channel.starts_with("G")) && valid_channel(channel)
+}
+
+priv fn sc_lookup(channel: str, ts: str, root: bool, doc: std.json.Value) -> str {
+    if channel != (ca_field_string(doc, "target") ?? "") { return SC_IGNORE }
+    "{\"action\":\"lookup\",\"channel\":\"${channel}\",\"threadTs\":\"${ts}\",\"mayClaim\":${ca_bool_json(root)},\"timeout\":1200}"
+}
+
+priv fn sc_event(doc: std.json.Value) -> str {
+    if (ca_field_string(doc, "type") ?? "") != "event_callback" || ca_truthy_field(doc, "botPresent") { return SC_IGNORE }
+    if ca_opt_field(doc, "subtype").is_some() &&
+        ((ca_field_string(doc, "subtype") ?? "") != "file_share" || (ca_field_number(doc, "files") ?? 0.0) == 0.0) { return SC_IGNORE }
+    let user = ca_field_string(doc, "user") ?? ""
+    let bot = ca_field_string(doc, "bot") ?? ""
+    if (bot != "" && bot == user) || (ca_field_string(doc, "channelType") ?? "") == "im" { return SC_IGNORE }
+    let channel = ca_field_string(doc, "channel") ?? ""
+    let ts = ca_field_string(doc, "ts") ?? ""
+    let kind = ca_field_string(doc, "eventType") ?? ""
+    if !sc_channel(channel) || !sc_timestamp(ts) || (kind != "app_mention" && kind != "message") { return SC_IGNORE }
+    if ca_opt_field(doc, "thread").is_some() {
+        let thread = ca_field_string(doc, "thread") ?? ""
+        if !sc_timestamp(thread) { return SC_BAD }
+        return sc_lookup(channel, thread, false, doc)
+    }
+    if kind != "app_mention" || user.len() < 2 || !(user.starts_with("U") || user.starts_with("W")) || !valid_channel(user) { return SC_IGNORE }
+    sc_lookup(channel, ts, true, doc)
+}
+
+priv fn sc_key_thread(key: str, channel: str) -> str {
+    if key.len() > 256 { return "" }
+    let offset = match parse_conversation_key_text(.Some(key.clone())) {
+        .Some(agent) => agent_key_prefix_text(agent).len(),
+        .None => 0
+    }
+    // The tenancy parser restricts both IDs; the suffix must match exactly.
+    let suffix = key[offset..key.len()]
+    let prefix = "${channel}:"
+    if !suffix.starts_with(prefix) { return "" }
+    let ts = suffix[prefix.len()..suffix.len()].clone()
+    if sc_timestamp(ts) { ts } else { "" }
+}
+
+priv fn sc_interaction(doc: std.json.Value) -> str {
+    let channel = ca_field_string(doc, "channel") ?? ""
+    if (ca_field_string(doc, "type") ?? "") != "block_actions" || !sc_channel(channel) ||
+        (ca_field_number(doc, "actions") ?? 0.0) != 1.0 { return SC_IGNORE }
+    let .Some(id) = ca_field_string(doc, "id") else { return SC_BAD }
+    if id != WA_ACTION {
+        match id {
+            "oc_perm_once" | "oc_perm_always" | "oc_perm_reject" | "oc_perm_inspect" |
+            "oc_perm_tools" | "form_answer" | "form_cancel" => {},
+            _ => { return SC_IGNORE }
+        }
+    }
+    if !ca_truthy_field(doc, "hasValue") { return SC_IGNORE }
+    if !ca_truthy_field(doc, "embedded") { return SC_BAD }
+    if ca_opt_field(doc, "embeddedChannel").is_some() && (ca_field_string(doc, "embeddedChannel") ?? "") != channel { return SC_BAD }
+    let key_ts = sc_key_thread(ca_field_string(doc, "key") ?? "", channel)
+    if ca_opt_field(doc, "key").is_some() && key_ts == "" { return SC_BAD }
+    let ts = ca_field_string(doc, "thread") ?? key_ts
+    if ca_opt_field(doc, "thread").is_some() && ca_field_string(doc, "thread").is_none() { return SC_BAD }
+    if ts == "" && ca_opt_field(doc, "thread").is_none() { return SC_IGNORE }
+    if !sc_timestamp(ts) || (key_ts != "" && ts != key_ts) { return SC_BAD }
+    sc_lookup(channel, ts, false, doc)
+}
+
+priv fn sc_after_lookup(doc: std.json.Value) -> str {
+    let .Some(owned) = ca_field_bool(doc, "owned") else { return SC_FAIL }
+    if owned { return SC_OK }
+    if !ca_truthy_field(doc, "mayClaim") || (ca_field_string(doc, "newThreads") ?? "") != "true" { return SC_LEGACY }
+    let ts = ca_field_string(doc, "threadTs") ?? ""
+    let start = ca_field_string(doc, "startTS") ?? ""
+    if !sc_timestamp(ts) || !sc_timestamp(start) { return SC_FAIL }
+    // No leading zeros, exactly six fractional digits. Length orders seconds
+    // across widths; equal widths sort chronologically down to the microsecond.
+    if ts.len() < start.len() || (ts.len() == start.len() && ts < start) { return SC_LEGACY }
+    r#"{"action":"claim"}"#
+}
+
+priv fn sc_plan(doc: std.json.Value) -> str {
+    match ca_field_string(doc, "step") ?? "" {
+        "gate" => {
+            let mode = ca_field_string(doc, "newThreads") ?? ""
+            if ca_field_string(doc, "target").is_none() || ca_field_string(doc, "channel") != ca_field_string(doc, "target") || (mode != "true" && mode != "false") { return SC_FAIL }
+            if (ca_field_number(doc, "bytes") ?? 262145.0) > 262144.0 { return SC_BAD }
+            match ca_field_string(doc, "kind") ?? "" {
+                "events" => r#"{"action":"events"}"#,
+                "interactivity" => r#"{"action":"interactivity"}"#,
+                _ => SC_BAD
+            }
+        },
+        "events" => sc_event(doc),
+        "interactivity" => sc_interaction(doc),
+        "lookup" => sc_after_lookup(doc),
+        "claim" => if ca_field_bool(doc, "owned") ?? false { SC_OK } else { SC_FAIL },
+        _ => ""
+    }
+}
+
+@export("slack_canary_plan")
+pub fn wasm_slack_canary_plan(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let plan = sc_plan(doc)
+    if plan == "" { return -2 }
+    write_text(plan, mut out)
+}

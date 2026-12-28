@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { backend } from "../src/blood/backend"
 import { fakeClient, type ClientOptions } from "./fixtures/runtime-quiescence"
 import {
   proveRuntimeQuiescence,
@@ -99,4 +100,63 @@ describe("proveRuntimeQuiescence", () => {
     await expect(proveRuntimeQuiescence({ client, sessionID: " ", getRuntimeGeneration: async () => "gen" }))
       .rejects.toThrow("session id is required")
   })
+})
+
+test("quiescence timeout matches Math.min before validation, including infinities and fractions", () => {
+  for (const timeout of [undefined, NaN, Infinity, -Infinity, -1, -0, 0, Number.MIN_VALUE, 0.75, 1, 9999.9, 10000, 10001]) {
+    const expected = Math.min(timeout ?? 10000, 10000)
+    expect(backend.runtimeQuiescenceTimeout(timeout)).toBe(Number.isFinite(expected) && expected > 0 ? expected : 0)
+  }
+})
+
+test("quiescence preserves proof order, original evidence and canonical digests", async () => {
+  const context = [{ z: 1, ignored: undefined, a: [undefined, Infinity, "synthetic"] }]
+  const { client } = fakeClient({ context, permissions: { data: [{ sessionID: "other" }] } })
+  const result = await proveRuntimeQuiescence({ client, sessionID: "ses_1", getRuntimeGeneration: async () => " gen " })
+  expect(Object.is(result.context, context)).toBe(true)
+  expect(Object.keys(result.proof)).toEqual([
+    "sessionID", "runtimeGeneration", "contextDigest", "waited", "inboxEmpty", "permissionsEmpty", "formsEmpty",
+  ])
+  expect(result.proof.contextDigest).toBe("d163d1895441be5e24c920866fe24f3c0189f21cc232739e31feb3579c687a95")
+  expect(result.digest).toBe("295f347c9e2ba08b3eac03a4918124e0333fe377e96923216441f8576e816191")
+})
+
+test("quiescence stops at the first invalid record and preserves exact errors", async () => {
+  const form = { sessionID: "ses_1", id: "first" }
+  const cases: [ClientOptions, string, string][] = [
+    [{ context: {} }, "context", "session context was unreadable"],
+    [{ inbox: {} }, "inbox", "session inbox was unreadable"],
+    [{ permissions: {} }, "permissions", "pending permissions were unreadable"],
+    [{ permissions: { data: [null, form] } }, "permissions", "pending permission record was unreadable"],
+    [{ permissions: { data: [form, null] } }, "permissions", "session has a pending permission request"],
+    [{ forms: {} }, "forms.list", "session forms were unreadable"],
+    [{ forms: [null, form] }, "forms.list", "session form record was unreadable"],
+    [{ forms: [form, null], formDetails: { first: { ...form, state: { status: "other" } } } },
+      "forms.get:first", "session form status was unreadable"],
+    [{ forms: [form, null], formDetails: { first: { ...form, state: { status: "pending" } } } },
+      "forms.get:first", "session has a pending form"],
+  ]
+  for (const [options, last, message] of cases) {
+    const { client, calls } = fakeClient(options)
+    await expect(proveRuntimeQuiescence({ client, sessionID: "ses_1", getRuntimeGeneration: async () => "g" }))
+      .rejects.toThrow(new RuntimeQuiescenceError(message))
+    expect(calls.at(-1)).toBe(last)
+  }
+})
+
+test("cancellation takes precedence over the native failure and a pre-abort still starts the generation read", async () => {
+  const { client, calls } = fakeClient()
+  const controller = new AbortController()
+  controller.abort()
+  let reads = 0
+  await expect(proveRuntimeQuiescence({
+    client, sessionID: "ses_1", signal: controller.signal,
+    getRuntimeGeneration: async () => { reads++; return "g" },
+  })).rejects.toThrow("quiescence check timed out or was cancelled")
+  expect(reads).toBe(1)
+  expect(calls).toEqual([])
+
+  const known = new RuntimeQuiescenceError("known error")
+  const getRuntimeGeneration = async () => { throw known }
+  await expect(proveRuntimeQuiescence({ client, sessionID: "ses_1", getRuntimeGeneration })).rejects.toBe(known)
 })

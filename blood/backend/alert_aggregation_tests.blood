@@ -1,0 +1,207 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/alert_aggregation.blood.
+
+priv fn aat_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { alert_aggregation_constants_abi(mut out) }
+    else if kind == "limit" { alert_source_limit_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "limit-message" { alert_source_limit_message_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "response-error" { alert_source_response_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "values" { alert_source_values_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacy" { alert_source_legacy_sources_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "concurrency" { alert_source_concurrency_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "aggregate" { alert_source_aggregate_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "alert aggregation constants match the capped fan-out policy" {
+    assert aat_out("constants", "") ==
+        r#"{"sourceLimit":100.0,"sourceConcurrency":8.0,"legacySettingsName":"global"}"#
+}
+
+test "alert source limit decision and message format are exact" {
+    assert aat_out("limit", r#"{"agentCount":0}"#) == r#"{"ok":true,"error":""}"#
+    assert aat_out("limit", r#"{"agentCount":100}"#) == r#"{"ok":true,"error":""}"#
+    assert aat_out("limit", r#"{"agentCount":101}"#) ==
+        r#"{"ok":false,"error":"alert fan-out is capped at 100 agents; 101 are registered"}"#
+    assert aat_out("limit", r#"{"agentCount":250}"#) ==
+        r#"{"ok":false,"error":"alert fan-out is capped at 100 agents; 250 are registered"}"#
+    assert aat_out("limit-message", r#"{"agentCount":3}"#) ==
+        r#"{"error":"alert fan-out is capped at 100 agents; 3 are registered"}"#
+    for bad in ["{", "", "[]", "null", "{}", r#"{"agentCount":"5"}"#, r#"{"agentCount":null}"#] {
+        assert aat_out("limit", bad) == "REFUSED:-2"
+        assert aat_out("limit-message", bad) == "REFUSED:-2"
+    }
+}
+
+test "alert source response error formats path and status" {
+    assert aat_out("response-error", r#"{"path":"/metrics","status":503}"#) ==
+        r#"{"error":"/metrics responded 503"}"#
+    assert aat_out("response-error", r#"{"path":"/usage/today","status":404}"#) ==
+        r#"{"error":"/usage/today responded 404"}"#
+    for bad in ["{", "null", "[]", r#"{"path":"/metrics"}"#, r#"{"status":500}"#] {
+        assert aat_out("response-error", bad) == "REFUSED:-2"
+    }
+}
+
+test "alert source concurrency defaults and clamps like Math.max(1, Math.floor(x))" {
+    for input in ["{}", r#"{"concurrency":null}"#] {
+        assert aat_out("concurrency", input) == r#"{"value":8.0}"#
+    }
+    assert aat_out("concurrency", r#"{"concurrency":0}"#) == r#"{"value":1.0}"#
+    assert aat_out("concurrency", r#"{"concurrency":-5}"#) == r#"{"value":1.0}"#
+    assert aat_out("concurrency", r#"{"concurrency":0.9}"#) == r#"{"value":1.0}"#
+    assert aat_out("concurrency", r#"{"concurrency":1}"#) == r#"{"value":1.0}"#
+    assert aat_out("concurrency", r#"{"concurrency":2.9}"#) == r#"{"value":2.0}"#
+    assert aat_out("concurrency", r#"{"concurrency":8}"#) == r#"{"value":8.0}"#
+    assert aat_out("concurrency", r#"{"concurrency":64}"#) == r#"{"value":64.0}"#
+    for bad in ["{", "null", "[]", r#"{"concurrency":"2"}"#, r#"{"concurrency":false}"#] {
+        assert aat_out("concurrency", bad) == "REFUSED:-2"
+    }
+}
+
+test "alert source values validate metricsRecord and amount with error precedence" {
+    assert aat_out("values", r#"{"metrics":{},"usage":{},"settings":{}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{},"spendUSD":0,"budgetUSD":0}"#
+    assert aat_out("values", r#"{"metrics":{"metrics":{"turn.failed":2,"container.recycled":0}},"usage":{"costUSD":1.5},"settings":{"dailyBudgetUSD":10}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{"turn.failed":2,"container.recycled":0},"spendUSD":1.5,"budgetUSD":10}"#
+    assert aat_out("values", r#"{"metrics":{"metrics":{}},"usage":{"costUSD":null},"settings":{"dailyBudgetUSD":null}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{},"spendUSD":0,"budgetUSD":0}"#
+    // Metrics field missing on an object payload is undefined -> {}.
+    assert aat_out("values", r#"{"metrics":{},"usage":{},"settings":{}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{},"spendUSD":0,"budgetUSD":0}"#
+    // Payload primitives have undefined properties, not thrown access.
+    assert aat_out("values", r#"{"metrics":5,"usage":"x","settings":true}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{},"spendUSD":0,"budgetUSD":0}"#
+
+    let metrics_error = r#"{"ok":false,"error":"metrics payload is not an object","throwTarget":""}"#
+    for input in [
+        r#"{"metrics":{"metrics":null},"usage":{},"settings":{}}"#,
+        r#"{"metrics":{"metrics":[]},"usage":{},"settings":{}}"#,
+        r#"{"metrics":{"metrics":false},"usage":{},"settings":{}}"#,
+        r#"{"metrics":{"metrics":"x"},"usage":{},"settings":{}}"#,
+    ] {
+        assert aat_out("values", input) == metrics_error
+    }
+    assert aat_out("values", r#"{"metrics":{"metrics":{"turn.failed":-5}},"usage":{},"settings":{}}"#) ==
+        r#"{"ok":false,"error":"metric turn.failed is not a finite nonnegative number","throwTarget":""}"#
+    for bad_counter in ["null", "false", "\"2\"", "[]", "{}", r#"{"__aboiteauNonFiniteNumber__":true}"#] {
+        assert aat_out("values", "{\"metrics\":{\"metrics\":{\"x\":${bad_counter},\"y\":1}},\"usage\":{},\"settings\":{}}") ==
+            r#"{"ok":false,"error":"metric x is not a finite nonnegative number","throwTarget":""}"#
+    }
+    // Metrics validation wins over later invalid or null usage/settings.
+    assert aat_out("values", r#"{"metrics":{"metrics":{"x":-1}},"usage":null,"settings":null}"#) ==
+        r#"{"ok":false,"error":"metric x is not a finite nonnegative number","throwTarget":""}"#
+    assert aat_out("values", r#"{"metrics":{},"usage":{"costUSD":-1},"settings":null}"#) ==
+        r#"{"ok":false,"error":"costUSD is not a finite nonnegative number","throwTarget":""}"#
+    assert aat_out("values", r#"{"metrics":{},"usage":{"costUSD":1},"settings":{"dailyBudgetUSD":-2}}"#) ==
+        r#"{"ok":false,"error":"dailyBudgetUSD is not a finite nonnegative number","throwTarget":""}"#
+    for bad_amount in ["false", "\"1\"", "[]", "{}"] {
+        assert aat_out("values", "{\"metrics\":{},\"usage\":{\"costUSD\":${bad_amount}},\"settings\":{}}") ==
+            r#"{"ok":false,"error":"costUSD is not a finite nonnegative number","throwTarget":""}"#
+        assert aat_out("values", "{\"metrics\":{},\"usage\":{},\"settings\":{\"dailyBudgetUSD\":${bad_amount}}}") ==
+            r#"{"ok":false,"error":"dailyBudgetUSD is not a finite nonnegative number","throwTarget":""}"#
+    }
+
+    // Null/undefined payload property access is a TS TypeError target.
+    assert aat_out("values", r#"{"metrics":null,"usage":{},"settings":{}}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"metrics"}"#
+    assert aat_out("values", r#"{"usage":{},"settings":{}}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"metrics"}"#
+    assert aat_out("values", r#"{"metrics":{},"usage":null,"settings":{}}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"usage"}"#
+    assert aat_out("values", r#"{"metrics":{},"settings":{}}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"usage"}"#
+    assert aat_out("values", r#"{"metrics":{},"usage":{},"settings":null}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"settings"}"#
+    assert aat_out("values", r#"{"metrics":{},"usage":{}}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"settings"}"#
+
+    for bad in ["{", "", "[]", "null", "1"] {
+        assert aat_out("values", bad) == "REFUSED:-2"
+    }
+}
+
+test "alert legacy sources default nullish fields and preserve raw values" {
+    assert aat_out("legacy", r#"{"metrics":{},"usage":{},"settings":{}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{},"spendUSD":0,"budgetUSD":0,"sources":["global"],"failures":[],"rejectedAgents":0,"residual":[]}"#
+    assert aat_out("legacy", r#"{"metrics":{"metrics":{"turn.failed":100}},"usage":{"costUSD":99},"settings":{"dailyBudgetUSD":1000}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{"turn.failed":100},"spendUSD":99,"budgetUSD":1000,"sources":["global"],"failures":[],"rejectedAgents":0,"residual":[]}"#
+    // Legacy reads are not validated: negative/raw values pass through unchanged.
+    assert aat_out("legacy", r#"{"metrics":{"metrics":{"turn.failed":-5}},"usage":{"costUSD":-1},"settings":{"dailyBudgetUSD":null}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{"turn.failed":-5},"spendUSD":-1,"budgetUSD":0,"sources":["global"],"failures":[],"rejectedAgents":0,"residual":[]}"#
+    // Primitive bodies have no properties -> defaults; false/empty are non-nullish.
+    assert aat_out("legacy", r#"{"metrics":"x","usage":true,"settings":5}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{},"spendUSD":0,"budgetUSD":0,"sources":["global"],"failures":[],"rejectedAgents":0,"residual":[]}"#
+    assert aat_out("legacy", r#"{"metrics":{"metrics":false},"usage":{"costUSD":""},"settings":{"dailyBudgetUSD":0}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":false,"spendUSD":"","budgetUSD":0,"sources":["global"],"failures":[],"rejectedAgents":0,"residual":[]}"#
+    assert aat_out("legacy", r#"{"metrics":{"metrics":null},"usage":{"costUSD":null},"settings":{"dailyBudgetUSD":null}}"#) ==
+        r#"{"ok":true,"error":"","throwTarget":"","metrics":{},"spendUSD":0,"budgetUSD":0,"sources":["global"],"failures":[],"rejectedAgents":0,"residual":[]}"#
+
+    // Property access order: metrics then usage then settings.
+    assert aat_out("legacy", r#"{"metrics":null,"usage":null,"settings":null}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"metrics"}"#
+    assert aat_out("legacy", r#"{"usage":null,"settings":null}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"metrics"}"#
+    assert aat_out("legacy", r#"{"metrics":{},"usage":null,"settings":null}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"usage"}"#
+    assert aat_out("legacy", r#"{"metrics":{},"settings":null}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"usage"}"#
+    assert aat_out("legacy", r#"{"metrics":{},"usage":{},"settings":null}"#) ==
+        r#"{"ok":false,"error":"","throwTarget":"settings"}"#
+    for bad in ["{", "", "[]", "null", "1"] {
+        assert aat_out("legacy", bad) == "REFUSED:-2"
+    }
+}
+
+test "alert source aggregation sums readable reads in agent order and records failures" {
+    let read_a = r#"{"agent":{"tenantID":"t1","agentID":"a"},"settings":"tenant:t1:agent:a","values":{"metrics":{"turn.failed":2,"settlement.expired":1},"spendUSD":1.5,"budgetUSD":10}}"#
+    let read_b = r#"{"agent":{"tenantID":"t2","agentID":"b"},"settings":"tenant:t2:agent:b","values":{"metrics":{"turn.failed":3,"container.recycled":4},"spendUSD":0.25,"budgetUSD":5}}"#
+    let failed = r#"{"agent":{"tenantID":"t1","agentID":"bad"},"settings":"tenant:t1:agent:bad","error":"A unavailable"}"#
+    let input = "{\"reads\":[${read_a},${failed},${read_b}],\"rejectedAgents\":2}"
+    assert aat_out("aggregate", input) ==
+        r#"{"metrics":{"turn.failed":5,"settlement.expired":1,"container.recycled":4},"spendUSD":1.75,"budgetUSD":15,"sources":["tenant:t1:agent:a","tenant:t2:agent:b"],"failures":[{"agent":{"tenantID":"t1","agentID":"bad"},"settings":"tenant:t1:agent:bad","error":"A unavailable"}],"rejectedAgents":2,"residual":["global"]}"#
+
+    // Failure-only reads keep empty totals and failure order.
+    let failed_b = r#"{"agent":{"tenantID":"t2","agentID":"b"},"settings":"tenant:t2:agent:b","error":"B unavailable"}"#
+    assert aat_out("aggregate", "{\"reads\":[${failed},${failed_b}],\"rejectedAgents\":1}") ==
+        r#"{"metrics":{},"spendUSD":0,"budgetUSD":0,"sources":[],"failures":[{"agent":{"tenantID":"t1","agentID":"bad"},"settings":"tenant:t1:agent:bad","error":"A unavailable"},{"agent":{"tenantID":"t2","agentID":"b"},"settings":"tenant:t2:agent:b","error":"B unavailable"}],"rejectedAgents":1,"residual":["global"]}"#
+
+    // Empty reads still report the strict residual and rejected count.
+    assert aat_out("aggregate", r#"{"reads":[],"rejectedAgents":0}"#) ==
+        r#"{"metrics":{},"spendUSD":0,"budgetUSD":0,"sources":[],"failures":[],"rejectedAgents":0,"residual":["global"]}"#
+
+    // Repeating a metric updates in place and preserves first-seen key order.
+    let duplicate = r#"{"agent":{"tenantID":"t1","agentID":"a"},"settings":"s1","values":{"metrics":{"z":1,"a":2},"spendUSD":0,"budgetUSD":0}}"#
+    let duplicate2 = r#"{"agent":{"tenantID":"t1","agentID":"b"},"settings":"s2","values":{"metrics":{"a":3,"m":4},"spendUSD":0,"budgetUSD":0}}"#
+    assert aat_out("aggregate", "{\"reads\":[${duplicate},${duplicate2}],\"rejectedAgents\":0}") ==
+        r#"{"metrics":{"z":1,"a":5,"m":4},"spendUSD":0,"budgetUSD":0,"sources":["s1","s2"],"failures":[],"rejectedAgents":0,"residual":["global"]}"#
+
+    for bad in [
+        "{", "", "[]", "null",
+        r#"{"reads":[]}"#,
+        r#"{"rejectedAgents":0}"#,
+        r#"{"reads":{},"rejectedAgents":0}"#,
+        r#"{"reads":[null],"rejectedAgents":0}"#,
+        r#"{"reads":[{}],"rejectedAgents":0}"#,
+        r#"{"reads":[{"agent":{"tenantID":"t","agentID":"a"}}],"rejectedAgents":0}"#,
+        r#"{"reads":[{"agent":{"tenantID":"t","agentID":"a"},"settings":"s"}],"rejectedAgents":0}"#,
+        r#"{"reads":[{"agent":{"tenantID":"t","agentID":"a"},"settings":"s","error":5}],"rejectedAgents":0}"#,
+        r#"{"reads":[{"agent":{"tenantID":"t","agentID":"a"},"settings":"s","values":{"metrics":{},"spendUSD":0}}],"rejectedAgents":0}"#,
+        r#"{"reads":[{"agent":{"tenantID":"t","agentID":"a"},"settings":"s","values":{"metrics":{"x":"1"},"spendUSD":0,"budgetUSD":0}}],"rejectedAgents":0}"#,
+    ] {
+        assert aat_out("aggregate", bad) == "REFUSED:-2"
+    }
+    // A read with an error key is a failure even when other fields are absent.
+    assert aat_out("aggregate", r#"{"reads":[{"agent":{"tenantID":"t","agentID":"a"},"settings":"s","error":"boom"}],"rejectedAgents":0}"#) ==
+        r#"{"metrics":{},"spendUSD":0,"budgetUSD":0,"sources":[],"failures":[{"agent":{"tenantID":"t","agentID":"a"},"settings":"s","error":"boom"}],"rejectedAgents":0,"residual":["global"]}"#
+}
+
+test "alert aggregation ABI returns -1 for a too-small output buffer" {
+    let small: [u8; 4] = [0; 4]
+    assert alert_source_limit_abi(std.bytes.of_str(r#"{"agentCount":101}"#), mut small) == -1
+    assert alert_source_concurrency_abi(std.bytes.of_str(r#"{"concurrency":2}"#), mut small) == -1
+}

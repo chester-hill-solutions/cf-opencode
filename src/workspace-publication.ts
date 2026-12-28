@@ -1,8 +1,9 @@
+import { turnsBackend as backend } from "./blood/api-turns"
 import { readPublicGitHead } from "./public-git-refs"
-import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "./workspace-revision"
+import type { WorkspaceRevisionSelection } from "./workspace-revision"
 import {
-  invalidPublication as invalid, PUBLICATION_COMMIT as COMMIT, PUBLICATION_PULL_URL as PULL_URL, PUBLICATION_UUID as UUID,
-  publicationBoolean as booleanField, publicationInteger as integerField, publicationString as stringField,
+  invalidPublication as invalid, PUBLICATION_PULL_URL as PULL_URL, publicationInteger as integerField,
+  PUBLICATION_COMMIT as COMMIT, PUBLICATION_UUID as UUID, publicationString as stringField,
   isDraftRejectionStatus, WorkspacePublicationError, type DraftRejectionStatus, type PullRequest,
 } from "./workspace-publication-contract"
 
@@ -24,45 +25,34 @@ export interface PublicationRequest {
   resolveDraftRejection?: true
 }
 
-const MAX_TITLE = 200
-const MAX_BODY = 4000
-
-/** A publish request. `requestID` makes a retry the same publication. */
+/** A publish request. `requestID` makes a retry the same publication.
+ * Validation runs in blood/backend/workspace_publication.blood. */
 export function parsePublicationRequest(value: unknown): PublicationRequest {
-  if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
-  const body = value as Record<string, unknown>
-  if (Object.keys(body).some((key) => !["requestID", "revision", "title", "body", "resolveDraftRejection"].includes(key))) invalid()
-  const request: PublicationRequest = { requestID: stringField(body.requestID, UUID) }
-  if ("resolveDraftRejection" in body) return parseDraftResolution(body, request)
-  if (body.revision !== undefined) {
-    try { request.revision = parseWorkspaceRevision(body.revision) } catch { invalid() }
+  if (value && typeof value === "object" && "resolveDraftRejection" in value) {
+    return parseDraftResolution(value)
   }
-  if (body.title !== undefined) request.title = text(body.title, MAX_TITLE, "title")
-  if (body.body !== undefined) request.body = text(body.body, MAX_BODY, "body")
+  const result = backend.parsePublicationRequest(value)
+  if (!result.ok || result.requestID === undefined) {
+    throw new WorkspacePublicationError("INVALID_PUBLICATION", result.message)
+  }
+  const request: PublicationRequest = { requestID: result.requestID }
+  if (result.revision !== undefined) request.revision = result.revision
+  if (result.title !== undefined) request.title = result.title
+  if (result.body !== undefined) request.body = result.body
   return request
 }
 
-function parseDraftResolution(body: Record<string, unknown>, request: PublicationRequest): PublicationRequest {
-  if (body.resolveDraftRejection !== true || Object.keys(body).length !== 2) invalid()
-  return { ...request, resolveDraftRejection: true }
-}
-
-function text(value: unknown, max: number, field: string): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > max) {
-    throw new WorkspacePublicationError("INVALID_PUBLICATION", `${field} must be 1–${max} characters.`)
-  }
-  return value
+function parseDraftResolution(value: { resolveDraftRejection: unknown }): PublicationRequest {
+  if (Array.isArray(value) || value.resolveDraftRejection !== true || Object.keys(value).length !== 2 ||
+      !("requestID" in value) || !Object.hasOwn(value, "requestID") || !Object.hasOwn(value, "resolveDraftRejection")) invalid()
+  return { requestID: stringField(value.requestID, UUID), resolveDraftRejection: true }
 }
 
 /** `owner/repo` from a canonical GitHub URL; the binding already validated it. */
 export function repositoryIdentity(repository: string): { owner: string; repo: string } {
-  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)$/.exec(repository)
-  const owner = match?.[1]
-  const repo = match?.[2]
-  if (owner === undefined || repo === undefined) {
-    throw new WorkspacePublicationError("INVALID_PUBLICATION", "The bound repository is not a GitHub repository.")
-  }
-  return { owner, repo }
+  const result = backend.publicationRepositoryIdentity(repository)
+  if (!result.ok) throw new WorkspacePublicationError("INVALID_PUBLICATION", result.message)
+  return { owner: result.owner, repo: result.repo }
 }
 
 interface PullLookup {
@@ -75,27 +65,9 @@ interface PullLookup {
 }
 
 function githubPull(value: unknown, lookup: PullLookup): PullRequest {
-  const raw = value as Record<string, unknown> | null
-  if (!raw || typeof raw !== "object") {
-    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected pull request.")
-  }
-  try {
-    const pull = { number: integerField(raw.number, 1), url: stringField(raw.html_url, PULL_URL), draft: booleanField(raw.draft) }
-    if (lookup.expected) verifyPullIdentity(raw, lookup, pull)
-    return pull
-  } catch {
-    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected pull request.")
-  }
-}
-
-function verifyPullIdentity(raw: Record<string, unknown>, lookup: PullLookup, pull: PullRequest) {
-  const head = referenceRecord(raw.head), base = referenceRecord(raw.base)
-  const name = `${lookup.owner}/${lookup.repo}`.toLowerCase()
-  const repository = (branch: Record<string, unknown>) => stringField(referenceRecord(branch.repo).full_name).toLowerCase()
-  if (head.sha !== lookup.expected?.commit || head.ref !== lookup.branch || base.ref !== lookup.expected?.baseBranch ||
-    repository(head) !== name || repository(base) !== name || pull.url.toLowerCase() !== `https://github.com/${name}/pull/${pull.number}`) {
-    throw new Error("Unexpected pull request identity")
-  }
+  const result = backend.githubPull({ pull: value, owner: lookup.owner, repo: lookup.repo, branch: lookup.branch, expected: lookup.expected })
+  if (!result.ok) throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", result.message)
+  return { number: result.number, url: result.url, draft: result.draft }
 }
 
 async function github(fetcher: typeof fetch, token: string | undefined, path: string, init: RequestInit = {}): Promise<Response> {
@@ -123,25 +95,10 @@ function referenceRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
-function branchReference(value: unknown, prefix: string): { ref: string; sha: string } {
-  const { ref, object } = referenceRecord(value)
-  const { type, sha } = referenceRecord(object)
-  if (typeof ref !== "string" || !ref.startsWith(prefix) || type !== "commit" ||
-      typeof sha !== "string" || !COMMIT.test(sha)) throw unexpectedReferences()
-  return { ref, sha }
-}
-
 function matchingBranch(matches: unknown, branch: string): string | null {
-  if (!Array.isArray(matches)) throw unexpectedReferences()
-  const exact = `refs/heads/${branch}`
-  let head: string | null = null
-  for (const match of matches) {
-    const { ref, sha } = branchReference(match, exact)
-    if (ref !== exact) continue
-    if (head !== null) throw unexpectedReferences()
-    head = sha
-  }
-  return head
+  const result = backend.matchingBranch(matches, branch)
+  if (!result.ok) throw unexpectedReferences()
+  return result.present ? result.sha : null
 }
 
 /** Read the exact working ref. Public Git transport avoids the shared anonymous REST quota. */

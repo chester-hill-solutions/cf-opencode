@@ -1,41 +1,20 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { randomUUID } from "node:crypto"
+import { binding, graph } from "./workspace-check-snapshot-fixture"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, appendFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID, WorkspaceCheckSnapshotError, WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits,
-  type WorkspaceCheckSnapshot, type WorkspaceCheckGitObject,
+  verifyWorkspaceCheckSnapshot, WorkspaceCheckGraph, workspaceCheckObjectOID, WorkspaceCheckSnapshotError, WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits,
 } from "../src/workspace-check-snapshot"
 import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
 import {
   invokeWorkspaceCheckSnapshot, readWorkspaceCheckBaseHead, readWorkspaceCheckBaseSnapshot,
   readWorkspaceCheckHead, readWorkspaceCheckSnapshot, workspaceCheckSnapshotInput,
 } from "../workspace-check-snapshot"
-import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream } from "../src/workspace-check-stream"
 
 const cleanups: Array<() => void> = []
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup() })
-const bytes = (value: string) => new TextEncoder().encode(value)
-const binding = (baseCommit: string): WorkspaceRepositoryReceipt => ({ schemaVersion: 1, bindingID: randomUUID(), repository: "https://github.com/example/snapshot", baseBranch: "main", workingBranch: "aboiteau/check", status: "bound", baseCommit })
-
-async function graph(entries: Array<{ name: string | Uint8Array; content: string | Uint8Array; mode?: string }>, algorithm: "SHA-1" | "SHA-256" = "SHA-1"): Promise<WorkspaceCheckSnapshot> {
-  const objects = new Map<string, WorkspaceCheckGitObject>()
-  const store = async (type: WorkspaceCheckGitObject["type"], content: Uint8Array) => {
-    const oid = await workspaceCheckObjectOID(type, content, algorithm)
-    objects.set(oid, { oid, type, contentBase64: Buffer.from(content).toString("base64") })
-    return oid
-  }
-  const parts: Buffer[] = []
-  for (const entry of entries) {
-    const id = await store("blob", typeof entry.content === "string" ? bytes(entry.content) : entry.content)
-    parts.push(Buffer.from(`${entry.mode ?? "100644"} `), Buffer.from(entry.name), Buffer.from([0]), Buffer.from(id, "hex"))
-  }
-  const tree = await store("tree", Buffer.concat(parts))
-  const commit = await store("commit", bytes(`tree ${tree}\nauthor Fixture <fixture@example.invalid> 0 +0000\ncommitter Fixture <fixture@example.invalid> 0 +0000\n\nfixture\n`))
-  return { schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", workspaceRepository: binding(commit), commit, tree, objects: [...objects.values()] }
-}
 
 function repository() {
   const root = mkdtempSync(join(tmpdir(), "aboiteau-check-snapshot-"))
@@ -61,6 +40,34 @@ function repository() {
 }
 
 describe("cryptographic committed snapshot graph", () => {
+  test("stream graph validates metadata before reading bytes and preserves entry order", async () => {
+    const input = await graph([{ name: "z", content: "same" }, { name: "a", content: "same", mode: "100755" }], "SHA-256")
+    const reader = new WorkspaceCheckGraph(input)
+    const unread = { get contentBase64(): string { throw new Error("unexpected content read") } }
+    for (const oid of ["a".repeat(40), "A".repeat(64), "a".repeat(65)]) {
+      expect(() => reader.add({ oid, type: "blob", get contentBase64() { return unread.contentBase64 } })).toThrow(WorkspaceCheckSnapshotError)
+    }
+    expect(() => reader.add({ oid: input.commit, type: "tag", get contentBase64() { return unread.contentBase64 } })).toThrow(WorkspaceCheckSnapshotError)
+    for (const object of input.objects) expect(reader.add(object)).toEqual(object)
+    expect(() => reader.add(input.objects[0])).toThrow(WorkspaceCheckSnapshotError)
+    expect(reader.finish().files.map(file => file.path)).toEqual(["z", "a"])
+  })
+
+  test("stream graph distinguishes malformed commit UTF-8 from invalid links", async () => {
+    const input = await graph([])
+    const data = Uint8Array.of(255, 10)
+    const commit = await workspaceCheckObjectOID("commit", data, "SHA-1")
+    const reader = new WorkspaceCheckGraph({ ...input, commit })
+    reader.add({ oid: commit, type: "commit", contentBase64: Buffer.from(data).toString("base64") })
+    expect(() => reader.finish()).toThrow(TypeError)
+    for (const target of ["../file", "file/..", ".git", "missing/../file", Uint8Array.of(255)]) {
+      const linked = await graph([{ name: "file", content: "" }, { name: "link", mode: "120000", content: target }])
+      const links = new WorkspaceCheckGraph(linked)
+      for (const object of linked.objects) links.add(object)
+      expect(() => links.finish()).toThrow(WorkspaceCheckSnapshotError)
+    }
+  })
+
   test("streams a blob above the old limit and preserves the canonical digest across split frames", async () => {
     const input = await graph([{ name: "large.bin", content: new Uint8Array(3 * 1024 * 1024).fill(173) }])
     const snapshot = await verifyWorkspaceCheckSnapshot(input)
@@ -98,10 +105,12 @@ describe("cryptographic committed snapshot graph", () => {
 
   test("rejects substituted object bytes, missing objects and unreachable history/data", async () => {
     const input = await graph([{ name: "test.ts", content: "source" }])
-    const blob = input.objects.find(item => item.type === "blob")!
+    const blob = input.objects.find(item => item.type === "blob")
+    if (!blob) throw new Error("missing fixture blob")
     await expect(verifyWorkspaceCheckSnapshot({ ...input, objects: input.objects.map(item => item === blob ? { ...item, contentBase64: "dGFtcGVy" } : item) })).rejects.toThrow()
     await expect(verifyWorkspaceCheckSnapshot({ ...input, objects: input.objects.filter(item => item !== blob) })).rejects.toThrow()
-    const extra = (await graph([{ name: "unreachable", content: "not in selected commit" }])).objects.find(item => item.type === "blob")!
+    const extra = (await graph([{ name: "unreachable", content: "not in selected commit" }])).objects.find(item => item.type === "blob")
+    if (!extra) throw new Error("missing unreachable fixture blob")
     await expect(verifyWorkspaceCheckSnapshot({ ...input, objects: [...input.objects, extra] })).rejects.toThrow()
   })
 
@@ -301,4 +310,22 @@ describe("bounded agent Git reader", () => {
     await expect(readWorkspaceCheckBaseSnapshot(f.root, f.receipt)).rejects.toThrow()
     expect(f.run(["rev-parse", "HEAD"])).toBe(head)
   })
+})
+
+test("Stow rejects cycles before rereading and checks revision identity before files", async () => {
+  const snapshot = await graph([{ name: "base", content: "tracked" }])
+  const { workspaceRepository } = await verifyWorkspaceCheckSnapshot(snapshot)
+  const calls: string[] = []
+  const source = new StowWorkspaceCheckSource({
+    head: async () => "a",
+    base: async () => ({ revisionID: "base", snapshot }),
+    read: async id => {
+      calls.push(id)
+      if (id === "bad") return { revisionID: "other", parentRevision: null, get files(): never { throw Error("unexpected files") } }
+      return { revisionID: id, parentRevision: id === "a" ? "b" : "a", files: [] }
+    },
+  })
+  await expect(source.head(workspaceRepository)).rejects.toThrow("Workspace check history does not reach its imported Git base within the limit")
+  await expect(source.snapshot("bad", workspaceRepository)).rejects.toThrow("Stow returned a different revision")
+  expect(calls).toEqual(["a", "b", "bad"])
 })

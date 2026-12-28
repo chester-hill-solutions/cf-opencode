@@ -1,0 +1,179 @@
+namespace aboiteau.backend
+
+// Pure session-host selection, wiring, payload and receipt policy from
+// src/conversation/session-host.ts.
+//
+// Embedded vs native host selection, availability/wiring decisions, ordered
+// prepare/submit effect plans, native prompt payload construction (delivery,
+// message id, default source and field order) and receipt validation with the
+// exact acknowledgement error live here. TypeScript keeps the OpenCode
+// harness/client calls, accounting-policy verification, repository-import
+// preparation, error classes/throw mapping and async orchestration. This
+// module reuses conversation_admissions.blood JSON/strict-equality helpers and
+// control_plane.blood JavaScript string coercion instead of duplicating them.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level shape
+// returns -2, a too-small output buffer returns -1):
+//   session_host_plan {embedded}
+//     -> {mode,available,use,warm,prepare,beforeDispatch,prepareEffects,
+//         submitEffects}
+//   session_host_native_submit {operationID?,source?}
+//     -> {delivery,messageId,metadataSource,fields}
+//   session_host_receipt {receipt?,expectedSession?,expectedOperationId?}
+//     -> {ok,kind,error}
+
+const SH_DELIVERY: str = "queue"
+const SH_MESSAGE_ID_PREFIX: str = "msg_"
+const SH_DEFAULT_SOURCE: str = "http"
+const SH_RECEIPT_ERROR: str = "OpenCode acknowledged a different session or operation"
+
+@derive(Copy, std.Json)
+pub struct ShPlanIn {
+    embedded: bool = false
+}
+
+@derive(std.Json)
+pub struct ShPlanOut {
+    mode: str
+    available: str
+    use: str
+    warm: str
+    prepare: str
+    beforeDispatch: str
+    prepareEffects: Vec<str>
+    submitEffects: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ShNativeSubmitOut {
+    delivery: str
+    messageId: str
+    metadataSource: std.json.Value
+    fields: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ShReceiptOut {
+    ok: bool
+    kind: str
+    error: str
+}
+
+pub fn session_host_plan_value(input: ShPlanIn) -> ShPlanOut {
+    if !input.embedded {
+        let prepare_effects: Vec<str> = []
+        let submit_effects: Vec<str> = ["native_use", "prompt"]
+        return ShPlanOut {
+            mode: "native",
+            available: "native",
+            use: "native",
+            warm: "native",
+            prepare: "native",
+            beforeDispatch: "native",
+            prepareEffects: prepare_effects,
+            submitEffects: submit_effects,
+        }
+    }
+    let prepare_effects: Vec<str> = ["check_internet", "prepare_workspace_repository_if_present", "check_internet", "verify_accounting_policy"]
+    let submit_effects: Vec<str> = ["check_internet", "harness_submit", "verify_receipt"]
+    ShPlanOut {
+        mode: "embedded",
+        available: "true",
+        use: "checked",
+        warm: "use",
+        prepare: "embedded",
+        beforeDispatch: "prepare",
+        prepareEffects: prepare_effects,
+        submitEffects: submit_effects,
+    }
+}
+
+pub fn session_host_native_submit_value(document: std.json.Value) -> Option<ShNativeSubmitOut> {
+    if !document.is_object() { return .None }
+    let operation = match ca_opt_field(document, "operationID") {
+        .Some(value) => ctrlp_js_string(value),
+        .None => "undefined",
+    }
+    let message_id = SH_MESSAGE_ID_PREFIX.clone()
+    message_id.push(operation)
+    let metadata_source: std.json.Value = .Str { value: SH_DEFAULT_SOURCE.clone() }
+    match ca_opt_field(document, "source") {
+        .Some(value) => { metadata_source = value },
+        .None => {}
+    }
+    let fields: Vec<str> = ["sessionID", "text", "delivery", "id", "metadata"]
+    .Some(ShNativeSubmitOut {
+        delivery: SH_DELIVERY.clone(),
+        messageId: message_id,
+        metadataSource: metadata_source,
+        fields: fields,
+    })
+}
+
+pub fn session_host_receipt_value(document: std.json.Value) -> Option<ShReceiptOut> {
+    if !document.is_object() { return .None }
+    let receipt = match ca_opt_field(document, "receipt") {
+        .None => return .Some(ShReceiptOut { ok: false, kind: "type_error", error: "" }),
+        .Some(.Null) => return .Some(ShReceiptOut { ok: false, kind: "type_error", error: "" }),
+        .Some(value) => value,
+    }
+    let session: Option<std.json.Value> = if receipt.is_object() {
+        ca_opt_field(receipt, "session")
+    } else {
+        .None
+    }
+    let operation: Option<std.json.Value> = if receipt.is_object() {
+        ca_opt_field(receipt, "operationId")
+    } else {
+        .None
+    }
+    let expected_session = ca_opt_field(document, "expectedSession")
+    let expected_operation = ca_opt_field(document, "expectedOperationId")
+    if ca_strict_option_eq(session, expected_session) && ca_strict_option_eq(operation, expected_operation) {
+        return .Some(ShReceiptOut { ok: true, kind: "ok", error: "" })
+    }
+    .Some(ShReceiptOut { ok: false, kind: "mismatch", error: SH_RECEIPT_ERROR.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn session_host_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: ShPlanIn = try { std.json.decode_bytes<ShPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ShPlanOut>(session_host_plan_value(parsed)), mut out)
+}
+
+pub fn session_host_native_submit_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    let result = match session_host_native_submit_value(document) {
+        .Some(value) => value,
+        .None => { return -2 },
+    }
+    write_text(std.json.encode<ShNativeSubmitOut>(result), mut out)
+}
+
+pub fn session_host_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    let result = match session_host_receipt_value(document) {
+        .Some(value) => value,
+        .None => { return -2 },
+    }
+    write_text(std.json.encode<ShReceiptOut>(result), mut out)
+}
+
+@export("session_host_plan")
+pub fn wasm_session_host_plan(input: [u8], mut out: [u8]) -> i32 {
+    session_host_plan_abi(input, mut out)
+}
+
+@export("session_host_native_submit")
+pub fn wasm_session_host_native_submit(input: [u8], mut out: [u8]) -> i32 {
+    session_host_native_submit_abi(input, mut out)
+}
+
+@export("session_host_receipt")
+pub fn wasm_session_host_receipt(input: [u8], mut out: [u8]) -> i32 {
+    session_host_receipt_abi(input, mut out)
+}

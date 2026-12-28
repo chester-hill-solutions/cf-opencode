@@ -1,30 +1,9 @@
-import { z } from "zod"
-import { parseCron } from "./automation-cron"
+import { automationScheduleBackend as backend } from "./blood/api-automation-schedule"
+import type { DailyScheduleRule, ScheduleSearch } from "./blood/api-automation-schedule"
 
-const DAY_MS = 86_400_000
-const MINUTE_MS = 60_000
-const LATE_TOLERANCE_MS = 5 * MINUTE_MS
-const LAST_DAY = Date.UTC(9999, 11, 31)
-const LAST_INSTANT = LAST_DAY + DAY_MS - 1
+const contract = backend.scheduleContract()
 
-const instantSchema = z.number().int().min(0).max(LAST_INSTANT)
-const missedRunPolicy = z.enum(["skip", "catch-up-once"])
-const dailyRuleSchema = z.strictObject({
-  schemaVersion: z.union([z.literal(1), z.literal(2)]),
-  cron: z.string().min(1).max(160).optional(),
-  scheduleEnabled: z.boolean().optional(),
-  ruleID: z.string().min(1).refine((id) => id === id.trim() && !Array.from(id).some(isControlCharacter)),
-  revision: z.number().int().positive(),
-  effectiveAt: instantSchema,
-  enabled: z.boolean(),
-  task: z.string().refine((task) => task.trim().length > 0),
-  localTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
-  timeZone: z.string().regex(/^[A-Za-z][A-Za-z0-9_+/-]*$/),
-  missedRunPolicy: missedRunPolicy.default("skip"),
-}).refine(rule => (rule.schemaVersion === 2) === (rule.cron !== undefined || rule.scheduleEnabled !== undefined))
-
-export type MissedRunPolicy = z.infer<typeof missedRunPolicy>
-export type DailyScheduleRule = z.infer<typeof dailyRuleSchema>
+export type { DailyScheduleRule, MissedRunPolicy } from "./blood/api-automation-schedule"
 
 export interface DailyOccurrence {
   localDate: string
@@ -40,21 +19,21 @@ export interface DailySchedulePlan {
   due: PlannedDailyOccurrence | null
 }
 
-function isControlCharacter(character: string): boolean {
-  const code = character.charCodeAt(0)
-  return code <= 31 || code === 127
+export function parseDailyScheduleRule(value: unknown): DailyScheduleRule {
+  return validatedSchedule(value).rule
 }
 
-export function parseDailyScheduleRule(value: unknown): DailyScheduleRule {
-  const result = dailyRuleSchema.safeParse(value)
-  if (!result.success) throw new Error("Invalid daily schedule rule")
+function validatedSchedule(value: unknown) {
+  const rule = backend.dailyScheduleRule(value)
+  if (!rule) throw new Error(contract.invalidRule)
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: result.data.timeZone })
+    new Intl.DateTimeFormat("en-US", { timeZone: rule.timeZone })
   } catch {
-    throw new Error("Invalid daily schedule time zone")
+    throw new Error(contract.invalidZone)
   }
-  if (result.data.cron) parseCron(result.data.cron)
-  return result.data
+  const pattern = backend.schedulePattern(rule.cron, rule.localTime)
+  if (pattern.error) throw new Error(pattern.error)
+  return { rule, pattern }
 }
 
 function formatWallTime(timeZone: string): Intl.DateTimeFormat {
@@ -70,107 +49,72 @@ function wallTime(format: Intl.DateTimeFormat, instant: number): number {
   return Date.UTC(Number(parts.year), Number(parts.month) - 1, parts.day, parts.hour, parts.minute, parts.second)
 }
 
-function localDay(format: Intl.DateTimeFormat, instant: number): number {
-  return Math.floor(wallTime(format, instant) / DAY_MS) * DAY_MS
-}
-
-function dateString(day: number): string {
-  return new Date(day).toISOString().slice(0, 10)
-}
-
 /** v1 cursors consume a local day. A cron cursor consumes exactly one local minute. */
 export function occurrenceCursor(rule: { cron?: string | null; timeZone: string }, occurrence: DailyOccurrence) {
   if (!rule.cron) return occurrence.localDate
   const local = wallTime(formatWallTime(rule.timeZone), occurrence.dueAt)
-  return new Date(local).toISOString().slice(0, 16)
+  return new Date(local).toISOString().slice(0, contract.minuteWidth)
 }
 
-function earliestLocal(cursor: string | undefined, cron: boolean) {
+function processedLocal(cursor: string | undefined) {
   if (cursor === undefined) return -Infinity
-  const format = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/
-  if (!format.test(cursor)) throw new Error("Invalid processed schedule date")
-  const value = Date.parse(cursor.length === 10 ? cursor : cursor + ":00Z")
+  if (!contract.cursor.test(cursor)) throw new Error(contract.invalidCursor)
+  const value = Date.parse(cursor.length === contract.dayWidth ? cursor : cursor + contract.minuteSuffix)
   if (!Number.isFinite(value) || new Date(value).toISOString().slice(0, cursor.length) !== cursor) {
-    throw new Error("Invalid processed schedule date")
+    throw new Error(contract.invalidCursor)
   }
-  if (cron && cursor.length > 10) return value + MINUTE_MS
-  return Math.floor(value / DAY_MS) * DAY_MS + DAY_MS
+  return value
 }
 
-function dayOffsets(format: Intl.DateTimeFormat, day: number) {
-  return [...new Set([-2, -1, 0, 1, 2].map(delta => {
-    const sample = day + delta * DAY_MS
-    return wallTime(format, sample) - sample
-  }))].sort((a, b) => b - a)
-}
-
-interface Calendar {
+interface Calendar extends ScheduleSearch {
   format: Intl.DateTimeFormat
-  minutes: number[]
-  matches?: (date: Date) => boolean
-  earliest: number
-  effectiveAt: number
-  now: number
 }
 
-/** Offsets descending means the first round trip wins a fold. No match means a gap. */
-function resolveMinute(calendar: Calendar, offsets: number[], local: number, future: boolean) {
-  if (local < calendar.earliest) return
-  const boundary = local - Number(future ? offsets.at(-1) : offsets[0])
-  if ((boundary > calendar.now) !== future) return
-  for (const offset of offsets) {
-    const candidate = local - offset
-    if (wallTime(calendar.format, candidate) !== local) continue
-    if (candidate < calendar.effectiveAt || candidate > LAST_INSTANT) return
-    return (candidate > calendar.now) === future ? candidate : undefined
+function resolveMinute(calendar: Calendar, local: number, offsets: number[], future: boolean) {
+  for (const delta of offsets) {
+    const dueAt = local - delta
+    const observed = wallTime(calendar.format, dueAt)
+    const disposition = backend.scheduleRoundTrip(calendar, { local, observed, dueAt }, future)
+    if (disposition === "retry") continue
+    if (disposition === "reject") break
+    return { dueAt, disposition }
   }
   return undefined
 }
 
-function onDay(calendar: Calendar, day: number, future: boolean) {
-  if (calendar.matches && !calendar.matches(new Date(day))) return
-  const offsets = dayOffsets(calendar.format, day)
-  const minutes = calendar.minutes
-  for (let i = 0; i < minutes.length; i++) {
-    const minute = minutes[future ? i : minutes.length - 1 - i]
-    const dueAt = resolveMinute(calendar, offsets, day + Number(minute) * MINUTE_MS, future)
-    if (dueAt !== undefined) return { localDate: dateString(day), dueAt }
+function findOccurrence(calendar: Calendar, future: boolean, plan: DailySchedulePlan) {
+  let day = NaN
+  while (Number.isFinite(day = backend.scheduleDay(calendar, future, day))) {
+    const { offsets, offset } = backend.scheduleOffsets(day, future, sample => wallTime(calendar.format, sample))
+    const pass = { day, offset, future }
+    let local = NaN
+    while (Number.isFinite(local = backend.scheduleMinute(calendar, pass, local))) {
+      const resolved = resolveMinute(calendar, local, offsets, future)
+      if (!resolved) continue
+      const { dueAt, disposition } = resolved
+      const localDate = new Date(day).toISOString().slice(0, contract.dayWidth)
+      if (disposition === "next") plan.next = { localDate, dueAt }
+      else plan.due = { localDate, dueAt, disposition }
+      return
+    }
   }
-  return undefined
-}
-
-function nearest(calendar: Calendar, future: boolean): DailyOccurrence | null {
-  const today = localDay(calendar.format, calendar.now)
-  const first = Math.max(Math.floor(calendar.earliest / DAY_MS) * DAY_MS, localDay(calendar.format, calendar.effectiveAt))
-  const start = future ? Math.max(first, today) : Math.min(today, LAST_DAY)
-  // Bound invalid expressions and still cross a non-leap century when looking for Feb 29.
-  for (let i = 0; i <= 366 * 9; i++) {
-    const day = start + (future ? i : -i) * DAY_MS
-    if (day < first || day > LAST_DAY) break
-    const occurrence = onDay(calendar, day, future)
-    if (occurrence) return occurrence
-  }
-  return null
-}
-
-function dueNow(calendar: Calendar, policy: MissedRunPolicy): PlannedDailyOccurrence | null {
-  const due = nearest(calendar, false)
-  if (!due) return null
-  const missed = calendar.now - due.dueAt > LATE_TOLERANCE_MS
-  return { ...due, disposition: missed && policy === "catch-up-once" ? "catch-up" : missed ? "missed" : "due" }
 }
 
 export function planDailySchedule(ruleValue: unknown, options: { now: number; processedThrough?: string }): DailySchedulePlan {
-  const rule = parseDailyScheduleRule(ruleValue)
+  const { rule, pattern } = validatedSchedule(ruleValue)
   const { now, processedThrough } = options
-  if (!instantSchema.safeParse(now).success) throw new Error("Invalid schedule evaluation time")
-  const earliest = earliestLocal(processedThrough, Boolean(rule.cron))
-  if (!rule.enabled || rule.scheduleEnabled === false) return { next: null, due: null }
-  const cron = rule.cron ? parseCron(rule.cron) : null
-  const minute = Number(rule.localTime.slice(0, 2)) * 60 + Number(rule.localTime.slice(3))
+  if (!backend.scheduleInstant(now)) throw new Error(contract.invalidTime)
+  const cursor = processedLocal(processedThrough)
+  const earliest = backend.scheduleStart(rule,
+    processedThrough?.length === contract.minuteWidth, cursor)
+  const plan: DailySchedulePlan = { next: null, due: null }
+  if (Number.isNaN(earliest)) return plan
+  const format = formatWallTime(rule.timeZone)
   const calendar = {
-    format: formatWallTime(rule.timeZone), minutes: cron?.minutes ?? [minute], matches: cron?.matches,
-    now, earliest, effectiveAt: rule.effectiveAt,
+    format, pattern, earliest, now, active: rule.effectiveAt, catchUp: rule.missedRunPolicy === "catch-up-once",
+    nowLocal: wallTime(format, now), activeLocal: wallTime(format, rule.effectiveAt),
   }
-  return { next: nearest(calendar, true), due: dueNow(calendar, rule.missedRunPolicy) }
+  findOccurrence(calendar, true, plan)
+  findOccurrence(calendar, false, plan)
+  return plan
 }

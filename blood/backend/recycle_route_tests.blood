@@ -1,0 +1,32 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/recycle_route.blood.
+
+priv fn rrt_plan(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = recycle_route_plan_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "recycle route plan orders lock gates, usage effects and success without restart" {
+    let expected = r#"{"locked":true,"usageLifecycle":true,"lockSteps":[{"name":"upgradesPending","mode":"await","onTrue":{"action":"respond","status":409.0,"body":{"error":"runtime upgrade is pending; resume it before recycling"}},"onFalse":{"action":"continue","status":0.0,"body":null}},{"name":"blocked","mode":"await","onTrue":{"action":"blocked","status":0.0,"body":null},"onFalse":{"action":"continue","status":0.0,"body":null}},{"name":"stopStream","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"respond","status":503.0,"body":{"ok":false,"error":"runtime stream did not drain; not recycling"}}}],"usageSteps":[{"name":"capture","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"respond","status":503.0,"body":{"ok":false,"error":"checkpoint failed; not recycling"}}},{"name":"stop","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"respond","status":503.0,"body":{"ok":false,"error":"container stop was not confirmed; not recycling"}}},{"name":"releaseLease","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"respond","status":503.0,"body":{"ok":false,"error":"container lease release is pending; not recycling"}}},{"name":"clearSnapshot","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"continue","status":0.0,"body":null}}],"success":{"action":"respond","status":200.0,"body":{"ok":true}}}"#
+    assert rrt_plan("{}") == expected
+    assert rrt_plan(r#"{"restart":false}"#) == expected
+    assert rrt_plan(r#"{"restart":false,"extra":true}"#) == expected
+    assert rrt_plan(r#"{"restart":null}"#) == "REFUSED:-2"
+}
+
+test "recycle route plan appends optional sync restart after snapshot clear" {
+    let expected = r#"{"locked":true,"usageLifecycle":true,"lockSteps":[{"name":"upgradesPending","mode":"await","onTrue":{"action":"respond","status":409.0,"body":{"error":"runtime upgrade is pending; resume it before recycling"}},"onFalse":{"action":"continue","status":0.0,"body":null}},{"name":"blocked","mode":"await","onTrue":{"action":"blocked","status":0.0,"body":null},"onFalse":{"action":"continue","status":0.0,"body":null}},{"name":"stopStream","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"respond","status":503.0,"body":{"ok":false,"error":"runtime stream did not drain; not recycling"}}}],"usageSteps":[{"name":"capture","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"respond","status":503.0,"body":{"ok":false,"error":"checkpoint failed; not recycling"}}},{"name":"stop","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"respond","status":503.0,"body":{"ok":false,"error":"container stop was not confirmed; not recycling"}}},{"name":"releaseLease","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"respond","status":503.0,"body":{"ok":false,"error":"container lease release is pending; not recycling"}}},{"name":"clearSnapshot","mode":"await","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"continue","status":0.0,"body":null}},{"name":"restart","mode":"sync","onTrue":{"action":"continue","status":0.0,"body":null},"onFalse":{"action":"continue","status":0.0,"body":null}}],"success":{"action":"respond","status":200.0,"body":{"ok":true}}}"#
+    assert rrt_plan(r#"{"restart":true}"#) == expected
+    assert rrt_plan(r#"{"restart":true,"extra":1}"#) == expected
+}
+
+test "recycle route plan refuses malformed or mistyped input and reports small buffers" {
+    for bad in ["{", "", "[]", "null", "1", r#"{"restart":"yes"}"#, r#"{"restart":1}"#] {
+        assert rrt_plan(bad) == "REFUSED:-2"
+    }
+    let small: [u8; 4] = [0; 4]
+    assert recycle_route_plan_abi(std.bytes.of_str("{}"), mut small) == -1
+}

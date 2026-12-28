@@ -1,0 +1,230 @@
+namespace aboiteau.backend
+
+// Publication receipt validation from src/workspace-publication-contract.ts.
+
+@derive(std.Json)
+pub struct PullRequestOut {
+    number: f64
+    url: str
+    draft: bool
+}
+
+@derive(std.Json)
+pub struct PublicationReceiptOut {
+    schemaVersion: f64
+    requestID: str
+    repository: str
+    branch: str
+    baseBranch: str
+    commit: str
+    pullRequest: PullRequestOut
+    publishedAt: f64
+}
+
+@derive(std.Json)
+pub struct PublicationReceiptResult {
+    ok: bool
+    receipt: PublicationReceiptOut
+}
+
+pub const BLOCK_WORKSPACE_BUSY: str = "Wait for work and settlement to finish, then refresh Review before publishing."
+pub const BLOCK_GITHUB_CREDENTIAL_UNAVAILABLE: str = "GitHub publishing is unavailable for this agent. Ask your operator about GitHub access, then refresh Review."
+pub const BLOCK_UNKNOWN: str = "Publishing is unavailable. Refresh Review to check the current status."
+
+priv fn empty_pull() -> PullRequestOut {
+    PullRequestOut { number: 0.0, url: "", draft: false }
+}
+
+priv fn empty_receipt() -> PublicationReceiptOut {
+    PublicationReceiptOut { schemaVersion: 1.0, requestID: "", repository: "", branch: "",
+        baseBranch: "", commit: "", pullRequest: empty_pull(), publishedAt: 0.0 }
+}
+
+/// 1 = valid lowercase hex of length 40 or 64.
+pub fn is_publication_commit(text: str) -> bool {
+    if text.len() != 40 && text.len() != 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.enc.is_lower_hex_byte(c) { return false }
+    }
+    true
+}
+
+/// ^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$
+pub fn is_publication_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+            continue
+        }
+        if !std.enc.is_lower_hex_byte(c) { return false }
+        if i == 14 {
+            if c < '1' || c > '8' { return false }
+        }
+        if i == 19 {
+            if c != '8' && c != '9' && c != 'a' && c != 'b' { return false }
+        }
+    }
+    true
+}
+
+/// ^https://github\.com/\S+$
+pub fn is_publication_pull_url(text: str) -> bool {
+    let prefix = "https://github.com/"
+    if text.len() <= prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return false }
+    }
+    for i in prefix.len()..text.len() {
+        let c = text.byte(i)
+        if c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13 { return false }
+    }
+    true
+}
+
+/// Pattern: 0 any string, 1 UUID, 2 commit, 3 pull request URL.
+pub fn publication_string_text(text: str, pattern: i32) -> bool {
+    if pattern == 1 { return is_publication_uuid(text) }
+    if pattern == 2 { return is_publication_commit(text) }
+    if pattern == 3 { return is_publication_pull_url(text) }
+    true
+}
+
+pub fn publication_integer_value(candidate: std.json.Value, minimum: f64) -> Option<f64> {
+    match candidate {
+        .Number { value } => match number_as_f64(value) {
+            .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n && std.f64.abs(n) <= MAX_SAFE_INTEGER && n >= minimum { .Some(n) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+pub fn publication_string_value(candidate: std.json.Value, pattern: i32) -> Option<str> {
+    match candidate {
+        .Str { value } => if publication_string_text(value, pattern) { .Some(value.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Share guidance across passive status and action refusals.
+pub fn publication_block_reason_value(blocked: std.json.Value) -> str {
+    match blocked {
+        .Str { value } => {
+            if value == "WORKSPACE_BUSY" { return BLOCK_WORKSPACE_BUSY.clone() }
+            if value == "GITHUB_CREDENTIAL_UNAVAILABLE" { return BLOCK_GITHUB_CREDENTIAL_UNAVAILABLE.clone() }
+            BLOCK_UNKNOWN.clone()
+        },
+        _ => BLOCK_UNKNOWN.clone(),
+    }
+}
+
+pub fn parse_receipt_value(document: std.json.Value) -> PublicationReceiptResult {
+    let empty = PublicationReceiptResult { ok: false, receipt: empty_receipt() }
+    let body = match document {
+        .Object { .. } => document,
+        _ => { return empty }
+    }
+    let version = match json_property(body, "schemaVersion") {
+        .Some(v) => match v { .Number { value } => number_as_f64(value) ?? -1.0, _ => -1.0 },
+        .None => -1.0,
+    }
+    if version != 1.0 { return empty }
+    let request_id = match json_property(body, "requestID") {
+        .Some(v) => match publication_string_value(v, 1) { .Some(s) => s, .None => { return empty } },
+        .None => { return empty }
+    }
+    let repository = match json_property(body, "repository") {
+        .Some(v) => match publication_string_value(v, 0) { .Some(s) => s, .None => { return empty } },
+        .None => { return empty }
+    }
+    let branch = match json_property(body, "branch") {
+        .Some(v) => match publication_string_value(v, 0) { .Some(s) => s, .None => { return empty } },
+        .None => { return empty }
+    }
+    let base_branch = match json_property(body, "baseBranch") {
+        .Some(v) => match publication_string_value(v, 0) { .Some(s) => s, .None => { return empty } },
+        .None => { return empty }
+    }
+    let commit = match json_property(body, "commit") {
+        .Some(v) => match publication_string_value(v, 2) { .Some(s) => s, .None => { return empty } },
+        .None => { return empty }
+    }
+    let pull = match json_property(body, "pullRequest") {
+        .Some(v) => match v {
+            .Object { .. } => v,
+            _ => { return empty }
+        },
+        .None => { return empty }
+    }
+    let pull_number = match json_property(pull, "number") {
+        .Some(v) => match publication_integer_value(v, 1.0) { .Some(n) => n, .None => { return empty } },
+        .None => { return empty }
+    }
+    let pull_url = match json_property(pull, "url") {
+        .Some(v) => match publication_string_value(v, 3) { .Some(s) => s, .None => { return empty } },
+        .None => { return empty }
+    }
+    let pull_draft = match json_property(pull, "draft") {
+        .Some(v) => match v { .Bool { value } => value, _ => { return empty } },
+        .None => { return empty }
+    }
+    let published_at = match json_property(body, "publishedAt") {
+        .Some(v) => match publication_integer_value(v, 0.0) { .Some(n) => n, .None => { return empty } },
+        .None => { return empty }
+    }
+    PublicationReceiptResult {
+        ok: true,
+        receipt: PublicationReceiptOut {
+            schemaVersion: 1.0,
+            requestID: request_id,
+            repository,
+            branch,
+            baseBranch: base_branch,
+            commit,
+            pullRequest: PullRequestOut { number: pull_number, url: pull_url, draft: pull_draft },
+            publishedAt: published_at,
+        },
+    }
+}
+
+@export("publication_block_reason")
+pub fn wasm_publication_block_reason(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let reason = publication_block_reason_value(document)
+    write_text(reason, mut out)
+}
+
+@export("parse_publication_receipt")
+pub fn wasm_parse_publication_receipt(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let result = parse_receipt_value(document)
+    write_text(std.json.encode<PublicationReceiptResult>(result), mut out)
+}
+
+@export("validate_publication_string")
+pub fn wasm_validate_publication_string(input: [u8], pattern: i32, mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let text = match publication_string_value(document, pattern) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(text, mut out)
+}
+
+@export("validate_publication_integer")
+pub fn wasm_validate_publication_integer(input: [u8], minimum: f64) -> f64 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return std.f64.NAN } }
+    publication_integer_value(document, minimum) ?? std.f64.NAN
+}
+
+@export("validate_publication_boolean")
+pub fn wasm_validate_publication_boolean(input: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -1 } }
+    match document {
+        .Bool { value } => if value { 1 } else { 0 },
+        _ => -1,
+    }
+}

@@ -1,0 +1,20 @@
+namespace aboiteau.backend
+
+// The host attaches the opaque key, path and serialized body at fetch time.
+@export("workspace_setup_report_forward_plan")
+pub fn wasm_workspace_setup_report_forward_plan(mut out: [u8]) -> i32 {
+    write_text("{\"origin\":\"https://conversation\",\"method\":\"${WOR_ALLOW_POST}\",\"keyHeader\":\"x-conversation-key\",\"contentType\":\"application/json\",\"cacheControl\":\"${WOR_NO_STORE}\"}", mut out)
+}
+
+@export("workspace_setup_report_read_ack")
+pub fn wasm_workspace_setup_report_read_ack(ok: i32) -> bool {
+    ok == 1
+}
+
+// The offline parser guarantees ASCII UUID and digest fields.
+// Zero requests the digest only after the request ID matches.
+@export("workspace_setup_report_ack_status")
+pub fn wasm_workspace_setup_report_ack_status(actual: [u8], expected: [u8], digest: i32) -> i32 {
+    if !constant_time_equal(actual, expected) { return 503 }
+    if digest == 0 { 0 } else { 200 }
+}

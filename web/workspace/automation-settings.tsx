@@ -1,7 +1,7 @@
 import { persistedDraft } from "./schedule-pattern"
 import { Status } from "@aboiteau/ui"
 import type { DailyOccurrence, DailyScheduleRule } from "../../src/automation-schedule"
-import { automationReasonAdvice } from "../../src/automation-delivery"
+import { automationReasonAdvice } from "../shared/contracts/automation-delivery"
 import type { AutomationScope } from "../../src/conversation-state"
 import type { AutomationDraft, AutomationRun, AutomationStatus } from "../../src/workspace-automation"
 

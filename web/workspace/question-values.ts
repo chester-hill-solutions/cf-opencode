@@ -1,5 +1,6 @@
 import type { QuestionField } from "../../src/questions"
-import { isSecretField, type FormAnswer, type FormValue } from "../../src/slack-forms"
+import type { FormAnswer, FormValue } from "../../src/slack-forms"
+import { isSecretField } from "../shared/contracts/slack-forms"
 
 export function getValue(values: FormAnswer, key: string): FormValue | undefined {
   return Object.hasOwn(values, key) ? values[key] : undefined

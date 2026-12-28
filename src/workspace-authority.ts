@@ -1,3 +1,4 @@
+import { workspaceTeamStoreBackend as backend } from "./blood/api-workspace-team-store"
 import { activeBrowserAgent } from "./browser-agent-access"
 import type { AuthActor } from "./auth-session"
 import type { AgentRef } from "./tenancy"
@@ -9,8 +10,15 @@ export async function workspaceManager(request: Request, env: Env, actor: AuthAc
   if (actor.kind !== "session") return
   const selected = await activeBrowserAgent(request, env, actor)
   if (selected instanceof Response || !selected.active) return
-  if (selected.active.tenantID !== agent.tenantID || selected.active.agentID !== agent.agentID) return
-  if (selected.role === "admin") return "admin" as const
-  if (actor.binding?.tenantID === agent.tenantID && actor.binding.agentID === agent.agentID) return "owner" as const
-  return undefined
+  return backend.workspaceManager({
+    agent: identity(agent),
+    active: identity(selected.active),
+    binding: actor.binding ? identity(actor.binding) : null,
+    role: selected.role ?? null,
+  }) ?? undefined
+}
+
+// Auth bindings also contain session and user metadata. Project every ref.
+function identity({ tenantID, agentID }: AgentRef): AgentRef {
+  return { tenantID, agentID }
 }

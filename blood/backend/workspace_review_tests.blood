@@ -1,0 +1,354 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_review.blood.
+
+priv fn wr_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "checkPath" { workspace_review_check_path_abi(std.bytes.of_str(input)) }
+    else if kind == "route" { workspace_review_check_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requestPlan" { workspace_review_request_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "errorPlan" { workspace_review_error_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "refusalPlan" { workspace_review_refusal_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "methodPlan" { workspace_review_method_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "publicError" { workspace_review_public_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "comparison" { workspace_review_comparison_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "result" { workspace_review_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "check" { workspace_review_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "repository" { workspace_review_repository_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "revSelection" { workspace_review_revision_selection_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sumSelection" { workspace_review_summary_selection_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "selectedBinding" { workspace_review_selected_binding_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "binding" { workspace_review_binding_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "slackPlan" { workspace_review_slack_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "bindingEqual" { workspace_review_binding_equal_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "bindingMatches" { workspace_review_binding_matches_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "rawMatches" { workspace_review_raw_matches_abi(std.bytes.of_str(input)) }
+    else if kind == "checkpoint" { workspace_review_has_checkpoint_abi(std.bytes.of_str(input)) }
+    else if kind == "filterIntents" { workspace_review_filter_intents_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "setupReports" { workspace_review_setup_reports_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "ciAuthority" { workspace_review_github_ci_authority_abi(std.bytes.of_str(input)) }
+    else if kind == "revCopy" { workspace_review_revision_copy_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "revResponse" { workspace_review_revision_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "revError" { workspace_review_revision_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "exportError" { workspace_review_patch_export_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sumOrder" { workspace_review_summary_order_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sumError" { workspace_review_summary_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sumResponse" { workspace_review_summary_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "restoreBindingID" { workspace_review_restore_binding_id_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "restoreBindingGate" { workspace_review_restore_binding_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "restoreBlocked" { workspace_review_restore_blocked_abi(std.bytes.of_str(input)) }
+    else if kind == "restoreGate" { workspace_review_restore_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "restoreCheckpoint" { workspace_review_restore_checkpoint_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "restorePlan" { workspace_review_restore_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "availability" { workspace_review_restore_availability_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "matchesHead" { workspace_review_matches_head_abi(std.bytes.of_str(input)) }
+    else if kind == "slackError" { workspace_review_slack_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "checksTarget" { workspace_review_checks_target_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "checksStatus" { workspace_review_checks_status_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "checksStatusFailure" { workspace_review_checks_status_failure_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    if kind == "checkPath" || kind == "rawMatches" || kind == "checkpoint" ||
+        kind == "ciAuthority" || kind == "restoreBlocked" || kind == "matchesHead" {
+        if n == 1 { return "1" }
+        return "0"
+    }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wr_binding() -> str {
+    let id = "11111111-1111-4111-8111-111111111111"
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task\",\"schemaVersion\":1,\"bindingID\":\"${id}\",\"status\":\"bound\",\"baseCommit\":\"${base}\"}"
+}
+
+priv fn wr_pending_binding() -> str {
+    let id = "11111111-1111-4111-8111-111111111111"
+    "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task\",\"schemaVersion\":1,\"bindingID\":\"${id}\",\"status\":\"pending\",\"baseCommit\":null}"
+}
+
+priv fn wr_intent() -> str {
+    let id = "22222222-2222-4222-8222-222222222222"
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    let image = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    "{\"requestID\":\"${id}\",\"expectedBindingID\":\"11111111-1111-4111-8111-111111111111\",\"commitOID\":\"${commit}\",\"argv\":[\"bun\",\"test\"],\"imageID\":\"${image}\",\"timeoutMs\":1000,\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":${wr_binding()},\"status\":\"exported\",\"checksNotRun\":true,\"createdAt\":10,\"source\":{\"treeOID\":\"${tree}\",\"sourceSHA256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"},\"worktreeChanges\":\"unverified\"}"
+}
+
+priv fn wr_receipt(cleanup: bool) -> str {
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    let digest = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    let cleanup_text = if cleanup { "true" } else { "false" }
+    "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"provenance\":\"local_operator\",\"request\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"expectedBindingID\":\"11111111-1111-4111-8111-111111111111\",\"commitOID\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"argv\":[\"bun\",\"test\"],\"imageID\":\"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"timeoutMs\":1000},\"binding\":${wr_binding()},\"treeOID\":\"${tree}\",\"sourceSHA256\":\"${digest}\",\"platform\":\"linux/amd64\",\"startedAt\":1,\"finishedAt\":2,\"outcome\":\"passed\",\"exitCode\":0,\"cleanupConfirmed\":${cleanup_text},\"freshness\":{\"before\":\"matched\",\"after\":\"matched\"},\"worktreeChanges\":\"unverified\",\"baselineChecks\":\"not_run\",\"testOrConfigChanges\":\"not_evaluated\",\"logs\":{\"stdout\":{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":false},\"stderr\":{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":false}}}"
+}
+
+test "workspace review routes and response plans preserve exact precedence" {
+    assert wr_out("checkPath", r#"{"path":"/workspace/review"}"#) == "1"
+    assert wr_out("checkPath", r#"{"path":"/workspace/review/patch"}"#) == "1"
+    assert wr_out("checkPath", r#"{"path":"/workspace/checks"}"#) == "1"
+    assert wr_out("checkPath", r#"{"path":"/workspace/checks/abc"}"#) == "1"
+    assert wr_out("checkPath", r#"{"path":"/workspace/reviewx"}"#) == "0"
+    assert wr_out("checkPath", r#"{"path":"/workspace/checksx"}"#) == "0"
+    assert wr_out("route", r#"{"pathname":"/workspace/review/github-ci"}"#) == r#"{"kind":"github_ci"}"#
+    assert wr_out("route", r#"{"pathname":"/workspace/review/restore"}"#) == r#"{"kind":"restore"}"#
+    assert wr_out("route", r#"{"pathname":"/workspace/review/other"}"#) == r#"{"kind":"review"}"#
+    assert wr_out("route", r#"{"pathname":"/workspace/checks/abc"}"#) == r#"{"kind":"checks"}"#
+    assert wr_out("requestPlan", r#"{"pathname":"/workspace/review/nope","method":"GET"}"#) == r#"{"action":"error","status":404.0,"message":"Workspace review route not found.","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("requestPlan", r#"{"pathname":"/workspace/review","method":"POST"}"#) == r#"{"action":"method_not_allowed","status":405.0,"message":"method not allowed","allow":"GET","cacheControl":"no-store"}"#
+    assert wr_out("requestPlan", r#"{"pathname":"/workspace/review/summary","method":"GET"}"#) == r#"{"action":"summary","status":0.0,"message":"","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("requestPlan", r#"{"pathname":"/workspace/review/patch","method":"GET"}"#) == r#"{"action":"revision","status":0.0,"message":"","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("requestPlan", r#"{"pathname":"/workspace/review/changes","method":"GET"}"#) == r#"{"action":"revision","status":0.0,"message":"","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("requestPlan", r#"{"pathname":"/workspace/review","method":"GET"}"#) == r#"{"action":"public","status":0.0,"message":"","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("errorPlan", r#"{"status":409.0,"error":"e"}"#) == r#"{"status":409.0,"error":"e","cacheControl":"no-store"}"#
+    assert wr_out("refusalPlan", r#"{"status":409.0,"code":"C","error":"e"}"#) == r#"{"status":409.0,"code":"C","error":"e","cacheControl":"no-store"}"#
+    assert wr_out("methodPlan", r#"{"allow":"POST"}"#) == r#"{"status":405.0,"message":"method not allowed","allow":"POST","cacheControl":"no-store"}"#
+    assert wr_out("publicError", r#"{"reason":"binding_changed"}"#) == r#"{"status":409.0,"error":"The workspace binding changed. Refresh Review to read the current evidence.","cacheControl":"no-store"}"#
+    assert wr_out("publicError", r#"{"reason":"other"}"#) == r#"{"status":503.0,"error":"Workspace review is unavailable.","cacheControl":"no-store"}"#
+}
+
+test "workspace review comparison, result and check classification" {
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    let other_commit = "dddddddddddddddddddddddddddddddddddddddd"
+    let other_tree = "ffffffffffffffffffffffffffffffffffffffff"
+    assert wr_out("comparison", "{\"intent\":{\"commitOID\":\"${commit}\",\"source\":{\"treeOID\":\"${tree}\"}},\"head\":null}") == r#""unknown""#
+    assert wr_out("comparison", "{\"intent\":{\"commitOID\":\"${commit}\",\"source\":{\"treeOID\":\"${tree}\"}},\"head\":{\"commit\":\"${other_commit}\",\"tree\":\"${tree}\"}}") == r#""different""#
+    assert wr_out("comparison", "{\"intent\":{\"commitOID\":\"${commit}\",\"source\":null},\"head\":{\"commit\":\"${commit}\",\"tree\":\"${tree}\"}}") == r#""unknown""#
+    assert wr_out("comparison", "{\"intent\":{\"commitOID\":\"${commit}\",\"source\":{\"treeOID\":\"${tree}\"}},\"head\":{\"commit\":\"${commit}\",\"tree\":\"${tree}\"}}") == r#""matches""#
+    assert wr_out("comparison", "{\"intent\":{\"commitOID\":\"${commit}\",\"source\":{\"treeOID\":\"${other_tree}\"}},\"head\":{\"commit\":\"${commit}\",\"tree\":\"${tree}\"}}") == r#""different""#
+
+    let empty = wr_out("result", "{\"intent\":${wr_intent()},\"execution\":null}")
+    assert empty == r#"{"ok":true,"error":"","result":null}"#
+    let no_receipt = wr_out("result", "{\"intent\":${wr_intent()},\"execution\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"receipt\":null,\"cleanupReconciledAt\":null}}")
+    assert no_receipt == r#"{"ok":true,"error":"","result":null}"#
+    let passed = wr_out("result", "{\"intent\":${wr_intent()},\"execution\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"receipt\":${wr_receipt(true)},\"cleanupReconciledAt\":null}}")
+    assert passed == r#"{"ok":true,"error":"","result":{"outcome":"passed","exitCode":0.0,"finishedAt":2.0,"provenance":"local_operator","cleanup":"confirmed"}}"#
+    let unconfirmed = wr_out("result", "{\"intent\":${wr_intent()},\"execution\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"receipt\":${wr_receipt(false)},\"cleanupReconciledAt\":null}}")
+    assert unconfirmed.contains(r#""cleanup":"unconfirmed""#)
+    let reconciled = wr_out("result", "{\"intent\":${wr_intent()},\"execution\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"receipt\":${wr_receipt(false)},\"cleanupReconciledAt\":5}}")
+    assert reconciled.contains(r#""cleanup":"reconciled""#)
+    let absent_reconciled = wr_out("result", "{\"intent\":${wr_intent()},\"execution\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"receipt\":${wr_receipt(false)}}}")
+    assert absent_reconciled.contains(r#""cleanup":"reconciled""#)
+    let mismatch = wr_out("result", "{\"intent\":${wr_intent()},\"execution\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"receipt\":{\"request\":{},\"binding\":{},\"treeOID\":\"x\",\"sourceSHA256\":\"y\"}}}")
+    assert mismatch == r#"{"ok":false,"error":"Workspace check receipt does not match its intent","result":null}"#
+
+    let requested = wr_out("check", "{\"intent\":${wr_intent()},\"head\":null,\"execution\":null}")
+    assert requested.contains(r#""status":"exported""#)
+    assert requested.contains(r#""comparison":"unknown""#)
+    assert requested.contains(r#""tree":"cccccccccccccccccccccccccccccccccccccccc""#)
+    assert requested.contains(r#""result":null"#)
+    let completed = wr_out("check", "{\"intent\":${wr_intent()},\"head\":{\"commit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tree\":\"cccccccccccccccccccccccccccccccccccccccc\"},\"execution\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"status\":\"completed\",\"receipt\":${wr_receipt(true)},\"cleanupReconciledAt\":null}}")
+    assert completed.contains(r#""status":"completed""#)
+    assert completed.contains(r#""comparison":"matches""#)
+    let bad_exec = wr_out("check", "{\"intent\":${wr_intent()},\"head\":null,\"execution\":{\"requestID\":\"other\",\"status\":\"completed\",\"receipt\":null}}")
+    assert bad_exec == r#"{"ok":false,"error":"Workspace check execution has no matching exported intent","check":null}"#
+    let requested_intent = wr_intent().replace(r#","status":"exported""#, r#","status":"requested""#)
+    let bad_intent = wr_out("check", "{\"intent\":${requested_intent},\"head\":null,\"execution\":{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"status\":\"completed\",\"receipt\":null}}")
+    assert bad_intent == r#"{"ok":false,"error":"Workspace check execution has no matching exported intent","check":null}"#
+}
+
+test "workspace review repository projection, revisions and patch response plans" {
+    let repository = wr_out("repository", "{\"binding\":${wr_binding()}}")
+    assert repository.starts_with(r#"{"bindingID":"11111111-1111-4111-8111-111111111111","repository":"https://github.com/owner/repo","baseBranch":"main","baseCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","workingBranch":"aboiteau/task","status":"bound"}"#)
+    let pending = wr_out("repository", "{\"binding\":${wr_pending_binding()}}")
+    assert pending.contains(r#""baseCommit":null"#)
+    assert wr_out("repository", r#"{"binding":{}}"#) == "null"
+
+    let id = "11111111-1111-4111-8111-111111111111"
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    let missing = wr_out("revSelection", "{\"size\":3,\"bindingID\":\"${id}\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert missing.contains(r#""ok":false"#) && missing.contains(r#""error":"Missing review binding""#)
+    let no_id = wr_out("revSelection", "{\"size\":4,\"bindingID\":\"\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert no_id.contains(r#""error":"Missing review binding""#)
+    let bad_rev = wr_out("revSelection", "{\"size\":4,\"bindingID\":\"${id}\",\"base\":\"${base}\",\"commit\":\"short\",\"tree\":\"${tree}\"}")
+    assert bad_rev.contains(r#""error":"A patch requires the full reviewed base, commit and tree IDs.""#)
+    let valid = wr_out("revSelection", "{\"size\":4,\"bindingID\":\"${id}\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert valid == "{\"ok\":true,\"error\":\"\",\"bindingID\":\"${id}\",\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}}"
+
+    assert wr_out("revCopy", r#"{"changes":false}"#) == r#"{"selection":"A patch requires the reviewed repository binding, base, commit and tree.","stale":"The workspace no longer matches this review. Refresh the review before downloading a patch.","limit":"The patch exceeds the 4 MiB export limit.","unavailable":"A verified patch could not be exported. Refresh the review when the checkout is available.","changes":false}"#
+    assert wr_out("revCopy", r#"{"changes":true}"#) == r#"{"selection":"Changed files require the reviewed repository binding, base, commit and tree.","stale":"The workspace no longer matches this review. Refresh the review to inspect changed files.","limit":"The changed file listing exceeds the inspection limit.","unavailable":"Changed files are unavailable. Try again when the reviewed checkout is running.","changes":true}"#
+    assert wr_out("revResponse", "{\"changes\":true,\"commit\":\"${commit}\"}") == r#"{"kind":"changes","cacheControl":"no-store","contentType":"","contentDisposition":"","nosniff":""}"#
+    let patch = wr_out("revResponse", "{\"changes\":false,\"commit\":\"${commit}\"}")
+    assert patch == r#"{"kind":"patch","cacheControl":"no-store","contentType":"application/octet-stream","contentDisposition":"attachment; filename=\"aboiteau-bbbbbbbbbbbb.patch\"","nosniff":"nosniff"}"#
+    assert wr_out("revError", r#"{"changes":false,"reason":"selection"}"#) == r#"{"status":400.0,"error":"A patch requires the reviewed repository binding, base, commit and tree.","cacheControl":"no-store"}"#
+    assert wr_out("revError", r#"{"changes":true,"reason":"stale"}"#) == r#"{"status":409.0,"error":"The workspace no longer matches this review. Refresh the review to inspect changed files.","cacheControl":"no-store"}"#
+    assert wr_out("revError", r#"{"changes":false,"reason":"limit"}"#) == r#"{"status":413.0,"error":"The patch exceeds the 4 MiB export limit.","cacheControl":"no-store"}"#
+    assert wr_out("revError", r#"{"changes":true,"reason":"unavailable"}"#) == r#"{"status":503.0,"error":"Changed files are unavailable. Try again when the reviewed checkout is running.","cacheControl":"no-store"}"#
+    assert wr_out("exportError", r#"{"changes":false,"status":409.0}"#) == r#"{"status":409.0,"error":"The workspace no longer matches this review. Refresh the review before downloading a patch.","cacheControl":"no-store"}"#
+    assert wr_out("exportError", r#"{"changes":true,"status":413.0}"#) == r#"{"status":413.0,"error":"The changed file listing exceeds the inspection limit.","cacheControl":"no-store"}"#
+}
+
+test "workspace review summary selections, order and response plans" {
+    let id = "11111111-1111-4111-8111-111111111111"
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    let duplicate = wr_out("sumSelection", "{\"turnIDs\":[\"a\",\"b\"],\"revisionSize\":4,\"bindingID\":\"${id}\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert duplicate.contains(r#""error":"Invalid Work turn""#)
+    let bad_turn = wr_out("sumSelection", "{\"turnIDs\":[\"bad turn\"],\"revisionSize\":4,\"bindingID\":\"${id}\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert bad_turn.contains(r#""error":"Invalid Work turn""#)
+    let long_turn = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let long = wr_out("sumSelection", "{\"turnIDs\":[\"${long_turn}\"],\"revisionSize\":4,\"bindingID\":\"${id}\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert long.contains(r#""error":"Invalid Work turn""#)
+    let no_revision = wr_out("sumSelection", "{\"turnIDs\":[],\"revisionSize\":4,\"bindingID\":\"\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert no_revision.contains(r#""error":"Missing review binding""#)
+    let selected = wr_out("sumSelection", "{\"turnIDs\":[\"turn-123\"],\"revisionSize\":4,\"bindingID\":\"${id}\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert selected == "{\"ok\":true,\"error\":\"\",\"bindingID\":\"${id}\",\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"turnID\":\"turn-123\"}"
+    let selected_none = wr_out("sumSelection", "{\"turnIDs\":[],\"revisionSize\":4,\"bindingID\":\"${id}\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    assert selected_none.contains(r#""turnID":null"#)
+
+    assert wr_out("sumOrder", r#"{"requested":false,"turn":{"id":"t","acceptedAt":1},"order":null}"#) == r#"{"kind":"none","order":null}"#
+    assert wr_out("sumOrder", r#"{"requested":true,"turn":null,"order":null}"#) == r#"{"kind":"unavailable","order":null}"#
+    assert wr_out("sumOrder", r#"{"requested":true,"turn":{"id":"t","acceptedAt":1,"hasWorkOrder":true},"order":null}"#) == r#"{"kind":"unavailable","order":null}"#
+    let legacy = wr_out("sumOrder", r#"{"requested":true,"turn":{"id":"t","acceptedAt":1},"order":null}"#)
+    assert legacy == r#"{"kind":"order","order":{"turnID":"t","acceptedAt":1,"order":{"__aboiteauUndefined__":true}}}"#
+    let detailed = wr_out("sumOrder", r#"{"requested":true,"turn":{"id":"t","acceptedAt":2},"order":{"goal":"g","acceptanceCriteria":"a"}}"#)
+    assert detailed == r#"{"kind":"order","order":{"turnID":"t","acceptedAt":2,"order":{"goal":"g","acceptanceCriteria":"a"}}}"#
+    let partial = wr_out("sumOrder", r#"{"requested":true,"turn":{"id":"t","acceptedAt":2},"order":{"goal":"g"}}"#)
+    assert partial.contains(r#""acceptanceCriteria":{"__aboiteauUndefined__":true}"#)
+
+    assert wr_out("sumError", r#"{"reason":"selection"}"#) == r#"{"status":400.0,"error":"A review summary requires the reviewed binding, base, commit and tree.","cacheControl":"no-store"}"#
+    assert wr_out("sumError", r#"{"reason":"stale"}"#) == r#"{"status":409.0,"error":"Review changed. Refresh Review and download again.","cacheControl":"no-store"}"#
+    assert wr_out("sumError", r#"{"reason":"turn_unavailable"}"#) == r#"{"status":404.0,"error":"The selected Work turn is no longer available. Clear the selection or choose another turn.","cacheControl":"no-store"}"#
+    assert wr_out("sumError", r#"{"reason":"other"}"#) == r#"{"status":503.0,"error":"The verified review summary is unavailable. Refresh Review and try again.","cacheControl":"no-store"}"#
+    assert wr_out("sumResponse", "{\"commit\":\"${commit}\"}") == r#"{"ok":true,"error":"","cacheControl":"private, no-store","contentType":"text/plain; charset=utf-8","contentDisposition":"attachment; filename=\"aboiteau-review-bbbbbbbbbbbb.txt\"","nosniff":"nosniff"}"#
+    assert wr_out("sumResponse", r#"{"commit":"short"}"#).contains(r#""ok":false"#)
+}
+
+test "workspace review bindings, checkpoints and setup projections" {
+    let binding = wr_binding()
+    let pending = wr_pending_binding()
+    assert wr_out("binding", r#"{"present":false,"value":null}"#) == r#"{"kind":"none","binding":null,"identity":null}"#
+    let valid = wr_out("binding", "{\"present\":true,\"value\":${binding}}")
+    assert valid.starts_with(r#"{"kind":"binding","binding":{"repository":"#)
+    assert valid.contains(r#""identity":"#)
+    assert wr_out("binding", r#"{"present":true,"value":null}"#) == r#"{"kind":"invalid","binding":null,"identity":null}"#
+    let slack_pending = wr_out("slackPlan", "{\"present\":true,\"value\":${pending}}")
+    assert slack_pending.contains(r#""kind":"binding""#) && slack_pending.contains(r#""publication":false"#)
+    let slack_bound = wr_out("slackPlan", "{\"present\":true,\"value\":${binding}}")
+    assert slack_bound.contains(r#""publication":true"#)
+    assert wr_out("slackPlan", r#"{"present":false,"value":null}"#).contains(r#""kind":"none""#)
+    assert wr_out("slackError", r#"{}"#) == r#""The review binding changed while reading""#
+
+    let id = "11111111-1111-4111-8111-111111111111"
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let other_base = "ffffffffffffffffffffffffffffffffffffffff"
+    let selected = wr_out("selectedBinding", "{\"present\":true,\"value\":${binding},\"bindingID\":\"${id}\",\"base\":\"${base}\"}")
+    assert selected.starts_with(r#"{"kind":"binding","binding":{"repository":"#)
+    let none_pending = wr_out("selectedBinding", "{\"present\":true,\"value\":${pending},\"bindingID\":\"${id}\",\"base\":\"${base}\"}")
+    assert none_pending == r#"{"kind":"none","binding":null,"identity":null}"#
+    let none_absent = wr_out("selectedBinding", "{\"present\":false,\"value\":null,\"bindingID\":\"${id}\",\"base\":\"${base}\"}")
+    assert none_absent == r#"{"kind":"none","binding":null,"identity":null}"#
+    let none_base = wr_out("selectedBinding", "{\"present\":true,\"value\":${binding},\"bindingID\":\"${id}\",\"base\":\"${other_base}\"}")
+    assert none_base == r#"{"kind":"none","binding":null,"identity":null}"#
+    let none_id = wr_out("selectedBinding", "{\"present\":true,\"value\":${binding},\"bindingID\":\"other\",\"base\":\"${base}\"}")
+    assert none_id == r#"{"kind":"none","binding":null,"identity":null}"#
+    let invalid_bound = wr_out("selectedBinding", "{\"present\":true,\"value\":{\"status\":\"bound\",\"bindingID\":\"${id}\",\"baseCommit\":\"${base}\"},\"bindingID\":\"${id}\",\"base\":\"${base}\"}")
+    assert invalid_bound == r#"{"kind":"invalid","binding":null,"identity":null}"#
+
+    let equal_same = wr_out("bindingEqual", "{\"left\":{\"present\":true,\"value\":${binding}},\"right\":{\"present\":true,\"value\":${binding}}}")
+    assert equal_same == r#"{"kind":"ok","same":true}"#
+    let equal_none = wr_out("bindingEqual", r#"{"left":{"present":false,"value":null},"right":{"present":false,"value":null}}"#)
+    assert equal_none == r#"{"kind":"ok","same":true}"#
+    let equal_diff = wr_out("bindingEqual", "{\"left\":{\"present\":true,\"value\":${binding}},\"right\":{\"present\":true,\"value\":${pending}}}")
+    assert equal_diff == r#"{"kind":"ok","same":false}"#
+    let equal_invalid = wr_out("bindingEqual", r#"{"left":{"present":true,"value":{}},"right":{"present":false,"value":null}}"#)
+    assert equal_invalid == r#"{"kind":"invalid","same":false}"#
+    assert wr_out("bindingMatches", r#"{"state":{"present":false,"value":null},"binding":null}"#) == r#"{"kind":"ok","same":true}"#
+    assert wr_out("bindingMatches", "{\"state\":{\"present\":true,\"value\":${binding}},\"binding\":${binding}}") == r#"{"kind":"ok","same":true}"#
+    assert wr_out("bindingMatches", "{\"state\":{\"present\":true,\"value\":${pending}},\"binding\":${binding}}") == r#"{"kind":"ok","same":false}"#
+    assert wr_out("rawMatches", "{\"state\":{\"present\":false,\"value\":null},\"binding\":${binding}}") == "0"
+    assert wr_out("rawMatches", "{\"state\":{\"present\":true,\"value\":${binding}},\"binding\":${binding}}") == "1"
+
+    assert wr_out("checkpoint", r#"{"checkpointManifest":null,"checkpointKey":null}"#) == "0"
+    assert wr_out("checkpoint", r#"{"checkpointManifest":{"workspace":false},"checkpointKey":""}"#) == "0"
+    assert wr_out("checkpoint", r#"{"checkpointManifest":{"workspace":{}},"checkpointKey":null}"#) == "1"
+    assert wr_out("checkpoint", r#"{"checkpointManifest":null,"checkpointKey":"recorded"}"#) == "1"
+    assert wr_out("matchesHead", r#"{"head":null,"commit":"a","tree":"b"}"#) == "0"
+    assert wr_out("matchesHead", r#"{"head":{"commit":"a","tree":"b"},"commit":"a","tree":"b"}"#) == "1"
+    assert wr_out("matchesHead", r#"{"head":{"commit":"a","tree":"c"},"commit":"a","tree":"b"}"#) == "0"
+
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let identity = "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task\",\"schemaVersion\":1,\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"bound\",\"baseCommit\":\"${base}\"}"
+    let intents = "[{\"binding\":${wr_binding()},\"argv\":[\"bun\",\"test\"],\"createdAt\":1},{\"binding\":${wr_binding()},\"argv\":[\"aboiteau-setup-fixture-v1\"],\"createdAt\":99},{\"binding\":${wr_binding()},\"argv\":[\"aboiteau-project-setup-v1\"],\"createdAt\":98},{\"binding\":{\"status\":\"other\"},\"argv\":[\"x\"],\"createdAt\":100},{\"binding\":${wr_binding()},\"argv\":[\"bun\",\"test\"],\"createdAt\":3},{\"binding\":${wr_binding()},\"argv\":[\"bun\",\"test\"],\"createdAt\":3}]"
+    let filtered = wr_out("filterIntents", "{\"intents\":${intents},\"identity\":${std.json.encode<str>(identity)}}")
+    assert filtered == r#"{"indices":[4,5,0]}"#
+    let records = "[{\"report\":{\"receipt\":{\"binding\":${wr_binding()}}},\"ack\":{\"reportedAt\":10}},{\"report\":{\"receipt\":{\"binding\":{\"status\":\"x\"}}},\"ack\":{\"reportedAt\":99}},{\"report\":{\"receipt\":{\"binding\":${wr_binding()}}},\"ack\":{\"reportedAt\":30}},{\"report\":{\"receipt\":{\"binding\":${wr_binding()}}},\"ack\":{\"reportedAt\":30}}]"
+    let ordered = wr_out("setupReports", "{\"records\":${records},\"identity\":${std.json.encode<str>(identity)}}")
+    assert ordered == r#"{"indices":[2,3,0]}"#
+
+    assert wr_out("ciAuthority", r#"{"header":"1"}"#) == "1"
+    assert wr_out("ciAuthority", r#"{"header":null}"#) == "0"
+    assert wr_out("ciAuthority", r#"{"header":"0"}"#) == "0"
+}
+
+test "workspace review restore gates, plans and check status enrichment" {
+    let binding = wr_binding()
+    let id = "11111111-1111-4111-8111-111111111111"
+    assert wr_out("restoreBindingID", "{\"value\":{\"bindingID\":\"${id}\"}}") == "{\"ok\":true,\"bindingID\":\"${id}\"}"
+    assert wr_out("restoreBindingID", r#"{"value":{"bindingID":""}}"#) == r#"{"ok":false,"bindingID":""}"#
+    assert wr_out("restoreBindingID", r#"{"value":{"bindingID":"a","x":1}}"#) == r#"{"ok":false,"bindingID":""}"#
+    assert wr_out("restoreBindingID", r#"{"value":null}"#) == r#"{"ok":false,"bindingID":""}"#
+    assert wr_out("restoreBindingID", r#"{"value":{"bindingID":5}}"#) == r#"{"ok":false,"bindingID":""}"#
+
+    assert wr_out("restoreBindingGate", "{\"state\":{\"present\":false,\"value\":null},\"bindingID\":\"${id}\"}") == r#"{"action":"changed"}"#
+    assert wr_out("restoreBindingGate", "{\"state\":{\"present\":true,\"value\":null},\"bindingID\":\"${id}\"}") == r#"{"action":"invalid"}"#
+    assert wr_out("restoreBindingGate", "{\"state\":{\"present\":true,\"value\":${wr_pending_binding()}},\"bindingID\":\"${id}\"}") == r#"{"action":"changed"}"#
+    assert wr_out("restoreBindingGate", "{\"state\":{\"present\":true,\"value\":${binding}},\"bindingID\":\"${id}\"}") == r#"{"action":"continue"}"#
+    assert wr_out("restoreBindingGate", "{\"state\":{\"present\":true,\"value\":${binding}},\"bindingID\":\"other\"}") == r#"{"action":"changed"}"#
+
+    assert wr_out("restoreBlocked", r#"{"pending":{},"checkpointPending":false,"lifecycleJobsSealed":false}"#) == "0"
+    assert wr_out("restoreBlocked", r#"{"pending":{"x":1},"checkpointPending":false,"lifecycleJobsSealed":false}"#) == "1"
+    assert wr_out("restoreBlocked", r#"{"pending":{},"checkpointPending":true,"lifecycleJobsSealed":false}"#) == "1"
+    assert wr_out("restoreBlocked", r#"{"pending":{},"checkpointPending":false,"lifecycleJobsSealed":true}"#) == "1"
+    assert wr_out("restoreGate", r#"{"blocked":false,"busy":false}"#) == r#"{"action":"continue"}"#
+    assert wr_out("restoreGate", r#"{"blocked":true,"busy":false}"#) == r#"{"action":"busy"}"#
+    assert wr_out("restoreGate", r#"{"blocked":false,"busy":true}"#) == r#"{"action":"busy"}"#
+    assert wr_out("restoreCheckpoint", r#"{"warm":true,"hasCheckpoint":false}"#) == r#"{"action":"ready"}"#
+    assert wr_out("restoreCheckpoint", r#"{"warm":false,"hasCheckpoint":false}"#) == r#"{"action":"no_checkpoint"}"#
+    assert wr_out("restoreCheckpoint", r#"{"warm":false,"hasCheckpoint":true}"#) == r#"{"action":"prepare"}"#
+
+    assert wr_out("restorePlan", r#"{"reason":"method"}"#) == r#"{"kind":"method","status":405.0,"code":"","error":"method not allowed","allow":"POST","cacheControl":"no-store"}"#
+    assert wr_out("restorePlan", r#"{"reason":"invalid"}"#) == r#"{"kind":"json","status":400.0,"code":"INVALID_REVIEW_RESTORE","error":"Select a repository binding before restoring.","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("restorePlan", r#"{"reason":"binding_changed"}"#) == r#"{"kind":"json","status":409.0,"code":"WORKSPACE_REVIEW_BINDING_CHANGED","error":"The repository binding changed. Refresh Review before restoring.","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("restorePlan", r#"{"reason":"busy"}"#) == r#"{"kind":"json","status":409.0,"code":"WORKSPACE_REVIEW_BUSY","error":"Wait for current work or recovery to finish before restoring.","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("restorePlan", r#"{"reason":"no_checkpoint"}"#) == r#"{"kind":"json","status":409.0,"code":"WORKSPACE_REVIEW_NO_CHECKPOINT","error":"There is no saved checkpoint for this workspace.","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("restorePlan", r#"{"reason":"head_unavailable"}"#) == r#"{"kind":"json","status":503.0,"code":"WORKSPACE_REVIEW_HEAD_UNAVAILABLE","error":"The current commit and tree could not be verified. Refresh Review to check again.","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("restorePlan", r#"{"reason":"restore_failed"}"#) == r#"{"kind":"json","status":503.0,"code":"WORKSPACE_REVIEW_RESTORE_FAILED","error":"The workspace could not be restored. Check its recovery status and try again.","allow":"","cacheControl":"no-store"}"#
+    assert wr_out("restorePlan", r#"{"reason":"other"}"#).contains(r#""code":"WORKSPACE_REVIEW_RESTORE_FAILED""#)
+    assert wr_out("availability", r#"{"head":null,"repositoryStatus":"bound","warm":false,"checkpoint":true}"#) == r#"{"set":true,"value":"available"}"#
+    assert wr_out("availability", r#"{"head":null,"repositoryStatus":"bound","warm":false,"checkpoint":false}"#) == r#"{"set":true,"value":"no_checkpoint"}"#
+    assert wr_out("availability", r#"{"head":{"commit":"a"},"repositoryStatus":"bound","warm":false,"checkpoint":true}"#) == r#"{"set":false,"value":""}"#
+    assert wr_out("availability", r#"{"head":null,"repositoryStatus":"pending","warm":false,"checkpoint":true}"#) == r#"{"set":false,"value":""}"#
+    assert wr_out("availability", r#"{"head":null,"repositoryStatus":"bound","warm":true,"checkpoint":true}"#) == r#"{"set":false,"value":""}"#
+
+    assert wr_out("checksStatus", r#"{"pathname":"/workspace/checks/abc-123","method":"GET","responseOk":true}"#) == r#"{"enrich":true,"requestID":"abc-123"}"#
+    assert wr_out("checksStatus", r#"{"pathname":"/workspace/checks/ABC","method":"GET","responseOk":true}"#) == r#"{"enrich":false,"requestID":""}"#
+    assert wr_out("checksStatus", r#"{"pathname":"/workspace/checks/abc","method":"POST","responseOk":true}"#) == r#"{"enrich":false,"requestID":""}"#
+    assert wr_out("checksStatus", r#"{"pathname":"/workspace/checks/abc","method":"GET","responseOk":false}"#) == r#"{"enrich":false,"requestID":""}"#
+    assert wr_out("checksStatus", r#"{"pathname":"/workspace/checks/","method":"GET","responseOk":true}"#) == r#"{"enrich":false,"requestID":""}"#
+    assert wr_out("checksStatusFailure", r#"{}"#) == r#"{"status":503.0,"error":"Workspace check status is unavailable.","cacheControl":"no-store"}"#
+
+    let target = wr_out("checksTarget", "{\"state\":{\"present\":true,\"value\":${binding}},\"binding\":${binding}}")
+    assert target.starts_with(r#"{"kind":"read","binding":{"repository":"#)
+    assert wr_out("checksTarget", "{\"state\":{\"present\":false,\"value\":null},\"binding\":${binding}}") == r#"{"kind":"empty","binding":null,"identity":null}"#
+    assert wr_out("checksTarget", "{\"state\":{\"present\":true,\"value\":${wr_pending_binding()}},\"binding\":${binding}}") == r#"{"kind":"empty","binding":null,"identity":null}"#
+    assert wr_out("checksTarget", "{\"state\":{\"present\":true,\"value\":${binding}},\"binding\":{\"status\":\"other\"}}") == r#"{"kind":"empty","binding":null,"identity":null}"#
+    assert wr_out("checksTarget", "{\"state\":{\"present\":true,\"value\":{}},\"binding\":${binding}}") == r#"{"kind":"invalid","binding":null,"identity":null}"#
+}
+
+test "workspace review malformed JSON and tiny output refusal" {
+    for kind in ["checkPath","route","requestPlan","errorPlan","comparison","result","check","repository",
+        "revSelection","sumSelection","selectedBinding","binding","bindingEqual","rawMatches","checkpoint",
+        "filterIntents","setupReports","ciAuthority","revCopy","revResponse","revError","exportError",
+        "sumOrder","sumError","sumResponse","restoreBindingID","restoreBindingGate","restoreBlocked",
+        "restoreGate","restoreCheckpoint","restorePlan","availability","matchesHead","checksTarget",
+        "checksStatus","checksStatusFailure"] {
+        assert wr_out(kind, "{") == "REFUSED:-2"
+    }
+    let out: [u8; 4] = [0; 4]
+    let n = workspace_review_error_plan_abi(std.bytes.of_str(r#"{"status":409.0,"error":"e"}"#), mut out)
+    assert n == -1
+}

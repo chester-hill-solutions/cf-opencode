@@ -1,0 +1,80 @@
+namespace aboiteau.backend
+
+priv fn has_drive_prefix(s: str) -> bool {
+    if s.len() < 3 { return false }
+    let c = s.byte(0)
+    let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    letter && s.byte(1) == ':' && (s.byte(2) == '/' || s.byte(2) == '\\')
+}
+
+priv fn has_parent_segment(s: str) -> bool {
+    let start: u64 = 0
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == '/' || s.byte(i) == '\\' {
+            if i - start == 2 && s.byte(start) == '.' && s.byte(start + 1) == '.' { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+/// True when one archive member cannot escape the extraction root.
+pub fn safe_archive_member(member: str) -> bool {
+    if member.len() == 0 { return true }
+    if member.byte(0) == '/' || member.byte(0) == '\\' { return false }
+    if has_drive_prefix(member) { return false }
+    !has_parent_segment(member)
+}
+
+/// True when no member in the newline-separated listing can escape.
+pub fn safe_archive_members_text(list: str) -> bool {
+    for raw in list.split("\n") {
+        let member: str = if raw.len() > 0 && raw.byte(raw.len() - 1) == '\r' {
+            raw[0..raw.len() - 1].clone()
+        } else {
+            raw.clone()
+        }
+        if member.len() == 0 { continue }
+        if !safe_archive_member(member) { return false }
+    }
+    true
+}
+
+/// True when a relative link target cannot climb out of the extraction root.
+pub fn safe_relative_link_text(target: str) -> bool {
+    if target.len() == 0 { return false }
+    if target.byte(0) == '/' || target.byte(0) == '\\' { return false }
+    if has_drive_prefix(target) { return false }
+    !has_parent_segment(target)
+}
+
+/// True when a resolved link target stays inside the extraction root.
+pub fn link_stays_inside_text(root: str, target: str) -> bool {
+    let base_len = root.len()
+    while base_len > 0 && root.byte(base_len - 1) == '/' { base_len -= 1 }
+    if target.len() < base_len { return false }
+    for i in 0..base_len {
+        if target.byte(i) != root.byte(i) { return false }
+    }
+    if target.len() == base_len { return true }
+    target.byte(base_len) == '/'
+}
+
+@export("safe_archive_members")
+pub fn wasm_safe_archive_members(list: [u8]) -> bool {
+    let text = match read_text(list) { .Some(t) => t, .None => { return false } }
+    safe_archive_members_text(text)
+}
+
+@export("safe_relative_link")
+pub fn wasm_safe_relative_link(target: [u8]) -> bool {
+    let text = match read_text(target) { .Some(t) => t, .None => { return false } }
+    safe_relative_link_text(text)
+}
+
+@export("link_stays_inside")
+pub fn wasm_link_stays_inside(root: [u8], target: [u8]) -> bool {
+    let base = match read_text(root) { .Some(t) => t, .None => { return false } }
+    let text = match read_text(target) { .Some(t) => t, .None => { return false } }
+    link_stays_inside_text(base, text)
+}

@@ -1,0 +1,36 @@
+namespace aboiteau.backend
+
+test "identity routing alone permits an unbound legacy deployment" {
+    assert identity_step(1, false) == 2
+    assert identity_step(2, false) == 3
+    assert identity_step(3, false) == 5
+    assert identity_step(5, false) == 0
+    assert identity_step(5, true) == -1
+    assert identity_step(3, true) == 9
+    assert identity_step(9, true) == 0
+}
+
+test "identity requires auth for either account signal and skips disabled signup" {
+    assert identity_step(1, true) == 4
+    assert identity_step(2, true) == 4
+    assert identity_step(4, false) == -1
+    assert identity_detail_text(-1) == "TENANCY binding missing"
+    assert identity_step(4, true) == 6
+    assert identity_step(6, false) == -2
+    assert identity_detail_text(-2) == "account configuration incomplete"
+    assert identity_step(6, true) == 7
+    assert identity_step(7, true) == 10
+    assert identity_step(7, false) == 8
+    assert identity_step(8, false) == -3
+    assert identity_detail_text(-3) == "signup configuration incomplete"
+    assert identity_step(8, true) == 10
+}
+
+test "identity account probe follows successful routing and masks D1 errors" {
+    assert identity_step(10, true) == 11
+    assert identity_step(11, true) == 0
+    assert identity_step(9, false) == -4
+    assert identity_step(10, false) == -4
+    assert identity_step(11, false) == -4
+    assert identity_detail_text(-4) == "TENANCY unavailable or migrations incomplete"
+}

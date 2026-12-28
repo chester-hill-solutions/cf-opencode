@@ -1,0 +1,502 @@
+namespace aboiteau.backend
+
+// Pure workspace-review decisions from src/conversation/workspace-review.ts.
+//
+// Route/method and response plans, review-check comparison/projection,
+// repository projection, patch/summary selection and error plans, review
+// binding/checkpoint gates, setup-report filtering/ordering, restore gates and
+// refusal plans, Slack review fencing and workspace-check status enrichment
+// live here. Store/storage/dispatcher/checks I/O, URLSearchParams extraction,
+// Response construction, clocks, error classes and orchestration stay in TS.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or wrong top-level shape
+// returns -2, a too-small output buffer returns -1).
+
+pub const WR_REVIEW_PATH: str = "/workspace/review"
+pub const WR_PATCH_PATH: str = "/workspace/review/patch"
+pub const WR_CHANGES_PATH: str = "/workspace/review/changes"
+pub const WR_SUMMARY_PATH: str = "/workspace/review/summary"
+pub const WR_RESTORE_PATH: str = "/workspace/review/restore"
+pub const WR_GITHUB_CI_PATH: str = "/workspace/review/github-ci"
+pub const WR_GITHUB_CI_AUTHORITY_HEADER: str = "x-work-review-github-ci"
+pub const WR_CHECKS_PREFIX: str = "/workspace/checks/"
+pub const WR_NO_STORE: str = "no-store"
+
+pub const WR_PATCH_SELECTION: str = "A patch requires the reviewed repository binding, base, commit and tree."
+pub const WR_PATCH_STALE: str = "The workspace no longer matches this review. Refresh the review before downloading a patch."
+pub const WR_PATCH_LIMIT: str = "The patch exceeds the 4 MiB export limit."
+pub const WR_PATCH_UNAVAILABLE: str = "A verified patch could not be exported. Refresh the review when the checkout is available."
+pub const WR_CHANGES_SELECTION: str = "Changed files require the reviewed repository binding, base, commit and tree."
+pub const WR_CHANGES_STALE: str = "The workspace no longer matches this review. Refresh the review to inspect changed files."
+pub const WR_CHANGES_LIMIT: str = "The changed file listing exceeds the inspection limit."
+pub const WR_CHANGES_UNAVAILABLE: str = "Changed files are unavailable. Try again when the reviewed checkout is running."
+
+pub const WR_SUMMARY_SELECTION: str = "A review summary requires the reviewed binding, base, commit and tree."
+pub const WR_SUMMARY_STALE: str = "Review changed. Refresh Review and download again."
+pub const WR_SUMMARY_TURN_UNAVAILABLE: str = "The selected Work turn is no longer available. Clear the selection or choose another turn."
+pub const WR_SUMMARY_UNAVAILABLE: str = "The verified review summary is unavailable. Refresh Review and try again."
+pub const WR_BINDING_CHANGED: str = "The workspace binding changed. Refresh Review to read the current evidence."
+pub const WR_REVIEW_UNAVAILABLE: str = "Workspace review is unavailable."
+pub const WR_SLACK_BINDING_CHANGED: str = "The review binding changed while reading"
+pub const WR_CHECK_STATUS_UNAVAILABLE: str = "Workspace check status is unavailable."
+
+pub const WR_MISSING_BINDING_ERROR: str = "Missing review binding"
+pub const WR_BAD_REVISION_ERROR: str = "A patch requires the full reviewed base, commit and tree IDs."
+pub const WR_INVALID_TURN_ERROR: str = "Invalid Work turn"
+pub const WR_EXECUTION_ERROR: str = "Workspace check execution has no matching exported intent"
+pub const WR_RECEIPT_ERROR: str = "Workspace check receipt does not match its intent"
+
+pub const WR_INVALID_RESTORE_CODE: str = "INVALID_REVIEW_RESTORE"
+pub const WR_INVALID_RESTORE_ERROR: str = "Select a repository binding before restoring."
+pub const WR_BINDING_CHANGED_CODE: str = "WORKSPACE_REVIEW_BINDING_CHANGED"
+pub const WR_BINDING_CHANGED_ERROR: str = "The repository binding changed. Refresh Review before restoring."
+pub const WR_BUSY_CODE: str = "WORKSPACE_REVIEW_BUSY"
+pub const WR_BUSY_ERROR: str = "Wait for current work or recovery to finish before restoring."
+pub const WR_NO_CHECKPOINT_CODE: str = "WORKSPACE_REVIEW_NO_CHECKPOINT"
+pub const WR_NO_CHECKPOINT_ERROR: str = "There is no saved checkpoint for this workspace."
+pub const WR_HEAD_UNAVAILABLE_CODE: str = "WORKSPACE_REVIEW_HEAD_UNAVAILABLE"
+pub const WR_HEAD_UNAVAILABLE_ERROR: str = "The current commit and tree could not be verified. Refresh Review to check again."
+pub const WR_RESTORE_FAILED_CODE: str = "WORKSPACE_REVIEW_RESTORE_FAILED"
+pub const WR_RESTORE_FAILED_ERROR: str = "The workspace could not be restored. Check its recovery status and try again."
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct WrPathIn {
+    path: str
+}
+
+@derive(std.Json)
+pub struct WrRouteIn {
+    pathname: str
+}
+
+@derive(std.Json)
+pub struct WrRequestPlanIn {
+    pathname: str
+    method: str
+}
+
+@derive(std.Json)
+pub struct WrErrorPlanIn {
+    status: f64
+    error: str
+}
+
+@derive(std.Json)
+pub struct WrRefusalPlanIn {
+    status: f64
+    code: str
+    error: str
+}
+
+@derive(std.Json)
+pub struct WrAllowIn {
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WrSourceTree {
+    treeOID: str
+}
+
+@derive(std.Json)
+pub struct WrHead {
+    commit: str
+    tree: str
+}
+
+@derive(std.Json)
+pub struct WrComparisonIntent {
+    commitOID: str
+    source: Option<WrSourceTree> = .None
+}
+
+@derive(std.Json)
+pub struct WrComparisonIn {
+    intent: WrComparisonIntent
+    head: Option<WrHead> = .None
+}
+
+@derive(std.Json)
+pub struct WrResultIn {
+    intent: std.json.Value = .Null
+    execution: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrCheckIn {
+    intent: std.json.Value = .Null
+    head: std.json.Value = .Null
+    execution: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrRepositoryIn {
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrRevisionSelectionIn {
+    size: f64
+    bindingID: Option<str> = .None
+    base: Option<str> = .None
+    commit: Option<str> = .None
+    tree: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WrSummarySelectionIn {
+    turnIDs: Vec<str> = []
+    revisionSize: f64 = 0.0
+    bindingID: Option<str> = .None
+    base: Option<str> = .None
+    commit: Option<str> = .None
+    tree: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WrSelectedBindingIn {
+    present: bool = false
+    value: std.json.Value = .Null
+    bindingID: str
+    base: str
+}
+
+@derive(Copy, std.Json)
+pub struct WrChangesIn {
+    changes: bool
+}
+
+@derive(std.Json)
+pub struct WrRevisionResponseIn {
+    changes: bool
+    commit: str
+}
+
+@derive(std.Json)
+pub struct WrRevisionErrorIn {
+    changes: bool
+    reason: str
+}
+
+@derive(Copy, std.Json)
+pub struct WrPatchExportErrorIn {
+    changes: bool
+    status: f64
+}
+
+@derive(std.Json)
+pub struct WrSummaryOrderIn {
+    requested: bool = false
+    turn: std.json.Value = .Null
+    order: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrCommitIn {
+    commit: str
+}
+
+@derive(std.Json)
+pub struct WrSummaryErrorIn {
+    reason: str
+}
+
+@derive(std.Json)
+pub struct WrStateBindingIn {
+    present: bool = false
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrBindingIn {
+    present: bool = false
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrCheckpointIn {
+    checkpointManifest: std.json.Value = .Null
+    checkpointKey: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrBindingPairIn {
+    left: WrStateBindingIn
+    right: WrStateBindingIn
+}
+
+@derive(std.Json)
+pub struct WrBindingMatchIn {
+    state: WrStateBindingIn
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrBindingIDsIn {
+    state: WrStateBindingIn
+    bindingID: str
+}
+
+@derive(std.Json)
+pub struct WrBlockedIn {
+    pending: std.json.Value = .Null
+    checkpointPending: std.json.Value = .Null
+    lifecycleJobsSealed: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct WrRestoreGateIn {
+    blocked: bool = false
+    busy: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct WrRestoreCheckpointIn {
+    warm: bool = false
+    hasCheckpoint: bool = false
+}
+
+@derive(std.Json)
+pub struct WrRestorePlanIn {
+    reason: str
+}
+
+@derive(std.Json)
+pub struct WrRestoreBindingIDIn {
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrAvailabilityIn {
+    head: std.json.Value = .Null
+    repositoryStatus: Option<str> = .None
+    warm: bool = false
+    checkpoint: bool = false
+}
+
+@derive(std.Json)
+pub struct WrFilterIntentsIn {
+    intents: Vec<std.json.Value> = []
+    identity: str
+}
+
+@derive(std.Json)
+pub struct WrSetupReportsIn {
+    records: Vec<std.json.Value> = []
+    identity: str
+}
+
+@derive(std.Json)
+pub struct WrAuthorityIn {
+    header: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WrChecksStatusIn {
+    pathname: str
+    method: str
+    responseOk: bool
+}
+
+// Output structs
+
+@derive(std.Json)
+pub struct WrRouteOut {
+    kind: str
+}
+
+@derive(std.Json)
+pub struct WrRequestPlanOut {
+    action: str
+    status: f64
+    message: str
+    allow: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WrErrorPlanOut {
+    status: f64
+    error: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WrRefusalPlanOut {
+    status: f64
+    code: str
+    error: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WrMethodPlanOut {
+    status: f64
+    message: str
+    allow: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WrResultOut {
+    outcome: str
+    exitCode: Option<f64>
+    finishedAt: f64
+    provenance: str
+    cleanup: str
+}
+
+@derive(std.Json)
+pub struct WrCheckOut {
+    requestID: str
+    argv: Vec<str>
+    commit: str
+    tree: Option<str>
+    status: str
+    comparison: str
+    result: Option<WrResultOut>
+}
+
+@derive(std.Json)
+pub struct WrResultPlanOut {
+    ok: bool
+    error: str
+    result: Option<WrResultOut> = .None
+}
+
+@derive(std.Json)
+pub struct WrCheckPlanOut {
+    ok: bool
+    error: str
+    check: Option<WrCheckOut> = .None
+}
+
+@derive(std.Json)
+pub struct WrSelectionOut {
+    ok: bool
+    error: str
+    bindingID: str
+    revision: Option<PatchRevisionOut> = .None
+    turnID: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WrRevisionSelectionOut {
+    ok: bool
+    error: str
+    bindingID: str
+    revision: Option<PatchRevisionOut> = .None
+}
+
+@derive(std.Json)
+pub struct WrBindingOut {
+    kind: str
+    binding: std.json.Value = .Null
+    identity: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WrBindingEqualOut {
+    kind: str
+    same: bool
+}
+
+@derive(std.Json)
+pub struct WrMatchesOut {
+    kind: str
+    same: bool
+    publication: bool = false
+}
+
+@derive(std.Json)
+pub struct WrSlackOut {
+    kind: str
+    binding: std.json.Value = .Null
+    identity: Option<str> = .None
+    publication: bool = false
+}
+
+@derive(std.Json)
+pub struct WrMatchesHeadIn {
+    head: std.json.Value = .Null
+    commit: str
+    tree: str
+}
+
+@derive(std.Json)
+pub struct WrCopyOut {
+    selection: str
+    stale: str
+    limit: str
+    unavailable: str
+    changes: bool
+}
+
+@derive(std.Json)
+pub struct WrResponsePlanOut {
+    kind: str
+    cacheControl: str
+    contentType: str
+    contentDisposition: str
+    nosniff: str
+}
+
+@derive(std.Json)
+pub struct WrSummaryResponseOut {
+    ok: bool
+    error: str
+    cacheControl: str
+    contentType: str
+    contentDisposition: str
+    nosniff: str
+}
+
+@derive(std.Json)
+pub struct WrOrderOut {
+    kind: str
+    order: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrRestorePlanOut {
+    kind: str
+    status: f64
+    code: str
+    error: str
+    allow: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WrActionOut {
+    action: str
+}
+
+@derive(std.Json)
+pub struct WrBindingIDOut {
+    ok: bool
+    bindingID: str
+}
+
+@derive(std.Json)
+pub struct WrAvailabilityOut {
+    set: bool
+    value: str
+}
+
+@derive(std.Json)
+pub struct WrIndicesOut {
+    indices: Vec<i32>
+}
+
+@derive(std.Json)
+pub struct WrChecksStatusOut {
+    enrich: bool
+    requestID: str
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers

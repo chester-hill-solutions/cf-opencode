@@ -1,0 +1,648 @@
+namespace aboiteau.backend
+
+// Portable workspace review summary from src/workspace-review-summary.ts.
+//
+// Input contract for the exported JSON wrappers:
+//   format_workspace_review_summary:
+//     {
+//       "binding": WorkspaceRepositoryReceipt,
+//       "revision": { "base": str, "commit": str, "tree": str },
+//       "observedAt": number,
+//       "order": null | { "turnID": str, "acceptedAt": number,
+//                          "order"?: { "goal": str, "acceptanceCriteria"?: str } },
+//       "checks": [{
+//         "requestID": str, "argv": [str], "commit": str, "tree": str | null,
+//         "status": str, "comparison": str,
+//         "result": null | { "outcome": str, "exitCode": number | null,
+//                             "finishedAt": number, "provenance": str, "cleanup": str }
+//       }],
+//       "githubCI"?: {
+//         "unavailable"?: true,
+//         "observations": [{
+//           "commit": str, "tree": str, "observedAt": number, "truncated": bool,
+//           "runs": [WorkspaceGitHubCIRun]
+//         }]
+//       }
+//     }
+//   Malformed JSON returns -2. Every semantic outcome (including an invalid
+//   repository receipt or patch revision) is a JSON result
+//   { "ok": bool, "error": str, "text": str }; the TypeScript wrapper throws
+//   Error(result.error) when ok is false.
+//
+//   githubCI.observations[].runs[] must already be validated by
+//   workspaceGitHubCIRunSchema (Zod) in the TypeScript wrapper: Blood reads the
+//   parsed fields runID, attempt, workflowID, name (trimmed like Zod's
+//   .trim()), status, conclusion, updatedAt. Blood still treats
+//   missing/non-numeric run IDs as 0 and a missing/null conclusion as "pending"
+//   so malformed data never traps.
+//
+//   workspace_review_summary_filename:
+//     JSON string commit -> { "ok": bool, "error": str, "text": str }
+//
+// Unicode note: Blood strings are valid UTF-8 scalar values. JSON input is
+// decoded by std.json (lone surrogate escapes become U+FFFD), so a lone
+// surrogate cannot be preserved in argv. Valid surrogate pairs become their
+// scalar value and are emitted verbatim, matching JSON.stringify.
+
+pub const WORKSPACE_REVIEW_SUMMARY_TITLE: str = "Aboiteau workspace review summary"
+pub const WORKSPACE_REVIEW_SUMMARY_MAX_ROWS: u64 = 8
+pub const WORKSPACE_REVIEW_SUMMARY_MAX_BYTES: u64 = 163840
+pub const WORKSPACE_REVIEW_SUMMARY_MAX_ARGV_BYTES: u64 = 8192
+pub const WORKSPACE_REVIEW_SUMMARY_CI_RUN_LIMIT: u64 = 8
+pub const WORKSPACE_REVIEW_SUMMARY_BINDING_ERROR: str = "Workspace repository metadata is invalid or unsupported."
+pub const WORKSPACE_REVIEW_SUMMARY_REVISION_ERROR: str = "A patch requires the full reviewed base, commit and tree IDs."
+pub const WORKSPACE_REVIEW_SUMMARY_IDENTITY_ERROR: str = "Workspace review summary identity is invalid."
+pub const WORKSPACE_REVIEW_SUMMARY_LIMIT_ERROR: str = "Workspace review summary exceeded its output limit."
+pub const WORKSPACE_REVIEW_SUMMARY_FILENAME_ERROR: str = "A full commit ID is required for the review summary filename."
+pub const WORKSPACE_REVIEW_SUMMARY_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+pub const WORKSPACE_REVIEW_SUMMARY_MAX_INSTANT: f64 = 8_640_000_000_000_000.0
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewSummaryOut {
+    ok: bool
+    error: str
+    text: str
+}
+
+
+priv fn summary_failure(message: str) -> ReviewSummaryOut {
+    ReviewSummaryOut { ok: false, error: message.clone(), text: "" }
+}
+
+priv fn summary_success(text: str) -> ReviewSummaryOut {
+    ReviewSummaryOut { ok: true, error: "", text: text.clone() }
+}
+
+/// Decode an optional JSON value as a string, None for absent or non-string values.
+pub fn review_summary_optional_text(candidate: Option<std.json.Value>) -> Option<str> {
+    match candidate {
+        .Some(v) => match v {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// JavaScript truthiness of a decoded JSON value.
+pub fn review_summary_truthy(candidate: std.json.Value) -> bool {
+    json_truthy(candidate)
+}
+
+/// (codePoint).toString(16).padStart(4, "0"), lowercase, minimal width 4.
+pub fn review_summary_codepoint_escape(c: u32) -> str {
+    let digits: Vec<u32> = []
+    if c == 0u32 {
+        digits.push(0u32)
+    } else {
+        let rest: u32 = c
+        loop {
+            if rest == 0u32 { break }
+            digits.push(rest & 15u32)
+            rest = rest >> 4u32
+        }
+    }
+    let out: str = "\\u"
+    if digits.len() < 4u64 {
+        let pad: u64 = 4u64 - digits.len()
+        for _ in 0..pad { out.push_scalar(48u32) }
+    }
+    let index: u64 = digits.len()
+    while index > 0u64 {
+        index -= 1u64
+        let nibble: u32 = digits[index]
+        let code: u32 = if nibble < 10u32 { 48u32 + nibble } else { 87u32 + nibble }
+        out.push_scalar(code)
+    }
+    out
+}
+
+/// /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u test on one code point.
+pub fn review_summary_is_bidi(c: u32) -> bool {
+    c == 0x061C || c == 0x200E || c == 0x200F ||
+        (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+}
+
+pub fn review_summary_replace_bidi(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if review_summary_is_bidi(c) {
+            out.push(review_summary_codepoint_escape(c))
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+pub fn review_summary_safe_inline_str(text: str, limit: u64) -> str {
+    let out: str = ""
+    let count: u64 = 0u64
+    for c in text.chars() {
+        count += 1u64
+        if count <= limit {
+            if is_control_or_format(c) {
+                out.push(review_summary_codepoint_escape(c))
+            } else {
+                out.push_scalar(c)
+            }
+        }
+    }
+    if count > limit {
+        out.push(" … (")
+        out.push_u64(count - limit)
+        out.push(" characters omitted)")
+    }
+    out
+}
+
+pub fn review_summary_safe_inline_value(value: Option<std.json.Value>, limit: u64) -> str {
+    match review_summary_optional_text(value) {
+        .Some(text) => review_summary_safe_inline_str(text, limit),
+        .None => "not recorded",
+    }
+}
+
+pub fn review_summary_safe_block_text(label: str, text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push("${label}:")
+    let clipped: str = ""
+    let total: u64 = 0u64
+    for c in text.chars() {
+        total += 1u64
+        if total <= 2000u64 { clipped.push_scalar(c) }
+    }
+    let normalized = normalize_newlines(clipped)
+    let parts = normalized.split("\n")
+    for part in parts {
+        let shown: str = "  "
+        for c in part.chars() {
+            if is_control_or_format(c) {
+                shown.push(review_summary_codepoint_escape(c))
+            } else {
+                shown.push_scalar(c)
+            }
+        }
+        lines.push(shown)
+    }
+    if total > 2000u64 {
+        lines.push("  … (${total - 2000u64} characters omitted)")
+    }
+    lines
+}
+
+pub fn review_summary_safe_block_lines(label: str, value: Option<std.json.Value>) -> Vec<str> {
+    match review_summary_optional_text(value) {
+        .Some(text) => review_summary_safe_block_text(label, text),
+        .None => {
+            let lines: Vec<str> = []
+            lines.push("${label}:")
+            lines.push("  not recorded")
+            lines
+        }
+    }
+}
+
+pub fn review_summary_is_safe_integer(value: f64) -> bool {
+    std.f64.is_finite(value) && std.f64.floor(value) == value &&
+        std.f64.abs(value) <= WORKSPACE_REVIEW_SUMMARY_MAX_SAFE_INTEGER
+}
+
+pub fn review_summary_pad_decimal(value: u64, width: u64) -> str {
+    let digits: str = ""
+    digits.push_u64(value)
+    let out: str = ""
+    if digits.len() < width {
+        let pad: u64 = width - digits.len()
+        for _ in 0..pad { out.push_scalar(48u32) }
+    }
+    out.push(digits)
+    out
+}
+
+/// ECMAScript Date.prototype.toISOString() for a safe-integer millisecond value.
+pub fn review_summary_instant_number(value: f64) -> str {
+    if !review_summary_is_safe_integer(value) { return "not recorded" }
+    if std.f64.abs(value) > WORKSPACE_REVIEW_SUMMARY_MAX_INSTANT { return "not recorded" }
+    let ms: i64 = value.to_i64()
+    let day: i64 = std.i64.div_floor(ms, 86_400_000i64)
+    let within: u64 = std.i64.rem_floor(ms, 86_400_000i64).to_u64()
+    let date: std.time.Date = std.time.civil_from_days(day)
+    let hour: u64 = within / 3_600_000u64
+    let minute: u64 = (within % 3_600_000u64) / 60_000u64
+    let second: u64 = (within % 60_000u64) / 1000u64
+    let milli: u64 = within % 1000u64
+    let year: str = ""
+    if date.year < 0 {
+        year.push("-")
+        year.push(review_summary_pad_decimal((0i64 - date.year.to_i64()).to_u64(), 6u64))
+    } else if date.year > 9999 {
+        year.push("+")
+        year.push(review_summary_pad_decimal(date.year.to_u64(), 6u64))
+    } else {
+        year.push(review_summary_pad_decimal(date.year.to_u64(), 4u64))
+    }
+    "${year}-${review_summary_pad_decimal(date.month.to_u64(), 2u64)}-${review_summary_pad_decimal(date.day.to_u64(), 2u64)}T${review_summary_pad_decimal(hour, 2u64)}:${review_summary_pad_decimal(minute, 2u64)}:${review_summary_pad_decimal(second, 2u64)}.${review_summary_pad_decimal(milli, 3u64)}Z"
+}
+
+pub fn review_summary_instant_value(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(v) => match v {
+            .Number { value: number } => match number_as_f64(number) {
+                .Some(n) => review_summary_instant_number(n),
+                .None => "not recorded",
+            },
+            _ => "not recorded",
+        },
+        .None => "not recorded",
+    }
+}
+
+/// Exact validation of parseWorkspaceRepositoryReceipt, reusing the repository port.
+pub fn review_summary_repository_receipt(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    let encoded: str = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_repository_parse_receipt_cursor(root)
+}
+
+pub fn review_summary_patch_revision(value: std.json.Value) -> Option<PatchRevisionOut> {
+    let is_object: bool = match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !is_object { return .None }
+    let base = review_summary_optional_text(json_get(value, "base"))
+    let commit = review_summary_optional_text(json_get(value, "commit"))
+    let tree = review_summary_optional_text(json_get(value, "tree"))
+    parse_revision_values(base, commit, tree)
+}
+
+pub fn review_summary_order_lines(order: Option<std.json.Value>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let present: bool = match order {
+        .Some(v) => review_summary_truthy(v),
+        .None => false,
+    }
+    if !present {
+        lines.push("Selected Work turn: none.")
+        lines.push("Requested acceptance criteria: none recorded.")
+        return lines
+    }
+    let order_value = match order { .Some(v) => v, .None => std.json.Value.Null }
+    let turn = review_summary_safe_inline_value(json_get(order_value, "turnID"), 128u64)
+    let accepted = review_summary_instant_value(json_get(order_value, "acceptedAt"))
+    lines.push("Selected Work turn: ${turn}.")
+    lines.push("Accepted at: ${accepted}.")
+    let details = json_get(order_value, "order")
+    let has_details: bool = match details.clone() {
+        .Some(v) => review_summary_truthy(v),
+        .None => false,
+    }
+    if !has_details {
+        lines.push("No work order recorded for this turn.")
+        return lines
+    }
+    let details_value = match details { .Some(v) => v, .None => std.json.Value.Null }
+    let goal_lines = review_summary_safe_block_lines("Goal", json_get(details_value, "goal"))
+    for line in goal_lines { lines.push(line.clone()) }
+    let criteria_value = json_get(details_value, "acceptanceCriteria")
+    let criteria_text = review_summary_optional_text(criteria_value)
+    let has_criteria: bool = match criteria_text.clone() {
+        .Some(text) => trim_js(text).len() > 0u64,
+        .None => false,
+    }
+    if has_criteria {
+        let text = match criteria_text { .Some(v) => v, .None => "" }
+        let criteria_lines = review_summary_safe_block_text("Requested acceptance criteria", text)
+        for line in criteria_lines { lines.push(line.clone()) }
+    } else {
+        lines.push("Requested acceptance criteria:")
+        lines.push("  No acceptance criteria were requested.")
+    }
+    lines
+}
+
+pub fn review_summary_authoritative_check(check: std.json.Value, commit: str, tree: str) -> bool {
+    if (review_summary_optional_text(json_get(check, "status")) ?? "") != "completed" { return false }
+    if (review_summary_optional_text(json_get(check, "comparison")) ?? "") != "matches" { return false }
+    if (review_summary_optional_text(json_get(check, "commit")) ?? "") != commit { return false }
+    if (review_summary_optional_text(json_get(check, "tree")) ?? "") != tree { return false }
+    let result = match json_get(check, "result") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let result_is_object: bool = match result {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !result_is_object { return false }
+    (review_summary_optional_text(json_get(result, "provenance")) ?? "") == "local_operator"
+}
+
+pub fn review_summary_exit_text(result: std.json.Value) -> str {
+    match json_get(result, "exitCode") {
+        .Some(v) => match v {
+            .Null => "not recorded",
+            .Number { value: number } => match number_as_f64(number) {
+                .Some(n) => format_number(n),
+                .None => "not recorded",
+            },
+            .Str { value } => value.clone(),
+            .Bool { value } => if value { "true" } else { "false" },
+            .List { .. } => "",
+            .Object { .. } => "[object Object]",
+        },
+        .None => "undefined",
+    }
+}
+
+pub fn review_summary_check_lines(check: std.json.Value) -> Option<Vec<str>> {
+    let result = match json_get(check, "result") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    if !review_summary_truthy(result) { return .None }
+    let argv = match json_get(check, "argv") {
+        .Some(v) => match v {
+            .List { items } => items,
+            _ => { return .None }
+        },
+        .None => { return .None }
+    };
+    let argv_bytes: u64 = 0u64
+    let command: str = "["
+    for i in 0..argv.len() {
+        let arg = match argv[i].clone() {
+            .Str { value } => value,
+            _ => { return .None }
+        };
+        argv_bytes += arg.len()
+        if i > 0u64 { command.push(",") }
+        command.push(std.json.encode<str>(arg))
+    }
+    command.push("]")
+    if argv_bytes > WORKSPACE_REVIEW_SUMMARY_MAX_ARGV_BYTES { return .None }
+    let command_text = review_summary_replace_bidi(command)
+    let request_id = review_summary_safe_inline_value(json_get(check, "requestID"), 128u64)
+    let outcome = review_summary_safe_inline_value(json_get(result, "outcome"), 40u64)
+    let provenance = review_summary_safe_inline_value(json_get(result, "provenance"), 40u64)
+    let cleanup = review_summary_safe_inline_value(json_get(result, "cleanup"), 40u64)
+    let commit_text = review_summary_optional_text(json_get(check, "commit")) ?? ""
+    let tree_text = review_summary_optional_text(json_get(check, "tree")) ?? ""
+    let exit_text = review_summary_exit_text(result)
+    let finished = review_summary_instant_value(json_get(result, "finishedAt"))
+    let row: Vec<str> = []
+    row.push("Check request: ${request_id}")
+    row.push("  Outcome: ${outcome}; provenance: ${provenance}; cleanup: ${cleanup}")
+    row.push("  Revision: ${commit_text} / ${tree_text}")
+    row.push("  Exit: ${exit_text}; finished: ${finished}")
+    row.push("  Command argv (JSON): ${command_text}")
+    .Some(row)
+}
+
+pub fn review_summary_line_bytes(lines: Vec<str>) -> u64 {
+    let total: u64 = 0u64
+    for line in lines { total += line.len() + 1u64 }
+    total
+}
+
+pub fn review_summary_append_checks(mut lines: Vec<str>, matching: Vec<std.json.Value>) -> u64 {
+    if matching.len() == 0 {
+        lines.push("No current authoritative check result matches this exact commit and tree. This revision is unverified by current check evidence.")
+        return 0
+    }
+    let used_bytes: u64 = review_summary_line_bytes(lines)
+    let shown: u64 = 0u64
+    let omitted: u64 = 0u64
+    for check in matching {
+        match review_summary_check_lines(check) {
+            .None => { omitted += 1u64 },
+            .Some(row_lines) => {
+                if shown >= WORKSPACE_REVIEW_SUMMARY_MAX_ROWS {
+                    omitted += 1u64
+                } else {
+                    let row_bytes: u64 = review_summary_line_bytes(row_lines)
+                    if used_bytes + row_bytes + 160u64 > WORKSPACE_REVIEW_SUMMARY_MAX_BYTES {
+                        omitted += 1u64
+                    } else {
+                        for line in row_lines { lines.push(line.clone()) }
+                        used_bytes += row_bytes
+                        shown += 1u64
+                    }
+                }
+            }
+        }
+    }
+    if shown == 0u64 {
+        lines.push("Matching results were present but omitted because their command evidence exceeded the output bounds.")
+    }
+    omitted
+}
+
+pub fn review_summary_ci_number(run: std.json.Value, key: str) -> f64 {
+    match json_get(run, key) {
+        .Some(v) => match v {
+            .Number { value: number } => number_as_f64(number) ?? 0.0,
+            _ => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn review_summary_ci_lines(input: std.json.Value, repository: str, commit: str, tree: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let ci = match json_get(input, "githubCI") {
+        .Some(v) => if review_summary_truthy(v) { v } else { return lines },
+        .None => { return lines }
+    };
+    lines.push("")
+    lines.push("GitHub Actions push runs")
+    let unavailable: bool = match json_get(ci, "unavailable") {
+        .Some(v) => review_summary_truthy(v),
+        .None => false,
+    }
+    if unavailable {
+        lines.push("Retained GitHub Actions evidence is unavailable.")
+        return lines
+    }
+    let observations: Vec<std.json.Value> = []
+    match json_get(ci, "observations") {
+        .Some(v) => match v {
+            .List { items } => {
+                for i in 0..items.len() { observations.push(items[i].clone()) }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    let found: i64 = -1
+    for i in 0..observations.len() {
+        let obs = observations[i].clone()
+        let obs_commit = review_summary_optional_text(json_get(obs, "commit"))
+        let obs_tree = review_summary_optional_text(json_get(obs, "tree"))
+        let commit_matches: bool = match obs_commit { .Some(v) => v == commit, .None => false }
+        let tree_matches: bool = match obs_tree { .Some(v) => v == tree, .None => false }
+        if commit_matches && tree_matches {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found < 0 {
+        lines.push("No GitHub Actions lookup is recorded for this exact commit.")
+        return lines
+    }
+    let exact = observations[found.to_u64()].clone()
+    let observed_at = review_summary_instant_value(json_get(exact, "observedAt"))
+    lines.push("Provider observation: ${observed_at}")
+    let runs: Vec<std.json.Value> = []
+    match json_get(exact, "runs") {
+        .Some(v) => match v {
+            .List { items } => {
+                for i in 0..items.len() { runs.push(items[i].clone()) }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    if runs.len() == 0 {
+        lines.push("The GitHub lookup returned no push runs for this exact commit.")
+        return lines
+    }
+    lines.push("GitHub associates these workflow runs with the commit. They are separate from workspace checks and task acceptance.")
+    let limit: u64 = if runs.len() < WORKSPACE_REVIEW_SUMMARY_CI_RUN_LIMIT { runs.len() } else { WORKSPACE_REVIEW_SUMMARY_CI_RUN_LIMIT }
+    for i in 0..limit {
+        let run = runs[i].clone()
+        let raw_name = review_summary_optional_text(json_get(run, "name")) ?? ""
+        let name = review_summary_safe_inline_str(trim_js(raw_name), 160u64)
+        let workflow_id = review_summary_ci_number(run, "workflowID")
+        let run_id = review_summary_ci_number(run, "runID")
+        let attempt = review_summary_ci_number(run, "attempt")
+        lines.push("  ${name} (workflow ${format_number(workflow_id)}, run ${format_number(run_id)}, attempt ${format_number(attempt)})")
+        let status = review_summary_optional_text(json_get(run, "status")) ?? ""
+        let conclusion: str = match json_get(run, "conclusion") {
+            .Some(v) => match v {
+                .Str { value } => value.clone(),
+                _ => "pending",
+            },
+            .None => "pending",
+        }
+        let updated = review_summary_instant_value(json_get(run, "updatedAt"))
+        lines.push("  status: ${status}; conclusion: ${conclusion}; updated: ${updated}")
+        let url = github_ci_run_url(repository, run_id, attempt)
+        lines.push("  ${url}")
+    }
+    let truncated: bool = match json_get(exact, "truncated") {
+        .Some(v) => review_summary_truthy(v),
+        .None => false,
+    }
+    if truncated { lines.push("Additional workflow runs may be present on GitHub.") }
+    lines
+}
+
+pub fn format_workspace_review_summary_value(input: std.json.Value) -> ReviewSummaryOut {
+    let binding_value = json_get(input, "binding") ?? .Null
+    let binding = match review_summary_repository_receipt(binding_value) {
+        .Some(v) => v,
+        .None => { return summary_failure(WORKSPACE_REVIEW_SUMMARY_BINDING_ERROR) }
+    };
+    let revision_value = json_get(input, "revision") ?? .Null
+    let revision = match review_summary_patch_revision(revision_value) {
+        .Some(v) => v,
+        .None => { return summary_failure(WORKSPACE_REVIEW_SUMMARY_REVISION_ERROR) }
+    };
+    let binding_base = match binding.baseCommit.clone() {
+        .Some(v) => v,
+        .None => { return summary_failure(WORKSPACE_REVIEW_SUMMARY_BINDING_ERROR) }
+    };
+    if binding_base != revision.base {
+        return summary_failure(WORKSPACE_REVIEW_SUMMARY_IDENTITY_ERROR)
+    }
+    let checks_value = match json_get(input, "checks") {
+        .Some(v) => v,
+        .None => { return summary_failure(WORKSPACE_REVIEW_SUMMARY_IDENTITY_ERROR) }
+    };
+    let check_items = match checks_value {
+        .List { items } => items,
+        _ => { return summary_failure(WORKSPACE_REVIEW_SUMMARY_IDENTITY_ERROR) }
+    };
+    let matching: Vec<std.json.Value> = []
+    for i in 0..check_items.len() {
+        let check = check_items[i].clone()
+        if review_summary_authoritative_check(check, revision.commit, revision.tree) {
+            matching.push(check)
+        }
+    }
+    let lines: Vec<str> = []
+    lines.push(WORKSPACE_REVIEW_SUMMARY_TITLE.clone())
+    lines.push("Repository: ${review_summary_safe_inline_str(binding.repository, 512u64)}")
+    lines.push("Binding ID: ${review_summary_safe_inline_str(binding.bindingID, 80u64)}")
+    lines.push("Base branch: ${review_summary_safe_inline_str(binding.baseBranch, 160u64)}")
+    lines.push("Working branch: ${review_summary_safe_inline_str(binding.workingBranch, 160u64)}")
+    lines.push("Base commit: ${revision.base}")
+    lines.push("Reviewed commit: ${revision.commit}")
+    lines.push("Reviewed tree: ${revision.tree}")
+    let observed = review_summary_instant_value(json_get(input, "observedAt"))
+    lines.push("Observed at: ${observed}")
+    let order_lines = review_summary_order_lines(json_get(input, "order"))
+    for line in order_lines { lines.push(line.clone()) }
+    let ci_lines = review_summary_ci_lines(input, binding.repository, revision.commit, revision.tree)
+    for line in ci_lines { lines.push(line.clone()) }
+    lines.push("")
+    lines.push("Matching completed check results")
+    let matching_count: u64 = matching.len()
+    let excluded_count: u64 = check_items.len() - matching_count
+    let omitted = review_summary_append_checks(mut lines, matching)
+    if omitted > 0u64 {
+        lines.push("Matching check results omitted by row or byte limits: ${omitted}.")
+    }
+    lines.push("Older, incomplete, mismatched, or unverified check records excluded: ${excluded_count}.")
+    let output: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { output.push("\n") }
+        output.push(lines[i])
+    }
+    output.push("\n")
+    if output.len() > WORKSPACE_REVIEW_SUMMARY_MAX_BYTES {
+        return summary_failure(WORKSPACE_REVIEW_SUMMARY_LIMIT_ERROR)
+    }
+    summary_success(output)
+}
+
+pub fn workspace_review_summary_filename_value(commit: str) -> ReviewSummaryOut {
+    if !is_publication_commit(commit) {
+        return summary_failure(WORKSPACE_REVIEW_SUMMARY_FILENAME_ERROR)
+    }
+    let prefix = commit[0..12].clone()
+    ReviewSummaryOut { ok: true, error: "", text: "aboiteau-review-${prefix}.txt" }
+}
+
+pub fn format_workspace_review_summary_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    };
+    let result = format_workspace_review_summary_value(document)
+    write_text(std.json.encode<ReviewSummaryOut>(result), mut out)
+}
+
+@export("format_workspace_review_summary")
+pub fn wasm_format_workspace_review_summary(input: [u8], mut out: [u8]) -> i32 {
+    format_workspace_review_summary_abi(input, mut out)
+}
+
+pub fn workspace_review_summary_filename_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    };
+    let result = match document {
+        .Str { value } => workspace_review_summary_filename_value(value),
+        _ => summary_failure(WORKSPACE_REVIEW_SUMMARY_FILENAME_ERROR),
+    };
+    write_text(std.json.encode<ReviewSummaryOut>(result), mut out)
+}
+
+@export("workspace_review_summary_filename")
+pub fn wasm_workspace_review_summary_filename(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_summary_filename_abi(input, mut out)
+}

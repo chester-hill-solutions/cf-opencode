@@ -1,0 +1,505 @@
+namespace aboiteau.backend
+
+priv fn sf_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn sf_form(text: str) -> SlackForm {
+    slack_form_from_value(sf_value(text))
+}
+
+priv fn choose_repo_form() -> SlackForm {
+    sf_form(r#"{"id":"frm_1","sessionID":"ses_1","title":"Which repository?","fields":[{"key":"repo","type":"string","title":"Repository","required":true,"options":[{"value":"callcaster","label":"CallCaster"},{"value":"opencode-slack","label":"OpenCode Slack"}]}]}"#)
+}
+
+priv fn confirm_form() -> SlackForm {
+    sf_form(r#"{"id":"frm_2","title":"Continue?","fields":[{"key":"go","type":"boolean","title":"Continue","required":true}]}"#)
+}
+
+priv fn details_form() -> SlackForm {
+    sf_form(r#"{"id":"frm_3","title":"Branch details","fields":[{"key":"branch","type":"string","title":"Branch","required":true},{"key":"count","type":"integer","title":"Commits","required":false,"minimum":1,"maximum":10},{"key":"hidden","type":"string","hidden":true}]}"#)
+}
+
+priv fn credential_form() -> SlackForm {
+    sf_form(r#"{"id":"frm_secret","sessionID":"ses_1","title":"Connect Resend","fields":[{"key":"username","type":"string","title":"Username"},{"key":"secret:provider:resend:apiKey","type":"string","title":"Resend API key","required":true}]}"#)
+}
+
+priv fn parse_json(form: SlackForm, input: str) -> str {
+    parse_slack_form_answer_json(form, input)
+}
+
+// --- isSecretField / visibleFields ---
+
+test "slack forms secret predicate uses the secret: prefix" {
+    assert SECRET_FIELD_PREFIX == "secret:"
+    assert is_secret_field_key("secret:provider:resend:apiKey")
+    assert is_secret_field_key("secret:")
+    assert is_secret_field_key("secret:x")
+    assert !is_secret_field_key("Secret:x")
+    assert !is_secret_field_key("secret")
+    assert !is_secret_field_key("")
+    assert !is_secret_field_key("provider:secret:x")
+}
+
+test "slack forms visibleFields filters hidden fields in order" {
+    let visible = visible_fields(details_form())
+    assert visible.len() == 2
+    assert visible[0].key == "branch"
+    assert visible[1].key == "count"
+    let values = visible_field_values(sf_value(r#"{"id":"frm_3","title":"Branch details","fields":[{"key":"branch","type":"string","title":"Branch","required":true},{"key":"count","type":"integer","title":"Commits","required":false,"minimum":1,"maximum":10},{"key":"hidden","type":"string","hidden":true}]}"#))
+    assert values.len() == 2
+    assert std.json.encode<Vec<std.json.Value>>(values) == r#"[{"key":"branch","type":"string","title":"Branch","required":true},{"key":"count","type":"integer","title":"Commits","required":false,"minimum":1,"maximum":10}]"#
+}
+
+// --- describeForm ---
+
+test "slack forms describeForm renders title fields flags and options" {
+    let out = describe_slack_form(choose_repo_form())
+    let expected = "❓ *Which repository?*\n• `repo` — *Repository* _(string, required)_\n\n   options: 1) `callcaster` CallCaster · 2) `opencode-slack` OpenCode Slack"
+    assert out == expected
+}
+
+test "slack forms describeForm hides hidden fields" {
+    let out = describe_slack_form(details_form())
+    assert !out.contains("hidden")
+    assert out == "❓ *Branch details*\n• `branch` — *Branch* _(string, required)_\n• `count` — *Commits* _(integer, optional)_"
+}
+
+test "slack forms describeForm escapes text and falls back to the key" {
+    let form = sf_form(r#"{"title":"A & <B>","fields":[{"key":"plain","type":"string","description":"Use <this> & that"},{"key":"empty_title","type":"number","title":"","required":true},{"key":"no_desc","type":"string","title":"T","description":""}]}"#)
+    let out = describe_slack_form(form)
+    let expected = "❓ *A &amp; &lt;B&gt;*\n• `plain` — *plain* _(string, optional)_\n   Use &lt;this&gt; &amp; that\n• `empty_title` — *empty_title* _(number, required)_\n• `no_desc` — *T* _(string, optional)_"
+    assert out == expected
+}
+
+test "slack forms describeForm renders options with escaping" {
+    let form = sf_form(r#"{"title":"Pick","fields":[{"key":"k","type":"string","title":"K","required":false,"options":[{"value":"a&b","label":"A <B>"},{"value":"c","label":"C & D"}]}]}"#)
+    let expected = "❓ *Pick*\n• `k` — *K* _(string, optional)_\n\n   options: 1) `a&amp;b` A &lt;B&gt; · 2) `c` C &amp; D"
+    assert describe_slack_form(form) == expected
+    let empty_options = sf_form(r#"{"title":"Pick","fields":[{"key":"k","type":"string","options":[]}]}"#)
+    assert describe_slack_form(empty_options) == "❓ *Pick*\n• `k` — *k* _(string, optional)_"
+}
+
+test "slack forms describeForm hides vault secret keys and points to Work" {
+    let out = describe_slack_form(credential_form())
+    assert out.contains("Resend API key")
+    assert out.contains("secret — enter in Work")
+    assert !out.contains("secret:provider")
+    assert out == "❓ *Connect Resend*\n• `username` — *Username* _(string, optional)_\n• *Resend API key* _(secret — enter in Work)_"
+    let secrets = sf_form(r#"{"title":"Creds","fields":[{"key":"secret:provider:resend:apiKey","type":"string","description":"Line <1>"},{"key":"secret:","type":"string"},{"key":"secret:a:b:c","type":"string","title":"Named","options":[{"value":"x","label":"X"}]},{"key":"secret:hidden","type":"string","hidden":true}]}"#)
+    let expected = "❓ *Creds*\n• *apiKey* _(secret — enter in Work)_\n   Line &lt;1&gt;\n• ** _(secret — enter in Work)_\n• *Named* _(secret — enter in Work)_"
+    assert describe_slack_form(secrets) == expected
+}
+
+// --- answerHint ---
+
+test "slack forms answerHint suggests buttons and key=value for multi-field forms" {
+    assert slack_answer_hint(choose_repo_form()) == "Reply `!answer <option>`, or `!cancel` to skip the question."
+    assert slack_answer_hint(confirm_form()) == "Reply `!answer yes` or `!answer no`, or `!cancel` to skip the question."
+    assert slack_answer_hint(details_form()) == "Reply `!answer key=value, key=value`, or `!cancel` to skip the question."
+}
+
+test "slack forms answerHint hints for a single free-text field" {
+    let form = sf_form(r#"{"title":"T","fields":[{"key":"branch","type":"string"}]}"#)
+    assert slack_answer_hint(form) == "Reply `!answer <branch value>`, or `!cancel` to skip the question."
+}
+
+test "slack forms answerHint prefers options over boolean and handles hidden fields" {
+    let bool_with_options = sf_form(r#"{"title":"T","fields":[{"key":"go","type":"boolean","options":[{"value":"y","label":"Y"}]}]}"#)
+    assert slack_answer_hint(bool_with_options) == "Reply `!answer <option>`, or `!cancel` to skip the question."
+    let all_hidden = sf_form(r#"{"title":"T","fields":[{"key":"x","type":"string","hidden":true}]}"#)
+    assert slack_answer_hint(all_hidden) == "Reply `!answer key=value, key=value`, or `!cancel` to skip the question."
+}
+
+test "slack forms answerHint treats any secret field as a credential request" {
+    let expected = "This is a credential request. Open Work to enter it securely; do not paste the value here."
+    assert slack_answer_hint(credential_form()) == expected
+    let hidden_secret = sf_form(r#"{"title":"T","fields":[{"key":"name","type":"string"},{"key":"secret:x","type":"string","hidden":true}]}"#)
+    assert slack_answer_hint(hidden_secret) == expected
+}
+
+// --- formButtons ---
+
+test "slack forms formButtons builds option buttons with typed payloads" {
+    let buttons = slack_form_buttons(choose_repo_form(), 10.0)
+    assert buttons.len() == 2
+    assert buttons[0].text == "CallCaster"
+    assert buttons[0].value == r#"{"field":"repo","value":"callcaster"}"#
+    assert buttons[0].style == .None
+    assert buttons[1].text == "OpenCode Slack"
+    assert buttons[1].value == r#"{"field":"repo","value":"opencode-slack"}"#
+    assert buttons[1].style == .None
+}
+
+test "slack forms formButtons builds Yes and No for a boolean field" {
+    let buttons = slack_form_buttons(confirm_form(), 10.0)
+    assert buttons.len() == 2
+    assert buttons[0].text == "Yes"
+    assert buttons[0].value == r#"{"field":"go","value":true}"#
+    assert buttons[0].style == .Some("primary")
+    assert buttons[1].text == "No"
+    assert buttons[1].value == r#"{"field":"go","value":false}"#
+    assert buttons[1].style == .Some("danger")
+}
+
+test "slack forms formButtonsJson keeps the exact button shape" {
+    assert slack_form_buttons_json(choose_repo_form(), 10.0) == r#"[{"text":"CallCaster","value":"{\"field\":\"repo\",\"value\":\"callcaster\"}"},{"text":"OpenCode Slack","value":"{\"field\":\"repo\",\"value\":\"opencode-slack\"}"}]"#
+    assert slack_form_buttons_json(confirm_form(), 10.0) == r#"[{"text":"Yes","value":"{\"field\":\"go\",\"value\":true}","style":"primary"},{"text":"No","value":"{\"field\":\"go\",\"value\":false}","style":"danger"}]"#
+}
+
+test "slack forms formButtons refuses multi-field, secret and unbuttonable forms" {
+    assert slack_form_buttons(details_form(), 10.0).len() == 0
+    assert slack_form_buttons(credential_form(), 10.0).len() == 0
+    let hidden_secret = sf_form(r#"{"title":"T","fields":[{"key":"name","type":"string"},{"key":"secret:x","type":"string","hidden":true}]}"#)
+    assert slack_form_buttons(hidden_secret, 10.0).len() == 0
+    let all_hidden = sf_form(r#"{"title":"T","fields":[{"key":"x","type":"string","hidden":true}]}"#)
+    assert slack_form_buttons(all_hidden, 10.0).len() == 0
+    let free_text = sf_form(r#"{"title":"T","fields":[{"key":"x","type":"string"}]}"#)
+    assert slack_form_buttons(free_text, 10.0).len() == 0
+    let empty_options = sf_form(r#"{"title":"T","fields":[{"key":"x","type":"string","options":[]}]}"#)
+    assert slack_form_buttons(empty_options, 10.0).len() == 0
+}
+
+test "slack forms formButtons truncates labels at 70 UTF-16 units" {
+    let exact = "A".repeat(70)
+    let over = "B".repeat(71)
+    let form = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","options":[{"value":"v1","label":"__E__"},{"value":"v2","label":"__O__"},{"value":"fallback","label":""}]}]}"#.replace("__E__", exact).replace("__O__", over))
+    let buttons = slack_form_buttons(form, 10.0)
+    assert buttons.len() == 3
+    assert buttons[0].text == exact
+    assert utf16_length(buttons[0].text) == 70
+    assert buttons[1].text == "${"B".repeat(69)}…"
+    assert utf16_length(buttons[1].text) == 70
+    assert buttons[2].text == "fallback"
+    assert buttons[2].value == r#"{"field":"k","value":"fallback"}"#
+}
+
+test "slack forms formButtons counts surrogate pairs as two UTF-16 units" {
+    let emoji_only = "${"A".repeat(68)}🙂"
+    assert utf16_length(emoji_only) == 70
+    let form = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","options":[{"value":"v","label":"__L__"}]}]}"#.replace("__L__", emoji_only))
+    let buttons = slack_form_buttons(form, 10.0)
+    assert buttons[0].text == emoji_only
+    assert utf16_length(buttons[0].text) == 70
+    let split = "${"A".repeat(68)}🙂B"
+    assert utf16_length(split) == 71
+    let split_form = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","options":[{"value":"v","label":"__L__"}]}]}"#.replace("__L__", split))
+    let split_buttons = slack_form_buttons(split_form, 10.0)
+    assert split_buttons[0].text == "${"A".repeat(68)}\u{FFFD}…"
+    assert utf16_length(split_buttons[0].text) == 70
+}
+
+test "slack forms truncateUtf16 matches JS code-unit slicing" {
+    assert truncate_utf16("short", 70) == "short"
+    assert truncate_utf16("A".repeat(70), 70) == "A".repeat(70)
+    assert truncate_utf16("A".repeat(71), 70) == "${"A".repeat(69)}…"
+    assert truncate_utf16("abc", 0) == "ab…"
+    assert truncate_utf16("😀😀", 3) == "😀…"
+    assert truncate_utf16("😀😀", 2) == "\u{FFFD}…"
+}
+
+test "slack forms formButtons applies the option limit with JS slice semantics" {
+    let options: str = ""
+    for i in 0..12 {
+        if i > 0 { options.push(",") }
+        let n = format_number(i.to_f64())
+        options.push("{\"value\":\"o${n}\",\"label\":\"L${n}\"}")
+    }
+    let form = sf_form("{\"title\":\"T\",\"fields\":[{\"key\":\"k\",\"type\":\"string\",\"options\":[${options}]}]}")
+    assert DEFAULT_BUTTON_LIMIT == 10.0
+    assert slack_form_buttons(form, 10.0).len() == 10
+    assert slack_form_buttons(form, 2.0).len() == 2
+    assert slack_form_buttons(form, 2.9).len() == 2
+    assert slack_form_buttons(form, 0.0).len() == 0
+    assert slack_form_buttons(form, -1.0).len() == 11
+    assert slack_form_buttons(form, -100.0).len() == 0
+    assert slack_form_buttons(form, std.f64.INFINITY).len() == 12
+    assert slack_form_buttons(form, std.f64.NEG_INFINITY).len() == 0
+    assert slack_form_buttons(form, std.f64.NAN).len() == 0
+    assert slack_form_buttons(form, 20.0).len() == 12
+    assert slack_form_buttons(confirm_form(), 0.0).len() == 2
+}
+
+// --- parseFormAnswer ---
+
+test "slack forms parseFormAnswer accepts an option value, label or number" {
+    let form = choose_repo_form()
+    assert parse_json(form, "callcaster") == r#"{"ok":true,"answer":{"repo":"callcaster"}}"#
+    assert parse_json(form, "OpenCode Slack") == r#"{"ok":true,"answer":{"repo":"opencode-slack"}}"#
+    assert parse_json(form, "  opencode slack  ") == r#"{"ok":true,"answer":{"repo":"opencode-slack"}}"#
+    assert parse_json(form, "2") == r#"{"ok":true,"answer":{"repo":"opencode-slack"}}"#
+    assert parse_json(form, "02") == r#"{"ok":true,"answer":{"repo":"opencode-slack"}}"#
+    assert parse_json(form, "01") == r#"{"ok":true,"answer":{"repo":"callcaster"}}"#
+    assert parse_json(form, " 2 ") == r#"{"ok":true,"answer":{"repo":"opencode-slack"}}"#
+}
+
+test "slack forms parseFormAnswer rejects unknown options and numbers" {
+    let form = choose_repo_form()
+    let error = r#"{"ok":false,"error":"`repo` expects one of: `callcaster`, `opencode-slack`."}"#
+    assert parse_json(form, "nope") == error
+    assert parse_json(form, "0") == error
+    assert parse_json(form, "3") == error
+    assert parse_json(form, "2.0") == error
+    assert parse_json(form, "999999999999999999999999999999999999") == error
+}
+
+test "slack forms parseFormAnswer coerces booleans" {
+    let form = confirm_form()
+    let trues: [str; 6] = ["yes", "y", "true", "1", "YES", " True "]
+    for raw in trues {
+        assert parse_json(form, raw) == r#"{"ok":true,"answer":{"go":true}}"#
+    }
+    let falses: [str; 6] = ["no", "n", "false", "0", "NO", " False "]
+    for raw in falses {
+        assert parse_json(form, raw) == r#"{"ok":true,"answer":{"go":false}}"#
+    }
+    assert parse_json(form, "maybe") == r#"{"ok":false,"error":"`go` expects yes or no."}"#
+}
+
+test "slack forms parseFormAnswer parses JS number literals" {
+    let form = sf_form(r#"{"title":"T","fields":[{"key":"n","type":"number"}]}"#)
+    assert parse_json(form, "1e3") == r#"{"ok":true,"answer":{"n":1000}}"#
+    assert parse_json(form, "0x10") == r#"{"ok":true,"answer":{"n":16}}"#
+    assert parse_json(form, "0X1f") == r#"{"ok":true,"answer":{"n":31}}"#
+    assert parse_json(form, "0b101") == r#"{"ok":true,"answer":{"n":5}}"#
+    assert parse_json(form, "0o17") == r#"{"ok":true,"answer":{"n":15}}"#
+    assert parse_json(form, ".5") == r#"{"ok":true,"answer":{"n":0.5}}"#
+    assert parse_json(form, "1.") == r#"{"ok":true,"answer":{"n":1}}"#
+    assert parse_json(form, "+3") == r#"{"ok":true,"answer":{"n":3}}"#
+    assert parse_json(form, "-3") == r#"{"ok":true,"answer":{"n":-3}}"#
+    assert parse_json(form, "-0") == r#"{"ok":true,"answer":{"n":0}}"#
+    assert parse_json(form, "1.5") == r#"{"ok":true,"answer":{"n":1.5}}"#
+    let error = r#"{"ok":false,"error":"`n` expects a number."}"#
+    assert parse_json(form, "1_000") == error
+    assert parse_json(form, "NaN") == error
+    assert parse_json(form, "Infinity") == error
+    assert parse_json(form, "-Infinity") == error
+    assert parse_json(form, "1e400") == error
+    assert parse_json(form, "12abc") == error
+    assert parse_json(form, "0x") == error
+    assert parse_json(form, "+0x10") == error
+}
+
+test "slack forms parseFormAnswer enforces integer and numeric bounds" {
+    let form = details_form()
+    assert parse_json(form, "branch=main, count=3") == r#"{"ok":true,"answer":{"branch":"main","count":3}}"#
+    assert parse_json(form, "branch=main\ncount=3.0") == r#"{"ok":true,"answer":{"branch":"main","count":3}}"#
+    assert parse_json(form, "branch=main, count=1") == r#"{"ok":true,"answer":{"branch":"main","count":1}}"#
+    assert parse_json(form, "branch=main, count=10") == r#"{"ok":true,"answer":{"branch":"main","count":10}}"#
+    assert parse_json(form, "branch=main, count=2.5") == r#"{"ok":false,"error":"`count` expects a whole number."}"#
+    assert parse_json(form, "branch=main, count=0") == r#"{"ok":false,"error":"`count` must be at least 1."}"#
+    assert parse_json(form, "branch=main\ncount=99") == r#"{"ok":false,"error":"`count` must be at most 10."}"#
+    let bounds = sf_form(r#"{"title":"T","fields":[{"key":"a","type":"number","minimum":-2.5,"maximum":0.25}]}"#)
+    assert parse_json(bounds, "-2.5") == r#"{"ok":true,"answer":{"a":-2.5}}"#
+    assert parse_json(bounds, "-3") == r#"{"ok":false,"error":"`a` must be at least -2.5."}"#
+    assert parse_json(bounds, "0.25") == r#"{"ok":true,"answer":{"a":0.25}}"#
+    assert parse_json(bounds, "0.3") == r#"{"ok":false,"error":"`a` must be at most 0.25."}"#
+    let ignored = sf_form(r#"{"title":"T","fields":[{"key":"a","type":"number","minimum":"1","maximum":"Infinity"}]}"#)
+    assert parse_json(ignored, "0") == r#"{"ok":true,"answer":{"a":0}}"#
+    assert parse_json(ignored, "-5") == r#"{"ok":true,"answer":{"a":-5}}"#
+}
+
+test "slack forms parseFormAnswer accepts multi-field key=value pairs" {
+    let form = details_form()
+    let expected = r#"{"ok":true,"answer":{"branch":"main","count":3}}"#
+    assert parse_json(form, "branch=main, count=3") == expected
+    assert parse_json(form, "branch=main; count=3") == expected
+    assert parse_json(form, "branch=main\ncount=3") == expected
+    assert parse_json(form, "  branch = main ,  count = 3  ") == expected
+    assert parse_json(form, "BRANCH=main, COUNT=3") == expected
+    assert parse_json(form, "branch=main,, count=3") == expected
+    assert parse_json(form, "branch=main\n\n\ncount=3") == expected
+}
+
+test "slack forms parseFormAnswer prefers newlines then semicolons then commas" {
+    let form = details_form()
+    let newline = parse_json(form, "branch=a; count=2\ncount=3")
+    assert newline == r#"{"ok":true,"answer":{"branch":"a; count=2","count":3}}"#
+    let semicolon = parse_json(form, "branch=a,b; count=3")
+    assert semicolon == r#"{"ok":true,"answer":{"branch":"a,b","count":3}}"#
+    let comma = parse_json(form, "branch=a, b, count=3")
+    assert comma == r#"{"ok":false,"error":"`b` is not `key=value`. Fields: branch, count."}"#
+}
+
+test "slack forms parseFormAnswer reports malformed, unknown and missing fields" {
+    let form = details_form()
+    assert parse_json(form, "branch") == r#"{"ok":false,"error":"`branch` is not `key=value`. Fields: branch, count."}"#
+    assert parse_json(form, "=x") == r#"{"ok":false,"error":"`=x` is not `key=value`. Fields: branch, count."}"#
+    assert parse_json(form, "nope=1") == r#"{"ok":false,"error":"Unknown field `nope`. Fields: branch, count."}"#
+    assert parse_json(form, "branch=main, NOPE=1") == r#"{"ok":false,"error":"Unknown field `nope`. Fields: branch, count."}"#
+    assert parse_json(form, "count=2") == r#"{"ok":false,"error":"Missing required: branch."}"#
+    assert parse_json(form, "branch=main, hidden=x") == r#"{"ok":false,"error":"Unknown field `hidden`. Fields: branch, count."}"#
+    assert parse_json(form, "branch=, count=2") == r#"{"ok":false,"error":"`branch` is required."}"#
+    assert parse_json(form, "branch=main, count=") == r#"{"ok":true,"answer":{"branch":"main"}}"#
+    let two = sf_form(r#"{"title":"T","fields":[{"key":"a","type":"string","required":true},{"key":"b","type":"string","required":true},{"key":"c","type":"string"}]}"#)
+    assert parse_json(two, "a=1") == r#"{"ok":false,"error":"Missing required: b."}"#
+    assert parse_json(two, "c=3") == r#"{"ok":false,"error":"Missing required: a, b."}"#
+    assert parse_json(two, "a=1, b=2") == r#"{"ok":true,"answer":{"a":"1","b":"2"}}"#
+}
+
+test "slack forms parseFormAnswer keeps duplicate key insertion order and last value" {
+    let form = sf_form(r#"{"title":"T","fields":[{"key":"a","type":"string"},{"key":"b","type":"string"}]}"#)
+    assert parse_json(form, "b=1, a=x, b=2") == r#"{"ok":true,"answer":{"b":"2","a":"x"}}"#
+    assert parse_json(form, "a=1, a=2, b=3") == r#"{"ok":true,"answer":{"a":"2","b":"3"}}"#
+}
+
+test "slack forms parseFormAnswer handles empty forms and input" {
+    let hidden_only = sf_form(r#"{"title":"T","fields":[{"key":"x","type":"string","hidden":true}]}"#)
+    assert parse_json(hidden_only, "anything") == r#"{"ok":false,"error":"This question has no answerable fields."}"#
+    assert parse_json(hidden_only, "") == r#"{"ok":false,"error":"This question has no answerable fields."}"#
+    let form = details_form()
+    assert parse_json(form, "") == r#"{"ok":false,"error":"Give an answer, e.g. `!answer yes`."}"#
+    assert parse_json(form, "   \t\n ") == r#"{"ok":false,"error":"Give an answer, e.g. `!answer yes`."}"#
+    assert parse_json(form, "\u{00A0}") == r#"{"ok":false,"error":"Give an answer, e.g. `!answer yes`."}"#
+}
+
+test "slack forms parseFormAnswer accepts multi-select lists, labels and numbers" {
+    let form = sf_form(r#"{"title":"Pick reviewers","fields":[{"key":"people","type":"multiselect","options":[{"value":"ann","label":"Ann"},{"value":"bo","label":"Bo"},{"value":"cy","label":"Cy"}]}]}"#)
+    assert parse_json(form, "ann, Bo") == r#"{"ok":true,"answer":{"people":["ann","bo"]}}"#
+    assert parse_json(form, "Ann;bo\nann, 2") == r#"{"ok":true,"answer":{"people":["ann","bo"]}}"#
+    assert parse_json(form, "2, 1") == r#"{"ok":true,"answer":{"people":["bo","ann"]}}"#
+    assert parse_json(form, "nope") == r#"{"ok":false,"error":"`people` expects one of: `ann`, `bo`, `cy`."}"#
+    assert parse_json(form, ",,,") == r#"{"ok":false,"error":"`people` expects one or more options."}"#
+}
+
+test "slack forms parseFormAnswer enforces multi-select item bounds" {
+    let form = sf_form(r#"{"title":"T","fields":[{"key":"people","type":"multiselect","minItems":2,"maxItems":2,"options":[{"value":"a","label":"A"},{"value":"b","label":"B"},{"value":"c","label":"C"}]}]}"#)
+    assert parse_json(form, "a") == r#"{"ok":false,"error":"`people` needs at least 2 options."}"#
+    assert parse_json(form, "a,b") == r#"{"ok":true,"answer":{"people":["a","b"]}}"#
+    assert parse_json(form, "a,b,c") == r#"{"ok":false,"error":"`people` accepts at most 2 options."}"#
+    let decimals = sf_form(r#"{"title":"T","fields":[{"key":"people","type":"multiselect","minItems":1.5,"options":[{"value":"a","label":"A"},{"value":"b","label":"B"}]}]}"#)
+    assert parse_json(decimals, "a") == r#"{"ok":false,"error":"`people` needs at least 1.5 options."}"#
+    assert parse_json(decimals, "a,b") == r#"{"ok":true,"answer":{"people":["a","b"]}}"#
+}
+
+test "slack forms parseFormAnswer rejects external fields" {
+    let with_url = sf_form(r#"{"title":"Authorise","fields":[{"key":"oauth","type":"external","url":"https://example.test/auth"}]}"#)
+    assert parse_json(with_url, "anything") == r#"{"ok":false,"error":"`oauth` is answered outside Slack: https://example.test/auth"}"#
+    let without_url = sf_form(r#"{"title":"Authorise","fields":[{"key":"oauth","type":"external"}]}"#)
+    assert parse_json(without_url, "anything") == r#"{"ok":false,"error":"`oauth` is answered outside Slack."}"#
+    let empty_url = sf_form(r#"{"title":"Authorise","fields":[{"key":"oauth","type":"external","url":""}]}"#)
+    assert parse_json(empty_url, "anything") == r#"{"ok":false,"error":"`oauth` is answered outside Slack."}"#
+}
+
+test "slack forms parseFormAnswer enforces UTF-16 string length bounds" {
+    let form = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","minLength":2,"maxLength":3}]}"#)
+    assert parse_json(form, "ab") == r#"{"ok":true,"answer":{"k":"ab"}}"#
+    assert parse_json(form, "abc") == r#"{"ok":true,"answer":{"k":"abc"}}"#
+    assert parse_json(form, "a") == r#"{"ok":false,"error":"`k` needs at least 2 characters."}"#
+    assert parse_json(form, "abcd") == r#"{"ok":false,"error":"`k` accepts at most 3 characters."}"#
+    assert parse_json(form, "🙂") == r#"{"ok":true,"answer":{"k":"🙂"}}"#
+    let max2 = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","maxLength":2}]}"#)
+    assert parse_json(max2, "🙂") == r#"{"ok":true,"answer":{"k":"🙂"}}"#
+    assert parse_json(max2, "🙂a") == r#"{"ok":false,"error":"`k` accepts at most 2 characters."}"#
+    let max1 = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","maxLength":1}]}"#)
+    assert parse_json(max1, "🙂") == r#"{"ok":false,"error":"`k` accepts at most 1 characters."}"#
+    let ignored = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","minLength":"5","maxLength":"1"}]}"#)
+    assert parse_json(ignored, "abc") == r#"{"ok":true,"answer":{"k":"abc"}}"#
+    let decimal = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","minLength":2.5}]}"#)
+    assert parse_json(decimal, "ab") == r#"{"ok":false,"error":"`k` needs at least 2.5 characters."}"#
+}
+
+test "slack forms parseFormAnswer keeps type checks in TS order and handles empty option values" {
+    let bool_with_options = sf_form(r#"{"title":"T","fields":[{"key":"go","type":"boolean","options":[{"value":"x","label":"X"}]}]}"#)
+    assert parse_json(bool_with_options, "yes") == r#"{"ok":true,"answer":{"go":true}}"#
+    assert parse_json(bool_with_options, "x") == r#"{"ok":false,"error":"`go` expects yes or no."}"#
+    let number_with_options = sf_form(r#"{"title":"T","fields":[{"key":"n","type":"number","options":[{"value":"x","label":"X"}]}]}"#)
+    assert parse_json(number_with_options, "2") == r#"{"ok":true,"answer":{"n":2}}"#
+    let empty_option = sf_form(r#"{"title":"T","fields":[{"key":"k","type":"string","options":[{"value":"","label":"None"},{"value":"x","label":"X"}]}]}"#)
+    assert parse_json(empty_option, "x") == r#"{"ok":true,"answer":{"k":"x"}}"#
+    assert parse_json(empty_option, "None") == r#"{"ok":false,"error":"`k` expects one of: ``, `x`."}"#
+}
+
+test "slack forms parseFormAnswer escapes strings in output JSON" {
+    let form = sf_form(r#"{"title":"T","fields":[{"key":"note","type":"string"}]}"#)
+    let result = parse_json(form, "say \"hi\" & <done>")
+    let decoded = sf_value(result)
+    let ok = match json_get(decoded, "ok") { .Some(v) => v.as_bool() ?? false, .None => false }
+    assert ok
+    let answer = json_get(decoded, "answer") ?? .Null
+    let note = match json_get(answer, "note") { .Some(v) => v.as_str() ?? "", .None => "" }
+    assert note == "say \"hi\" & <done>"
+}
+
+// --- describeAnswer ---
+
+test "slack forms describeAnswer labels values with field titles" {
+    let fields = sf_value(r#"[{"key":"repo","type":"string","title":"Repository"},{"key":"count","type":"integer","title":"Count"},{"key":"go","type":"boolean","title":"Continue"},{"key":"people","type":"multiselect","title":"Reviewers"},{"key":"empty","type":"string","title":""},{"key":"untitled","type":"string"}]"#)
+    assert describe_slack_form_answer(sf_value(r#"{"repo":"callcaster"}"#), fields) == "Repository: `callcaster`"
+    assert describe_slack_form_answer(sf_value(r#"{"count":3,"go":true,"people":["ann","bo"]}"#), fields) == "Count: `3` · Continue: `true` · Reviewers: `ann, bo`"
+    assert describe_slack_form_answer(sf_value(r#"{"empty":"x","untitled":"y","missing":"z"}"#), fields) == ": `x` · untitled: `y` · missing: `z`"
+    assert describe_slack_form_answer(sf_value(r#"{}"#), fields) == ""
+    assert describe_slack_form_answer(sf_value(r#"{"people":["a"]}"#), fields) == "Reviewers: `a`"
+}
+
+test "slack forms describeAnswer escapes values but not labels" {
+    let fields = sf_value(r#"[{"key":"a","title":"A & B"}]"#)
+    assert describe_slack_form_answer(sf_value(r#"{"a":"x & <y> > z"}"#), fields) == "A & B: `x &amp; &lt;y&gt; &gt; z`"
+}
+
+test "slack forms describeAnswer formats numbers like JavaScript" {
+    let fields = sf_value(r#"[{"key":"a"},{"key":"b"},{"key":"c"},{"key":"d"}]"#)
+    let answers = sf_value(r#"{"a":1000000000000000000000,"b":0.000001,"c":0.0000001,"d":1.5}"#)
+    assert describe_slack_form_answer(answers, fields) == "a: `1e+21` · b: `0.000001` · c: `1e-7` · d: `1.5`"
+}
+
+test "slack forms describeAnswer converts null and nested values like JavaScript String" {
+    let fields = sf_value(r#"[{"key":"a","title":"A"},{"key":"b","title":"B"},{"key":"c","title":"C"}]"#)
+    let answers = sf_value(r#"{"a":null,"b":["x","y"],"c":{"k":1}}"#)
+    assert describe_slack_form_answer(answers, fields) == "A: `null` · B: `x, y` · C: `[object Object]`"
+}
+
+// --- JS number helpers ---
+
+test "slack forms JS Number parser matches common JavaScript conversions" {
+    assert js_number("") == 0.0
+    assert js_number("   ") == 0.0
+    assert js_number("42") == 42.0
+    assert js_number("00") == 0.0
+    assert js_number("00012") == 12.0
+    assert js_number("1e-400") == 0.0
+    assert js_number(" +42 ") == 42.0
+    assert js_number("-42") == -42.0
+    assert js_number(".5") == 0.5
+    assert js_number("1.") == 1.0
+    assert js_number("1e3") == 1000.0
+    assert js_number("1E-2") == 0.01
+    assert js_number("0x10") == 16.0
+    assert js_number("0X1f") == 31.0
+    assert js_number("0o17") == 15.0
+    assert js_number("0b101") == 5.0
+    assert js_number("Infinity") == std.f64.INFINITY
+    assert js_number("+Infinity") == std.f64.INFINITY
+    assert js_number("-Infinity") == std.f64.NEG_INFINITY
+    assert js_number("1e400") == std.f64.INFINITY
+    assert std.f64.is_nan(js_number("NaN"))
+    assert std.f64.is_nan(js_number("1_000"))
+    assert std.f64.is_nan(js_number("0x"))
+    assert std.f64.is_nan(js_number("0x1g"))
+    assert std.f64.is_nan(js_number("0b2"))
+    assert std.f64.is_nan(js_number("+0x10"))
+    assert std.f64.is_nan(js_number("12abc"))
+    assert std.f64.is_nan(js_number("1e"))
+    assert std.f64.is_nan(js_number("e3"))
+    assert std.f64.is_nan(js_number("."))
+}
+
+test "slack forms JS number formatting matches JavaScript String(number)" {
+    assert js_number_to_string(0.0) == "0"
+    assert js_number_to_string(-0.0) == "0"
+    assert js_number_to_string(42.0) == "42"
+    assert js_number_to_string(-42.0) == "-42"
+    assert js_number_to_string(1.5) == "1.5"
+    assert js_number_to_string(0.00001) == "0.00001"
+    assert js_number_to_string(0.000001) == "0.000001"
+    assert js_number_to_string(0.0000001) == "1e-7"
+    assert js_number_to_string(1.5e-7) == "1.5e-7"
+    assert js_number_to_string(1000000000000000.0) == "1000000000000000"
+    assert js_number_to_string(10000000000000000.0) == "10000000000000000"
+    assert js_number_to_string(1.0e20) == "100000000000000000000"
+    assert js_number_to_string(1.0e21) == "1e+21"
+    assert js_number_to_string(1.23e21) == "1.23e+21"
+    assert js_number_to_string(std.f64.INFINITY) == "Infinity"
+    assert js_number_to_string(std.f64.NEG_INFINITY) == "-Infinity"
+    assert js_number_to_string(std.f64.NAN) == "NaN"
+}

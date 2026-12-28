@@ -1,10 +1,15 @@
+import { DurableLogValidator } from "../durable-event-contract"
 import type { makeClient, ContainerPort } from "../opencode"
 import { ConversationStore } from "../state"
 import type { ConversationUsage, UsageCutoverLedger } from "./usage"
 import type { ConversationRuntime } from "./runtime"
-import { ACCOUNTING_POLICY_ID, verifyAccountingPolicy } from "../accounting-policy"
-import { DurableLogValidator } from "../durable-event-contract"
-import { recoveryQueueSummary } from "../recovery"
+import { verifyAccountingPolicy } from "../accounting-policy"
+import { accountingCutoverBackend as backend } from "../blood/api-accounting-cutover"
+import { errorMessage } from "./error-message"
+import type {
+  AccountingCutoverInspectJson,
+  AccountingCutoverLogStateJson,
+} from "../blood/api-accounting-cutover"
 
 type UnknownRecord = Record<string, unknown>
 
@@ -32,48 +37,39 @@ export class ConversationAccountingCutover {
 
   async previewData(): Promise<UnknownRecord> {
     const state = await this.options.store.get()
-    const blockers: string[] = []
-    const sessionID = state.sessionID
-    if (!sessionID) blockers.push("current_session_missing")
-    if ((state.phase ?? "idle") !== "idle") blockers.push("conversation_not_idle")
-    if ((state.queue?.length ?? 0) > 0) blockers.push("queued_message_present")
-    if (state.budgetReservation) blockers.push("budget_reservation_present")
-
     let ledger: UsageCutoverLedger | undefined
+    let ledgerAvailable = true
     try {
       ledger = await this.options.usage.ledger()
     } catch {
-      blockers.push("settings_ledger_unavailable")
+      ledgerAvailable = false
     }
-    if (ledger?.holds.length) blockers.push("budget_holds_present")
-    if (ledger?.blockers.length) blockers.push("settings_ledger_invalid")
-    if (ledger?.receipt) blockers.push("cutover_already_applied")
 
     let runtimeGeneration: string | undefined
-    let watermark: number | undefined
-    let runtimeStatus: UnknownRecord | undefined
-    let logState: UnknownRecord | undefined
+    let inspect: Extract<AccountingCutoverInspectJson, { ok: true }> | null = null
+    let inspectFailed = false
+    const sessionID = state.sessionID
     if (sessionID) {
       try {
-        const inspected = await this.options.withClient(async (client) => {
+        inspect = await this.options.withClient(async (client) => {
           const control = await this.options.runtime.port(CONTROL_PORT)
           const proofResponse = await control.fetch("http://container/start", {
             method: "POST",
             signal: AbortSignal.timeout(120_000),
           })
-          if (!proofResponse.ok) throw new Error("runtime proof could not be refreshed")
-          const proof = await proofResponse.json().catch(() => undefined) as {
-            ok?: unknown
-            accountingPolicy?: unknown
-            opencodeGeneration?: unknown
-            eventPersistence?: unknown
-          } | undefined
-          if (proof?.ok !== true || proof.accountingPolicy !== ACCOUNTING_POLICY_ID ||
-            typeof proof.opencodeGeneration !== "string" || !proof.opencodeGeneration) {
-            throw new Error("runtime generation proof is unavailable")
+          const responseOk = proofResponse.ok
+          let proof: unknown = null
+          if (responseOk) {
+            try {
+              proof = await proofResponse.json()
+            } catch {
+              proof = null
+            }
           }
-          runtimeGeneration = proof.opencodeGeneration
-          this.options.runtime.recordProof(runtimeGeneration, proof.eventPersistence === true)
+          const checked = backend.accountingCutoverProofCheck({ responseOk, proof })
+          if (!checked.ok) throw new Error(checked.error)
+          runtimeGeneration = checked.generation
+          this.options.runtime.recordProof(checked.generation, checked.recordPersistence)
 
           await verifyAccountingPolicy(client)
           const [session, log] = await Promise.all([
@@ -81,111 +77,55 @@ export class ConversationAccountingCutover {
             client.experimental.session.log({ sessionID, after: 0, follow: false }),
           ])
           const validator = new DurableLogValidator(sessionID, { afterSeq: 0 })
-          let latestStepSeq = 0
+          let logState: AccountingCutoverLogStateJson | null = null
           for await (const item of log) {
-            const event = validator.push(item)
-            if (!event) continue
-            if (event.type === "session.step.ended" || event.type === "session.step.failed") latestStepSeq = event.seq
+            validator.push(item)
+            const row = backend.accountingCutoverLogRow({ sessionID, state: logState, row: item })
+            if (!row.ok) throw new Error(row.error)
+            logState = row.state
           }
-          const summary = validator.finish()
-          const latestStartedSeq = summary.startedSeq
-          const latestExecutionTerminalSeq = summary.terminalSeq
-          const busyTime = session.time.busy
-          const idleTime = session.time.idle
-          const timingBusy = busyTime !== undefined &&
-            (typeof idleTime !== "number" || busyTime > idleTime)
-          const executionBusy = latestStartedSeq > latestExecutionTerminalSeq
-          const missingStepTerminal = latestStepSeq > latestExecutionTerminalSeq
-          return {
-            sessionExists: true,
-            timingBusy,
-            executionBusy,
-            missingStepTerminal,
-            throughSeq: summary.watermark,
-            latestStartedSeq,
-            latestExecutionTerminalSeq,
-            latestStepSeq,
-          }
+          validator.finish()
+          const finished = backend.accountingCutoverLogFinish({ state: logState })
+          if (!finished.ok) throw new Error(finished.error)
+          const decided = backend.accountingCutoverInspectDecide({
+            sessionID,
+            usageCursor: state.usageCursor ?? null,
+            sessionTime: session.time,
+            log: finished,
+            runtimeGeneration: checked.generation,
+          })
+          if (!decided.ok) throw new Error(decided.error)
+          return decided
         }, false)
-        runtimeStatus = {
-          accountingPolicy: ACCOUNTING_POLICY_ID,
-          generation: runtimeGeneration,
-          sessionExists: inspected.sessionExists,
-          timeBusy: inspected.timingBusy,
-        }
-        logState = {
-          latestStartedSeq: inspected.latestStartedSeq,
-          latestExecutionTerminalSeq: inspected.latestExecutionTerminalSeq,
-          latestStepSeq: inspected.latestStepSeq,
-        }
-        watermark = inspected.throughSeq
-        if (state.usageCursor?.sessionID === sessionID && state.usageCursor.seq > inspected.throughSeq) {
-          blockers.push("provider_log_behind_local_cursor")
-        }
-        if (inspected.timingBusy || inspected.executionBusy) blockers.push("provider_session_busy")
-        if (inspected.missingStepTerminal) blockers.push("terminal_execution_missing_after_last_step")
       } catch {
-        blockers.push("foreground_runtime_or_log_unavailable")
+        inspect = null
+        inspectFailed = true
       }
     }
 
-    const sortRows = (rows: UnknownRecord[] | undefined) => (rows ?? [])
-      .map((row) => ({
-        date: row.date,
-        costUSD: row.costUSD,
-        input: row.input,
-        output: row.output,
-        sourced: row.sourced,
-        legacyOpening: row.legacyOpening,
-        cutoverID: row.cutoverID,
-      }))
-      .sort((left, right) => String(left.date).localeCompare(String(right.date)))
-    const snapshot: UnknownRecord = {
+    const build = backend.accountingCutoverPreviewBuild({
       conversationID: this.options.conversationID,
-      local: {
-        sessionID: sessionID ?? null,
-        phase: state.phase ?? "idle",
-        queue: recoveryQueueSummary(state),
-        reservation: state.budgetReservation
-          ? { reservationID: state.budgetReservation.reservationID, date: state.budgetReservation.date, dispatched: state.budgetReservation.dispatched }
-          : null,
-        usageCursor: state.usageCursor ?? null,
-        usageTerminal: state.usageTerminal ?? null,
-        usageExecution: state.usageExecution ?? null,
-      },
-      runtime: { policy: ACCOUNTING_POLICY_ID, generation: runtimeGeneration ?? null, status: runtimeStatus ?? null },
-      log: { throughSeq: watermark ?? null, execution: logState ?? null },
-      ledger: ledger ? {
-        snapshotID: ledger.snapshotID,
-        rows: sortRows(ledger.rows),
-        legacyRows: sortRows(ledger.legacyRows),
-        holds: ledger.holds,
-        receipt: ledger.receipt ?? null,
-      } : null,
-    }
-    const bytes = new TextEncoder().encode(JSON.stringify(snapshot))
+      state,
+      ledgerAvailable,
+      ledger: ledger ?? null,
+      runtimeGeneration: runtimeGeneration ?? null,
+      inspect,
+      inspectFailed,
+    })
+    const bytes = new TextEncoder().encode(build.snapshotJSON)
     const digest = await crypto.subtle.digest("SHA-256", bytes)
     const planID = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
-    return {
-      planID,
-      canApply: blockers.length === 0,
-      blockers: [...new Set(blockers)],
-      conversationID: this.options.conversationID,
-      sessionID: sessionID ?? null,
-      accountingPolicy: ACCOUNTING_POLICY_ID,
-      opencodeGeneration: runtimeGeneration ?? null,
-      throughSeq: watermark ?? null,
-      ledger: ledger ?? null,
-      historicalUsageUnreconciled: true,
-      snapshot,
-    }
+    return backend.accountingCutoverPreviewPlan<UnknownRecord>({ planID, build })
   }
 
   async preview(): Promise<Response> {
     try {
-      return Response.json(await this.previewData())
+      const plan = await this.previewData()
+      const response = backend.accountingCutoverPreviewResponse({ ok: true, plan })
+      return Response.json(response.body, { status: response.status })
     } catch (error) {
-      return Response.json({ error: errorMessage(error) }, { status: 503 })
+      const response = backend.accountingCutoverPreviewResponse({ ok: false, error: errorMessage(error) })
+      return Response.json(response.body, { status: response.status })
     }
   }
 
@@ -193,40 +133,43 @@ export class ConversationAccountingCutover {
     return this.options.withAdmissionLock(async () => this.options.usage.serialize(async () => {
       try {
         const ledger = await this.options.usage.ledger()
-        if (ledger.receipt?.cutoverID === expectedPlanID) {
-          return Response.json({ ok: true, recovered: true, receipt: ledger.receipt })
-        }
-        if (ledger.receipt) {
-          return Response.json({ error: "a different usage cutover has already been applied", receipt: ledger.receipt }, { status: 409 })
+        const ledgerDecision = backend.accountingCutoverApplyLedger({ expectedPlanID, ledger })
+        if (ledgerDecision.action === "respond") {
+          return Response.json(ledgerDecision.body, { status: ledgerDecision.status })
         }
         const plan = await this.previewData()
-        if (plan.canApply !== true) return Response.json({ error: "usage cutover is blocked", plan }, { status: 409 })
-        if (plan.planID !== expectedPlanID) return Response.json({ error: "usage cutover plan changed", plan }, { status: 409 })
+        const planDecision = backend.accountingCutoverApplyPlan({
+          expectedPlanID,
+          plan,
+          conversationID: this.options.conversationID,
+          snapshotID: ledger.snapshotID,
+        })
+        if (planDecision.action === "respond") {
+          return Response.json(planDecision.body, { status: planDecision.status })
+        }
         const response = await this.options.dynamicSettings.fetch("https://settings/usage/cutover", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            conversationID: this.options.conversationID,
-            cutoverID: expectedPlanID,
-            expectedSnapshotID: ledger.snapshotID,
-            sessionID: plan.sessionID,
-            throughSeq: plan.throughSeq,
-          }),
+          body: JSON.stringify(planDecision.request),
         })
-        const body = await response.json().catch(() => ({})) as UnknownRecord
-        return Response.json(body, { status: response.status })
+        let body: unknown = null
+        let unreadable = false
+        try {
+          body = await response.json()
+        } catch {
+          unreadable = true
+          body = {}
+        }
+        const decided = backend.accountingCutoverApplyResponse({
+          status: response.status,
+          unreadable,
+          body,
+        })
+        return Response.json(decided.body, { status: decided.status })
       } catch (error) {
-        return Response.json({ error: errorMessage(error) }, { status: 503 })
+        const response = backend.accountingCutoverErrorResponse({ error: errorMessage(error) })
+        return Response.json(response.body, { status: response.status })
       }
     }))
-  }
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
   }
 }

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react"
 import { LinkButton, Status } from "@aboiteau/ui"
-import { workTurnPath } from "../../src/work-turn-link"
+import { workTurnPath } from "../shared/contracts/work-turn-link"
 import { Prompt } from "../chat/message"
 import { ApiError } from "../shared/api"
 import { dateTime, errorMessage, readTurn, type ListedTurn } from "./work-data"
-import { admissionFailureGuidance } from "../../src/work-progress"
+import { admissionFailureGuidance } from "../shared/contracts/work-progress"
 import { WorkTurnControls, type TurnControlContext } from "./work-turn-controls"
 import { WorkTurnReply } from "./work-turn-reply"
 

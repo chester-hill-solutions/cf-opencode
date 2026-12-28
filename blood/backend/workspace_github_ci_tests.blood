@@ -1,0 +1,441 @@
+namespace aboiteau.backend
+
+// Regression tests for blood/backend/workspace_github_ci.blood
+// (src/conversation/workspace-github-ci.ts).
+
+priv fn wgc_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn wgc_base() -> str { "a".repeat(40) }
+priv fn wgc_commit() -> str { "b".repeat(40) }
+priv fn wgc_tree() -> str { "c".repeat(40) }
+
+/// Canonical receipt key order, matching parseWorkspaceRepositoryReceipt.
+priv fn wgc_binding() -> str {
+    r#"{"repository":"https://github.com/example/project","baseBranch":"main","workingBranch":"task/ci","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"bound","baseCommit":"__BASE__"}"#
+        .replace("__BASE__", wgc_base())
+}
+
+priv fn wgc_binding_unordered() -> str {
+    r#"{"schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","repository":"https://github.com/example/project","baseBranch":"main","workingBranch":"task/ci","status":"bound","baseCommit":"__BASE__"}"#
+        .replace("__BASE__", wgc_base())
+}
+
+priv fn wgc_run_raw(id: str, attempt: str, name_json: str, status_json: str, conclusion_json: str, updated_json: str) -> str {
+    r#"{"runID":__ID__,"attempt":__ATTEMPT__,"workflowID":70,"name":__NAME__,"status":__STATUS__,"conclusion":__CONCLUSION__,"updatedAt":__UPDATED__,"url":"https://github.com/example/project/actions/runs/__ID__/attempts/__ATTEMPT__"}"#
+        .replace("__ID__", id)
+        .replace("__ATTEMPT__", attempt)
+        .replace("__NAME__", name_json)
+        .replace("__STATUS__", status_json)
+        .replace("__CONCLUSION__", conclusion_json)
+        .replace("__UPDATED__", updated_json)
+}
+
+priv fn wgc_run(id: str, attempt: str) -> str {
+    wgc_run_raw(id, attempt, std.json.encode<str>("CI"), "\"completed\"", "\"success\"", "1767323100000")
+}
+
+priv fn wgc_obs_raw(commit: str, tree: str, at_json: str, runs_json: str, truncated_json: str) -> str {
+    r#"{"commit":"__COMMIT__","tree":"__TREE__","observedAt":__AT__,"runs":__RUNS__,"truncated":__TRUNCATED__}"#
+        .replace("__COMMIT__", commit)
+        .replace("__TREE__", tree)
+        .replace("__AT__", at_json)
+        .replace("__RUNS__", runs_json)
+        .replace("__TRUNCATED__", truncated_json)
+}
+
+priv fn wgc_obs(commit: str, tree: str, runs_json: str) -> str {
+    wgc_obs_raw(commit, tree, "1767323100000", runs_json, "false")
+}
+
+priv fn wgc_history_doc(binding: str, observations_json: str) -> str {
+    r#"{"value":{"schemaVersion":1,"binding":__STORED_BINDING__,"repositoryID":42,"observations":__OBS__},"binding":__BINDING__}"#
+        .replace("__STORED_BINDING__", wgc_binding_unordered())
+        .replace("__OBS__", observations_json)
+        .replace("__BINDING__", binding)
+}
+
+priv fn wgc_history(doc: str) -> WgcHistoryOut {
+    let document = wgc_json(doc)
+    workspace_github_ci_history_value(WgcHistoryIn {
+        value: json_get(document, "value") ?? .Null,
+        binding: json_get(document, "binding") ?? .Null,
+    })
+}
+
+priv fn wgc_review(doc: str) -> WgcReviewOut {
+    let document = wgc_json(doc)
+    workspace_github_ci_review_value(
+        json_get(document, "head") ?? .Null,
+        json_get(document, "observations") ?? .Null,
+    )
+}
+
+priv fn wgc_updated(doc: str) -> std.json.Value {
+    let document = wgc_json(doc)
+    workspace_github_ci_updated_history_value(
+        json_get(document, "observations") ?? .Null,
+        json_get(document, "next") ?? .Null,
+    )
+}
+
+priv fn wgc_commit_plan(doc: str) -> WgcCommitOut {
+    let document = wgc_json(doc)
+    let repository_id = ca_field_number(document, "repositoryID") ?? 0.0
+    let commit = ca_field_string(document, "commit") ?? ""
+    let tree = ca_field_string(document, "tree") ?? ""
+    workspace_github_ci_commit_value(WgcCommitIn {
+        prior: json_get(document, "prior") ?? .Null,
+        repositoryID: repository_id,
+        observation: json_get(document, "observation") ?? .Null,
+        commit,
+        tree,
+    })
+}
+
+priv fn wgc_refresh(doc: str) -> WgcRefreshOut {
+    let parsed: WgcRefreshIn = try {
+        std.json.decode_bytes<WgcRefreshIn>(std.bytes.of_str(doc))?
+    } catch {
+        std.json.Bad { .. } => {
+            return WgcRefreshOut { action: "decode", status: 0.0, message: "", error: "", allow: "", cacheControl: "" }
+        }
+    }
+    workspace_github_ci_refresh_plan_value(parsed)
+}
+
+priv fn wgc_abi_text(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "history" { workspace_github_ci_history_abi(bytes, mut out) }
+        else if kind == "review" { workspace_github_ci_review_abi(bytes, mut out) }
+        else if kind == "latest" { workspace_github_ci_latest_run_abi(bytes, mut out) }
+        else if kind == "updated" { workspace_github_ci_updated_history_abi(bytes, mut out) }
+        else if kind == "refresh" { workspace_github_ci_refresh_plan_abi(bytes, mut out) }
+        else if kind == "error" { workspace_github_ci_error_plan_abi(bytes, mut out) }
+        else { workspace_github_ci_commit_plan_abi(bytes, mut out) }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "workspace github ci: retained history validation and normalization" {
+    let run = wgc_run_raw("7", "2", "\"  Release CI  \"", "\"completed\"", "\"success\"", "1767323100000")
+    // Stored observation and run keys are deliberately scrambled; output uses schema order.
+    let scrambled_obs = r#"{"truncated":false,"runs":[{"url":"https://github.com/example/project/actions/runs/7/attempts/2","updatedAt":1767323100000,"conclusion":"success","status":"completed","name":"  Release CI  ","workflowID":70,"attempt":2,"runID":7}],"observedAt":1767323100000,"tree":"__TREE__","commit":"__COMMIT__"}"#
+        .replace("__TREE__", wgc_tree())
+        .replace("__COMMIT__", wgc_commit())
+    let valid = wgc_history(wgc_history_doc(wgc_binding(), "[${scrambled_obs}]"))
+    assert valid.ok && valid.reason == "ok" && valid.error == ""
+    let valid_json = std.json.encode<std.json.Value>(valid.history)
+    assert valid_json.starts_with("{\"schemaVersion\":1,\"binding\":")
+    assert valid_json.contains("\"repositoryID\":42,\"observations\":[{\"commit\":\"${wgc_commit()}\",\"tree\":\"${wgc_tree()}\",\"observedAt\":1767323100000,\"runs\":[{\"runID\":7,\"attempt\":2,\"workflowID\":70,\"name\":\"Release CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"updatedAt\":1767323100000,\"url\":\"https://github.com/example/project/actions/runs/7/attempts/2\"}],\"truncated\":false}]}")
+    assert valid_json.contains("\"binding\":${wgc_binding()}")
+
+    // Stored binding order does not matter; binding argument canonical order is
+    // replaced with the canonical recorded receipt.
+    let unordered = wgc_history(wgc_history_doc(wgc_binding(), "[${scrambled_obs}]"))
+    assert unordered.ok
+
+    // Run name code-point boundary matches Zod .trim().min(1).max(160).
+    let max_name: str = "${"a".repeat(159)}😀"
+    assert wgc_history(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[${wgc_run_raw("7", "1", std.json.encode<str>(max_name), "\"completed\"", "\"success\"", "1")}]")}]")).ok
+    let too_long: str = "${"a".repeat(160)}😀"
+    assert wgc_history(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[${wgc_run_raw("7", "1", std.json.encode<str>(too_long), "\"completed\"", "\"success\"", "1")}]")}]")).reason == "invalid_history"
+    assert wgc_history(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[${wgc_run_raw("7", "1", "\"CI\"", "\"completed\"", "\"success\"", "1")}]")}]")).ok
+
+    // Run name trimming and Cc/Cf refusal after trim.
+    let name_cases = ["   ", "\u{1}CI", "a\u{200b}b"]
+    for name in name_cases {
+        let padded = std.json.encode<str>(name)
+        let bad = wgc_history(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[${wgc_run_raw("7", "1", padded, "\"completed\"", "\"success\"", "1")}]")}]"))
+        assert !bad.ok && bad.reason == "invalid_history"
+    }
+    let control_run = wgc_run_raw("7", "1", std.json.encode<str>("a\u{200b}b"), "\"completed\"", "\"success\"", "1")
+    assert wgc_history(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[${control_run}]")}]")).reason == "invalid_history"
+    let trimmed_ok = wgc_history(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[${wgc_run_raw("7", "1", "\"  CI  \"", "\"completed\"", "\"success\"", "1")}]")}]"))
+    assert trimmed_ok.ok && std.json.encode<std.json.Value>(trimmed_ok.history).contains("\"name\":\"CI\"")
+
+    // Invalid history schema shapes and bounds.
+    let observation = wgc_obs(wgc_commit(), wgc_tree(), "[${run}]")
+    let base_doc = wgc_history_doc(wgc_binding(), "[${observation}]")
+    let invalid_docs = [
+        base_doc.replace("\"value\":{\"schemaVersion\":1", "\"value\":{\"schemaVersion\":2"),
+        base_doc.replace("\"value\":{\"schemaVersion\":1", "\"value\":{\"schemaVersion\":\"1\""),
+        base_doc.replace("\"repositoryID\":42", "\"repositoryID\":0"),
+        base_doc.replace("\"repositoryID\":42", "\"repositoryID\":-1"),
+        base_doc.replace("\"repositoryID\":42", "\"repositoryID\":1.5"),
+        base_doc.replace("\"repositoryID\":42", "\"repositoryID\":9007199254740992"),
+        base_doc.replace("\"observations\":[", "\"observations\":[{},\n"),
+        base_doc.replace("\"value\":{\"schemaVersion\":1,", "\"value\":{\"schemaVersion\":1,\"extra\":1,"),
+        base_doc.replace("\"commit\":\"${wgc_commit()}\"", "\"commit\":\"${"B".repeat(40)}\""),
+        base_doc.replace("\"tree\":\"${wgc_tree()}\"", "\"tree\":\"short\""),
+        base_doc.replace("\"observedAt\":1767323100000", "\"observedAt\":-1"),
+        base_doc.replace("\"observedAt\":1767323100000", "\"observedAt\":1767323100000.5"),
+        base_doc.replace("\"observedAt\":1767323100000", "\"observedAt\":8640000000000001"),
+        base_doc.replace("\"truncated\":false", "\"truncated\":0"),
+        base_doc.replace("\"runID\":7", "\"runID\":0"),
+        base_doc.replace("\"runID\":7", "\"runID\":9007199254740992"),
+        base_doc.replace("\"attempt\":2", "\"attempt\":0"),
+        base_doc.replace("\"workflowID\":70", "\"workflowID\":1.5"),
+        base_doc.replace("\"name\":\"  Release CI  \"", "\"name\":\"   \""),
+        base_doc.replace("\"name\":\"  Release CI  \"", "\"name\":\"${too_long}\""),
+        base_doc.replace("\"url\":\"https://github.com/example/project/actions/runs/7/attempts/2\"", "\"url\":\"${"x".repeat(257)}\""),
+        base_doc.replace("\"status\":\"completed\"", "\"status\":\"done\""),
+        base_doc.replace("\"conclusion\":\"success\"", "\"conclusion\":\"unknown\""),
+        base_doc.replace("\"conclusion\":\"success\"", "\"conclusion\":null"),
+        base_doc.replace("\"status\":\"completed\"", "\"status\":\"in_progress\""),
+        base_doc.replace("\"truncated\":false", "\"truncated\":false,\"extra\":1"),
+    ]
+    for doc in invalid_docs {
+        let result = wgc_history(doc)
+        assert !result.ok && result.reason == "invalid_history" && result.error == "Invalid retained GitHub Actions history"
+    }
+    // Seven observations exceed the revision limit; eight runs are accepted.
+    let many_obs: Vec<str> = []
+    for _ in 0..6 { many_obs.push(observation.clone()) }
+    let six = wgc_history(wgc_history_doc(wgc_binding(), "[${std.text.join(many_obs, ",")}]"))
+    assert six.ok
+    let seven_obs: Vec<str> = []
+    for _ in 0..7 { seven_obs.push(observation.clone()) }
+    assert wgc_history(wgc_history_doc(wgc_binding(), "[${std.text.join(seven_obs, ",")}]")).reason == "invalid_history"
+    let eight_runs: Vec<str> = []
+    for i in 1..9 { eight_runs.push(wgc_run_raw(format_number(i.to_f64()), "1", "\"CI\"", "\"completed\"", "\"success\"", "1")) }
+    assert wgc_history(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[${std.text.join(eight_runs, ",")}]")}]")).ok
+    let nine_runs: Vec<str> = []
+    for i in 1..10 { nine_runs.push(wgc_run_raw(format_number(i.to_f64()), "1", "\"CI\"", "\"completed\"", "\"success\"", "1")) }
+    assert wgc_history(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[${std.text.join(nine_runs, ",")}]")}]")).reason == "invalid_history"
+
+    // Binding parsing, binding equality and retained run-link validation.
+    let invalid_binding_doc = base_doc.replace("\"binding\":${wgc_binding_unordered()}", "\"binding\":{\"schemaVersion\":1}")
+    let invalid_binding = wgc_history(invalid_binding_doc)
+    assert !invalid_binding.ok && invalid_binding.reason == "invalid_binding" && invalid_binding.error == ""
+    let mismatch = wgc_history(r#"{"value":{"schemaVersion":1,"binding":__B__,"repositoryID":42,"observations":[__OBS__]},"binding":{"repository":"https://github.com/example/project","baseBranch":"main","workingBranch":"task/ci","schemaVersion":1,"bindingID":"22222222-2222-4222-8222-222222222222","status":"bound","baseCommit":"__BASE__"}}"#
+        .replace("__B__", wgc_binding()).replace("__OBS__", observation).replace("__BASE__", wgc_base()))
+    assert !mismatch.ok && mismatch.reason == "binding_mismatch" && mismatch.error == ""
+    let wrong_link = base_doc.replace("\"url\":\"https://github.com/example/project/actions/runs/7/attempts/2\"", "\"url\":\"https://github.com/example/project/actions/runs/7/attempts/3\"")
+    let invalid_link = wgc_history(wrong_link)
+    assert !invalid_link.ok && invalid_link.reason == "invalid_link"
+    assert invalid_link.error == "Invalid retained GitHub Actions run link"
+}
+
+test "workspace github ci: review state classification" {
+    let commit_a = wgc_commit()
+    let tree_a = wgc_tree()
+    let commit_b = "d".repeat(40)
+    let tree_b = "e".repeat(40)
+    let run = wgc_run("7", "1")
+    let empty = wgc_obs(commit_a, tree_a, "[]")
+    let observed = wgc_obs(commit_a, tree_a, "[${run}]")
+    let other = wgc_obs(commit_b, tree_b, "[${run}]")
+
+    let null_head = wgc_review(r#"{"head":null,"observations":[__OBS__]}"#.replace("__OBS__", observed))
+    assert null_head.current == "unknown"
+    assert std.json.encode<std.json.Value>(null_head.observations).contains(commit_a)
+
+    let no_match = wgc_review("{\"head\":{\"commit\":\"${commit_b}\",\"tree\":\"${"f".repeat(40)}\"},\"observations\":[__OBS__]}".replace("__OBS__", observed))
+    assert no_match.current == "unverified"
+
+    let matched = wgc_review("{\"head\":{\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\",\"observedAt\":9},\"observations\":[__OBS__]}".replace("__OBS__", observed))
+    assert matched.current == "observed"
+
+    // First exact observation wins even when a later one has runs.
+    let first_empty = wgc_review("{\"head\":{\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\"},\"observations\":[__EMPTY__,__OBS__]}".replace("__EMPTY__", empty).replace("__OBS__", observed))
+    assert first_empty.current == "unverified"
+
+    let different_commit = wgc_review("{\"head\":{\"commit\":\"${commit_b}\",\"tree\":\"${tree_a}\"},\"observations\":[__OBS__]}".replace("__OBS__", observed))
+    assert different_commit.current == "unverified"
+    let different_tree = wgc_review("{\"head\":{\"commit\":\"${commit_a}\",\"tree\":\"${tree_b}\"},\"observations\":[__OBS__]}".replace("__OBS__", observed))
+    assert different_tree.current == "unverified"
+
+    let order = wgc_review("{\"head\":{\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\"},\"observations\":[__OTHER__,__OBS__]}".replace("__OTHER__", other).replace("__OBS__", observed))
+    assert order.current == "observed"
+    assert std.json.encode<std.json.Value>(order.observations).starts_with("[${other},${observed}]")
+}
+
+test "workspace github ci: latest run precedence" {
+    let prior = wgc_run("10", "1")
+    assert std.json.encode<std.json.Value>(workspace_github_ci_latest_run_value(.Null, wgc_json(wgc_run("1", "1")))).contains("\"runID\":1")
+    let higher_next = wgc_run("11", "2")
+    assert std.json.encode<std.json.Value>(workspace_github_ci_latest_run_value(wgc_json(prior), wgc_json(higher_next))).contains("\"attempt\":2")
+    let higher_prior = wgc_run("12", "3")
+    assert std.json.encode<std.json.Value>(workspace_github_ci_latest_run_value(wgc_json(higher_prior), wgc_json(higher_next))).contains("\"runID\":12")
+
+    let older_next = wgc_run_raw("13", "1", "\"CI\"", "\"completed\"", "\"failure\"", "50")
+    let newer_prior = wgc_run_raw("10", "1", "\"CI\"", "\"completed\"", "\"success\"", "100")
+    assert std.json.encode<std.json.Value>(workspace_github_ci_latest_run_value(wgc_json(newer_prior), wgc_json(older_next))).contains("\"updatedAt\":100")
+    let older_prior = wgc_run_raw("10", "1", "\"CI\"", "\"completed\"", "\"success\"", "50")
+    let newer_next = wgc_run_raw("13", "1", "\"CI\"", "\"completed\"", "\"failure\"", "100")
+    assert std.json.encode<std.json.Value>(workspace_github_ci_latest_run_value(wgc_json(older_prior), wgc_json(newer_next))).contains("\"updatedAt\":100")
+
+    // Equal attempts and timestamps: completed prior beats non-completed next.
+    let completed_prior = wgc_run_raw("10", "1", "\"CI\"", "\"completed\"", "\"success\"", "100")
+    let pending_next = wgc_run_raw("10", "1", "\"CI\"", "\"in_progress\"", "null", "100")
+    assert std.json.encode<std.json.Value>(workspace_github_ci_latest_run_value(wgc_json(completed_prior), wgc_json(pending_next))).contains("\"status\":\"completed\"")
+    let pending_prior = wgc_run_raw("10", "1", "\"CI\"", "\"in_progress\"", "null", "100")
+    let completed_next = wgc_run_raw("10", "1", "\"CI\"", "\"completed\"", "\"failure\"", "100")
+    assert std.json.encode<std.json.Value>(workspace_github_ci_latest_run_value(wgc_json(pending_prior), wgc_json(completed_next))).contains("\"conclusion\":\"failure\"")
+    let completed_next_other = wgc_run_raw("10", "1", "\"CI\"", "\"completed\"", "\"failure\"", "100")
+    assert std.json.encode<std.json.Value>(workspace_github_ci_latest_run_value(wgc_json(completed_prior), wgc_json(completed_next_other))).contains("\"conclusion\":\"failure\"")
+}
+
+test "workspace github ci: updated history order, dedupe and limit" {
+    let commit_a = wgc_commit()
+    let tree_a = wgc_tree()
+    let commit_b = "d".repeat(40)
+    let tree_b = "e".repeat(40)
+
+    let prior_a = wgc_obs(commit_a, tree_a, "[${wgc_run_raw("10", "1", "\"CI\"", "\"completed\"", "\"success\"", "100")},${wgc_run_raw("20", "5", "\"CI\"", "\"completed\"", "\"success\"", "500")}]")
+    let prior_b = wgc_obs(commit_b, tree_b, "[${wgc_run("30", "1")}]")
+    // Fresh observation uses the caller's object key order and compares each
+    // next run against the prior observation, never against an earlier next run.
+    let next = "{\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\",\"runs\":[${wgc_run_raw("10", "2", "\"CI\"", "\"completed\"", "\"failure\"", "200")},${wgc_run_raw("10", "1", "\"CI\"", "\"in_progress\"", "null", "999")},${wgc_run_raw("20", "5", "\"CI\"", "\"completed\"", "\"failure\"", "300")},${wgc_run_raw("30", "1", "\"CI\"", "\"completed\"", "\"success\"", "1")}],\"truncated\":true,\"observedAt\":300}"
+    let updated = wgc_updated(r#"{"observations":[__B__,__A__],"next":__NEXT__}"#.replace("__B__", prior_b).replace("__A__", prior_a).replace("__NEXT__", next))
+    let updated_json = std.json.encode<std.json.Value>(updated)
+    // New observation first in its own key order, matching prior A removed, prior B retained.
+    assert updated_json.starts_with("[{\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\",\"runs\":[")
+    assert !updated_json.contains("\"observedAt\":1767323100000,\"runs\":[{\"runID\":10,\"attempt\":1")
+    assert updated_json.contains("\"conclusion\":\"failure\"")
+    assert updated_json.contains("{\"runID\":10,\"attempt\":1,\"workflowID\":70,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"updatedAt\":100,\"url\":\"https://github.com/example/project/actions/runs/10/attempts/1\"}")
+    assert updated_json.contains("{\"runID\":20,\"attempt\":5,\"workflowID\":70,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"updatedAt\":500,\"url\":\"https://github.com/example/project/actions/runs/20/attempts/5\"}")
+    // 4 runs in new + 2 retained observations = 2 observations (A removed).
+    assert updated_json.contains("\"truncated\":true,\"observedAt\":300}")
+    assert updated_json.contains(",${prior_b}]")
+
+    // Prior duplicate runIDs resolve last-wins like Map construction.
+    let dup_prior = wgc_obs(commit_a, tree_a, "[${wgc_run_raw("10", "1", "\"CI\"", "\"completed\"", "\"success\"", "100")},${wgc_run_raw("10", "2", "\"CI\"", "\"completed\"", "\"failure\"", "200")}]")
+    let dup_next = "{\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\",\"runs\":[${wgc_run_raw("10", "2", "\"CI\"", "\"completed\"", "\"success\"", "50")}],\"truncated\":false,\"observedAt\":300}"
+    let dup_out = std.json.encode<std.json.Value>(wgc_updated(r#"{"observations":[__P__],"next":__N__}"#.replace("__P__", dup_prior).replace("__N__", dup_next)))
+    assert dup_out.contains("\"conclusion\":\"failure\"")
+
+    // New observation plus first five non-matching observations = six total.
+    let priors: Vec<str> = []
+    for i in 0..7 {
+        let ch = "1234567"[i..i + 1]
+        let commit = ch.repeat(40)
+        priors.push(wgc_obs(commit, tree_a, "[]"))
+    }
+    let limit_next = "{\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\",\"runs\":[],\"truncated\":false,\"observedAt\":5}"
+    let limited = wgc_updated("{\"observations\":[${std.text.join(priors, ",")}],\"next\":__N__}".replace("__N__", limit_next))
+    let limited_json = std.json.encode<std.json.Value>(limited)
+    assert limited_json.starts_with("[{\"commit\":\"${commit_a}\"")
+    assert limited_json.contains("{\"commit\":\"${"1".repeat(40)}\"")
+    assert !limited_json.contains("{\"commit\":\"${"6".repeat(40)}\"")
+    let parsed: std.json.Value = std.json.decode<std.json.Value>(limited_json) ?? .Null
+    let items: buf<std.json.Value> = match parsed {
+        .List { items } => items,
+        _ => std.buf.new<std.json.Value>()
+    }
+    assert items.len() == 6u64
+}
+
+test "workspace github ci: refresh and error plans" {
+    let method = wgc_refresh("{\"method\":\"GET\",\"header\":\"1\",\"selectionOk\":true,\"commit\":\"${wgc_commit()}\",\"hasBody\":false,\"refreshing\":true}")
+    assert method.action == "respond_text" && method.status == 405.0
+    assert method.message == "method not allowed" && method.allow == "POST" && method.cacheControl == "no-store"
+
+    let unauthenticated = wgc_refresh("{\"method\":\"POST\",\"header\":null,\"selectionOk\":true,\"commit\":\"${wgc_commit()}\",\"hasBody\":false,\"refreshing\":false}")
+    assert unauthenticated.action == "respond_json" && unauthenticated.status == 403.0
+    assert unauthenticated.error == "Work authorization required." && unauthenticated.cacheControl == "no-store"
+    let forged = wgc_refresh("{\"method\":\"POST\",\"header\":\"0\",\"selectionOk\":true,\"commit\":\"${wgc_commit()}\",\"hasBody\":false,\"refreshing\":false}")
+    assert forged.status == 403.0
+
+    let no_selection = wgc_refresh("{\"method\":\"POST\",\"header\":\"1\",\"selectionOk\":false,\"commit\":\"${wgc_commit()}\",\"hasBody\":true,\"refreshing\":true}")
+    assert no_selection.status == 400.0 && no_selection.error == "Select the reviewed binding, base, commit and tree."
+    let with_body = wgc_refresh("{\"method\":\"POST\",\"header\":\"1\",\"selectionOk\":true,\"commit\":\"${wgc_commit()}\",\"hasBody\":true,\"refreshing\":true}")
+    assert with_body.status == 400.0 && with_body.error == "A full GitHub commit is required."
+    let short_commit = wgc_refresh("{\"method\":\"POST\",\"header\":\"1\",\"selectionOk\":true,\"commit\":\"${wgc_commit()[0..39]}\",\"hasBody\":false,\"refreshing\":true}")
+    assert short_commit.status == 400.0 && short_commit.error == "A full GitHub commit is required."
+    let long_commit = wgc_refresh("{\"method\":\"POST\",\"header\":\"1\",\"selectionOk\":true,\"commit\":\"${"b".repeat(64)}\",\"hasBody\":false,\"refreshing\":true}")
+    assert long_commit.status == 400.0 && long_commit.error == "A full GitHub commit is required."
+    let busy = wgc_refresh("{\"method\":\"POST\",\"header\":\"1\",\"selectionOk\":true,\"commit\":\"${wgc_commit()}\",\"hasBody\":false,\"refreshing\":true}")
+    assert busy.status == 429.0 && busy.error == "GitHub Actions evidence is already being refreshed."
+    let proceed = wgc_refresh("{\"method\":\"POST\",\"header\":\"1\",\"selectionOk\":true,\"commit\":\"${wgc_commit()}\",\"hasBody\":false,\"refreshing\":false}")
+    assert proceed.action == "observe"
+
+    let auth = workspace_github_ci_error_plan_value("auth")
+    assert auth.status == 403.0 && auth.error == "Work authorization required." && auth.cacheControl == "no-store"
+    let changed = workspace_github_ci_error_plan_value("changed")
+    assert changed.status == 409.0 && changed.error == "Review changed. Refresh Review before checking GitHub Actions."
+    let unavailable = workspace_github_ci_error_plan_value("unavailable")
+    assert unavailable.status == 503.0 && unavailable.error == "GitHub Actions evidence is temporarily unavailable."
+    assert workspace_github_ci_error_plan_value("unknown").status == 503.0
+}
+
+test "workspace github ci: commit plan and retained repository gate" {
+    let commit_a = wgc_commit()
+    let tree_a = wgc_tree()
+    let commit_b = "d".repeat(40)
+    let tree_b = "e".repeat(40)
+
+    let initial_obs = wgc_obs(commit_a, tree_a, "[${wgc_run("9", "1")}]")
+    let initial = wgc_commit_plan("{\"prior\":null,\"repositoryID\":42,\"observation\":__OBS__,\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\"}".replace("__OBS__", initial_obs))
+    assert initial.action == "commit" && initial.current == "observed"
+    let initial_json = std.json.encode<std.json.Value>(initial.observations)
+    assert initial_json.starts_with("[{\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\",\"observedAt\":1767323100000,\"runs\":[")
+    // Commit plan output field order.
+    assert std.json.encode<WgcCommitOut>(initial).starts_with("{\"action\":\"commit\",\"current\":\"observed\",\"observations\":[")
+
+    let empty_obs = wgc_obs(commit_b, tree_b, "[]")
+    let empty = wgc_commit_plan("{\"prior\":null,\"repositoryID\":42,\"observation\":__OBS__,\"commit\":\"${commit_b}\",\"tree\":\"${tree_b}\"}".replace("__OBS__", empty_obs))
+    assert empty.action == "commit" && empty.current == "unverified"
+
+    let prior = r#"{"schemaVersion":1,"binding":__B__,"repositoryID":42,"observations":[__OBS__]}"#.replace("__B__", wgc_binding()).replace("__OBS__", wgc_obs(commit_a, tree_a, "[${wgc_run_raw("9", "1", "\"CI\"", "\"completed\"", "\"success\"", "100")}]"))
+    let next_obs = wgc_obs(commit_a, tree_a, "[${wgc_run_raw("9", "2", "\"CI\"", "\"completed\"", "\"failure\"", "200")}]")
+    let merged = wgc_commit_plan("{\"prior\":__P__,\"repositoryID\":42,\"observation\":__OBS__,\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\"}".replace("__P__", prior).replace("__OBS__", next_obs))
+    assert merged.action == "commit" && merged.current == "observed"
+    let merged_json = std.json.encode<std.json.Value>(merged.observations)
+    assert merged_json.contains("{\"runID\":9,\"attempt\":2,\"workflowID\":70,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"failure\"")
+    // Only one observation because the prior exact record was replaced.
+    let merged_parsed = wgc_json(merged_json)
+    let merged_items: buf<std.json.Value> = match merged_parsed { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    assert merged_items.len() == 1u64
+
+    let mismatched = wgc_commit_plan("{\"prior\":__P__,\"repositoryID\":43,\"observation\":__OBS__,\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\"}".replace("__P__", prior).replace("__OBS__", next_obs))
+    assert mismatched.action == "unavailable" && mismatched.current == ""
+    assert std.json.encode<std.json.Value>(mismatched.observations) == "null"
+    let non_object_prior = wgc_commit_plan("{\"prior\":\"stale\",\"repositoryID\":42,\"observation\":__OBS__,\"commit\":\"${commit_a}\",\"tree\":\"${tree_a}\"}".replace("__OBS__", next_obs))
+    assert non_object_prior.action == "unavailable"
+
+    // Different revision keeps prior observation and classifies only the new head.
+    let new_revision_obs = wgc_obs(commit_b, tree_b, "[]")
+    let other_revision = wgc_commit_plan("{\"prior\":__P__,\"repositoryID\":42,\"observation\":__OBS__,\"commit\":\"${commit_b}\",\"tree\":\"${tree_b}\"}".replace("__P__", prior).replace("__OBS__", new_revision_obs))
+    assert other_revision.action == "commit" && other_revision.current == "unverified"
+    let other_json = std.json.encode<std.json.Value>(other_revision.observations)
+    assert other_json.starts_with("[{\"commit\":\"${commit_b}\"")
+    assert other_json.contains("{\"commit\":\"${commit_a}\"")
+}
+
+test "workspace github ci: ABI boundaries and field order" {
+    assert wgc_abi_text("review", r#"{"head":null,"observations":[]}"#) == r#"{"current":"unknown","observations":[]}"#
+    assert wgc_abi_text("error", r#"{"kind":"changed"}"#) == r#"{"status":409.0,"error":"Review changed. Refresh Review before checking GitHub Actions.","cacheControl":"no-store"}"#
+    assert wgc_abi_text("refresh", r#"{"method":"GET"}"#) == r#"{"action":"respond_text","status":405.0,"message":"method not allowed","error":"","allow":"POST","cacheControl":"no-store"}"#
+    let valid_latest = r#"{"prior":{"runID":1,"attempt":1,"updatedAt":1,"status":"completed"},"next":{"runID":2,"attempt":2,"updatedAt":2,"status":"completed"}}"#
+    assert wgc_abi_text("latest", valid_latest) == r#"{"run":{"runID":2,"attempt":2,"updatedAt":2,"status":"completed"}}"#
+
+    // Malformed UTF-8/JSON and wrong top-level wrapper shape return -2.
+    let malformed: [u8; 2] = [0xff, 0xfe]
+    let out: [u8; 64] = [0; 64]
+    assert workspace_github_ci_history_abi(malformed, mut out) == -2
+    assert workspace_github_ci_review_abi(malformed, mut out) == -2
+    assert workspace_github_ci_latest_run_abi(malformed, mut out) == -2
+    assert workspace_github_ci_updated_history_abi(malformed, mut out) == -2
+    assert workspace_github_ci_refresh_plan_abi(malformed, mut out) == -2
+    assert workspace_github_ci_error_plan_abi(malformed, mut out) == -2
+    assert workspace_github_ci_commit_plan_abi(malformed, mut out) == -2
+    let wrong_shape = std.bytes.of_str("[]")
+    assert workspace_github_ci_history_abi(wrong_shape, mut out) == -2
+    assert workspace_github_ci_review_abi(wrong_shape, mut out) == -2
+    assert workspace_github_ci_error_plan_abi(wrong_shape, mut out) == -2
+
+    // Too-small output buffers return -1.
+    let tiny: [u8; 4] = [0; 4]
+    let review_input = std.bytes.of_str(r#"{"head":null,"observations":[]}"#)
+    assert workspace_github_ci_review_abi(review_input, mut tiny) == -1
+    let error_input = std.bytes.of_str(r#"{"kind":"changed"}"#)
+    let tiny_error: [u8; 4] = [0; 4]
+    assert workspace_github_ci_error_plan_abi(error_input, mut tiny_error) == -1
+    let history_input = std.bytes.of_str(wgc_history_doc(wgc_binding(), "[${wgc_obs(wgc_commit(), wgc_tree(), "[]")}]"))
+    let tiny_history: [u8; 4] = [0; 4]
+    assert workspace_github_ci_history_abi(history_input, mut tiny_history) == -1
+}

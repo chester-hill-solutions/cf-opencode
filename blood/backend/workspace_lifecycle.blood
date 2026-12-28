@@ -1,0 +1,647 @@
+namespace aboiteau.backend
+
+// Pure workspace lifecycle policy from src/conversation/workspace-lifecycle.ts.
+//
+// Validation, legacy-cleanup parsing, profile update and discard conflict
+// decisions, alias/pending checks, completion record descriptors, route/status
+// decisions and error envelopes live here. Storage reads/writes/transactions,
+// wall-clock timestamps, random UUIDs, WebCrypto initial-profile identity
+// derivation, cleanupOwned calls and Response construction stay in TypeScript.
+
+pub const LC_PENDING_KEY: str = "workspaceLifecycle:pendingDiscard"
+pub const LC_LEGACY_KEY: str = "workspaceLifecycle:legacyCleanup"
+
+pub const LC_INVALID_PROFILE: str = "INVALID_WORKSPACE_PROFILE"
+pub const LC_UNAVAILABLE: str = "WORKSPACE_LIFECYCLE_UNAVAILABLE"
+pub const LC_INVALID_DISCARD: str = "INVALID_WORKSPACE_DISCARD"
+pub const LC_REQUEST_CONFLICT: str = "WORKSPACE_DISCARD_REQUEST_CONFLICT"
+pub const LC_PROFILE_CONFLICT: str = "WORKSPACE_PROFILE_CONFLICT"
+pub const LC_DISCARD_CONFLICT: str = "WORKSPACE_DISCARD_CONFLICT"
+pub const LC_CLEANUP_PENDING: str = "WORKSPACE_CLEANUP_PENDING"
+pub const LC_PENDING_CHANGED: str = "WORKSPACE_DISCARD_PENDING_CHANGED"
+pub const LC_DISCARD_PENDING: str = "WORKSPACE_DISCARD_PENDING"
+
+pub const LC_FETCH_ERROR_MESSAGE: str = "Workspace lifecycle operation was refused or remains pending."
+pub const LC_LEGACY_ERROR_MESSAGE: str = "Workspace cleanup is pending or unavailable."
+pub const LC_METHOD_MESSAGE: str = "method not allowed"
+pub const LC_NOT_FOUND_MESSAGE: str = "not found"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcStatusOut {
+    ok: bool
+    code: str
+    status: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcConstantsOut {
+    pendingKey: str
+    legacyKey: str
+}
+
+@derive(std.Json)
+pub struct LcProfileIn {
+    profile: WorkspaceProfileOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcNewProfileIn {
+    profileID: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcProfileViewIn {
+    profile: WorkspaceProfileOut
+    pending: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcUpdateRequestIn {
+    expectedProfileID: str
+    expectedRevision: f64
+    retention: str
+    keepName: bool
+    name: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcUpdateParseOut {
+    ok: bool
+    code: str
+    status: f64
+    expectedProfileID: str
+    expectedRevision: f64
+    retention: str
+    keepName: bool
+    name: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcUpdateDecisionIn {
+    request: LcUpdateRequestIn
+    pending: bool
+    current: Option<WorkspaceProfileOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcUpdateDecisionOut {
+    ok: bool
+    code: str
+    status: f64
+    kind: str
+    workspace: WorkspaceProfileOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardRequestIn {
+    requestID: str
+    expectedProfileID: str
+    expectedRevision: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardParseOut {
+    ok: bool
+    code: str
+    status: f64
+    requestID: str
+    expectedProfileID: str
+    expectedRevision: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcLegacyRecordOut {
+    schemaVersion: f64
+    operation: str
+    profileID: str
+    revision: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcLegacyParseOut {
+    ok: bool
+    code: str
+    status: f64
+    record: LcLegacyRecordOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcLegacyIntentIn {
+    operation: str
+    profile: WorkspaceProfileOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcLegacyCheckIn {
+    operation: str
+    profile: WorkspaceProfileOut
+    record: LcLegacyRecordOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcCanonicalCheckIn {
+    id: str
+    hasAlias: bool
+    alias: Option<DiscardAliasOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcCanonicalCheckOut {
+    ok: bool
+    code: str
+    status: f64
+    canonical: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcRecordCheckIn {
+    id: str
+    canonical: str
+    hasRecord: bool
+    record: Option<DiscardRecordOut>
+    hasAlias: bool
+    alias: Option<DiscardAliasOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcRecordCheckOut {
+    ok: bool
+    code: str
+    status: f64
+    present: bool
+    record: DiscardRecordOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcPendingIdCheckIn {
+    present: bool
+    value: std.json.Value
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcPendingIdCheckOut {
+    ok: bool
+    code: str
+    status: f64
+    candidate: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcPendingRecordCheckIn {
+    present: bool
+    record: Option<DiscardRecordOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardGetPlanIn {
+    queryPresent: bool
+    queryID: str
+    pendingPresent: bool
+    pendingValue: std.json.Value
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardGetPlanOut {
+    ok: bool
+    code: str
+    status: f64
+    hasSelection: bool
+    selection: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardPreviousIn {
+    request: LcDiscardRequestIn
+    hasPrevious: bool
+    previous: Option<DiscardRecordOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardPreviousOut {
+    ok: bool
+    code: str
+    status: f64
+    kind: str
+    previous: Option<DiscardRecordOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardCurrentIn {
+    request: LcDiscardRequestIn
+    current: WorkspaceProfileOut
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct LcLegacyPresentIn {
+    present: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcNewDiscardIn {
+    requestID: str
+    expectedProfileID: str
+    expectedRevision: f64
+    status: str
+    createdAt: f64
+    completedAt: Option<f64>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardPendingIn {
+    request: LcDiscardRequestIn
+    pendingIDValue: std.json.Value
+    pendingRecordPresent: bool
+    pending: Option<DiscardRecordOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcDiscardPendingOut {
+    ok: bool
+    code: str
+    status: f64
+    canonicalID: str
+    pendingActive: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcBeforeCleanupIn {
+    requestID: str
+    pendingActive: bool
+    pending: Option<DiscardRecordOut>
+    canonicalID: str
+    hasCanonicalOfRequest: bool
+    canonicalOfRequest: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcBeforeCleanupOut {
+    ok: bool
+    code: str
+    status: f64
+    kind: str
+    alias: Option<DiscardAliasOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcSavedCheckIn {
+    present: bool
+    record: Option<DiscardRecordOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcCompletionIn {
+    saved: DiscardRecordOut
+    requestID: str
+    completedAt: f64
+    profileID: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcCompletionOut {
+    ok: bool
+    code: str
+    status: f64
+    complete: DiscardRecordOut
+    responseDiscard: DiscardRecordOut
+    successor: WorkspaceProfileOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcAliasCompletionIn {
+    alias: DiscardAliasOut
+    canonicalID: str
+    completedAt: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcAliasCompletionOut {
+    updated: bool
+    alias: DiscardAliasOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcPendingValueIn {
+    value: std.json.Value
+    canonicalID: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcErrorInput {
+    lifecycle: bool
+    code: str
+    status: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcErrorResponseOut {
+    error: str
+    code: str
+    status: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcRouteIn {
+    pathname: str
+    method: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LcRouteOut {
+    kind: str
+    status: f64
+    message: str
+    allow: str
+    jsonError: str
+}
+
+priv fn lc_profile_empty() -> WorkspaceProfileOut {
+    WorkspaceProfileOut { schemaVersion: 0.0, profileID: "", revision: 0.0, retention: "", name: .None, status: "" }
+}
+
+priv fn lc_record_empty() -> DiscardRecordOut {
+    DiscardRecordOut { schemaVersion: 1.0, requestID: "", expectedProfileID: "", expectedRevision: 0.0,
+        status: "", createdAt: 0.0, completedAt: .None }
+}
+
+priv fn lc_alias_empty() -> DiscardAliasOut {
+    DiscardAliasOut { schemaVersion: 1.0, requestID: "", expectedProfileID: "", expectedRevision: 0.0,
+        status: "", createdAt: 0.0, completedAt: .None, canonicalRequestID: "" }
+}
+
+priv fn lc_legacy_empty() -> LcLegacyRecordOut {
+    LcLegacyRecordOut { schemaVersion: 0.0, operation: "", profileID: "", revision: 0.0 }
+}
+
+priv fn lc_status(ok: bool, code: str, status: f64) -> LcStatusOut {
+    LcStatusOut { ok, code: code.clone(), status }
+}
+
+priv fn lc_ok() -> LcStatusOut {
+    lc_status(true, "", 0.0)
+}
+
+priv fn lc_fail(code: str, status: f64) -> LcStatusOut {
+    lc_status(false, code, status)
+}
+
+priv fn lc_same_name(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match right {
+            .None => true,
+            .Some(_) => false,
+        },
+    }
+}
+
+priv fn lc_same_optional_number(left: Option<f64>, right: Option<f64>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match right {
+            .None => true,
+            .Some(_) => false,
+        },
+    }
+}
+
+priv fn lc_uuid_field(cursor: std.json.Cursor, key: str) -> Option<str> {
+    match cursor_string(cursor, key) {
+        .Some(text) => if is_publication_uuid(text) { .Some(text) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn lc_active_profile(profile_id: str) -> WorkspaceProfileOut {
+    WorkspaceProfileOut {
+        schemaVersion: 1.0,
+        profileID: profile_id.clone(),
+        revision: 1.0,
+        retention: "persistent",
+        name: .None,
+        status: "active",
+    }
+}
+
+priv fn lc_invalid_update() -> LcUpdateParseOut {
+    LcUpdateParseOut {
+        ok: false,
+        code: LC_INVALID_PROFILE,
+        status: 400.0,
+        expectedProfileID: "",
+        expectedRevision: 0.0,
+        retention: "",
+        keepName: true,
+        name: .None,
+    }
+}
+
+priv fn lc_update_decision_fail(code: str, status: f64) -> LcUpdateDecisionOut {
+    LcUpdateDecisionOut {
+        ok: false,
+        code: code.clone(),
+        status,
+        kind: "",
+        workspace: lc_profile_empty(),
+    }
+}
+
+priv fn lc_discard_parse_fail(code: str, status: f64) -> LcDiscardParseOut {
+    LcDiscardParseOut {
+        ok: false,
+        code: code.clone(),
+        status,
+        requestID: "",
+        expectedProfileID: "",
+        expectedRevision: 0.0,
+    }
+}
+
+priv fn lc_legacy_parse_fail(code: str, status: f64) -> LcLegacyParseOut {
+    LcLegacyParseOut { ok: false, code: code.clone(), status, record: lc_legacy_empty() }
+}
+
+priv fn lc_canonical_fail() -> LcCanonicalCheckOut {
+    LcCanonicalCheckOut { ok: false, code: LC_UNAVAILABLE, status: 503.0, canonical: "" }
+}
+
+priv fn lc_record_check_fail() -> LcRecordCheckOut {
+    LcRecordCheckOut { ok: false, code: LC_UNAVAILABLE, status: 503.0, present: false, record: lc_record_empty() }
+}
+
+priv fn lc_previous_fail(code: str, status: f64) -> LcDiscardPreviousOut {
+    LcDiscardPreviousOut { ok: false, code: code.clone(), status, kind: "", previous: .None }
+}
+
+priv fn lc_before_cleanup_fail(code: str, status: f64) -> LcBeforeCleanupOut {
+    LcBeforeCleanupOut { ok: false, code: code.clone(), status, kind: "", alias: .None }
+}
+
+priv fn lc_error_response(message: str, input: LcErrorInput) -> LcErrorResponseOut {
+    if input.lifecycle {
+        LcErrorResponseOut { error: message.clone(), code: input.code.clone(), status: input.status }
+    } else {
+        LcErrorResponseOut { error: message.clone(), code: LC_UNAVAILABLE.clone(), status: 503.0 }
+    }
+}
+
+pub fn lc_constants_value() -> LcConstantsOut {
+    LcConstantsOut { pendingKey: LC_PENDING_KEY.clone(), legacyKey: LC_LEGACY_KEY.clone() }
+}
+
+/// Validates a PUT /workspace/profile body. Name keeps JS trim/UTF-16/control rules.
+pub fn lc_parse_update_text(input: [u8]) -> LcUpdateParseOut {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return lc_invalid_update() }
+    let allowed: [str; 4] = ["expectedProfileID", "expectedRevision", "retention", "name"]
+    if !cursor_only_fields(root, allowed) { return lc_invalid_update() }
+    let expected_profile = match lc_uuid_field(root, "expectedProfileID") {
+        .Some(v) => v,
+        .None => { return lc_invalid_update() }
+    }
+    let expected_revision = match cursor_field(root, "expectedRevision") {
+        .Some(v) => match cursor_safe_integer(v) {
+            .Some(n) => n,
+            .None => { return lc_invalid_update() }
+        },
+        .None => { return lc_invalid_update() }
+    }
+    if expected_revision < 1.0 { return lc_invalid_update() }
+    let retention = match cursor_string(root, "retention") {
+        .Some(v) => v,
+        .None => { return lc_invalid_update() }
+    }
+    if retention != "persistent" && retention != "disposable" { return lc_invalid_update() }
+    let keep_name: bool = true
+    let name: Option<str> = .None
+    match cursor_field(root, "name") {
+        .None => { keep_name = true },
+        .Some(v) => {
+            keep_name = false
+            match v.kind() ?? .Null {
+                .Null => { name = .None },
+                .Str => {
+                    let text = try { v.as_str()? } catch { std.json.Bad { .. } => { return lc_invalid_update() } }
+                    let trimmed = trim_js(text)
+                    if trimmed.len() == 0 || utf16_length(trimmed) > 80 { return lc_invalid_update() }
+                    for j in 0..text.len() {
+                        let byte = text.byte(j)
+                        if byte <= 31 || byte == 127 { return lc_invalid_update() }
+                    }
+                    name = .Some(trimmed)
+                },
+                _ => { return lc_invalid_update() },
+            }
+        },
+    }
+    LcUpdateParseOut {
+        ok: true,
+        code: "",
+        status: 0.0,
+        expectedProfileID: expected_profile,
+        expectedRevision: expected_revision,
+        retention,
+        keepName: keep_name,
+        name,
+    }
+}
+
+/// Profile update decision after pending/current profile reads.
+pub fn lc_update_decision(input: LcUpdateDecisionIn) -> LcUpdateDecisionOut {
+    if input.pending { return lc_update_decision_fail(LC_DISCARD_PENDING, 409.0) }
+    let current = match input.current {
+        .Some(v) => v.clone(),
+        .None => { return lc_update_decision_fail(LC_UNAVAILABLE, 503.0) }
+    }
+    let effective: Option<str> = if input.request.keepName { current.name.clone() } else { input.request.name.clone() }
+    if current.profileID != input.request.expectedProfileID {
+        return lc_update_decision_fail(LC_PROFILE_CONFLICT, 409.0)
+    }
+    if current.retention == input.request.retention && lc_same_name(current.name, effective) {
+        return LcUpdateDecisionOut {
+            ok: true,
+            code: "",
+            status: 0.0,
+            kind: "unchanged",
+            workspace: current,
+        }
+    }
+    if current.revision != input.request.expectedRevision {
+        return lc_update_decision_fail(LC_PROFILE_CONFLICT, 409.0)
+    }
+    let next = WorkspaceProfileOut {
+        schemaVersion: 1.0,
+        profileID: current.profileID.clone(),
+        revision: current.revision + 1.0,
+        retention: input.request.retention.clone(),
+        name: effective,
+        status: "active",
+    }
+    LcUpdateDecisionOut {
+        ok: true,
+        code: "",
+        status: 0.0,
+        kind: "updated",
+        workspace: next,
+    }
+}
+
+/// Stored profiles must be active before lifecycle operations continue.
+pub fn lc_profile_check(input: LcProfileIn) -> LcStatusOut {
+    if input.profile.status == "active" { lc_ok() } else { lc_fail(LC_UNAVAILABLE, 503.0) }
+}
+
+/// Successor/initial profile identity construction (UUID itself is host-generated).
+pub fn lc_new_profile(input: LcNewProfileIn) -> WorkspaceProfileOut {
+    lc_active_profile(input.profileID)
+}
+
+pub fn lc_profile_view(input: LcProfileViewIn) -> WorkspaceProfileOut {
+    WorkspaceProfileOut {
+        schemaVersion: input.profile.schemaVersion,
+        profileID: input.profile.profileID.clone(),
+        revision: input.profile.revision,
+        retention: input.profile.retention.clone(),
+        name: input.profile.name.clone(),
+        status: if input.pending { "discarding" } else { "active" },
+    }
+}
+
+/// Validates POST /workspace/discard body: expected tuple first, then exact keys/requestID.
+pub fn lc_parse_discard_text(input: [u8]) -> LcDiscardParseOut {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return lc_discard_parse_fail(LC_INVALID_PROFILE, 400.0) }
+    let expected_profile = match lc_uuid_field(root, "expectedProfileID") {
+        .Some(v) => v,
+        .None => { return lc_discard_parse_fail(LC_INVALID_PROFILE, 400.0) }
+    }
+    let expected_revision = match cursor_field(root, "expectedRevision") {
+        .Some(v) => match cursor_safe_integer(v) {
+            .Some(n) => n,
+            .None => { return lc_discard_parse_fail(LC_INVALID_PROFILE, 400.0) }
+        },
+        .None => { return lc_discard_parse_fail(LC_INVALID_PROFILE, 400.0) }
+    }
+    if expected_revision < 1.0 { return lc_discard_parse_fail(LC_INVALID_PROFILE, 400.0) }
+    let allowed: [str; 3] = ["expectedProfileID", "expectedRevision", "requestID"]
+    if !cursor_only_fields(root, allowed) || cursor_field_count(root) != 3 {
+        return lc_discard_parse_fail(LC_INVALID_DISCARD, 400.0)
+    }
+    let request_id = match lc_uuid_field(root, "requestID") {
+        .Some(v) => v,
+        .None => { return lc_discard_parse_fail(LC_INVALID_DISCARD, 400.0) }
+    }
+    LcDiscardParseOut {
+        ok: true,
+        code: "",
+        status: 0.0,
+        requestID: request_id,
+        expectedProfileID: expected_profile,
+        expectedRevision: expected_revision,
+    }
+}

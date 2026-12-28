@@ -261,3 +261,184 @@ authorization was explicitly frozen and product hard denials retained.
 [raw receipt](../docs/evidence/r0-23-live-2026-11-15-08.json).
 The two authored tasks do not establish a winner or close C0/G0. Earlier
 failed/blocked cells remain retained, and full-matrix spend is not authorized.
+
+## Blood streaming and turn decisions
+
+Baseline `3a4a695e`, Linux x64 Bun 1.4.4, synthetic inputs. Run
+`bun bench/blood-hotpaths.ts --check` in a fresh process. Each entry is the
+range of two medians in µs per call (nine measured batches per process,
+baseline → candidate → candidate → baseline). To reproduce the old side,
+use the same harness without `--check` against that revision's adapter and
+Wasm. Timings include host encoding, Wasm execution and response handling.
+
+| Workload | Baseline | Candidate |
+| --- | ---: | ---: |
+| Pump phase, 16,761-byte state | 41.7–45.6 | 5.1–5.8 |
+| Tool activity, same state | 38.3–38.4 | 4.16–4.17 |
+| One SSE frame | 1.70–1.72 | 1.41–1.46 |
+| 256 SSE frames | 240–248 | 119–120 |
+| 256 data lines in one frame | 65–67 | 48–50 |
+
+The queue content doesn't affect either decision. Projecting the consumed fields
+saves most of the full-state JSON cost. The parser scans one normalized buffer,
+appends data in place and copies the trailing incomplete frame once per call.
+It still accepts the previous remainder on the next chunk. Very long unfinished
+frames fragmented across many calls can still incur repeated work. Across
+10,000 generated buffer/chunk pairs the ordered JSON results had identical
+hashes, including CRLF, empty fields, NULs, Unicode and split surrogates.
+
+For native allocation, profile `parse_sse` in an isolated Blood 0.0.22 release
+entry with `blood profile probe.main --release --alloc`. Construct the two
+fixtures in `blood/backend/batch4_tests.blood` inside the entry and check both
+message counts. Including fixture construction, the macOS arm64 probe went
+from 2.1K allocations / 6.0 MiB to 563 / 151.4 KiB. The native test caps the
+two parses at 600 allocations. This excludes Wasm JSON output and JS objects.
+
+After warmup, six epochs of 100 alternating 1 MiB writes, frame parses and
+short writes held linear memory at 2,490,368 bytes. In one candidate run,
+post-GC JS heap went from 7.49 to 7.51 MB; RSS went from 126.5 to 122.3 MB.
+This short run cannot rule out fragmentation or a long-lived leak.
+
+`bun bench/blood-startup.ts` measured 8.7 ms read, 300.7 ms compile, 3.7 ms
+instantiate, 0.006 ms constructors, 313.3 ms through the first JSON call in
+one fresh Bun process. Code accounts for 19,291,016 of 19,677,118 raw bytes.
+Compilation dominated this sample. Workers supply a precompiled module;
+Worker and container cold starts need separate measurements. Export removal
+would affect compatibility, so all 2,581 exports remain.
+
+`bun bench/blood-saturation.ts 100` ran 16 scenarios (two-turn bursts and
+100 turns per conversation; one and two tenants; 0.5×, 1×, 2× and 4× the
+two-slot account cap offered per tenant). The 4,590 turns drained, with one
+pre-dispatch crash and lease expiry per case. The busiest case finished 800
+turns for each tenant, with 11,095 temporary quota refusals and no abandoned
+turns. In a representative run, queue p50/p95/p99 was 166/288/299 ms and
+throughput was 185 turns/s. Queue time starts at persistence and ends at
+dispatch preparation. The harness rotates lanes and checks FIFO, quota,
+cross-tenant release refusal, lease accounting and cleanup. Serial SQLite
+and synthetic arrival order cannot establish production fairness or tail
+latency. There is no provider, D1 transport or container in this run.
+
+The same local run issued 128 Slack-style claims for 64 distinct event IDs.
+Exactly 64 succeeded; the reopened store rejected a replay. An undrained
+subscriber dropped after a frame larger than its byte limit. Streaming and
+verifying a 64 KiB workspace blob took 1.11 ms p50 and 3.51 ms p95 across
+32 samples, excluding fixture construction and initial graph verification.
+
+The elapsed-time check in `bench/blood-hotpaths.ts` is a same-process
+comparison against the unchanged full-state ABI. Nine paired batches used
+7–12% of control time for the projected pump. Shared CI uses the deterministic
+native allocation, Wasm size and scratch growth tests; the elapsed check
+runs separately on a quiet host. Follow-up evidence needs deployed timings,
+including admission to dispatch, isolated provider latency, approval holds,
+sustained multi-worker contention, cancellations and cost per active hour.
+
+### Admission contention and storage calls
+
+Offline comparison with `a0d363d5`, 2026-12-27. The 11,095 denials above
+came from trying **every** pending lane in each rotating wave, even after
+both slots filled. With the initial expired grant, that is 12,696 lease
+attempts for 1,600 completions (7.935 per completion). It measures the
+offered load in `blood-saturation.ts`. There is no production retry-rate
+estimate here.
+
+In the Worker, `ConversationMessagePipeline` checks prior keyed queue receipts before
+starting new work. Immediate admission can return 429 before creating a
+hold. For queued work, `retryWork.admissionRetry` checks job currency,
+upgrade, head identity, deadline and busy state before `drainQueue`.
+An early wake retains the deadline. A due head is claimed under the
+admission lock and checked again after quota preflight. A refusal persists
+the retry at the quota retry time (minimum one second, 30 seconds without
+a valid time); authority failure uses 30 seconds. A busy wake can defer
+two seconds. These paths don't rotate across tenants.
+
+`bun test tests/quota-resources.test.ts` uses the same SQLite adapter and
+migrations as the saturation fixture. Counts are **submitted statements /
+D1 binding requests**. A two-statement batch costs one request; two parallel
+reads cost two requests but can overlap. No transport latency, trigger
+instructions, rows scanned, retries inside D1 or billed units are inferred.
+
+| Operation, one call | Base | Candidate |
+| --- | ---: | ---: |
+| Allowed preflight, container caps only | 4/4 | 3/3 |
+| Allowed preflight with USD cap, known usage | 6/6 | 5/5 |
+| Full preflight | 2/2 | 1/1 |
+| Grant, same-owner refresh, renewal or post-expiry grant, each | 4/4 | 3/3 |
+| Lost race at conditional acquire, container cap | 6/6 | 4/4 |
+| Expiry sweep or release, each | 2/1 | 2/1 |
+| Uncapped USD check (no hold row) | 4/4 | 4/4 |
+| New USD hold / replay / release (individual calls) | 2/2, 1/1, 1/1 | unchanged |
+
+Policy and scope counts now share a snapshot. Successful mutations read
+back the owner-scoped lease and counts together. Failure diagnosis reads
+minute history only if it can decide the outcome. Conditional writes,
+metering and lease expiry rules are unchanged. Settings sweeps before
+acquire; a warm conversation can reuse a lease. For one allowed USD-capped
+preflight, one hold, sweep, acquire, renewal, release and hold release, the sum is
+21/19 → 18/16 per completion. A crash after grant followed by expiry sweep
+and reacquisition adds 6/5 → 5/4. A replayed queue receipt adds no quota
+calls. These are component sums; lease renewal frequency, minute/USD limits,
+Settings ledger work and usage sync vary separately.
+
+`bun run test:workers test/admission-attempt-reconciliation.test.ts` counts
+**Conversation DO gets / puts / transactions** at the admission and budget
+ports, including calls inside transactions. Deletes were zero. The fixture
+uses Worker storage and Settings budget responses, stubs quota decisions,
+jobs, session and prompt, and explicitly settles the turn record. It excludes
+fixture clock changes, verification reads, Settings storage, lifecycle job
+persistence, quota-port status writes, counters and provider execution.
+
+| Segment | Base | Candidate | Preflights / prompts |
+| --- | ---: | ---: | ---: |
+| Keyed enqueue | 5/2/1 | 5/2/1 | 0/0 |
+| Duplicate at the enqueue transaction | 1/0/1 | 1/0/1 | 0/0 |
+| Due drain refused by quota | 7/5/3 | 4/2/1 | 1/0 |
+| Early wake | 1/0/0 | 1/0/0 | 0/0 |
+| Successful drain through record settlement | 13/5/3 | 13/5/3 | 1/1 |
+| Recover a lost Settings grant and retire the automation hold | 13/5/1 | 13/5/1 | 0/0 |
+| Reconcile already dispatched hold | 1/0/0 | 1/0/0 | 0/0 |
+
+A clean enqueue and completion costs 18/7/4 with one attempt. Adding a
+duplicate, one refusal and an early wake costs 27/12/8 → 24/9/6 with
+two attempts and one prompt. A refusal alone completes nothing. The
+retry now writes the matching head, allowed phase transition, turn and
+conversation blocker together in the wake transaction. A replaced head
+cannot publish a stale blocker through this update. The real quota adapter
+also records the refusal separately before returning to the drain.
+
+#### Paid comparison and release controls
+
+Scope correction: bounded paid measurement and a production rollout are
+authorized subject to the operator's spend limit, release approvals and
+rollback rehearsal. Neither has run. The target is the `cf-opencode` Worker
+at the `APP_ORIGIN` in the checked-in configuration. Verify the pinned
+account privately. The configured model is not authorization to bill it.
+The previous Slack canary lacks strict tenancy; prior G1 resources were torn
+down. The [protected G1 workflow](../docs/runbooks/g1-staging-deployment.md)
+requires reviewed, run-specific approvals and a synthetic provider. Keep
+its provider cap at zero.
+
+1. Before spending, confirm a dedicated strict tenant, agent, scoped test
+   credential, approved provider/model and hard external spending ceiling
+   covering both runs. Bound infrastructure separately. Verify the operator
+   can stop the run and reconcile actual spend. The [quota admission
+   limit](../docs/runbooks/tenancy-quota.md) cannot cap a running turn.
+2. Record the serving Worker version, bindings, container digests and
+   reviewed candidate. Rehearse forward and reverse transitions in isolation;
+   verify health, queue order, replay, accounting and access restrictions
+   after each. Preserve stores and image pins. A skipped handoff is no proof.
+3. Use `bench/measure.ts` only with explicit fresh isolated conversations,
+   the same synthetic prompt and model, one serial turn per version, no
+   resends. Confirm capacity for both before starting. Record health, SSE,
+   receipt, first text, settlement, usage and attributable storage counters
+   where available. Two observations cannot establish tail latency.
+4. Stop for unexpected tenancy, duplicate dispatch, stranded lease/hold,
+   unknown usage, missing telemetry, deadline, cost risk or failed health.
+   Reconcile pending work before proceeding. Never treat timeout as release.
+5. Require green exact-head CI, review, approved merge and release gates.
+   [Workers Builds](../docs/runbook.md) follows main. Confirm the operator's
+   staged traffic and backout controls before merge; qualify the isolated
+   candidate first. On regression stop expansion, restore the verified
+   compatible Worker per [rollback](../docs/runbook.md#rollback), then verify
+   version, health, image pins, restrictions, receipts and settlement again.
+   Worker rollback does not restore an image or undo writes. No migration,
+   customer content or unrelated service changes are in scope.

@@ -1,3 +1,5 @@
+import { admissionDeadline, afterDrain, checkpointDeadline, wake, Wake } from "../blood/conversation-wakes"
+import { workBackend as backend } from "../blood/api-work"
 import { prepareLifecycleJob } from "./lifecycle-handlers"
 import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"
@@ -25,6 +27,44 @@ const RESET_KEY_PREFIXES = ["tombstones:", ...TURN_ARCHIVE_PREFIXES, ...CONTROL_
 
 type DomainOutcome = { rescheduleAt: number } | undefined
 type DomainWork = (payload: ConversationJobPayload) => Promise<DomainOutcome>
+
+/** Retry jobs share the scheduler's poll interval and observe activity only when due. */
+export function retryWork(host: {
+  store: ConversationStore
+  current(payload: ConversationJobPayload): Promise<boolean>
+  upgrade(): Promise<boolean>
+  busy(step: Wake): boolean
+  drain(): Promise<boolean>
+  retry(): Promise<boolean>
+}): Pick<ConversationSchedulerOptions["work"], "admissionRetry" | "checkpointRetry"> {
+  return {
+    async admissionRetry(payload) {
+      if (wake(Wake.Current, Boolean(await host.current(payload))) === Wake.Stop ||
+        wake(Wake.Upgrade, Boolean(await host.upgrade())) === Wake.Stop) return undefined
+      const state = await host.store.get()
+      const due = admissionDeadline(state, payload)
+      if (due === undefined) return undefined
+      const step = wake(Wake.AdmissionEarly, Date.now() < due)
+      if (step === Wake.Keep) return { rescheduleAt: due }
+      if (host.busy(step)) return { rescheduleAt: Date.now() + POLL_MS }
+      await host.drain()
+      return afterDrain(await host.store.get(), payload, POLL_MS)
+    },
+
+    async checkpointRetry(payload) {
+      if (wake(Wake.Current, Boolean(await host.current(payload))) === Wake.Stop ||
+        wake(Wake.Upgrade, Boolean(await host.upgrade())) === Wake.Stop) return undefined
+      const state = await host.store.get()
+      const deadline = checkpointDeadline(state)
+      if (!deadline) return undefined
+      if (deadline.patch) await host.store.patch({ checkpointRetryAt: deadline.due })
+      if (wake(Wake.CheckpointEarly, Date.now() < deadline.due) === Wake.Keep) return { rescheduleAt: deadline.due }
+      if (host.busy(wake(Wake.Phase, (state.phase ?? "idle") === "idle"))) return { rescheduleAt: Date.now() + POLL_MS }
+      await host.retry()
+      return undefined
+    },
+  }
+}
 
 export interface ConversationSchedulerOptions {
   storage: DurableObjectStorage
@@ -528,17 +568,6 @@ export class ConversationScheduler {
   }
 }
 
-const FAILURE_REASONS: Array<[RegExp, string]> = [
-  [/session not found/i, "session_missing"],
-  [/capacity/i, "lease_capacity"],
-  [/lease authority/i, "lease_authority"],
-  [/stow|native workspace|before readiness/i, "workspace_unavailable"],
-  [/quiescen/i, "quiescence_unproven"],
-  [/not terminal/i, "execution_not_terminal"],
-  [/usage|ledger|accounting/i, "accounting_refused"],
-  [/timeout|timed out/i, "timeout"],
-]
-
 /**
  * When a failed job may run again.
  *
@@ -551,18 +580,28 @@ export function failureRetryAt(
   failure: unknown,
   state: ConversationState | undefined,
 ): number | undefined {
-  if (jobFailureReason(failure) === "session_missing") return undefined
-  if (kind === "turn:observe" && !observationHasWork(state)) return undefined
+  const retry = backend.schedulerObservationRetry({
+    kind,
+    reason: jobFailureReason(failure),
+    state: state ? observationWork(state, "retry") : null,
+  })
+  if (!retry) return undefined
   return Date.now() + 30_000
+}
+
+// Retry checks only for work. Rehydration also checks the terminal fences below.
+function observationWork(state: ConversationState, check: "retry" | "rehydrate") {
+  if (!state || typeof state !== "object" || "toJSON" in state) return state
+  const reservation = state.budgetReservation
+  const budgetReservation = reservation && typeof reservation === "object" && !("toJSON" in reservation)
+    ? { dispatched: reservation.dispatched } : reservation
+  const work = { phase: state.phase, budgetReservation }
+  return check === "retry" ? work : { ...work, closedTurn: state.closedTurn, settlementError: state.settlementError }
 }
 
 /** What the state still owns, independent of the phase that reports it. */
 function ownedWork(state: ConversationState): { queueDepth: number; prompts: number; checkpointPending: boolean } {
-  return {
-    queueDepth: state.queue?.length ?? 0,
-    prompts: Object.keys(state.pending ?? {}).length,
-    checkpointPending: state.checkpointPending === true,
-  }
+  return backend.schedulerOwnedWork<{ queueDepth: number; prompts: number; checkpointPending: boolean }>(state)
 }
 
 /**
@@ -579,22 +618,12 @@ async function repairQueuedPhase(store: ConversationStore, state: ConversationSt
  * renewal is enough) would otherwise re-arm the settlement it just performed.
  */
 function needsObservation(state: ConversationState): boolean {
-  if (state.closedTurn || state.settlementError) return false
-  const phase = state.phase ?? "idle"
-  return state.budgetReservation?.dispatched === true || phase === "running" || phase === "settling"
-}
-
-/** A turn is observable only while it is dispatched, running or settling. */
-function observationHasWork(state: ConversationState | undefined): boolean {
-  if (!state) return false
-  const phase = state.phase ?? "idle"
-  return state.budgetReservation?.dispatched === true || phase === "running" || phase === "settling"
+  return backend.schedulerNeedsObservation(observationWork(state, "rehydrate"))
 }
 
 /** A bounded reason for a failed job: never the raw message. */
 export function jobFailureReason(error: unknown): string {
-  const message = displayError(error)
-  return FAILURE_REASONS.find(([pattern]) => pattern.test(message))?.[1] ?? "unclassified"
+  return backend.jobFailureReason(displayError(error))
 }
 
 function displayError(error: unknown): string {

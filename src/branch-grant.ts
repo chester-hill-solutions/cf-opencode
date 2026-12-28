@@ -1,43 +1,64 @@
 import { z } from "zod"
+import { branchIdentity } from "./branch-identity"
+import { branchAuthorization } from "./blood/api-branch-mcp"
+import { turnsBackend as backend } from "./blood/api-turns"
 import { constantTimeEqual, sha256Hex } from "./control-auth"
-import { agentBelongsToTenant, conversationKey, validTenantID, type TenancyEnv } from "./tenancy"
-import { parseWorkspaceRepositorySelection, validBaseCommit } from "./workspace-repository"
+import { agentBelongsToTenant, validTenantID, type TenancyEnv } from "./tenancy"
+import { validBaseCommit } from "./workspace-repository"
 
 export const branchSlot = z.string().regex(/^[a-z][a-z0-9-]{0,27}$/)
-const identity = z.string().refine(validTenantID)
 export const branchGrant = z.strictObject({
   tokenSHA256: z.string().regex(/^[a-f0-9]{64}$/),
   expiresAt: z.iso.datetime(),
-  runID: z.uuid(),
-  tenantID: identity,
-  agentID: identity,
-  repository: z.string(),
-  baseBranch: z.string(),
-  expectedBaseCommit: z.string().refine(validBaseCommit),
+  ...branchIdentity(validTenantID, validBaseCommit),
   slots: z.array(branchSlot).min(1).max(8).refine(values => new Set(values).size === values.length),
 })
 
-/** Deterministic identities only. A target never substitutes for the live grant. */
+export type BranchScope = {
+  runID: string
+  repository: string
+  baseBranch: string
+  expectedBaseCommit: string
+  branches: Array<{
+    slot: string
+    key: string
+    selection: { repository: string; baseBranch: string; workingBranch: string; expectedBaseCommit?: string }
+  }>
+  expiresAt: string
+}
+
+export type BranchTarget = BranchScope["branches"][number]
+
+function unwrap<T>(result: { ok: boolean; error: string; value: T | null }): T {
+  if (!result.ok || result.value === null) throw new Error(result.error)
+  return result.value
+}
+
+function grantFields(grant: Omit<z.infer<typeof branchGrant>, "tokenSHA256" | "expiresAt">) {
+  return {
+    runID: grant.runID,
+    tenantID: grant.tenantID,
+    agentID: grant.agentID,
+    repository: grant.repository,
+    baseBranch: grant.baseBranch,
+    expectedBaseCommit: grant.expectedBaseCommit,
+    slots: grant.slots,
+  }
+}
+
+/** Deterministic identities only. A target never substitutes for the live grant.
+ * Computed in blood/backend/branch_grant.blood. */
 export async function branchTargets(grant: Omit<z.infer<typeof branchGrant>, "tokenSHA256" | "expiresAt">) {
-  const { runID, tenantID, agentID, slots, expectedBaseCommit } = grant
-  const { repository, baseBranch } = parseWorkspaceRepositorySelection({
-    repository: grant.repository, baseBranch: grant.baseBranch, workingBranch: `aboiteau/${runID}/${slots[0]}`,
-  })
-  // A changed pin must conflict with an existing slot, never create a second turn on retry.
-  const scope = await sha256Hex(JSON.stringify([runID, tenantID, agentID, repository, baseBranch]))
-  const branches = slots.map(slot => ({
-    slot, key: conversationKey(grant, `branch:${scope}:${slot}`),
-    selection: parseWorkspaceRepositorySelection({ repository, baseBranch, expectedBaseCommit, workingBranch: `aboiteau/${scope}/${slot}` }),
-  }))
-  return { runID, repository, baseBranch, expectedBaseCommit, branches }
+  return unwrap(backend.branchTargets<Omit<BranchScope, "expiresAt">>(grantFields(grant)))
 }
 
 export async function branchScope(grant: z.infer<typeof branchGrant>) {
-  return { ...await branchTargets(grant), expiresAt: grant.expiresAt }
+  return unwrap(backend.branchScope<BranchScope>({
+    ...grantFields(grant),
+    tokenSHA256: grant.tokenSHA256,
+    expiresAt: grant.expiresAt,
+  }))
 }
-
-export type BranchScope = Awaited<ReturnType<typeof branchScope>>
-export type BranchTarget = BranchScope["branches"][number]
 
 interface GrantEnv extends TenancyEnv {
   OPERATOR_TOKEN?: string
@@ -45,32 +66,36 @@ interface GrantEnv extends TenancyEnv {
 }
 
 async function authorize(request: Request, env: GrantEnv, config: string) {
-  const token = /^Bearer ([a-zA-Z0-9_-]{32,128})$/.exec(request.headers.get("authorization") ?? "")?.[1]
-  if (!token || token === env.OPERATOR_TOKEN) return undefined
+  const authorization = request.headers.get("authorization")
+  const token = backend.branchBearerToken(authorization)
+  if (token === null || !backend.branchTokenAllowed(authorization, env.OPERATOR_TOKEN ?? null, null)) {
+    return undefined
+  }
   const digest = await sha256Hex(token)
-  const grants = z.array(branchGrant).max(32).parse(JSON.parse(config))
+  const grants = z.array(branchGrant).max(branchAuthorization.limit).parse(JSON.parse(config))
   const matches = grants.filter(grant => constantTimeEqual(digest, grant.tokenSHA256))
   const grant = matches[0]
-  if (matches.length !== 1 || !grant || Date.parse(grant.expiresAt) <= Date.now()) return undefined
+  if (!branchAuthorization.unique(matches.length) || !grant || branchAuthorization.expired(grant.expiresAt)) return undefined
   const siblings = grants.filter(item => item.runID === grant.runID)
   if (!siblings.every(item => sameRun(item, grant))) return undefined
   return grant
 }
 
 export function sameRun(left: z.infer<typeof branchGrant>, right: z.infer<typeof branchGrant>) {
-  return left.runID === right.runID && left.tenantID === right.tenantID && left.agentID === right.agentID &&
-    left.repository === right.repository && left.baseBranch === right.baseBranch && left.expectedBaseCommit === right.expectedBaseCommit
+  return backend.sameRun(left, right)
 }
 
 export async function resolveBranchScope(request: Request, env: GrantEnv): Promise<BranchScope | Response> {
-  if (!env.BRANCH_MCP_GRANTS) return new Response(null, { status: 404 })
+  if (!env.BRANCH_MCP_GRANTS) return new Response(null, { status: branchAuthorization.status({ hasGrants: false }) })
   try {
     const grant = await authorize(request, env, env.BRANCH_MCP_GRANTS)
-    if (!grant) return new Response(null, { status: 401 })
-    if (!env.TENANCY) return new Response(null, { status: 503 })
-    if (!await agentBelongsToTenant(env.TENANCY, grant)) return new Response(null, { status: 403 })
+    if (!grant) return new Response(null, { status: branchAuthorization.status({}) })
+    if (!env.TENANCY) return new Response(null, { status: branchAuthorization.status({ authorized: true }) })
+    const facts = { authorized: true, tenancyPresent: true, tenancyMode: "strict" }
+    const status = branchAuthorization.status({ ...facts, agentBelongs: await agentBelongsToTenant(env.TENANCY, grant) })
+    if (status !== 200) return new Response(null, { status })
     return await branchScope(grant)
   } catch {
-    return new Response(null, { status: 503 })
+    return new Response(null, { status: branchAuthorization.status({ failed: true }) })
   }
 }

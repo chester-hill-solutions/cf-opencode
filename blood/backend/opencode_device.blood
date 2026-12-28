@@ -1,0 +1,418 @@
+namespace aboiteau.backend
+
+// Pure OpenCode device credential policy from src/conversation/opencode-device.ts.
+//
+// Device credential recognition, renewal eligibility, request/body plans,
+// token-response validation/normalization, organization-change detection and
+// merged credential field order live here. The Durable Object store reads and
+// writes, network/serialized-queue I/O, bounded JSON response reading, clocks
+// (Date.now), AbortSignal timeout construction, error classes/throw mapping and
+// async orchestration stay in TypeScript.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   opencode_device_is_credential {entry} -> boolean flag (1/0) or -2
+//   opencode_device_renew_plan {snapshot,now,refreshMargin}
+//     -> {action:"unchanged"|"error"|"request",error,current,request}
+//   opencode_device_response_gate {ok} -> {action:"parse"|"error",error}
+//   opencode_device_token {value}
+//     -> {ok,error,access,refresh,lifetime,orgIDPresent,orgID}
+//   opencode_device_apply
+//     {current,access,refresh,lifetime,orgIDPresent,orgID,now}
+//     -> {ok,error,credential}
+
+const OD_INTEGRATION_ID: str = "opencode"
+const OD_TOKEN_URL: str = "https://opencode.ai/console/auth/device/token"
+const OD_REQUEST_METHOD: str = "POST"
+const OD_REDIRECT: str = "error"
+const OD_REQUEST_TIMEOUT_MS: f64 = 15_000.0
+const OD_RESPONSE_MAX_BYTES: f64 = 32_768.0
+const OD_RESPONSE_TIMEOUT_MS: f64 = 5_000.0
+const OD_CONTENT_TYPE: str = "application/json"
+const OD_ACCEPT: str = "application/json"
+const OD_GRANT_TYPE: str = "refresh_token"
+const OD_CLIENT_ID: str = "opencode-cli"
+const OD_MAX_LIFETIME_SECONDS: f64 = 31_536_000.0
+const OD_ERROR_INVALID_TOKEN: str = "invalid device token"
+const OD_ERROR_UNRECOGNIZED: str = "unrecognized account"
+const OD_ERROR_RENEW: str = "could not renew account"
+const OD_ERROR_CHANGED: str = "account changed"
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct OdCredentialIn {
+    entry: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct OdCredentialResultOut {
+    result: std.json.Value
+}
+
+@derive(std.Json)
+pub struct OdRenewPlanIn {
+    snapshot: std.json.Value = .Null
+    now: f64 = 0.0
+    refreshMargin: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct OdRequestOut {
+    url: str
+    method: str
+    redirect: str
+    timeoutMs: f64
+    contentType: str
+    accept: str
+    body: str
+    maxResponseBytes: f64
+    responseTimeoutMs: f64
+}
+
+@derive(std.Json)
+pub struct OdRenewPlanOut {
+    action: str
+    error: str
+    current: std.json.Value
+    request: Option<OdRequestOut> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct OdResponseGateIn {
+    ok: bool = false
+}
+
+@derive(std.Json)
+pub struct OdResponseGateOut {
+    action: str
+    error: str
+}
+
+@derive(std.Json)
+pub struct OdTokenIn {
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct OdTokenOut {
+    ok: bool
+    error: str
+    access: str
+    refresh: str
+    lifetime: f64
+    orgIDPresent: bool
+    orgID: std.json.Value
+}
+
+@derive(std.Json)
+pub struct OdApplyIn {
+    current: std.json.Value = .Null
+    access: str = ""
+    refresh: str = ""
+    lifetime: f64 = 0.0
+    orgIDPresent: bool = false
+    orgID: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct OdApplyOut {
+    ok: bool
+    error: str
+    credential: std.json.Value
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+/// JavaScript Number coercion for relational comparison of credential expiry.
+priv fn od_js_number(candidate: std.json.Value) -> f64 {
+    match candidate {
+        .Null => 0.0,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Number { value: number } => number_as_f64(number) ?? std.f64.NAN,
+        .Str { value } => js_number(value),
+        .List { items } => if items.len() == 0 { 0.0 }
+            else if items.len() == 1 { od_js_number(items[0].clone()) }
+            else { std.f64.NAN },
+        .Object { .. } => std.f64.NAN,
+    }
+}
+
+priv fn od_valid_lifetime(value: f64) -> bool {
+    std.f64.is_finite(value) && std.f64.floor(value) == value &&
+        value > 0.0 && value <= OD_MAX_LIFETIME_SECONDS
+}
+
+priv fn od_invalid_token() -> OdTokenOut {
+    OdTokenOut {
+        ok: false,
+        error: OD_ERROR_INVALID_TOKEN.clone(),
+        access: "",
+        refresh: "",
+        lifetime: 0.0,
+        orgIDPresent: false,
+        orgID: .Null,
+    }
+}
+
+/// Mirrors the original JavaScript && chain return value (including falsy
+/// access/refresh operands) rather than collapsing every falsy result to false.
+pub fn opencode_device_credential_result_value(entry: std.json.Value) -> std.json.Value {
+    if !entry.is_object() { return .Bool { value: false } }
+    if !ap_str_eq_field(entry, "integrationID", "opencode") { return .Bool { value: false } }
+    let value: std.json.Value = match ca_opt_field(entry, "value") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+    if !ap_str_eq_field(value, "type", "oauth") { return .Bool { value: false } }
+    if !ap_str_eq_field(value, "methodID", "device") { return .Bool { value: false } }
+    let metadata: std.json.Value = match ca_opt_field(value, "metadata") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+    if !ap_str_eq_field(metadata, "server", AP_CONSOLE_SERVER) { return .Bool { value: false } }
+    let access = match ca_opt_field(value, "access") {
+        .Some(found) => found,
+        .None => { return ca_undefined_value() }
+    }
+    if !json_truthy(access) { return access }
+    let refresh = match ca_opt_field(value, "refresh") {
+        .Some(found) => found,
+        .None => { return ca_undefined_value() }
+    }
+    if !json_truthy(refresh) { return refresh }
+    let expires_value: std.json.Value = match ca_opt_field(value, "expires") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+    let safe = match expires_value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                std.f64.abs(parsed) <= 9_007_199_254_740_991.0,
+            .None => false,
+        },
+        _ => false,
+    }
+    .Bool { value: safe }
+}
+
+pub fn opencode_device_is_credential_value(entry: std.json.Value) -> bool {
+    json_truthy(opencode_device_credential_result_value(entry))
+}
+
+// ---------------------------------------------------------------------------
+// Renewal decisions
+
+pub fn opencode_device_renew_plan_value(input: OdRenewPlanIn) -> OdRenewPlanOut {
+    let credentials = match ca_opt_field(input.snapshot, "credentials") {
+        .Some(.List { items }) => items,
+        _ => {
+            return OdRenewPlanOut { action: "unchanged", error: "", current: .Null, request: .None }
+        }
+    }
+    let found: Option<std.json.Value> = .None
+    for i in 0..credentials.len() {
+        let item = credentials[i].clone()
+        if !item.is_object() { continue }
+        if ap_str_eq_field(item, "integrationID", OD_INTEGRATION_ID) {
+            found = .Some(item)
+            break
+        }
+    }
+    let current = match found {
+        .Some(entry) => entry,
+        .None => {
+            return OdRenewPlanOut { action: "unchanged", error: "", current: .Null, request: .None }
+        }
+    }
+    let value: std.json.Value = match ca_opt_field(current, "value") {
+        .Some(found_value) => found_value,
+        .None => .Null,
+    }
+    if !ap_str_eq_field(value, "type", "oauth") {
+        return OdRenewPlanOut { action: "unchanged", error: "", current, request: .None }
+    }
+    let expires = match ca_opt_field(value, "expires") {
+        .Some(found_expires) => od_js_number(found_expires),
+        .None => std.f64.NAN,
+    }
+    if expires > input.now + input.refreshMargin {
+        return OdRenewPlanOut { action: "unchanged", error: "", current, request: .None }
+    }
+    if !ap_is_device_credential(current) {
+        return OdRenewPlanOut {
+            action: "error",
+            error: OD_ERROR_UNRECOGNIZED.clone(),
+            current,
+            request: .None,
+        }
+    }
+    let refresh_value: std.json.Value = match ca_opt_field(value, "refresh") {
+        .Some(found_refresh) => found_refresh,
+        .None => .Null,
+    }
+    let body = "{\"grant_type\":\"${OD_GRANT_TYPE}\",\"client_id\":\"${OD_CLIENT_ID}\",\"refresh_token\":${std.json.encode<std.json.Value>(refresh_value)}}"
+    OdRenewPlanOut {
+        action: "request",
+        error: "",
+        current,
+        request: .Some(OdRequestOut {
+            url: OD_TOKEN_URL.clone(),
+            method: OD_REQUEST_METHOD.clone(),
+            redirect: OD_REDIRECT.clone(),
+            timeoutMs: OD_REQUEST_TIMEOUT_MS,
+            contentType: OD_CONTENT_TYPE.clone(),
+            accept: OD_ACCEPT.clone(),
+            body,
+            maxResponseBytes: OD_RESPONSE_MAX_BYTES,
+            responseTimeoutMs: OD_RESPONSE_TIMEOUT_MS,
+        }),
+    }
+}
+
+pub fn opencode_device_response_gate_value(input: OdResponseGateIn) -> OdResponseGateOut {
+    if input.ok {
+        OdResponseGateOut { action: "parse", error: "" }
+    } else {
+        OdResponseGateOut { action: "error", error: OD_ERROR_RENEW.clone() }
+    }
+}
+
+pub fn opencode_device_token_value(input: OdTokenIn) -> OdTokenOut {
+    let access = match ca_opt_field(input.value, "access_token") {
+        .Some(.Str { value }) => value,
+        _ => { return od_invalid_token() }
+    }
+    if access.len() == 0 { return od_invalid_token() }
+    let refresh = match ca_opt_field(input.value, "refresh_token") {
+        .Some(.Str { value }) => value,
+        _ => { return od_invalid_token() }
+    }
+    if refresh.len() == 0 { return od_invalid_token() }
+    let lifetime = match ca_opt_field(input.value, "expires_in") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed,
+            .None => { return od_invalid_token() }
+        },
+        _ => { return od_invalid_token() }
+    }
+    if !od_valid_lifetime(lifetime) { return od_invalid_token() }
+    let org_id_present = false
+    let org_id: std.json.Value = .Null
+    match ca_opt_field(input.value, "org_id") {
+        .Some(.Null) => {}
+        .None => {}
+        .Some(found) => {
+            org_id_present = true
+            org_id = found
+        }
+    }
+    OdTokenOut {
+        ok: true,
+        error: "",
+        access,
+        refresh,
+        lifetime,
+        orgIDPresent: org_id_present,
+        orgID: org_id,
+    }
+}
+
+pub fn opencode_device_apply_value(input: OdApplyIn) -> OdApplyOut {
+    let current = input.current.clone()
+    if input.orgIDPresent {
+        let expected: Option<std.json.Value> = match ca_opt_field(current, "value") {
+            .Some(value) => match ca_opt_field(value, "metadata") {
+                .Some(metadata) => ca_opt_field(metadata, "orgID"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        if !ca_strict_option_eq(.Some(input.orgID.clone()), expected) {
+            return OdApplyOut { ok: false, error: OD_ERROR_CHANGED.clone(), credential: .Null }
+        }
+    }
+    let expires = input.now + input.lifetime * 1000.0
+    let base_value = match ca_opt_field(current, "value") {
+        .Some(found_value) => found_value,
+        .None => ca_empty_object(),
+    }
+    let with_access = ca_set(base_value, "access", .Str { value: input.access.clone() })
+    let with_refresh = ca_set(with_access, "refresh", .Str { value: input.refresh.clone() })
+    let with_expires = ca_set(with_refresh, "expires", provider_catalog_number_value(expires))
+    let merged = ca_set(current, "value", with_expires)
+    OdApplyOut { ok: true, error: "", credential: merged }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn opencode_device_is_credential_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: OdCredentialIn = try { std.json.decode_bytes<OdCredentialIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if opencode_device_is_credential_value(parsed.entry) { 1 } else { 0 }
+}
+
+pub fn opencode_device_credential_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: OdCredentialIn = try { std.json.decode_bytes<OdCredentialIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = OdCredentialResultOut { result: opencode_device_credential_result_value(parsed.entry) }
+    write_text(std.json.encode<OdCredentialResultOut>(result), mut out)
+}
+
+pub fn opencode_device_renew_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: OdRenewPlanIn = try { std.json.decode_bytes<OdRenewPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<OdRenewPlanOut>(opencode_device_renew_plan_value(parsed)), mut out)
+}
+
+pub fn opencode_device_response_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: OdResponseGateIn = try { std.json.decode_bytes<OdResponseGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<OdResponseGateOut>(opencode_device_response_gate_value(parsed)), mut out)
+}
+
+pub fn opencode_device_token_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: OdTokenIn = try { std.json.decode_bytes<OdTokenIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<OdTokenOut>(opencode_device_token_value(parsed)), mut out)
+}
+
+pub fn opencode_device_apply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: OdApplyIn = try { std.json.decode_bytes<OdApplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<OdApplyOut>(opencode_device_apply_value(parsed)), mut out)
+}
+
+@export("opencode_device_is_credential")
+pub fn wasm_opencode_device_is_credential(input: [u8]) -> i32 {
+    opencode_device_is_credential_abi(input)
+}
+
+@export("opencode_device_credential_result")
+pub fn wasm_opencode_device_credential_result(input: [u8], mut out: [u8]) -> i32 {
+    opencode_device_credential_result_abi(input, mut out)
+}
+
+@export("opencode_device_renew_plan")
+pub fn wasm_opencode_device_renew_plan(input: [u8], mut out: [u8]) -> i32 {
+    opencode_device_renew_plan_abi(input, mut out)
+}
+
+@export("opencode_device_response_gate")
+pub fn wasm_opencode_device_response_gate(input: [u8], mut out: [u8]) -> i32 {
+    opencode_device_response_gate_abi(input, mut out)
+}
+
+@export("opencode_device_token")
+pub fn wasm_opencode_device_token(input: [u8], mut out: [u8]) -> i32 {
+    opencode_device_token_abi(input, mut out)
+}
+
+@export("opencode_device_apply")
+pub fn wasm_opencode_device_apply(input: [u8], mut out: [u8]) -> i32 {
+    opencode_device_apply_abi(input, mut out)
+}

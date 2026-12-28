@@ -1,3 +1,5 @@
+import { backend } from "../src/blood/backend"
+import { wasm } from "../src/blood/runtime"
 import { afterEach, describe, expect, test } from "bun:test"
 import { isRetainedPublicationMetadata, PUBLICATION_KEY, readPublication } from "../src/conversation/workspace-publish"
 import type { ConversationState } from "../src/state"
@@ -772,4 +774,15 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
     expect(f.actions.filter((action) => action === "create draft")).toHaveLength(1)
   })
 
+})
+
+test("publication access returns the original credential without retaining it in reusable memory", () => {
+  const marker = crypto.randomUUID()
+  const input = { idle: true, token: `  ${marker}  ` }
+  expect(backend.workspacePublishPublicationAccess(input).token).toBe(input.token)
+  expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
+  expect(backend.workspacePublishPublicationAccess({ ...input, idle: false }).token).toBeNull()
+  expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
+  expect(backend.workspacePublishPublicationAccess({ ...input, token: "\ufeff\u00a0" }).token).toBeNull()
+  expect(backend.workspacePublishPublicationAccess({ ...input, token: "\ud800" }).token).toBe("\ufffd")
 })

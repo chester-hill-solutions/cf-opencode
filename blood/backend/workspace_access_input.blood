@@ -1,0 +1,589 @@
+namespace aboiteau.backend
+
+pub fn valid_workspace_access_actor(text: str) -> bool {
+    let n = text.len()
+    if n < 2 || n > 64 { return false }
+    let first = text.byte(0)
+    if first < 'A' || first > 'Z' { return false }
+    for i in 1..n {
+        let c = text.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+pub fn valid_workspace_access_turn_id(text: str) -> bool {
+    text.starts_with("turn_") && lower_hex_or_dash_36(text[5..text.len()])
+}
+
+pub fn valid_workspace_access_capability(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+pub fn workspace_access_key_length(length: u64) -> bool {
+    length >= 8 && length <= 2048
+}
+
+pub fn valid_workspace_access_key(text: str) -> bool {
+    if !workspace_access_key_length(utf16_length(text)) { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 0x21 || c > 0x7E { return false }
+    }
+    true
+}
+
+priv fn wa_str_json(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn wa_num_text(value: f64) -> str {
+    if std.f64.is_finite(value) { js_number_to_string(value) } else { "null" }
+}
+
+priv fn wa_encode_value(document: std.json.Value) -> str {
+    match document {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => wa_num_text(n),
+            .None => "null",
+        },
+        .Str { value } => wa_str_json(value),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(wa_encode_value(items[i]))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if i > 0 { out.push(",") }
+                out.push(wa_str_json(keys[i]))
+                out.push(":")
+                out.push(wa_encode_value(values[i].clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+priv fn wa_str_value(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn wa_num_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: wa_num_text(value) } }
+}
+
+priv fn wa_bool_value(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn wa_undefined_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push(WA_UNDEFINED_KEY.clone())
+    values.push(.Bool { value: true })
+    .Object { keys: keys.clone(), values: values.clone() }
+}
+
+priv fn wa_object(keys: buf<str>, values: buf<std.json.Value>) -> std.json.Value {
+    .Object { keys: keys.clone(), values: values.clone() }
+}
+
+priv fn wa_error_body(message: str) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("error")
+    values.push(wa_str_value(message))
+    wa_object(keys, values)
+}
+
+priv fn wa_set_field(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+priv fn wa_spread_into(source: std.json.Value, mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                wa_set_field(mut keys, mut values, source_keys[i], source_values[i].clone())
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn wa_string_field(document: std.json.Value, key: str) -> Option<str> {
+    match json_get(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn wa_number_field(document: std.json.Value, key: str) -> Option<f64> {
+    match json_get(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn wa_field_truthy(document: std.json.Value, key: str) -> bool {
+    match json_get(document, key) {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+priv fn wa_value_strict_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => match right {
+            .Null => true,
+            _ => false,
+        },
+        .Bool { value: a } => match right {
+            .Bool { value: b } => a == b,
+            _ => false,
+        },
+        .Number { value: a } => match right {
+            .Number { value: b } => match number_as_f64(a) {
+                .Some(x) => match number_as_f64(b) {
+                    .Some(y) => x == y,
+                    .None => false,
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        .Str { value: a } => match right {
+            .Str { value: b } => a == b,
+            _ => false,
+        },
+        .List { .. } => false,
+        .Object { .. } => false,
+    }
+}
+
+priv fn wa_opt_strict_equal(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => right.is_none(),
+        .Some(l) => match right {
+            .None => false,
+            .Some(r) => wa_value_strict_equal(l, r),
+        },
+    }
+}
+
+priv fn wa_requested_true(turn: std.json.Value) -> bool {
+    if !turn.is_object() { return false }
+    let cancellation = match json_get(turn, "cancellation") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    if !cancellation.is_object() { return false }
+    match json_get(cancellation, "requested") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn wa_requested_truthy(turn: std.json.Value) -> bool {
+    if !turn.is_object() { return false }
+    let cancellation = match json_get(turn, "cancellation") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    if !cancellation.is_object() { return false }
+    match json_get(cancellation, "requested") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+priv fn wa_requester_origin(requester: std.json.Value) -> Option<str> {
+    if !requester.is_object() { return .None }
+    wa_string_field(requester, "origin")
+}
+
+priv fn wa_connection_workspace(connection: std.json.Value) -> Option<str> {
+    if !connection.is_object() { return .None }
+    wa_string_field(connection, "workspace")
+}
+
+// ---------------------------------------------------------------------------
+// Core classification
+
+pub fn workspace_access_constants_value() -> WaConstantsOut {
+    WaConstantsOut {
+        requestKey: WA_REQUEST_KEY.clone(),
+        requestLifetimeMs: WA_REQUEST_LIFETIME_MS,
+        linkLifetimeMs: WA_LINK_LIFETIME_MS,
+        promptPendingMs: WA_PROMPT_PENDING_MS,
+        statusAgentPath: WA_STATUS_AGENT_PATH.clone(),
+        accessInternalPath: WA_ACCESS_INTERNAL_PATH.clone(),
+        migratePath: WA_MIGRATE_PATH.clone(),
+        action: WA_ACTION.clone(),
+        receiptText: WA_RECEIPT_TEXT.clone(),
+        expiredContinuation: WA_EXPIRED_TEXT.clone(),
+        vaultStorageError: WA_VAULT_STORAGE_ERROR.clone(),
+        vaultSaveError: WA_VAULT_SAVE_ERROR.clone(),
+    }
+}
+
+pub fn workspace_access_active_request_value(state: std.json.Value, row: std.json.Value) -> bool {
+    if !row.is_object() { return false }
+    if !wa_opt_strict_equal(json_get(state, "turnID"), json_get(row, "turnID")) { return false }
+    if !wa_opt_strict_equal(json_get(state, "sessionID"), json_get(row, "sessionID")) { return false }
+    let id = match wa_string_field(row, "turnID") {
+        .Some(value) => value,
+        .None => { return true },
+    }
+    let turn = match turn_by_id(state, id) {
+        .Some(value) => value,
+        .None => { return true },
+    }
+    !wa_requested_true(turn)
+}
+
+pub fn workspace_access_scope_for_value(state: std.json.Value, session_id: str) -> Option<WaScopeOut> {
+    let turn_id = match json_get(state, "turnID") {
+        .Some(.Str { value }) => if value.len() > 0 { value } else { return .None },
+        _ => { return .None },
+    }
+    let turn = match turn_by_id(state, turn_id) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    let requester = match json_get(turn, "slackAccessRequester") {
+        .Some(value) => if json_truthy(value) { value } else { return .None },
+        .None => { return .None },
+    }
+    match wa_string_field(state, "transport") {
+        .Some(value) => if value != "slack" { return .None },
+        .None => { return .None },
+    }
+    match json_get(state, "sessionID") {
+        .Some(.Str { value }) => if value != session_id { return .None },
+        _ => { return .None },
+    }
+    let turn_state = match wa_string_field(turn, "state") {
+        .Some(value) => value,
+        .None => "",
+    }
+    if is_terminal_turn(turn_state) { return .None }
+    if wa_requested_truthy(turn) { return .None }
+    let returned_turn = match wa_string_field(turn, "id") {
+        .Some(value) => value,
+        .None => "",
+    }
+    .Some(WaScopeOut {
+        requester,
+        turnID: returned_turn,
+        sessionID: session_id.clone(),
+    })
+}
+
+pub fn workspace_access_has_live_link_value(row: std.json.Value, origin: str, hash: str, now: f64) -> bool {
+    if !row.is_object() { return false }
+    if wa_field_truthy(row, "outcome") { return false }
+    let requester = match json_get(row, "requester") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    let origin_value = match wa_requester_origin(requester) {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    if origin_value != origin { return false }
+    let link = match json_get(row, "link") {
+        .Some(value) => if json_truthy(value) { value } else { return false },
+        .None => { return false },
+    }
+    if !link.is_object() { return false }
+    let expires = match wa_number_field(link, "expiresAt") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    if !(expires > now) { return false }
+    let hash_value = match wa_string_field(link, "hash") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    constant_time_equal(std.bytes.of_str(hash_value), std.bytes.of_str(hash))
+}
+
+// ---------------------------------------------------------------------------
+// Request validation
+
+pub fn workspace_access_issue_input_value(value: std.json.Value) -> WaIssueInputOut {
+    if !value.is_object() { return WaIssueInputOut { ok: false, value: .None } }
+    let turn_id = match wa_string_field(value, "turnID") {
+        .Some(text) => text,
+        .None => { return WaIssueInputOut { ok: false, value: .None } },
+    }
+    if !valid_workspace_access_turn_id(turn_id) { return WaIssueInputOut { ok: false, value: .None } }
+    let user = match wa_string_field(value, "user") {
+        .Some(text) => text,
+        .None => { return WaIssueInputOut { ok: false, value: .None } },
+    }
+    if !valid_workspace_access_actor(user) { return WaIssueInputOut { ok: false, value: .None } }
+    let team = match wa_string_field(value, "team") {
+        .Some(text) => text,
+        .None => { return WaIssueInputOut { ok: false, value: .None } },
+    }
+    if !valid_workspace_access_actor(team) { return WaIssueInputOut { ok: false, value: .None } }
+    let channel = match wa_string_field(value, "channel") {
+        .Some(text) => text,
+        .None => { return WaIssueInputOut { ok: false, value: .None } },
+    }
+    if !valid_workspace_access_actor(channel) { return WaIssueInputOut { ok: false, value: .None } }
+    WaIssueInputOut {
+        ok: true,
+        value: .Some(WaIssueValueOut { turnID: turn_id, user, team, channel }),
+    }
+}
+
+pub fn workspace_access_submit_input_value(value: std.json.Value) -> WaSubmitInputOut {
+    if !value.is_object() { return WaSubmitInputOut { ok: false, value: .None } }
+    let turn_id = match wa_string_field(value, "turnID") {
+        .Some(text) => text,
+        .None => { return WaSubmitInputOut { ok: false, value: .None } },
+    }
+    if !valid_workspace_access_turn_id(turn_id) { return WaSubmitInputOut { ok: false, value: .None } }
+    let capability = match wa_string_field(value, "capability") {
+        .Some(text) => text,
+        .None => { return WaSubmitInputOut { ok: false, value: .None } },
+    }
+    if !valid_workspace_access_capability(capability) { return WaSubmitInputOut { ok: false, value: .None } }
+    let key = match wa_string_field(value, "key") {
+        .Some(text) => text,
+        .None => { return WaSubmitInputOut { ok: false, value: .None } },
+    }
+    if !valid_workspace_access_key(key) { return WaSubmitInputOut { ok: false, value: .None } }
+    let origin = match wa_string_field(value, "origin") {
+        .Some(text) => text,
+        .None => { return WaSubmitInputOut { ok: false, value: .None } },
+    }
+    if utf16_length(origin) > 512 { return WaSubmitInputOut { ok: false, value: .None } }
+    WaSubmitInputOut {
+        ok: true,
+        value: .Some(WaSubmitValueOut { turnID: turn_id, capability, key, origin }),
+    }
+}
+
+pub fn workspace_access_tool_input_value(value: std.json.Value) -> WaToolInputOut {
+    let invalid = WaToolInputOut {
+        ok: false,
+        status: 400.0,
+        error: WA_INVALID_TOOL_REQUEST.clone(),
+        value: .None,
+    }
+    if !value.is_object() { return invalid }
+    match value.clone() {
+        .Object { keys, values } => {
+            let _ = values
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key != "sessionID" && key != "workspace" { return invalid }
+            }
+        },
+        _ => { return invalid },
+    }
+    let session_id = match wa_string_field(value, "sessionID") {
+        .Some(text) => text,
+        .None => { return invalid },
+    }
+    let session_length = utf16_length(session_id)
+    if session_length < 1 || session_length > 128 { return invalid }
+    let workspace: Option<str> = match json_get(value, "workspace") {
+        .None => .None,
+        .Some(.Str { value: text }) => {
+            let length = utf16_length(text)
+            if length < 1 || length > 512 { return invalid }
+            .Some(text)
+        },
+        .Some(_) => { return invalid },
+    }
+    WaToolInputOut {
+        ok: true,
+        status: 0.0,
+        error: "",
+        value: .Some(WaToolInputValueOut { sessionID: session_id, workspace }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route, tool gate, catalog, lookup, error replies
+
+pub fn workspace_access_route_value(path: str) -> WaRouteOut {
+    if path == WA_STATUS_AGENT_PATH {
+        return WaRouteOut { kind: "tool" }
+    }
+    if path.starts_with(WA_ACCESS_PREFIX) {
+        return WaRouteOut { kind: "intake" }
+    }
+    WaRouteOut { kind: "none" }
+}
+
+pub fn workspace_access_tool_method_value(method: str) -> WaGateOut {
+    if method == "POST" {
+        return WaGateOut { ok: true, status: 0.0, error: "" }
+    }
+    WaGateOut { ok: false, status: 405.0, error: WA_METHOD_NOT_ALLOWED.clone() }
+}
+
+pub fn workspace_access_tool_auth_value(input: WaToolAuthIn) -> WaGateOut {
+    if input.tokenPresent && input.authorized {
+        return WaGateOut { ok: true, status: 0.0, error: "" }
+    }
+    WaGateOut { ok: false, status: 401.0, error: WA_UNAUTHORIZED.clone() }
+}
+
+pub fn workspace_access_tool_scope_value(state: std.json.Value, session_id: str) -> WaToolScopeOut {
+    match workspace_access_scope_for_value(state, session_id) {
+        .Some(scope) => WaToolScopeOut {
+            ok: true,
+            status: 0.0,
+            error: "",
+            scope: .Some(scope),
+        },
+        .None => WaToolScopeOut {
+            ok: false,
+            status: 409.0,
+            error: WA_INACTIVE_TURN.clone(),
+            scope: .None,
+        },
+    }
+}
+
+pub fn workspace_access_catalog_reply_value(input: WaCatalogIn) -> WaResponseOut {
+    let connections = match input.connections {
+        .List { items } => items,
+        _ => std.buf.new<std.json.Value>(),
+    }
+    let providers = match input.providers {
+        .List { items } => items,
+        _ => std.buf.new<std.json.Value>(),
+    }
+    let workspace_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..connections.len() {
+        let row = connections[i].clone()
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        keys.push("workspace")
+        keys.push("label")
+        values.push(wa_str_value(wa_string_field(row, "workspace") ?? ""))
+        values.push(wa_str_value(wa_string_field(row, "label") ?? ""))
+        workspace_items.push(wa_object(keys, values))
+    }
+    let provider_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..providers.len() {
+        let row = providers[i].clone()
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let origin = wa_string_field(row, "origin") ?? ""
+        let workspace_path = wa_string_field(row, "workspacePath") ?? ""
+        keys.push("id")
+        keys.push("label")
+        keys.push("workspaceURLPrefix")
+        values.push(wa_str_value(wa_string_field(row, "id") ?? ""))
+        values.push(wa_str_value(wa_string_field(row, "label") ?? ""))
+        values.push(wa_str_value("${origin}${workspace_path}"))
+        provider_items.push(wa_object(keys, values))
+    }
+    let body_keys: buf<str> = std.buf.new<str>()
+    let body_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    body_keys.push("workspaces")
+    body_keys.push("providers")
+    body_values.push(.List { items: workspace_items })
+    body_values.push(.List { items: provider_items })
+    WaResponseOut {
+        status: 200.0,
+        body: wa_object(body_keys, body_values),
+    }
+}
+
+pub fn workspace_access_error_reply_value(kind: str) -> WaResponseOut {
+    if kind == "method" {
+        return WaResponseOut { status: 405.0, body: wa_error_body(WA_METHOD_NOT_ALLOWED.clone()) }
+    }
+    if kind == "unauthorized" {
+        return WaResponseOut { status: 401.0, body: wa_error_body(WA_UNAUTHORIZED.clone()) }
+    }
+    if kind == "invalid-tool" {
+        return WaResponseOut { status: 400.0, body: wa_error_body(WA_INVALID_TOOL_REQUEST.clone()) }
+    }
+    if kind == "inactive-turn" {
+        return WaResponseOut { status: 409.0, body: wa_error_body(WA_INACTIVE_TURN.clone()) }
+    }
+    if kind == "workspace-not-found" {
+        return WaResponseOut { status: 404.0, body: wa_error_body(WA_WORKSPACE_NOT_FOUND.clone()) }
+    }
+    if kind == "status-unavailable" {
+        return WaResponseOut { status: 503.0, body: wa_error_body(WA_STATUS_UNAVAILABLE.clone()) }
+    }
+    if kind == "credential-used" {
+        return WaResponseOut { status: 409.0, body: wa_error_body(WA_CREDENTIAL_USED.clone()) }
+    }
+    if kind == "vault-unavailable" {
+        return WaResponseOut { status: 503.0, body: wa_error_body(WA_VAULT_UNAVAILABLE.clone()) }
+    }
+    WaResponseOut { status: 500.0, body: wa_error_body("") }
+}
+
+pub fn workspace_access_lookup_result_value(input: WaLookupResultIn) -> WaLookupResultOut {
+    let result = input.result
+    if result.is_object() {
+        match wa_string_field(result, "kind") {
+            .Some(kind) => {
+                if kind == "unavailable" {
+                    return WaLookupResultOut {
+                        action: "unavailable",
+                        status: 503.0,
+                        body: wa_error_body(WA_STATUS_UNAVAILABLE.clone()),
+                    }
+                }
+                if kind == "ok" {
+                    let workspace = wa_connection_workspace(input.connection) ?? ""
+                    let data = match json_get(result, "data") {
+                        .Some(value) => value,
+                        .None => std.json.Value.Null,
+                    }
+                    let keys: buf<str> = std.buf.new<str>()
+                    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    keys.push("workspace")
+                    keys.push("status")
+                    values.push(wa_str_value(workspace))
+                    values.push(data)
+                    return WaLookupResultOut {
+                        action: "ok",
+                        status: 200.0,
+                        body: wa_object(keys, values),
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    WaLookupResultOut { action: "request", status: 0.0, body: std.json.Value.Null }
+}

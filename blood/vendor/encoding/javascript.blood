@@ -1,0 +1,51 @@
+namespace chs.encoding
+
+/// ECMAScript WhiteSpace and LineTerminator, including BOM but excluding U+0085.
+pub fn is_js_whitespace(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 ||
+        c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// Strip ECMAScript whitespace from both ends, preserving interior text.
+pub fn trim_js(value: str) -> str {
+    let start: u64 = 0
+    let n: u64 = value.len()
+    while start < n {
+        let decoded = std.text.decode_char(value, start)
+        if !is_js_whitespace(decoded.c) { break }
+        start += decoded.len
+    }
+    let end: u64 = n
+    while end > start {
+        let prev = std.text.char_start_before(value, end)
+        let decoded = std.text.decode_char(value, prev)
+        if !is_js_whitespace(decoded.c) { break }
+        end = prev
+    }
+    if start == 0 && end == n { return value.clone() }
+    value[start..end].clone()
+}
+
+/// JavaScript encodeURIComponent: unreserved A-Z a-z 0-9 - _ . ! ~ * ' ( ) stay
+/// literal, every other UTF-8 byte is percent-encoded with uppercase hex.
+pub fn encode_uri_component(value: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '!'
+            || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+        if unreserved {
+            if b < 128 {
+                out.push_ascii(std.text.Ascii(b))
+            }
+        } else {
+            out.push("%")
+            out.push_ascii(std.text.Ascii(hex.byte((b >> 4).to_u64())))
+            out.push_ascii(std.text.Ascii(hex.byte((b & 15).to_u64())))
+        }
+    }
+    out
+}

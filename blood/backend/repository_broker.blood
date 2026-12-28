@@ -1,0 +1,68 @@
+namespace aboiteau.backend
+
+// Ordered predicates only. The host owns every read, including the clock,
+// native image coercion and comparison of private labels and receipts.
+@derive(std.Json)
+pub struct RepositoryBrokerPlan {
+    callLimit: u64
+    turnPattern: str
+    unavailable: str
+    operation: str
+    eligible: Vec<str>
+    target: Vec<str>
+    checkout: Vec<str>
+    responsesOK: Vec<str>
+    usage: Vec<str>
+    credential: Vec<str>
+    decision: Vec<str>
+    prepare: Vec<str>
+    boot: Vec<str>
+    session: Vec<str>
+    responses: Vec<str>
+    proof: Vec<str>
+    receipt: Vec<str>
+    label: str
+    pin: str
+    internet: bool
+    version: str
+    lifetimeMs: f64
+}
+
+pub fn repository_broker_plan() -> RepositoryBrokerPlan {
+    RepositoryBrokerPlan {
+        callLimit: REPOSITORY_CALL_LIMIT,
+        turnPattern: "^turn_[a-zA-Z0-9_-]{1,120}$",
+        unavailable: "Repository broker unavailable",
+        operation: "dispatch",
+        eligible: ["enabled", "local", "pinned", "dispatch", "audience"],
+        target: ["key", "slot"],
+        checkout: ["selection", "commit"],
+        responsesOK: ["config", "today"],
+        usage: ["reconciled", "current", "budget", "model", "isolated"],
+        credential: ["owner", "revision"],
+        decision: ["allow", "fingerprint"],
+        prepare: ["stopped", "pinned", "inspect", "intercept"],
+        boot: ["running", "image", "label"],
+        session: ["fingerprint", "conversation", "live", "revision", "generation", "sameGeneration"],
+        responses: ["configured", "started"],
+        proof: ["configured", "version", "started", "accounting"],
+        receipt: ["generation", "binding", "selection"],
+        label: "repository-broker",
+        pin: "@sha256:[a-f0-9]{64}$",
+        internet: false,
+        version: "v1",
+        lifetimeMs: BROKER_LIFETIME_MS,
+    }
+}
+
+priv const REPOSITORY_CALL_LIMIT: u64 = 3
+
+@export("repository_requested_usd")
+pub fn repository_requested_usd() -> f64 {
+    channel_model_reservation() * REPOSITORY_CALL_LIMIT.to_f64()
+}
+
+@export("repository_budget_exceeded")
+pub fn repository_budget_exceeded(spent: f64, reserved: f64, slots: f64, limit: f64) -> bool {
+    exceeds_objective_budget_value(spent + reserved + repository_requested_usd() * slots, limit)
+}

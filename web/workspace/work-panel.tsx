@@ -2,10 +2,9 @@ import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObjec
 import { Button, Status } from "@aboiteau/ui"
 import { ApiError } from "../shared/api"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
-import { workAttentionLabel, workProgressLabel } from "../../src/work-progress"
-import { CHECKPOINT_PHASE_LABEL, CHECKPOINT_REASON_LABEL, SOURCE_RECOVERY_TERM, shortCommit,
-  sourceCheckpointErrorLabel, sourceRestoreFailureDisplay, type CheckpointFailure, type SourceCheckpointReceipt,
-  type SourceRestoreFailureRecord } from "../../src/workspace-source-checkpoint"
+import { workAttentionLabel, workProgressLabel } from "../shared/contracts/work-progress"
+import type { CheckpointFailure, SourceCheckpointReceipt, SourceRestoreFailureRecord } from "../../src/workspace-source-checkpoint"
+import { CHECKPOINT_PHASE_LABEL, CHECKPOINT_REASON_LABEL, SOURCE_RECOVERY_TERM, shortCommit, sourceCheckpointErrorLabel, sourceRestoreFailureDisplay } from "../shared/contracts/workspace-source-checkpoint"
 import { dateTime, errorMessage, readCheckpointPatch, readWork } from "./work-data"
 import { savePatch } from "./save-patch"
 import { WorkComposer } from "./work-composer"

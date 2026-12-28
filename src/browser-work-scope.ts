@@ -4,6 +4,8 @@ import { agentCredentialConsentRoute } from "./agent-credential-consent-route"
 import { objectiveRoute } from "./objective-route"
 import { recentRequestRoute } from "./recent-request-route"
 import { agentGithub, githubConnectionPath, githubPermission } from "./agent-github"
+import { browserAccess } from "./blood/api-browser-agent-access"
+import { browserWork as work } from "./blood/api-browser-work-scope"
 import { keyPath, manageProviderKeys } from "./provider-channel/keys"
 import { teamRoute, slackRoute } from "./workspace-team-route"
 import { agentNameRoute } from "./agent-name-route"
@@ -27,7 +29,14 @@ import { limitsRoute } from "./quota-limits-route"
 type BrowserActor = Extract<AuthActor, { kind: "session" }>
 const recentOperation = "GET /api/recent-requests"
 const limitsOperation = "GET /api/limits"
-const noStore = { "cache-control": "private, no-store" }
+const { headers: noStore, sessionHeader, scopeHeader } = browserAccess.controls
+const plans = work.controls
+function failure({ error, status }: typeof plans.denied) {
+  return Response.json({ error }, { status, headers: noStore })
+}
+const unavailable = () => failure(plans.unavailable)
+const denied = () => failure(plans.denied)
+
 const browserPaths: Readonly<Record<string, readonly RegExp[]>> = {
   GET: [
     /^$/, /^(?:context|events|questions)$/, /^turns(?:\/[^/]+(?:\/reply)?)?$/,
@@ -43,9 +52,6 @@ const browserPaths: Readonly<Record<string, readonly RegExp[]>> = {
   PUT: [/^workspace\/(?:automation|profile|repository|sync)$/],
 }
 
-function denied(): Response { return Response.json({ error: "workspace access denied" }, { status: 403, headers: noStore }) }
-function unavailable(): Response { return Response.json({ error: "workspace scope is unavailable" }, { status: 503, headers: noStore }) }
-
 function isAgentKey(key: string, agent: AgentRef): boolean {
   const parsed = parseConversationKey(key)
   return KEY_PATTERN.test(key) && parsed?.tenantID === agent.tenantID && parsed.agentID === agent.agentID && key.length > agentKeyPrefix(agent).length
@@ -59,16 +65,21 @@ function scopedConversation(request: Request, parts: string[], agent: AgentRef):
   return Boolean(key && isAgentKey(key, agent) && allowed?.some(pattern => pattern.test(parts.slice(3).join("/"))))
 }
 
-interface RegistryItem { key: string; lastSeenAt: number; branch?: unknown }
-
-function registryItem({ key, lastSeenAt, branch }: RegistryItem) {
-  return branch === undefined ? { key, lastSeenAt } : { key, lastSeenAt, branch: branchReference(branch) }
+function registryItem(value: unknown, agent: AgentRef) {
+  if (!value || typeof value !== "object") return []
+  const { key, lastSeenAt, branch } = value as { key?: unknown; lastSeenAt?: unknown; branch?: unknown }
+  if (typeof key !== "string") return []
+  switch (work.registry(key, agent, lastSeenAt, branch)) {
+    case 1: return [{ key, lastSeenAt }]
+    case 2: return [{ key, lastSeenAt, branch: branchReference(branch) }]
+    default: return []
+  }
 }
 
 /** Only acknowledge a browser save once another signed-in device can find it.
  * An identical retry reads the existing binding and repairs a missing index row. */
 export async function indexBrowserBranch(env: Env, key: string, browser: boolean, saved: Response): Promise<Response> {
-  if (!browser || !saved.ok) return saved
+  if (!work.index(browser, browser && saved.ok)) return saved
   try {
     const body = await saved.json<{ workspaceRepository: unknown }>()
     const workspaceRepository = parseWorkspaceRepositoryBinding(body.workspaceRepository)
@@ -77,14 +88,7 @@ export async function indexBrowserBranch(env: Env, key: string, browser: boolean
   } catch {
     // An interrupted registry write must not turn into a false acknowledgement.
   }
-  return Response.json({ error: "Could not confirm this branch in Work. Check the saved branch." },
-    { status: 503, headers: noStore })
-}
-
-function isScopedRegistryItem(value: unknown, agent: AgentRef): value is RegistryItem {
-  if (!value || typeof value !== "object") return false
-  const { key, lastSeenAt } = value as Partial<RegistryItem>
-  return typeof key === "string" && isAgentKey(key, agent) && Number.isFinite(lastSeenAt)
+  return failure(plans.unconfirmed)
 }
 
 async function scopedRegistry(env: Env, agent: AgentRef): Promise<Response> {
@@ -92,7 +96,7 @@ async function scopedRegistry(env: Env, agent: AgentRef): Promise<Response> {
   if (!response.ok) return unavailable()
   const { conversations } = await response.json() as { conversations?: unknown }
   if (!Array.isArray(conversations)) return unavailable()
-  return Response.json({ conversations: conversations.filter(item => isScopedRegistryItem(item, agent)).map(registryItem) },
+  return Response.json({ conversations: conversations.flatMap(item => registryItem(item, agent)) },
     { headers: noStore })
 }
 
@@ -108,10 +112,8 @@ async function scopedPreferences(request: Request, env: Env, { agent, features }
     return response
   }
   // Never hold the agent's serialized Settings queue open for a client upload.
-  const value = await readBoundedJsonResponse(new Response(request.body), 512 * 1024, 5000).catch(() => null)
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return Response.json({ error: "Send a JSON object up to 512 KiB." }, { status: 400, headers: noStore })
-  }
+  const value = await readBoundedJsonResponse(new Response(request.body), plans.limit, plans.timeout).catch(() => null)
+  if (!work.preferences(value)) return failure(plans.invalid)
   return saveWithLiveModel(env, agent, settings, value)
 }
 
@@ -163,7 +165,7 @@ async function adminName(env: Env, agent: AgentRef) {
   const row = await env.TENANCY?.prepare("SELECT name FROM agents WHERE id=?1 AND tenant_id=?2")
     .bind(agent.agentID, agent.tenantID).first<{ name: string }>()
   if (!row) return unavailable()
-  return Response.json({ name: row.name, canRename: false, suggestionAvailable: false }, { headers: noStore })
+  return Response.json({ name: row.name, ...plans.admin }, { headers: noStore })
 }
 
 function scopedAction({ request, env, url, actor, workspace, operation }: {
@@ -221,8 +223,8 @@ function providerAction(request: Request, env: Env, actor: BrowserActor, workspa
 }
 
 function matchesSelection(request: Request, actor: BrowserActor, agentScope: string) {
-  return request.headers.get("x-aboiteau-session-id") === actor.sessionID &&
-    request.headers.get("x-aboiteau-agent-scope") === agentScope
+  const session = request.headers.get(sessionHeader) === actor.sessionID
+  return work.selected(session, session && request.headers.get(scopeHeader) === agentScope)
 }
 
 function authorizedWork(request: Request, url: URL, actor: BrowserActor, workspace: AuthorizedWorkspace): Response | BrowserQuestionAccess {
@@ -234,7 +236,7 @@ function authorizedWork(request: Request, url: URL, actor: BrowserActor, workspa
   // A long-lived stream would outlive the access grant. Require a separately
   // authorized snapshot for every shared-agent reply update.
   if (parts[3] === "events" && actor.binding?.tenantID !== agent.tenantID) {
-    return new Response(null, { status: 204, headers: noStore })
+    return new Response(null, { status: plans.snapshot, headers: noStore })
   }
   return can(workspace, "approvals.persist") ? "manager" : "work"
 }

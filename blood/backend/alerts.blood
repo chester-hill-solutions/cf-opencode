@@ -1,0 +1,94 @@
+namespace aboiteau.backend
+
+// Alert rules from src/alerts.ts. Counters alert when they grow past the value
+// already reported today.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Alert {
+    name: str
+    message: str
+    value: f64
+    severity: str
+}
+
+priv fn number_at(value: std.json.Value, key: str) -> Option<f64> {
+    match json_get(value, key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+/// JavaScript-style default number formatting for counts and dollar limits.
+pub fn format_number(x: f64) -> str {
+    if std.f64.is_finite(x) && std.f64.floor(x) == x && std.f64.abs(x) < 1.0e21 {
+        let s: str = ""
+        s.push_i64(x.to_i64())
+        s
+    } else {
+        let s: str = ""
+        s.push_f64_shortest(x)
+        s
+    }
+}
+
+pub fn evaluate_alerts(input: std.json.Value) -> Vec<Alert> {
+    let alerts: Vec<Alert> = []
+    let metrics = json_get(input, "metrics") ?? .Null
+    let marks = json_get(input, "marks") ?? .Null
+    let names: [str; 12] = [
+        "capacity.rejected", "turn.failed", "turn.timedout", "settlement.paused",
+        "settlement.expired", "pump.latch_expired", "turn.session_missing",
+        "turn.session_missing.runtime_retained", "container.recycled", "slack.form.failed",
+        "checkpoint.failed", "snapshot.failed",
+    ]
+    let labels: [str; 12] = [
+        "Container capacity rejections", "Failed turns", "Timed-out turns",
+        "Paused settlements (inspect conversation settlementError; holds remain reserved)",
+        "Turns closed with unmeasured spend (retry or abandon the retained reservation)",
+        "Observations that stopped answering (inspect the conversation for a wedged runtime)",
+        "Turns closed because the runtime lost their session",
+        "Lost-session turns whose container could not be stopped",
+        "Container recycles",
+        "Failed Slack question deliveries (check bot scopes and channel access)",
+        "Failed checkpoints", "Failed snapshots",
+    ]
+    let severities: [str; 12] = [
+        "notice", "notice", "escalation", "escalation", "escalation", "escalation",
+        "notice", "escalation", "notice", "escalation", "escalation", "escalation",
+    ]
+    for i in 0..12 {
+        let name = names[i]
+        let value = number_at(metrics, name) ?? 0.0
+        let mark = number_at(marks, name) ?? 0.0
+        if value > mark {
+            alerts.push(Alert {
+                name: name.clone(),
+                message: "${labels[i]}: ${format_number(value)} today",
+                value,
+                severity: severities[i].clone(),
+            })
+        }
+    }
+    let budget = number_at(input, "budgetUSD") ?? 0.0
+    let spend = number_at(input, "spendUSD") ?? 0.0
+    if budget > 0.0 {
+        let threshold = budget * 0.8
+        let mark = number_at(marks, "budget") ?? 0.0
+        if spend >= threshold && spend > mark {
+            alerts.push(Alert {
+                name: "budget",
+                message: "Daily spend $$${std.text.fmt_f64_fixed(spend, 4)} of $$${format_number(budget)}",
+                value: spend,
+                severity: "escalation",
+            })
+        }
+    }
+    alerts
+}
+
+@export("evaluate_alerts")
+pub fn wasm_evaluate_alerts(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let alerts = evaluate_alerts(document)
+    write_text(std.json.encode<Vec<Alert>>(alerts), mut out)
+}

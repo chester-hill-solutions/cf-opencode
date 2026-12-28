@@ -1,0 +1,408 @@
+namespace aboiteau.backend
+
+// Hostname rules and the bounded whole-host pattern language from
+// src/internet-policy.ts. No caller-supplied source reaches a backtracking engine:
+// patterns are compiled to atoms and evaluated by a bounded DP over the host.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InternetPolicy {
+    mode: str
+    hosts: Vec<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PolicyParseResult {
+    ok: bool
+    error: str
+    policy: InternetPolicy
+}
+
+pub struct TokenText {
+    characters: str
+    end: u64
+}
+
+pub struct Atom {
+    characters: str
+    repeat: str
+}
+
+pub const PATTERN_ERROR: str = "Use a whole-host pattern with letters, digits, hyphens, escaped dots, character classes, *, +, ? or |. Groups and other escapes are unsupported."
+pub const POLICY_SHAPE_ERROR: str = "Choose an Internet mode and its hostname rules."
+pub const MODE_ERROR: str = "Choose On, Off or Filtered."
+pub const FILTERED_REQUIRED_ERROR: str = "Hostname rules require Filtered mode."
+pub const PATTERNS_COUNT_ERROR: str = "Enter 1–32 allowed hostname patterns."
+
+priv fn invalid_policy(message: str) -> PolicyParseResult {
+    PolicyParseResult { ok: false, error: message.clone(), policy: InternetPolicy { mode: "", hosts: [] } }
+}
+
+priv fn ok_policy(policy: InternetPolicy) -> PolicyParseResult {
+    PolicyParseResult { ok: true, error: "", policy: policy.clone() }
+}
+
+priv fn object_key_count(value: std.json.Value) -> i64 {
+    match value {
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()).to_i64(),
+        _ => -1,
+    }
+}
+
+priv fn is_lower_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+pub fn dns_label_ok(label: str) -> bool {
+    let n = label.len()
+    if n < 1 || n > 63 { return false }
+    if !is_lower_alnum(label.byte(0)) || !is_lower_alnum(label.byte(n - 1)) { return false }
+    for i in 1..n - 1 {
+        let c = label.byte(i)
+        if !is_lower_alnum(c) && c != '-' { return false }
+    }
+    true
+}
+
+priv fn internal_suffix(label: str) -> bool {
+    let suffixes: [str; 13] = ["local", "localhost", "localdomain", "internal", "intranet", "arpa", "lan", "home", "corp", "invalid", "test", "onion", "svc"]
+    for item in suffixes {
+        if item == label { return true }
+    }
+    false
+}
+
+/// Accept only plain, canonical ASCII DNS names with a nonnumeric final
+/// label. Reject URLs, ambiguous IP forms and single-label search suffixes.
+pub fn internet_hostname(hostname: str) -> Option<str> {
+    if hostname.len() > 254 { return .None }
+    for i in 0..hostname.len() {
+        let c = hostname.byte(i)
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !allowed { return .None }
+    }
+    let lower = std.text.ascii_lower_str(hostname)
+    let end: u64 = if lower.len() > 0 && lower.byte(lower.len() - 1) == '.' { lower.len() - 1 } else { lower.len() }
+    let host = lower[0..end].clone()
+    if host.len() > 253 { return .None }
+    let labels = host.split(".")
+    if labels.len() < 2 { return .None }
+    for label in labels {
+        if !dns_label_ok(label) { return .None }
+    }
+    let suffix = labels[labels.len() - 1]
+    if internal_suffix(suffix) { return .None }
+    if suffix.len() == 0 || suffix.byte(0) < 'a' || suffix.byte(0) > 'z' { return .None }
+    .Some(host)
+}
+
+priv fn index_of_byte(text: str, needle: u8) -> i64 {
+    for i in 0..text.len() {
+        if text.byte(i) == needle { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn character_set(text: str) -> Option<str> {
+    if text.len() == 0 { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return .None }
+    }
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyz0123456789-"
+    let buffer = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let first = text.byte(i)
+        let has_last = i + 2 < text.len()
+        if !has_last || text.byte(i + 1) != '-' {
+            buffer.push_byte(first)
+            i += 1
+            continue
+        }
+        let last = text.byte(i + 2)
+        let both_letters = first >= 'a' && first <= 'z' && last >= 'a' && last <= 'z'
+        let both_digits = first >= '0' && first <= '9' && last >= '0' && last <= '9'
+        if (!both_letters && !both_digits) || first > last { return .None }
+        let from = index_of_byte(alphabet, first)
+        let to = index_of_byte(alphabet, last)
+        let j: i64 = from
+        while j <= to {
+            buffer.push_byte(alphabet.byte(j.to_u64()))
+            j += 1
+        }
+        i += 3
+    }
+    try { .Some(buffer.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn token(source: str, start: u64) -> Option<TokenText> {
+    if start >= source.len() { return .None }
+    let c = source.byte(start)
+    if c == '[' {
+        let close: i64 = -1
+        for j in (start + 1)..source.len() {
+            if source.byte(j) == ']' {
+                close = j.to_i64()
+                break
+            }
+        }
+        if close < 0 { return .None }
+        let inner = source[start + 1..close.to_u64()]
+        let characters = match character_set(inner) { .Some(v) => v, .None => { return .None } }
+        return .Some(TokenText { characters, end: close.to_u64() + 1 })
+    }
+    if c == '\\' && start + 1 < source.len() && source.byte(start + 1) == '.' {
+        return .Some(TokenText { characters: ".", end: start + 2 })
+    }
+    if c == '.' {
+        return .Some(TokenText { characters: "abcdefghijklmnopqrstuvwxyz0123456789-.", end: start + 1 })
+    }
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+        return .Some(TokenText { characters: source[start..start + 1].clone(), end: start + 1 })
+    }
+    .None
+}
+
+priv fn alternative(source: str) -> Option<Vec<Atom>> {
+    let start: u64 = if source.len() > 0 && source.byte(0) == '^' { 1 } else { 0 }
+    let end: u64 = if source.len() > start && source.byte(source.len() - 1) == '$' { source.len() - 1 } else { source.len() }
+    let body = source[start..end]
+    let atoms: Vec<Atom> = []
+    let i: u64 = 0
+    while i < body.len() {
+        let tok = match token(body, i) { .Some(v) => v, .None => { return .None } }
+        let suffix: u8 = if tok.end < body.len() { body.byte(tok.end) } else { 0 }
+        let repeat: str = if suffix == '*' || suffix == '+' || suffix == '?' {
+            body[tok.end..tok.end + 1].clone()
+        } else { "" }
+        let advance = tok.end + repeat.len()
+        atoms.push(Atom { characters: tok.characters, repeat })
+        i = advance
+    }
+    if atoms.len() == 0 { .None } else { .Some(move atoms) }
+}
+
+/// Compile one whole-host pattern; None when it is malformed or unsupported.
+pub fn compile_pattern(source: str) -> Option<Vec<Vec<Atom>>> {
+    if source.len() == 0 || source.len() > 200 { return .None }
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        if c < '!' || c > '~' { return .None }
+    }
+    let lowered = std.text.ascii_lower_str(source)
+    let alternatives: Vec<Vec<Atom>> = []
+    for branch in lowered.split("|") {
+        let atoms = match alternative(branch) { .Some(v) => v, .None => { return .None } }
+        alternatives.push(move atoms)
+    }
+    .Some(move alternatives)
+}
+
+pub fn pattern_compiles(source: str) -> bool {
+    compile_pattern(source) is .Some(_)
+}
+
+priv fn character_in(text: str, c: u8) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == c { return true }
+    }
+    false
+}
+
+priv fn atoms_match(host: str, atoms: Vec<Atom>) -> bool {
+    let n = host.len()
+    let prior: Vec<u8> = []
+    for i in 0..=n { prior.push(0) }
+    prior[0] = 1
+    for atom in atoms {
+        let optional = atom.repeat == "?" || atom.repeat == "*"
+        let multiple = atom.repeat == "+" || atom.repeat == "*"
+        let next: Vec<u8> = []
+        if optional {
+            for i in 0..=n { next.push(prior[i]) }
+        } else {
+            for i in 0..=n { next.push(0) }
+        }
+        for i in 0..n {
+            let reachable = prior[i] != 0 || (multiple && next[i] != 0)
+            if reachable && character_in(atom.characters, host.byte(i)) {
+                next[i + 1] = 1
+            }
+        }
+        prior = move next
+    }
+    prior[n] == 1
+}
+
+pub fn pattern_matches(host: str, alternatives: Vec<Vec<Atom>>) -> bool {
+    for atoms in alternatives {
+        if atoms_match(host, atoms) { return true }
+    }
+    false
+}
+
+priv fn filtered_policy(hosts: std.json.Value) -> PolicyParseResult {
+    let items = match hosts {
+        .List { items } => items,
+        _ => { return invalid_policy(PATTERNS_COUNT_ERROR) }
+    }
+    if items.len() < 1 || items.len() > 32 { return invalid_policy(PATTERNS_COUNT_ERROR) }
+    let rules: Vec<str> = []
+    for i in 0..items.len() {
+        let value: str = match items[i] {
+            .Str { value } => value.clone(),
+            _ => { return invalid_policy(PATTERN_ERROR) }
+        }
+        if !pattern_compiles(value) { return invalid_policy(PATTERN_ERROR) }
+        let lower = std.text.ascii_lower_str(value)
+        if !rules.contains(lower) { rules.push(lower) }
+    }
+    ok_policy(InternetPolicy { mode: "filtered", hosts: move rules })
+}
+
+/// Parse one InternetPolicy-shaped JSON value.
+pub fn parse_internet_policy_value(input: std.json.Value) -> PolicyParseResult {
+    if object_key_count(input) != 2 { return invalid_policy(POLICY_SHAPE_ERROR) }
+    let mode_value = match json_get(input, "mode") {
+        .Some(v) => v,
+        .None => { return invalid_policy(POLICY_SHAPE_ERROR) }
+    }
+    let hosts_value = match json_get(input, "hosts") {
+        .Some(v) => v,
+        .None => { return invalid_policy(POLICY_SHAPE_ERROR) }
+    }
+    let mode = match mode_value {
+        .Str { value } => value,
+        _ => { return invalid_policy(MODE_ERROR) }
+    }
+    if mode == "on" || mode == "off" {
+        match hosts_value {
+            .List { items } => {
+                if items.len() == 0 {
+                    return ok_policy(InternetPolicy { mode, hosts: [] })
+                }
+                return invalid_policy(FILTERED_REQUIRED_ERROR)
+            },
+            _ => { return invalid_policy(FILTERED_REQUIRED_ERROR) }
+        }
+    }
+    if mode == "filtered" { return filtered_policy(hosts_value) }
+    invalid_policy(MODE_ERROR)
+}
+
+priv fn policy_permits(policy: std.json.Value, host: str) -> bool {
+    let mode_value = match json_get(policy, "mode") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let mode = match mode_value {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    if mode == "on" { return true }
+    if mode != "filtered" { return false }
+    let hosts_value = match json_get(policy, "hosts") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let items = match hosts_value {
+        .List { items } => items,
+        _ => { return false }
+    }
+    for i in 0..items.len() {
+        let pattern: str = match items[i] {
+            .Str { value } => value.clone(),
+            _ => { continue }
+        }
+        let alternatives = match compile_pattern(pattern) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if pattern_matches(host, alternatives) { return true }
+    }
+    false
+}
+
+/// True only when every policy permits the normalised hostname.
+pub fn allows_internet_host(policies: std.json.Value, hostname: str) -> bool {
+    let host = match internet_hostname(hostname) { .Some(h) => h, .None => { return false } }
+    match policies {
+        .List { items } => {
+            for i in 0..items.len() {
+                if !policy_permits(items[i], host) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Export: writes the normalised host, or returns -2 for an invalid hostname.
+@export("internet_hostname")
+pub fn wasm_internet_hostname(hostname: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(hostname) { .Some(t) => t, .None => { return -2 } }
+    let host = match internet_hostname(text) { .Some(h) => h, .None => { return -2 } }
+    write_text(host, mut out)
+}
+
+/// Export: input is the JSON encoding of the candidate policy.
+@export("parse_internet_policy")
+pub fn wasm_parse_internet_policy(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return write_text(std.json.encode<PolicyParseResult>(invalid_policy(POLICY_SHAPE_ERROR)), mut out) }
+    }
+    let result = parse_internet_policy_value(document)
+    write_text(std.json.encode<PolicyParseResult>(result), mut out)
+}
+
+/// Export: policies JSON + hostname bytes -> bool.
+@export("allows_internet_host")
+pub fn wasm_allows_internet_host(input: [u8], hostname: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    let host_text = match read_text(hostname) { .Some(t) => t, .None => { return false } }
+    allows_internet_host(document, host_text)
+}
+
+/// Settings policy list: parse internetBounds then internet, keeping every
+/// stored restriction and skipping explicit "on". None when either present
+/// policy is invalid.
+pub fn internet_policies_from_settings_value(document: std.json.Value) -> Option<Vec<InternetPolicy>> {
+    let policies: Vec<InternetPolicy> = []
+    let keys: [str; 2] = ["internetBounds", "internet"]
+    for key in keys {
+        match json_get(document, key) {
+            .Some(raw) => {
+                let result = parse_internet_policy_value(raw)
+                if !result.ok { return .None }
+                if result.policy.mode != "on" { policies.push(move result.policy) }
+            },
+            .None => {}
+        }
+    }
+    .Some(move policies)
+}
+
+/// Export: settings JSON {internetBounds?, internet?} -> policy list JSON,
+/// or -2 when either stored policy is invalid.
+@export("internet_policy")
+pub fn wasm_internet_policy(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -3 } }
+    let policies = match internet_policies_from_settings_value(document) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<Vec<InternetPolicy>>(policies), mut out)
+}
+
+// The workspace interceptor applies this ordered policy to host-only URL,
+// header and scope observations. No request values are needed at startup.
+priv fn workspace_egress_plan() -> str {
+    r#"{"version":1,"minimumPolicies":1,"domain":"workspace-internet-v1","settings":"https://settings/get","unavailable":"Workspace settings unavailable","invalid":"Invalid workspace settings","ports":{"http:":"80","https:":"443"},"upgrade":"upgrade","methods":["connect","trace","track"],"prefixes":["cf-","x-forwarded-","x-original-","x-rewrite-","proxy-"],"headers":["x-real-ip","forwarded","host","via","connection","keep-alive","te","trailer","transfer-encoding","content-length"],"redirect":"manual","blocked":{"message":"Workspace Internet access denied","status":403},"failure":{"message":"Workspace Internet unavailable","status":502},"responseHeaders":{"cache-control":"no-store"}}"#
+}
+
+@export("workspace_egress_plan")
+pub fn wasm_workspace_egress_plan(mut out: [u8]) -> i32 {
+    write_text(workspace_egress_plan(), mut out)
+}

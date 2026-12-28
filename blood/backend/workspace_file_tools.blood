@@ -1,0 +1,456 @@
+namespace aboiteau.backend
+
+// Pure file-tool policy and projections from src/conversation/workspace-file-tools.ts.
+//
+// Tool schemas, grants, input validation, canonical intent/handle matching,
+// receipt/result validation, queue-position checks, result projection and
+// plugin descriptors live here. Request/Response I/O, workspace fetch,
+// ledger transactions, SHA-256/random UUIDs, clocks, error-class throws and
+// orchestration stay in TypeScript.
+//
+// ABI exports use UTF-8 JSON in/out; malformed JSON or wrong top-level shape
+// returns -2, a too-small output buffer returns -1.
+
+pub const WFT_HEAD: str = "workspace_head"
+pub const WFT_READ: str = "workspace_read_file"
+pub const WFT_EDIT: str = "workspace_edit_files"
+pub const WFT_EDIT_RESULT: str = "workspace_edit_result"
+
+pub const WFT_MAX_READ_BYTES: u64 = 16 * 1024
+pub const WFT_MAX_EDIT_BYTES: u64 = 16 * 1024
+pub const WFT_MAX_EDITS: u64 = 2
+pub const WFT_MAX_RESPONSE_BYTES: u64 = 80 * 1024
+pub const WFT_PATH_LIMIT: u64 = 64
+
+pub const WFT_GRANT_ERROR: str = "Invalid workspace file grant"
+pub const WFT_PATH_ERROR: str = "workspace revision snapshot is invalid, unsafe, or exceeds inspection limits"
+pub const WFT_PLUGIN_ERROR: str = "workspace tool plugin requires a selected workspace, durable ledger, and operation id callback"
+pub const WFT_READ_KEYS_ERROR: str = "workspace tool: read requires only revisionID and path"
+pub const WFT_EDIT_KEYS_ERROR: str = "workspace tool: edit requires only expectedRevision and edits"
+pub const WFT_EDIT_COUNT_ERROR: str = "workspace tool: edit count is outside the tool limit"
+pub const WFT_EDIT_COMBINED_ERROR: str = "workspace tool: combined edit exceeds the input limit"
+pub const WFT_EDIT_ITEM_ERROR: str = "workspace tool: each edit must contain path, text, and optional executable"
+pub const WFT_EDIT_DUPLICATE_ERROR: str = "workspace tool: duplicate edit path"
+pub const WFT_EDIT_TEXT_ERROR: str = "workspace tool: edits must contain bounded UTF-8 text"
+pub const WFT_EDIT_UNICODE_ERROR: str = "workspace tool: edit contains invalid Unicode"
+pub const WFT_EDIT_LIMIT_ERROR: str = "workspace tool: file edit exceeds the input limit"
+pub const WFT_EDIT_EXECUTABLE_ERROR: str = "workspace tool: executable must be boolean"
+pub const WFT_PATH_GRANT_ERROR: str = "workspace tool: path is outside the workspace grant"
+pub const WFT_HEAD_ARGS_ERROR: str = "workspace tool: head takes no arguments"
+pub const WFT_OBSERVE_INPUT_ERROR: str = "workspace edit result requires a candidate revision"
+pub const WFT_RECEIPT_ERROR: str = "No edit receipt for this operation"
+pub const WFT_IDENTITY_REUSE_ERROR: str = "workspace tool call identity was reused with different input"
+pub const WFT_INTENT_CHANGED_ERROR: str = "workspace tool intent changed during publication"
+pub const WFT_RESPONSE_MALFORMED_ERROR: str = "workspace returned malformed response"
+pub const WFT_READ_REVISION_ERROR: str = "workspace returned the wrong named revision"
+pub const WFT_READ_MALFORMED_ERROR: str = "workspace file response is malformed or exceeds the read limit"
+pub const WFT_HEAD_INVALID_ERROR: str = "workspace returned an invalid head"
+pub const WFT_INVALID_UTF8_ERROR: str = "The encoded data was not valid for encoding utf-8"
+pub const WFT_DISPATCH_ERROR: str = "Workspace tools require the owning session and a dispatched operation"
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct WftToolNamesOut {
+    head: str
+    read: str
+    edit: str
+    editResult: str
+}
+
+@derive(Copy, std.Json)
+pub struct WftGateIn {
+    present: bool = false
+    workspaceFetch: bool = false
+    ledgerTransaction: bool = false
+    operationID: bool = false
+}
+
+@derive(std.Json)
+pub struct WftGateOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+pub struct WftPathsValueIn {
+    paths: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftGrantedPathsOut {
+    ok: bool
+    error: str
+    paths: Vec<str>
+}
+
+@derive(std.Json)
+pub struct WftBoundedIdIn {
+    value: std.json.Value = .Null
+    label: str = ""
+}
+
+@derive(std.Json)
+pub struct WftBoundedIdOut {
+    ok: bool
+    error: str
+    value: str
+}
+
+@derive(std.Json)
+pub struct WftEditItemOut {
+    path: str
+    text: str
+    hasExecutable: bool
+    executable: bool
+}
+
+@derive(std.Json)
+pub struct WftEditInputOut {
+    ok: bool
+    error: str
+    expectedRevision: str
+    edits: Vec<WftEditItemOut>
+    canonical: str
+}
+
+@derive(std.Json)
+pub struct WftValueIn {
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftResultValueIn {
+    result: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftReadResultIn {
+    input: std.json.Value = .Null
+    result: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftContentPlanOut {
+    ok: bool
+    errorKind: str
+    error: str
+    content: str
+}
+
+@derive(std.Json)
+pub struct WftReadInputOut {
+    ok: bool
+    error: str
+    revisionID: str
+    path: str
+    operation: str
+    payload: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftHeadInputOut {
+    ok: bool
+    error: str
+    operation: str
+    payload: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftRequestEditIn {
+    path: str = ""
+    text: str = ""
+    executable: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct WftEditRequestIn {
+    expectedRevision: str = ""
+    edits: Vec<WftRequestEditIn> = []
+    candidate: str = ""
+}
+
+@derive(std.Json)
+pub struct WftRequestPlanOut {
+    operation: str
+    payload: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftProposedIntentIn {
+    operationID: str = ""
+    sessionID: str = ""
+    messageID: str = ""
+    callID: str = ""
+    inputDigest: str = ""
+    candidateID: str = ""
+    expectedRevision: str = ""
+}
+
+@derive(std.Json)
+pub struct WftIntentProposedOut {
+    schemaVersion: u64
+    operationID: str
+    sessionID: str
+    messageID: str
+    callID: str
+    inputDigest: str
+    candidateID: str
+    expectedRevision: str
+}
+
+@derive(std.Json)
+pub struct WftClaimIn {
+    currentPresent: bool = false
+    current: std.json.Value = .Null
+    proposed: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftClaimPlanOut {
+    ok: bool
+    error: str
+    created: bool
+    handleKey: str
+}
+
+@derive(std.Json)
+pub struct WftSaveIn {
+    current: std.json.Value = .Null
+    intent: std.json.Value = .Null
+    result: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftSavePlanOut {
+    ok: bool
+    error: str
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftHandleKeyIn {
+    operationID: str = ""
+    sessionID: str = ""
+    candidateID: str = ""
+}
+
+@derive(std.Json)
+pub struct WftLedgerMaterialIn {
+    operationID: str = ""
+    sessionID: str = ""
+    messageID: str = ""
+    callID: str = ""
+}
+
+@derive(std.Json)
+pub struct WftValidateIn {
+    value: std.json.Value = .Null
+    intent: std.json.Value = .Null
+    inspection: bool = false
+}
+
+@derive(std.Json)
+pub struct WftValueIntentIn {
+    value: std.json.Value = .Null
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftUnknownIn {
+    intent: std.json.Value = .Null
+    headRevision: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WftInspectPlanIn {
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftTerminalIn {
+    result: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftResultPlanOut {
+    valid: bool
+    terminal: bool
+    result: std.json.Value = .Null
+    text: str
+}
+
+@derive(std.Json)
+pub struct WftReceiptKeyIn {
+    key: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftReceiptIntentIn {
+    intent: std.json.Value = .Null
+    operationID: str = ""
+    sessionID: str = ""
+    candidate: str = ""
+}
+
+@derive(std.Json)
+pub struct WftPostFailureIn {
+    operation: str = ""
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WftObservedIn {
+    parsed: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftResponsePlanOut {
+    ok: bool
+    error: str
+    observedPresent: bool
+}
+
+@derive(std.Json)
+pub struct WftRegistrationIn {
+    readPaths: Vec<str> = []
+    writePaths: Vec<str> = []
+}
+
+@derive(Copy, std.Json)
+pub struct WftToolOptionsOut {
+    codemode: bool
+}
+
+@derive(std.Json)
+pub struct WftToolDescriptorOut {
+    kind: str
+    name: str
+    description: str
+    options: WftToolOptionsOut
+    input: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftRegistrationOut {
+    tools: Vec<WftToolDescriptorOut>
+}
+
+@derive(std.Json)
+pub struct WftDispatchIn {
+    state: std.json.Value = .Null
+    call: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WftDispatchedOut {
+    ok: bool
+    error: str
+    operationID: str
+}
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+
+pub fn wft_is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn wft_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        },
+        _ => .None,
+    }
+}
+
+priv fn wft_has(value: std.json.Value, key: str) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn wft_text_field(value: std.json.Value, key: str) -> Option<str> {
+    match wft_get(value, key) {
+        .Some(v) => match v {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn wft_uuid_text(text: str) -> bool {
+    if text.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let c = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if hex_value_any_case(c) < 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wft_text_eq(value: std.json.Value, key: str, expected: str) -> bool {
+    match wft_text_field(value, key) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+}
+
+priv fn wft_is_zero(value: std.json.Value, key: str) -> bool {
+    match wft_get(value, key) {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed == 0.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn wft_safe_integer_value(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                std.f64.abs(parsed) <= 9_007_199_254_740_991.0 { .Some(parsed) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn wft_list_contains(list: Vec<str>, key: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == key { return true }
+    }
+    false
+}
+
+priv fn wft_slice_contains(list: [str], key: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == key { return true }
+    }
+    false
+}

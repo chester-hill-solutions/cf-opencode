@@ -1,0 +1,65 @@
+namespace aboiteau.backend
+
+// Conversation phase transition rule from src/conversation-state.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AllowedFromOut {
+    idle: Vec<str>
+    admitting: Vec<str>
+    running: Vec<str>
+    settling: Vec<str>
+    queued: Vec<str>
+}
+
+pub fn allowed_from_value() -> AllowedFromOut {
+    AllowedFromOut {
+        idle: ["idle", "admitting", "running", "settling", "queued"],
+        admitting: ["idle", "queued"],
+        running: ["admitting", "queued", "running"],
+        settling: ["running", "admitting"],
+        queued: ["idle", "admitting"],
+    }
+}
+
+pub fn can_transition(from: str, to: str) -> bool {
+    if to == "idle" {
+        return from == "idle" || from == "admitting" || from == "running" || from == "settling" || from == "queued"
+    }
+    if to == "admitting" { return from == "idle" || from == "queued" }
+    if to == "running" { return from == "admitting" || from == "queued" || from == "running" }
+    if to == "settling" { return from == "running" || from == "admitting" }
+    if to == "queued" { return from == "idle" || from == "admitting" }
+    false
+}
+
+@export("allowed_from")
+pub fn wasm_allowed_from(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<AllowedFromOut>(allowed_from_value()), mut out)
+}
+
+@export("can_transition")
+pub fn wasm_can_transition(from: [u8], to: [u8]) -> bool {
+    let from_text = match read_text(from) { .Some(v) => v, .None => { return false } }
+    let to_text = match read_text(to) { .Some(v) => v, .None => { return false } }
+    can_transition(from_text, to_text)
+}
+
+// Normalize legacy rows without passing queue text, notifications or IDs.
+@export("state_read_defaults")
+pub fn state_read_defaults(mut out: [u8]) -> i32 {
+    write_text(r#"{"id":"legacy-queued","enqueuedAt":0,"sources":["http","slack"],"protected":["slackControlHistory","workspaceRepository","workspaceRepositoryImport"],"provenance":"Slack control provenance requires a claimed control event"}"#, mut out)
+}
+
+@export("state_read_queue")
+pub fn state_read_queue(array: i32, legacy: i32) -> i32 {
+    if array == 1 { return 1 }
+    if legacy == 1 { 2 } else { 0 }
+}
+
+// Object-valued fields historically accept arrays. Probe the type only
+// after a truthy first read, then return the original object on success.
+@export("state_read_field")
+pub fn state_read_field(stage: i32, yes: bool) -> i32 {
+    if !yes { return 0 }
+    if stage == 1 { 2 } else { 1 }
+}

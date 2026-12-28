@@ -1,0 +1,633 @@
+namespace aboiteau.backend
+
+// Pure decision logic of src/workspace-offline-setup-report.ts.
+//
+// Document ABI exports receive one UTF-8 JSON document and write one JSON result
+// envelope into the caller's output buffer:
+//     success: {"ok":true,"error":"","value":<value>}
+//     failure: {"ok":false,"error":"<exact TypeScript error message>","value":null}
+// Malformed UTF-8 or JSON returns -2. A too-small output buffer returns -1.
+// Scalar predicates return 1/0 (or -2 for malformed UTF-8/JSON).
+//
+// Hashing stays in TypeScript (node:crypto createHash):
+//   * workspace_offline_setup_report_sha256_input returns the parsed report's
+//     canonical JSON text as a JSON string value; TypeScript hashes it with
+//     sha256. JSON.stringify(parsedReport) is also the exact canonical form.
+//   * parse_workspace_offline_setup_record accepts either a raw record or
+//     {"record": <record>, "reportSHA256": "<digest computed by TS>"}.
+//     The wrapper form also checks ack.reportSHA256 equality; the raw form
+//     leaves that single comparison to TypeScript (same error message).
+
+pub const WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT: str = "offline-setup-receipts"
+pub const WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES: u64 = 16384
+pub const WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT: f64 = 10.0
+pub const WORKSPACE_OFFLINE_SETUP_PROFILE: str = "bun-offline-fixture-v1"
+pub const WORKSPACE_OFFLINE_SETUP_BUN_VERSION: str = "1.4.5"
+pub const WORKSPACE_OFFLINE_SETUP_ARTIFACT_SHA256: str = "34764cce2dd5f7359bf43b23d9538b38091a23430a5daecd149ff4bf8ac8476a"
+pub const WORKSPACE_OFFLINE_SETUP_ARGV_MARKER: str = "aboiteau-setup-fixture-v1"
+pub const WORKSPACE_OFFLINE_SETUP_REPORT_ERROR: str = "Invalid offline setup report."
+
+struct WorEvidenceResult {
+    ok: bool
+    error: str
+    json: str
+}
+
+struct WorReportResult {
+    ok: bool
+    error: str
+    json: str
+    requestID: str
+}
+
+struct WorAckResult {
+    ok: bool
+    error: str
+    json: str
+    requestID: str
+    reportedAt: f64
+}
+
+struct WorRecordResult {
+    ok: bool
+    error: str
+    json: str
+}
+
+struct WorHead {
+    commit: str
+    tree: str
+}
+
+struct WorPin {
+    imageID: str
+    platform: str
+}
+
+priv fn wor_evidence_failure(message: str) -> WorEvidenceResult {
+    WorEvidenceResult { ok: false, error: message.clone(), json: "" }
+}
+
+priv fn wor_report_failure(message: str) -> WorReportResult {
+    WorReportResult { ok: false, error: message.clone(), json: "", requestID: "" }
+}
+
+priv fn wor_ack_failure(message: str) -> WorAckResult {
+    WorAckResult { ok: false, error: message.clone(), json: "", requestID: "", reportedAt: 0.0 }
+}
+
+priv fn wor_record_failure(message: str) -> WorRecordResult {
+    WorRecordResult { ok: false, error: message.clone(), json: "" }
+}
+
+pub fn workspace_offline_setup_success_json(value_json: str) -> str {
+    "{\"ok\":true,\"error\":\"\",\"value\":${value_json}}"
+}
+
+pub fn workspace_offline_setup_failure_json(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)},\"value\":null}"
+}
+
+priv fn wor_optional_number_json(value: Option<f64>) -> str {
+    match value {
+        .Some(number) => format_number(number),
+        .None => "null",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evidence
+
+pub fn workspace_offline_setup_evidence_json(manifest_sha256: str, lockfile_sha256: str) -> str {
+    let text: str = "{\"profile\":\"bun-offline-fixture-v1\",\"tool\":{\"name\":\"bun\",\"version\":\"1.4.5\"},\"manifest\":{\"path\":\"package.json\",\"sha256\":"
+    text.push(std.json.encode<str>(manifest_sha256.clone()))
+    text.push("},\"lockfile\":{\"path\":\"bun.lock\",\"sha256\":")
+    text.push(std.json.encode<str>(lockfile_sha256.clone()))
+    text.push("},\"artifactSHA256\":\"34764cce2dd5f7359bf43b23d9538b38091a23430a5daecd149ff4bf8ac8476a\",\"policy\":{\"network\":\"disabled\",\"lifecycleHooks\":\"disabled\",\"filesystem\":\"disposable\"}}")
+    text
+}
+
+priv fn wor_file_digest(root: std.json.Cursor, expected_path: str) -> Option<str> {
+    let names: [str; 2] = ["path", "sha256"]
+    if !workspace_check_has_exact_fields(root, names, []) { return .None }
+    let path = match cursor_string(root, "path") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if path != expected_path { return .None }
+    let sha = match cursor_string(root, "sha256") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_check_digest_text(sha) { return .None }
+    .Some(sha)
+}
+
+priv fn wor_fixed_fields(root: std.json.Cursor, names: [str], values: [str]) -> bool {
+    if !workspace_check_has_exact_fields(root, names, []) { return false }
+    for i in 0..names.len() {
+        let text = match cursor_string(root, names[i]) {
+            .Some(v) => v,
+            .None => { return false }
+        }
+        if text != values[i] { return false }
+    }
+    true
+}
+
+pub fn workspace_offline_setup_parse_evidence(root: std.json.Cursor) -> Option<str> {
+    let names: [str; 6] = ["profile", "tool", "manifest", "lockfile", "artifactSHA256", "policy"]
+    if !workspace_check_has_exact_fields(root, names, []) { return .None }
+    let manifest_cursor = match cursor_field(root, "manifest") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let manifest_sha = match wor_file_digest(manifest_cursor, "package.json") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let lockfile_cursor = match cursor_field(root, "lockfile") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let lockfile_sha = match wor_file_digest(lockfile_cursor, "bun.lock") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let profile = match cursor_string(root, "profile") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if profile != WORKSPACE_OFFLINE_SETUP_PROFILE { return .None }
+    let artifact = match cursor_string(root, "artifactSHA256") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if artifact != WORKSPACE_OFFLINE_SETUP_ARTIFACT_SHA256 { return .None }
+    let tool_cursor = match cursor_field(root, "tool") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let tool_names: [str; 2] = ["name", "version"]
+    let tool_values: [str; 2] = ["bun", "1.4.5"]
+    if !wor_fixed_fields(tool_cursor, tool_names, tool_values) { return .None }
+    let policy_cursor = match cursor_field(root, "policy") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let policy_names: [str; 3] = ["network", "lifecycleHooks", "filesystem"]
+    let policy_values: [str; 3] = ["disabled", "disabled", "disposable"]
+    if !wor_fixed_fields(policy_cursor, policy_names, policy_values) { return .None }
+    .Some(workspace_offline_setup_evidence_json(manifest_sha, lockfile_sha))
+}
+
+// ---------------------------------------------------------------------------
+// Report, acknowledgement and record parsing
+
+pub fn workspace_offline_setup_is_argv(argv: Vec<str>) -> bool {
+    argv.len() == 1u64 && argv[0] == WORKSPACE_OFFLINE_SETUP_ARGV_MARKER
+}
+
+pub fn workspace_offline_setup_parse_report_cursor(root: std.json.Cursor) -> WorReportResult {
+    let names: [str; 3] = ["collectorID", "receipt", "setup"]
+    if !workspace_check_has_exact_fields(root, names, []) {
+        return wor_report_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let receipt_cursor = match cursor_field(root, "receipt") {
+        .Some(v) => v,
+        .None => { return wor_report_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    let receipt = match parse_workspace_check_local_receipt_cursor(receipt_cursor) {
+        .Some(v) => v,
+        .None => { return wor_report_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_offline_setup_is_argv(receipt.request.argv) ||
+        receipt.machineExecution is .Some(_) ||
+        receipt.request.target is .Some(_) {
+        return wor_report_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let collector_id = match cursor_string(root, "collectorID") {
+        .Some(v) => v,
+        .None => { return wor_report_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    if !workspace_check_uuid_text(collector_id) {
+        return wor_report_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let setup_cursor = match cursor_field(root, "setup") {
+        .Some(v) => v,
+        .None => { return wor_report_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    let setup_json = match workspace_offline_setup_parse_evidence(setup_cursor) {
+        .Some(v) => v,
+        .None => { return wor_report_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    let receipt_request_id = receipt.request.requestID.clone()
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(collector_id.clone()))
+    text.push(",\"receipt\":")
+    text.push(workspace_check_local_receipt_json(receipt))
+    text.push(",\"setup\":")
+    text.push(setup_json)
+    text.push("}")
+    WorReportResult {
+        ok: true,
+        error: "",
+        json: text,
+        requestID: receipt_request_id,
+    }
+}
+
+pub fn workspace_offline_setup_parse_ack_cursor(root: std.json.Cursor) -> WorAckResult {
+    let names: [str; 3] = ["requestID", "reportSHA256", "reportedAt"]
+    if !workspace_check_has_exact_fields(root, names, []) {
+        return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let reported_at_cursor = match cursor_field(root, "reportedAt") {
+        .Some(v) => v,
+        .None => { return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    if (reported_at_cursor.kind() ?? .Null) != .Number {
+        return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let reported_at = match cursor_safe_integer(reported_at_cursor) {
+        .Some(v) => v,
+        .None => { return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    if reported_at < 0.0 {
+        return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let request_id = match cursor_string(root, "requestID") {
+        .Some(v) => v,
+        .None => { return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    if !workspace_check_uuid_text(request_id) {
+        return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let report_sha = match cursor_string(root, "reportSHA256") {
+        .Some(v) => v,
+        .None => { return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    if !workspace_check_digest_text(report_sha) {
+        return wor_ack_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(request_id.clone()))
+    text.push(",\"reportSHA256\":")
+    text.push(std.json.encode<str>(report_sha))
+    text.push(",\"reportedAt\":")
+    text.push(format_number(reported_at))
+    text.push("}")
+    WorAckResult { ok: true, error: "", json: text, requestID: request_id, reportedAt: reported_at }
+}
+
+pub fn workspace_offline_setup_parse_record_cursor(root: std.json.Cursor, expected_report_sha: Option<str>) -> WorRecordResult {
+    let names: [str; 3] = ["schemaVersion", "report", "ack"]
+    if !workspace_check_has_exact_fields(root, names, []) {
+        return wor_record_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let report_cursor = match cursor_field(root, "report") {
+        .Some(v) => v,
+        .None => { return wor_record_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    let report = workspace_offline_setup_parse_report_cursor(report_cursor)
+    if !report.ok { return wor_record_failure(report.error) }
+    let ack_cursor = match cursor_field(root, "ack") {
+        .Some(v) => v,
+        .None => { return wor_record_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    let ack = workspace_offline_setup_parse_ack_cursor(ack_cursor)
+    if !ack.ok { return wor_record_failure(ack.error) }
+    let schema_cursor = match cursor_field(root, "schemaVersion") {
+        .Some(v) => v,
+        .None => { return wor_record_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+    }
+    let schema_valid: bool = match cursor_as_number(schema_cursor) {
+        .Some(v) => v == 1.0,
+        .None => false,
+    }
+    if !schema_valid || ack.requestID != report.requestID {
+        return wor_record_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let digest_matches: bool = match expected_report_sha {
+        .Some(expected) => {
+            let ack_sha = match cursor_string(ack_cursor, "reportSHA256") {
+                .Some(v) => v,
+                .None => { return wor_record_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR) }
+            }
+            ack_sha == expected
+        },
+        .None => true,
+    }
+    if !digest_matches {
+        return wor_record_failure(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR)
+    }
+    let text: str = "{\"schemaVersion\":1,\"report\":${report.json},\"ack\":${ack.json}}"
+    WorRecordResult { ok: true, error: "", json: text }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn wor_field_present(root: std.json.Cursor, key: str) -> bool {
+    match cursor_field(root, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn workspace_offline_setup_evidence_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object {
+        return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out)
+    }
+    let manifest = match cursor_string(root, "manifestSHA256") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+    }
+    let lockfile = match cursor_string(root, "lockfileSHA256") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+    }
+    let json = workspace_offline_setup_evidence_json(manifest, lockfile)
+    write_text(workspace_offline_setup_success_json(json), mut out)
+}
+
+pub fn workspace_offline_setup_is_argv_abi(input: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    match workspace_check_string_array_value(root) {
+        .Some(argv) => if workspace_offline_setup_is_argv(argv) { 1 } else { 0 },
+        .None => 0,
+    }
+}
+
+pub fn workspace_offline_setup_parse_report_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = workspace_offline_setup_parse_report_cursor(root)
+    if !result.ok {
+        return write_text(workspace_offline_setup_failure_json(result.error), mut out)
+    }
+    write_text(workspace_offline_setup_success_json(result.json), mut out)
+}
+
+pub fn workspace_offline_setup_report_sha256_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = workspace_offline_setup_parse_report_cursor(root)
+    if !result.ok {
+        return write_text(workspace_offline_setup_failure_json(result.error), mut out)
+    }
+    write_text(workspace_offline_setup_success_json(std.json.encode<str>(result.json)), mut out)
+}
+
+pub fn workspace_offline_setup_parse_ack_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = workspace_offline_setup_parse_ack_cursor(root)
+    if !result.ok {
+        return write_text(workspace_offline_setup_failure_json(result.error), mut out)
+    }
+    write_text(workspace_offline_setup_success_json(result.json), mut out)
+}
+
+pub fn workspace_offline_setup_parse_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let candidate: std.json.Cursor = root
+    let expected: Option<str> = .None
+    if (root.kind() ?? .Null) == .Object && !wor_field_present(root, "schemaVersion") {
+        let wrapper_names: [str; 2] = ["record", "reportSHA256"]
+        if !workspace_check_has_exact_fields(root, wrapper_names, []) {
+            return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out)
+        }
+        candidate = match cursor_field(root, "record") {
+            .Some(v) => v,
+            .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+        }
+        let digest_cursor = match cursor_field(root, "reportSHA256") {
+            .Some(v) => v,
+            .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+        }
+        let digest = match workspace_check_string_value(digest_cursor) {
+            .Some(v) => v,
+            .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+        }
+        if !workspace_check_digest_text(digest) {
+            return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out)
+        }
+        expected = .Some(digest)
+    }
+    let result = workspace_offline_setup_parse_record_cursor(candidate, expected)
+    if !result.ok {
+        return write_text(workspace_offline_setup_failure_json(result.error), mut out)
+    }
+    write_text(workspace_offline_setup_success_json(result.json), mut out)
+}
+
+pub fn workspace_offline_setup_review_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let required: [str; 1] = ["record"]
+    let optional: [str; 2] = ["head", "pin"]
+    if !workspace_check_has_exact_fields(root, required, optional) {
+        return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out)
+    }
+    let record_cursor = match cursor_field(root, "record") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+    }
+    let record_result = workspace_offline_setup_parse_record_cursor(record_cursor, .None)
+    if !record_result.ok {
+        return write_text(workspace_offline_setup_failure_json(record_result.error), mut out)
+    }
+    let report_cursor = match cursor_field(record_cursor, "report") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+    }
+    let receipt_cursor = match cursor_field(report_cursor, "receipt") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+    }
+    let receipt = match parse_workspace_check_local_receipt_cursor(receipt_cursor) {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out) }
+    }
+    let setup_cursor = match cursor_field(report_cursor, "setup") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+    }
+    let setup_json = match workspace_offline_setup_parse_evidence(setup_cursor) {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+    }
+    let ack_cursor = match cursor_field(record_cursor, "ack") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_offline_setup_failure_json(WORKSPACE_OFFLINE_SETUP_REPORT_ERROR), mut out) }
+    }
+    let ack = workspace_offline_setup_parse_ack_cursor(ack_cursor)
+    if !ack.ok {
+        return write_text(workspace_offline_setup_failure_json(ack.error), mut out)
+    }
+    let head: Option<WorHead> = match cursor_field(root, "head") {
+        .Some(v) => {
+            if (v.kind() ?? .Null) == .Null {
+                .None
+            } else if (v.kind() ?? .Null) == .Object {
+                let commit = match cursor_field(v, "commit") {
+                    .Some(c) => workspace_check_string_value(c) ?? "",
+                    .None => "",
+                }
+                let tree = match cursor_field(v, "tree") {
+                    .Some(c) => workspace_check_string_value(c) ?? "",
+                    .None => "",
+                }
+                .Some(WorHead { commit, tree })
+            } else {
+                .Some(WorHead { commit: "", tree: "" })
+            }
+        },
+        .None => .None,
+    }
+    let pin: Option<WorPin> = match cursor_field(root, "pin") {
+        .Some(v) => {
+            if (v.kind() ?? .Null) == .Null {
+                .None
+            } else if (v.kind() ?? .Null) == .Object {
+                let image = match cursor_field(v, "imageID") {
+                    .Some(c) => workspace_check_string_value(c) ?? "",
+                    .None => "",
+                }
+                let platform = match cursor_field(v, "platform") {
+                    .Some(c) => workspace_check_string_value(c) ?? "",
+                    .None => "",
+                }
+                .Some(WorPin { imageID: image, platform })
+            } else {
+                .Some(WorPin { imageID: "", platform: "" })
+            }
+        },
+        .None => .None,
+    }
+    let comparison: str = match head {
+        .Some(h) => if receipt.request.commitOID == h.commit && receipt.treeOID == h.tree { "matches" } else { "different" },
+        .None => "unknown",
+    }
+    let checker: str = match pin {
+        .Some(p) => if receipt.request.imageID == p.imageID && receipt.platform == p.platform { "matches" } else { "different" },
+        .None => "unknown",
+    }
+    let exit_zero: bool = match receipt.exitCode {
+        .Some(code) => code == 0.0,
+        .None => false,
+    }
+    let verified: bool = comparison == "matches" && checker == "matches" &&
+        receipt.outcome == "passed" && exit_zero && receipt.cleanupConfirmed &&
+        receipt.freshness.before == "matched" && receipt.freshness.after == "matched"
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(ack.requestID.clone()))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(receipt.request.commitOID.clone()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(receipt.treeOID.clone()))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(receipt.request.imageID.clone()))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(receipt.platform.clone()))
+    text.push(",\"reportedAt\":")
+    text.push(format_number(ack.reportedAt))
+    text.push(",\"finishedAt\":")
+    text.push(format_number(receipt.finishedAt))
+    text.push(",\"outcome\":")
+    text.push(std.json.encode<str>(receipt.outcome.clone()))
+    text.push(",\"exitCode\":")
+    text.push(wor_optional_number_json(receipt.exitCode))
+    text.push(",\"cleanupConfirmed\":")
+    text.push(if receipt.cleanupConfirmed { "true" } else { "false" })
+    text.push(",\"freshness\":{\"before\":")
+    text.push(std.json.encode<str>(receipt.freshness.before.clone()))
+    text.push(",\"after\":")
+    text.push(std.json.encode<str>(receipt.freshness.after.clone()))
+    text.push("},\"provenance\":\"authenticated_collector\",\"setup\":")
+    text.push(setup_json)
+    text.push(",\"comparison\":")
+    text.push(std.json.encode<str>(comparison))
+    text.push(",\"checker\":")
+    text.push(std.json.encode<str>(checker))
+    text.push(",\"verified\":")
+    text.push(if verified { "true" } else { "false" })
+    text.push("}")
+    write_text(workspace_offline_setup_success_json(text), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("workspace_offline_setup_evidence")
+pub fn wasm_workspace_offline_setup_evidence(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_evidence_abi(input, mut out)
+}
+
+// Host observes each fact only after the prior gate passes. No checkout
+// strings cross this scalar ABI. Sizes are JS numbers, not wrapping i32s.
+@export("workspace_offline_file_gate")
+pub fn workspace_offline_file_gate(stage: i32, yes: bool, size: f64) -> bool {
+    if stage == 0 { return size == 1.0 } // matching entries
+    if stage == 1 { return yes } // regular mode
+    if stage == 2 { return !yes } // conflicting symlink
+    if stage == 3 { return yes && size >= 0.0 && size <= 4096.0 } // string, UTF-16 length
+    if stage == 4 || stage == 5 { return yes } // canonical base64, pinned bytes
+    false
+}
+
+@export("is_workspace_offline_setup")
+pub fn wasm_is_workspace_offline_setup(input: [u8]) -> i32 {
+    workspace_offline_setup_is_argv_abi(input)
+}
+
+@export("parse_workspace_offline_setup_report")
+pub fn wasm_parse_workspace_offline_setup_report(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_parse_report_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_report_sha256_input")
+pub fn wasm_workspace_offline_setup_report_sha256_input(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_report_sha256_input_abi(input, mut out)
+}
+
+@export("parse_workspace_offline_setup_report_ack")
+pub fn wasm_parse_workspace_offline_setup_report_ack(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_parse_ack_abi(input, mut out)
+}
+
+@export("parse_workspace_offline_setup_record")
+pub fn wasm_parse_workspace_offline_setup_record(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_parse_record_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_review")
+pub fn wasm_workspace_offline_setup_review(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_review_abi(input, mut out)
+}

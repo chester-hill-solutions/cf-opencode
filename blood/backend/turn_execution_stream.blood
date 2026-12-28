@@ -1,0 +1,569 @@
+namespace aboiteau.backend
+
+pub fn turn_execution_pause_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let conversation_id = tpe_string_field(document, "conversationID") ?? ""
+    let message = tpe_string_field(document, "message") ?? ""
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let same_error = tpe_string_field_equals(state, "settlementError", message)
+    let newly_paused = !same_error
+    let started = tpe_finite_positive(tpe_field(state, "runStartedAt"))
+    let stale = started > 0.0 && now - started > BACKOFF_AFTER_MS
+    let delay = if stale { TPE_PAUSED_SETTLEMENT_POLL_MS } else { TPE_POLL_MS }
+    let progress = match tpe_field(state, "settlementProgress") {
+        .Some(value) if value.is_object() => value,
+        _ => ca_empty_object(),
+    }
+    let paused_at = tpe_non_nullish(tpe_field(progress, "pausedAt"), tpe_num_value(now))
+    let previous_attempts = tpe_number_or(tpe_field(progress, "attempts"), 0.0)
+    let attempts = tpe_cap_upper(previous_attempts + 1.0, 9_000.0)
+    let next_retry_at = now + delay
+    let settlement_progress = ca_empty_object()
+    let settlement_progress = ca_set(settlement_progress, "pausedAt", paused_at)
+    let settlement_progress = ca_set(settlement_progress, "lastAttemptAt", tpe_num_value(now))
+    let settlement_progress = ca_set(settlement_progress, "attempts", tpe_num_value(attempts))
+    let settlement_progress = ca_set(settlement_progress, "nextRetryAt", tpe_num_value(next_retry_at))
+    let patch = ca_empty_object()
+    let patch = if newly_paused { ca_set(patch, "settlementError", tpe_str_value(message)) } else { patch }
+    let patch = ca_set(patch, "settlementProgress", settlement_progress)
+    let payload = ca_empty_object()
+    let payload = ca_set(payload, "reservationID", tpe_reservation_field(state, "reservationID") ?? tpe_marker())
+    let payload = ca_set(payload, "reservationDate", tpe_reservation_field(state, "date") ?? tpe_marker())
+    let payload = ca_set(payload, "sessionID", tpe_field_or_marker(state, "sessionID"))
+    let payload = ca_set(payload, "reason", tpe_str_value("settlement-paused"))
+    let job = ca_empty_object()
+    let job = ca_set(job, "kind", tpe_str_value("turn:observe"))
+    let job = ca_set(job, "at", tpe_num_value(next_retry_at))
+    let job = ca_set(job, "payload", payload)
+    let count_value: std.json.Value = .Null
+    let log_value: std.json.Value = .Null
+    let event_value: std.json.Value = .Null
+    if newly_paused {
+        let has_error = tpe_opt_truthy(tpe_field(state, "settlementError"))
+        if !has_error {
+            count_value = tpe_str_value(TPE_SETTLEMENT_PAUSED_COUNTER)
+            let fields = ca_empty_object()
+            let fields = ca_set(fields, "conversationID", tpe_str_value(conversation_id))
+            let fields = ca_set(fields, "sessionID", tpe_field_or_marker(state, "sessionID"))
+            let fields = ca_set(fields, "message", tpe_str_value(message))
+            let log = ca_set(ca_empty_object(), "event", tpe_str_value(TPE_SETTLEMENT_PAUSED_COUNTER))
+            log_value = ca_set(log, "fields", fields)
+        }
+        event_value = ca_set(ca_empty_object(), "type", tpe_str_value("error"))
+        event_value = ca_set(event_value, "message", tpe_str_value("${TPE_SETTLEMENT_PAUSED_PREFIX}${message}"))
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "newlyPaused", tpe_bool_value(newly_paused))
+    let out = ca_set(out, "delay", tpe_num_value(delay))
+    let out = ca_set(out, "patch", patch)
+    let out = ca_set(out, "job", job)
+    let out = ca_set(out, "count", count_value)
+    let out = ca_set(out, "log", log_value)
+    .Some(ca_set(out, "event", event_value))
+}
+
+pub fn turn_execution_stalled_close_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let conversation_id = tpe_string_field(document, "conversationID") ?? ""
+    let message = tpe_string_field(document, "message") ?? ""
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let progress = match tpe_field(state, "settlementProgress") {
+        .Some(value) if value.is_object() => value,
+        _ => ca_empty_object(),
+    }
+    let paused_at = tpe_non_nullish(tpe_field(progress, "pausedAt"), tpe_num_value(now))
+    let last_attempt = tpe_non_nullish(tpe_field(progress, "lastAttemptAt"), tpe_num_value(now))
+    let attempts = tpe_non_nullish(tpe_field(progress, "attempts"), tpe_num_value(1.0))
+    let settlement_progress = ca_empty_object()
+    let settlement_progress = ca_set(settlement_progress, "pausedAt", paused_at)
+    let settlement_progress = ca_set(settlement_progress, "lastAttemptAt", last_attempt)
+    let settlement_progress = ca_set(settlement_progress, "attempts", attempts)
+    let settlement_progress = ca_set(settlement_progress, "exhausted", tpe_bool_value(true))
+    let closed_turn = ca_set(ca_empty_object(), "at", tpe_num_value(now))
+    let closed_turn = ca_set(closed_turn, "reason", tpe_str_value("settlement_expired"))
+    let session_field = tpe_field(state, "sessionID")
+    let closed_turn = if tpe_opt_truthy(session_field) {
+        ca_set(closed_turn, "sessionID", tpe_field_or_marker(state, "sessionID"))
+    } else { closed_turn }
+    let patch = ca_empty_object()
+    let patch = ca_set(patch, "phase", tpe_str_value("idle"))
+    let patch = ca_set(patch, "runStartedAt", tpe_marker())
+    let patch = ca_set(patch, "settlementError", tpe_str_value(message))
+    let patch = ca_set(patch, "turnRetry", tpe_marker())
+    let patch = ca_set(patch, "settlementProgress", settlement_progress)
+    let patch = ca_set(patch, "closedTurn", closed_turn)
+    let fields = ca_empty_object()
+    let fields = ca_set(fields, "conversationID", tpe_str_value(conversation_id))
+    let fields = ca_set(fields, "sessionID", tpe_field_or_marker(state, "sessionID"))
+    let run_started_field = tpe_field(state, "runStartedAt")
+    let fields = if tpe_opt_truthy(run_started_field) {
+        let started = tpe_number_or(run_started_field, now)
+        ca_set(fields, "ageMs", tpe_num_value(now - started))
+    } else { fields }
+    let log = ca_set(ca_empty_object(), "event", tpe_str_value(TPE_SETTLEMENT_EXPIRED_COUNTER))
+    let log = ca_set(log, "fields", fields)
+    let event = ca_set(ca_empty_object(), "type", tpe_str_value("error"))
+    let event = ca_set(event, "message", tpe_str_value(TPE_STALLED_EVENT_MESSAGE))
+    let out = ca_empty_object()
+    let out = ca_set(out, "patch", patch)
+    let out = ca_set(out, "counter", tpe_str_value(TPE_SETTLEMENT_EXPIRED_COUNTER))
+    let out = ca_set(out, "log", log)
+    .Some(ca_set(out, "event", event))
+}
+
+// ---------------------------------------------------------------------------
+// Turn completion, settlement tail and telemetry
+
+pub fn turn_execution_finish_trace_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let failure = tpe_bool_field(document, "failurePresent") ?? false
+    let reply = tpe_string_field(document, "reply") ?? ""
+    let key_text = match tpe_field(document, "conversationKey") {
+        .Some(.Str { value }) => value.clone(),
+        _ => "unknown",
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "conversation.key", tpe_str_value(key_text))
+    let out = ca_set(out, "conversation.failed", tpe_bool_value(failure))
+    let run_started_field = tpe_field(state, "runStartedAt")
+    let out = if tpe_opt_truthy(run_started_field) {
+        let started = tpe_number_or(run_started_field, now)
+        let diff = now - started
+        let turn_ms = if diff > 0.0 { diff } else { 0.0 }
+        ca_set(out, "conversation.turn_ms", tpe_num_value(turn_ms))
+    } else { out }
+    .Some(ca_set(out, "conversation.reply_chars", tpe_num_value(utf16_length(reply).to_f64())))
+}
+
+priv fn tpe_completion_assistant_matches(recorded: std.json.Value, assistant_id: Option<str>) -> bool {
+    let recorded_field = tpe_field(recorded, "assistantMessageID")
+    match assistant_id {
+        .None => match recorded_field {
+            .None => true,
+            .Some(v) => match v {
+                .Null => false,
+                _ => if tpe_is_marker(v) { true } else { false },
+            },
+        },
+        .Some(text) => match recorded_field {
+            .Some(.Str { value }) => value == text,
+            _ => false,
+        },
+    }
+}
+
+pub fn turn_execution_settle_prelude_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let messages_present = tpe_bool_field(document, "messagesPresent") ?? false
+    let settled = tpe_bool_field(document, "settled") ?? false
+    let failure_present = tpe_bool_field(document, "failurePresent") ?? false
+    let assistant_present = false
+    let assistant_id: Option<str> = .None
+    let assistant_cost: Option<std.json.Value> = .None
+    match tpe_field(document, "currentTurn") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                if !item.is_object() { continue }
+                if !tpe_string_field_equals(item, "type", "assistant") { continue }
+                assistant_present = true
+                assistant_id = tpe_string_field(item, "id")
+                assistant_cost = tpe_field(item, "cost")
+            }
+        },
+        _ => {}
+    }
+    let outcome = if failure_present { "failed" } else { "completed" }
+    let completion_patch_present = false
+    let completion_patch: std.json.Value = .Null
+    let turn_id_field = tpe_field(state, "turnID")
+    if tpe_opt_truthy(turn_id_field) {
+        let recorded: Option<std.json.Value> = match tpe_field(state, "turnCompletion") {
+            .Some(value) if value.is_object() => Option.Some(value),
+            _ => Option.None,
+        }
+        let same_turn = match recorded {
+            .Some(value) => tpe_option_string_equals(tpe_field(value, "turnID"), match turn_id_field {
+                .Some(.Str { value }) => value,
+                _ => "",
+            }),
+            .None => false,
+        }
+        let same_outcome = match recorded {
+            .Some(value) => tpe_string_field_equals(value, "outcome", outcome),
+            .None => false,
+        }
+        let same_assistant = match recorded {
+            .Some(value) => tpe_completion_assistant_matches(value, assistant_id),
+            .None => true,
+        }
+        if !(same_turn && same_outcome && same_assistant) {
+            let completion = ca_empty_object()
+            let completion = ca_set(completion, "turnID", tpe_field_or_marker(state, "turnID"))
+            let at_value = if same_turn {
+                match recorded {
+                    .Some(value) => tpe_field_or_marker(value, "at"),
+                    .None => tpe_marker(),
+                }
+            } else { tpe_num_value(now) }
+            let completion = ca_set(completion, "at", at_value)
+            let completion = ca_set(completion, "outcome", tpe_str_value(outcome))
+            let session_field = tpe_field(state, "sessionID")
+            let completion = if tpe_opt_truthy(session_field) {
+                ca_set(completion, "sessionID", tpe_field_or_marker(state, "sessionID"))
+            } else { completion }
+            let assistant_text: Option<str> = match assistant_id {
+                .Some(text) => if text.len() > 0 { Option.Some(text.clone()) } else { Option.None },
+                .None => Option.None,
+            }
+            let completion = match assistant_text {
+                .Some(text) => ca_set(completion, "assistantMessageID", tpe_str_value(text)),
+                .None => completion,
+            }
+            completion_patch = ca_set(ca_empty_object(), "turnCompletion", completion)
+            completion_patch_present = true
+        }
+    }
+    let has_dispatched = tpe_reservation_dispatched_truthy(state)
+    let cost_ok = match assistant_cost {
+        .Some(.Number { value }) => match number_as_f64(value) {
+            .Some(parsed) => std.f64.is_finite(parsed) && parsed >= 0.0,
+            .None => false,
+        },
+        _ => false,
+    }
+    let has_terminal_usage = has_dispatched && messages_present && settled && assistant_present && cost_ok
+    let pause_terminal_usage = has_dispatched && !has_terminal_usage
+    let report_failure = pause_terminal_usage && failure_present
+    let reservation_truthy = tpe_opt_truthy(tpe_field(state, "budgetReservation"))
+    let pause_no_context = !messages_present && reservation_truthy
+    let pause_message: std.json.Value = if pause_terminal_usage {
+        tpe_str_value(TPE_PAUSE_TERMINAL_USAGE)
+    } else if pause_no_context {
+        tpe_str_value(TPE_PAUSE_USAGE_CONTEXT)
+    } else { .Null }
+    let assistant_id_value: std.json.Value = match assistant_id {
+        .Some(text) => tpe_str_value(text),
+        .None => .Null,
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "completionPatchPresent", tpe_bool_value(completion_patch_present))
+    let out = ca_set(out, "completionPatch", completion_patch)
+    let out = ca_set(out, "completionOutcome", tpe_str_value(outcome))
+    let out = ca_set(out, "terminalAssistantID", assistant_id_value)
+    let out = ca_set(out, "terminalAssistantPresent", tpe_bool_value(assistant_present))
+    let out = ca_set(out, "hasDispatched", tpe_bool_value(has_dispatched))
+    let out = ca_set(out, "hasTerminalUsage", tpe_bool_value(has_terminal_usage))
+    let out = ca_set(out, "pauseTerminalUsage", tpe_bool_value(pause_terminal_usage))
+    let out = ca_set(out, "reportFailureBeforePause", tpe_bool_value(report_failure))
+    let out = ca_set(out, "pauseNoContext", tpe_bool_value(pause_no_context))
+    .Some(ca_set(out, "pauseMessage", pause_message))
+}
+
+pub fn turn_execution_usage_failure_message_value(document: std.json.Value) -> Option<std.json.Value> {
+    let error = tpe_string_field(document, "error") ?? ""
+    .Some(ca_set(ca_empty_object(), "message",
+        tpe_str_value("${TPE_PAUSE_USAGE_REPORT_PREFIX}${error}")))
+}
+
+pub fn turn_execution_public_reply_value(document: std.json.Value) -> Option<std.json.Value> {
+    let stopped = tpe_bool_field(document, "stopped") ?? false
+    let failure_present = tpe_bool_field(document, "failurePresent") ?? false
+    let reply = tpe_string_field(document, "reply") ?? ""
+    let public_reply = if stopped {
+        ""
+    } else if reply.len() > 0 {
+        reply
+    } else if !failure_present {
+        TPE_NO_PUBLIC_ANSWER.clone()
+    } else {
+        ""
+    }
+    .Some(ca_set(ca_empty_object(), "publicReply", tpe_str_value(public_reply)))
+}
+
+pub fn turn_execution_budget_release_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let reservation_truthy = tpe_opt_truthy(tpe_field(state, "budgetReservation"))
+    let out = ca_empty_object()
+    if !reservation_truthy {
+        let out = ca_set(out, "action", tpe_str_value("none"))
+        return .Some(ca_set(out, "pauseMessage", .Null))
+    }
+    let timed_out = tpe_string_field_equals(document, "failureMessage", TPE_TIMED_OUT_MESSAGE)
+    if timed_out {
+        let out = ca_set(out, "action", tpe_str_value("pause"))
+        return .Some(ca_set(out, "pauseMessage", tpe_str_value(TPE_PAUSE_TIMEOUT_USAGE)))
+    }
+    let out = ca_set(out, "action", tpe_str_value("release"))
+    .Some(ca_set(out, "pauseMessage", .Null))
+}
+
+pub fn turn_execution_outcome_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let failure_present = tpe_bool_field(document, "failurePresent") ?? false
+    let stopped = tpe_bool_field(document, "stopped") ?? false
+    let patch = ca_empty_object()
+    let patch = ca_set(patch, "settlementError", tpe_marker())
+    let patch = ca_set(patch, "settlementProgress", tpe_marker())
+    let patch = ca_set(patch, "turnRetry", tpe_marker())
+    let patch = if stopped { ca_set(patch, "lastTurnError", tpe_marker()) } else { patch }
+    let settle = tpe_opt_truthy(tpe_field(state, "turnID"))
+    let out = ca_set(ca_empty_object(), "patch", patch)
+    let out = ca_set(out, "settleTurnRecord", tpe_bool_value(settle))
+    .Some(ca_set(out, "failed", tpe_bool_value(failure_present)))
+}
+
+pub fn turn_execution_report_failure_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let failure = match tpe_required_object(document, "failure") { .Some(v) => v, .None => { return .None } }
+    let stopped = tpe_bool_field(document, "stopped") ?? false
+    let message = tpe_string_field(failure, "message") ?? ""
+    let at_field = tpe_field(failure, "at")
+    let has_at = match at_field {
+        .None => false,
+        .Some(v) => !tpe_is_marker(v),
+    }
+    let at_value = match at_field {
+        .Some(.Number { value }) => number_as_f64(value) ?? 0.0,
+        _ => 0.0,
+    }
+    let key = failure_key_text(has_at, at_value, message)
+    let skip = tpe_string_field_equals(state, "reportedError", key)
+    if skip {
+        let out = ca_empty_object()
+        let out = ca_set(out, "skip", tpe_bool_value(true))
+        let out = ca_set(out, "key", tpe_str_value(key))
+        let out = ca_set(out, "event", .Null)
+        let out = ca_set(out, "eventOptions", .Null)
+        return .Some(ca_set(out, "patch", .Null))
+    }
+    let event = ca_empty_object()
+    let event = ca_set(event, "type", tpe_str_value("error"))
+    let event = ca_set(event, "message", tpe_str_value(message))
+    let event = ca_set(event, "turnID", tpe_field_or_marker(state, "turnID"))
+    let event_options = ca_set(ca_empty_object(), "slack", tpe_bool_value(!stopped))
+    let patch = ca_empty_object()
+    let patch = ca_set(patch, "reportedError", tpe_str_value(key))
+    let patch = if stopped { ca_set(patch, "lastTurnError", tpe_marker()) } else { ca_set(patch, "lastTurnError", tpe_str_value(message)) }
+    let out = ca_empty_object()
+    let out = ca_set(out, "skip", tpe_bool_value(false))
+    let out = ca_set(out, "key", tpe_str_value(key))
+    let out = ca_set(out, "event", event)
+    let out = ca_set(out, "eventOptions", event_options)
+    .Some(ca_set(out, "patch", patch))
+}
+
+pub fn turn_execution_slack_reply_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let has_final = tpe_bool_field(document, "hasFinalReply") ?? false
+    let public_reply = tpe_string_field(document, "publicReply") ?? ""
+    let same = tpe_option_string_equals(tpe_field(state, "lastSlackReply"), public_reply)
+    let send = !has_final && public_reply.len() > 0 && !same
+    let event_value: std.json.Value = if send {
+        let event = ca_set(ca_empty_object(), "type", tpe_str_value("assistant"))
+        ca_set(event, "text", tpe_str_value(public_reply))
+    } else { .Null }
+    let patch_value: std.json.Value = if send {
+        ca_set(ca_empty_object(), "lastSlackReply", tpe_str_value(public_reply))
+    } else { .Null }
+    let out = ca_set(ca_empty_object(), "send", tpe_bool_value(send))
+    let out = ca_set(out, "event", event_value)
+    .Some(ca_set(out, "patch", patch_value))
+}
+
+pub fn turn_execution_settled_event_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let event = ca_set(ca_empty_object(), "type", tpe_str_value("settled"))
+    .Some(ca_set(event, "turnID", tpe_field_or_marker(state, "turnID")))
+}
+
+pub fn turn_execution_archive_event_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let saved = tpe_bool_field(document, "saved") ?? false
+    let failure_present = tpe_bool_field(document, "failurePresent") ?? false
+    if !saved && !failure_present {
+        let event = ca_set(ca_empty_object(), "type", tpe_str_value("error"))
+        let event = ca_set(event, "message", tpe_str_value(TPE_CHECKPOINT_FAILED_MESSAGE))
+        return .Some(ca_set(ca_empty_object(), "event", event))
+    }
+    .Some(ca_set(ca_empty_object(), "event", .Null))
+}
+
+pub fn turn_execution_queue_wake_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let queued = tpe_field_or_null(document, "queued")
+    if !tpe_truthy(queued) {
+        let out = ca_empty_object()
+        let out = ca_set(out, "schedule", tpe_bool_value(false))
+        let out = ca_set(out, "kind", .Null)
+        let out = ca_set(out, "at", .Null)
+        return .Some(ca_set(out, "payload", .Null))
+    }
+    let next = tpe_number_or(tpe_field(queued, "nextAttemptAt"), 0.0)
+    let candidate = now + 1_000.0
+    let at = if candidate >= next { candidate } else { next }
+    let payload = ca_set(ca_empty_object(), "queueID", tpe_field_or_marker(queued, "id"))
+    let payload = ca_set(payload, "reason", tpe_str_value("turn-settled-queue-wake"))
+    let out = ca_set(ca_empty_object(), "schedule", tpe_bool_value(true))
+    let out = ca_set(out, "kind", tpe_str_value("admission:retry"))
+    let out = ca_set(out, "at", tpe_num_value(at))
+    .Some(ca_set(out, "payload", payload))
+}
+
+pub fn turn_execution_memory_review_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let failure_present = tpe_bool_field(document, "failurePresent") ?? false
+    let messages_present = tpe_bool_field(document, "messagesPresent") ?? false
+    .Some(tpe_bool_value(!failure_present && messages_present))
+}
+
+pub fn turn_execution_telemetry_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let conversation_id = tpe_string_field(document, "conversationID") ?? ""
+    let failure_present = tpe_bool_field(document, "failurePresent") ?? false
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let telemetry = ca_empty_object()
+    let telemetry = ca_set(telemetry, "event", tpe_str_value("turn.settled"))
+    let telemetry = ca_set(telemetry, "conversationID", tpe_str_value(conversation_id))
+    let telemetry = ca_set(telemetry, "sessionID", tpe_field_or_marker(state, "sessionID"))
+    let reservation_id = match tpe_field(state, "budgetReservation") {
+        .Some(reservation) if reservation.is_object() => tpe_field_or_marker(reservation, "reservationID"),
+        _ => tpe_marker(),
+    }
+    let telemetry = ca_set(telemetry, "turnID", reservation_id)
+    let run_started_field = tpe_field(state, "runStartedAt")
+    let telemetry = if tpe_opt_truthy(run_started_field) {
+        let started = tpe_number_or(run_started_field, now)
+        let diff = now - started
+        let duration = if diff > 0.0 { diff } else { 0.0 }
+        ca_set(telemetry, "durationMs", tpe_num_value(duration))
+    } else { telemetry }
+    let telemetry = ca_set(telemetry, "result", tpe_str_value(if failure_present { "failed" } else { "settled" }))
+    let telemetry = ca_set(telemetry, "reasonCode", tpe_str_value(if failure_present { "provider_failure" } else { "terminal_usage_acknowledged" }))
+    let out = ca_empty_object()
+    let out = ca_set(out, "counter", tpe_str_value(if failure_present { TPE_TURN_FAILED_COUNTER } else { TPE_TURN_SETTLED_COUNTER }))
+    .Some(ca_set(out, "telemetry", telemetry))
+}
+
+pub fn turn_execution_verified_stop_value(document: std.json.Value) -> Option<std.json.Value> {
+    let turn_id_field = tpe_field(document, "turnID")
+    let turn_id_present = match turn_id_field {
+        .Some(.Str { value }) => true,
+        .Some(.Null) => false,
+        .Some(v) => !tpe_is_marker(v),
+        .None => false,
+    }
+    if !turn_id_present { return .Some(tpe_bool_value(false)) }
+    let turn = match tpe_field(document, "turn") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .Some(tpe_bool_value(false)) },
+    }
+    .Some(tpe_bool_value(has_verified_stop(turn)))
+}
+
+// ---------------------------------------------------------------------------
+// Permissions
+
+pub fn turn_execution_permission_ids_value(document: std.json.Value) -> Option<std.json.Value> {
+    let pending = match tpe_field(document, "pending") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let ids: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..pending.len() {
+        ids.push(tpe_field_or_marker(pending[i].clone(), "id"))
+    }
+    .Some(tpe_list(ids))
+}
+
+pub fn turn_execution_inspection_grant_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let turn_id = tpe_field(document, "turnID")
+    let has_apply = tpe_bool_field(document, "hasApply") ?? false
+    .Some(tpe_bool_value(tpe_opt_truthy(turn_id) && has_apply))
+}
+
+pub fn turn_execution_inspection_remaining_value(document: std.json.Value) -> Option<std.json.Value> {
+    let applied = match tpe_field(document, "applied") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let pending_length = tpe_number_field(document, "pendingLength") ?? applied.len().to_f64()
+    let count: u64 = if pending_length <= 0.0 { 0 } else { pending_length.to_u64() }
+    let indices: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..count {
+        let applied_value: std.json.Value = if i < applied.len() { applied[i].clone() } else { .Null }
+        if !tpe_truthy(applied_value) {
+            indices.push(tpe_num_value(i.to_f64()))
+        }
+    }
+    .Some(tpe_list(indices))
+}
+
+pub fn turn_execution_permission_notification_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let session_id = tpe_string_field(document, "sessionID") ?? ""
+    let request = match tpe_required_object(document, "request") { .Some(v) => v, .None => { return .None } }
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let request_id = tpe_string_field(request, "id") ?? ""
+    let notification_opt: Option<std.json.Value> = .None
+    match tpe_field(state, "permissionNotifications") {
+        .Some(map) => {
+            if map.is_object() {
+                notification_opt = tpe_object_member(map, request_id)
+            }
+        },
+        _ => {}
+    }
+    let skip = true
+    let notification: Option<std.json.Value> = match notification_opt {
+        .Some(value) => if tpe_truthy(value) && value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+    if !tpe_string_field_equals(state, "sessionID", session_id) {
+        skip = true
+    } else {
+        match notification {
+            .None => { skip = true },
+            .Some(value) => {
+                let same_session = tpe_string_field_equals(value, "sessionID", session_id)
+                let delivered = tpe_opt_truthy(tpe_field(value, "delivered"))
+                let next_attempt = tpe_field(value, "nextAttemptAt")
+                let early = match next_attempt {
+                    .Some(.Number { value: number }) => match number_as_f64(number) {
+                        .Some(at) => now < at,
+                        .None => false,
+                    },
+                    _ => false,
+                }
+                skip = !same_session || delivered || early
+            },
+        }
+    }
+    if skip {
+        let out = ca_set(ca_empty_object(), "action", tpe_str_value("skip"))
+        let out = ca_set(out, "update", .Null)
+        let out = ca_set(out, "event", .Null)
+        return .Some(ca_set(out, "updateDelivered", .Null))
+    }
+    let notification_value = match notification { .Some(v) => v, .None => ca_empty_object() }
+    let attempts_raw = tpe_number_or(tpe_field(notification_value, "attempts"), 0.0)
+    let attempts = tpe_cap_upper(attempts_raw + 1.0, TPE_DELIVERY_RETRY_MAX_ATTEMPTS)
+    let delay = tpe_delivery_delay(attempts)
+    let update = ca_set(ca_empty_object(), "attempts", tpe_num_value(attempts))
+    let update = ca_set(update, "nextAttemptAt", tpe_num_value(now + delay))
+    let event = ca_set(ca_empty_object(), "type", tpe_str_value("permission"))
+    let event = ca_set(event, "requestID", tpe_field_or_marker(request, "id"))
+    let event = ca_set(event, "action", tpe_field_or_marker(request, "action"))
+    let event = ca_set(event, "resources", tpe_field_or_marker(request, "resources"))
+    let turn_id_field = tpe_field(document, "turnID")
+    let event = if tpe_opt_truthy(turn_id_field) {
+        ca_set(event, "turnID", tpe_field_or_marker(document, "turnID"))
+    } else { event }
+    let delivered = ca_set(ca_empty_object(), "delivered", tpe_bool_value(true))
+    let delivered = ca_set(delivered, "nextAttemptAt", tpe_num_value(0.0))
+    let out = ca_set(ca_empty_object(), "action", tpe_str_value("send"))
+    let out = ca_set(out, "update", update)
+    let out = ca_set(out, "event", event)
+    .Some(ca_set(out, "updateDelivered", delivered))
+}

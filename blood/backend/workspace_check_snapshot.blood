@@ -1,0 +1,369 @@
+namespace aboiteau.backend
+
+// Committed workspace snapshot validation from src/workspace-check-snapshot.ts.
+//
+// ABI exports (input is UTF-8 JSON; malformed UTF-8/JSON returns -2, an
+// output buffer that is too small returns -1, otherwise bytes written):
+//   workspace_check_tree_entries(input, out) -> JSON envelope
+//     input:  {"dataBase64": <str>, "oidLength": <40|64>}
+//     value:  [{"mode":<str>,"name":<str>,"oid":<str>}, ...]
+//   parse_workspace_check_snapshot_header(input, out) -> JSON envelope
+//     input:  <snapshot header JSON value>
+//     value:  {"schemaVersion":1,"mode":"committed_only",
+//               "worktreeChanges":"unverified","workspaceRepository":{...},
+//               "commit":<str>,"tree":<str>}
+//   verify_workspace_check_snapshot(input, out) -> JSON envelope
+//     input:  <snapshot JSON value>, or
+//             {"snapshot": <snapshot JSON value>, "regularFilesOnly"?: <bool>}
+//     value:  {"schemaVersion":1,"mode":"committed_only",
+//               "worktreeChanges":"unverified","workspaceRepository":{...},
+//               "commit":<str>,"tree":<str>,"objects":[...],"files":[...],
+//               "symlinks":[...],"canonicalJSON":<str>,"snapshotSHA256":<str>}
+//
+// Envelopes:
+//   success: {"ok":true,"code":"","error":"","value":<value>}
+//   failure: {"ok":false,"code":"INVALID_WORKSPACE_CHECK_SNAPSHOT",
+//             "error":"Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."}
+
+pub const WORKSPACE_BASE_CHECK_HEAD_PATH: str = "/workspace/checks/base/head"
+pub const WORKSPACE_BASE_CHECK_SNAPSHOT_PATH: str = "/workspace/checks/base/snapshot"
+
+pub const WORKSPACE_CHECK_SNAPSHOT_ERROR_CODE: str = "INVALID_WORKSPACE_CHECK_SNAPSHOT"
+pub const WORKSPACE_CHECK_SNAPSHOT_ERROR_MESSAGE: str = "Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."
+pub const WORKSPACE_CHECK_SNAPSHOT_CODE: str = "INVALID_WORKSPACE_CHECK_SNAPSHOT"
+pub const WORKSPACE_CHECK_SNAPSHOT_MESSAGE: str = "Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."
+
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS: u64 = 4096
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES: u64 = 2048
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES: u64 = 4194304
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES: u64 = 33554432
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES: u64 = 50331648
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_DEPTH: u64 = 32
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES: u64 = 240
+pub const WORKSPACE_CHECK_SNAPSHOT_MAX_BASE64_LENGTH: u64 = 5592408
+
+pub struct WorkspaceCheckTreeEntry {
+    mode: str
+    name: str
+    oid: str
+}
+
+pub struct WorkspaceCheckGitObjectOut {
+    oid: str
+    type: str
+    contentBase64: str
+}
+
+pub struct WorkspaceCheckSnapshotHeaderOut {
+    workspaceRepository: WorkspaceRepositoryBindingOut
+    commit: str
+    tree: str
+}
+
+pub struct WorkspaceCheckStagedFile {
+    path: str
+    mode: str
+    oid: str
+}
+
+pub struct WorkspaceCheckSymlinkOut {
+    path: str
+    target: str
+}
+
+pub struct WorkspaceCheckGraphNode {
+    kind: str
+    size: u64
+    data: Vec<u8>
+    contentBase64: str
+    linkBytes: Option<Vec<u8>>
+}
+
+pub struct WorkspaceCheckGraphState {
+    header: WorkspaceCheckSnapshotHeaderOut
+    objects: Vec<WorkspaceCheckGitObjectOut>
+    nodes: Map<str, WorkspaceCheckGraphNode>
+    total: u64
+}
+
+pub struct WorkspaceCheckStagedTree {
+    files: Vec<WorkspaceCheckStagedFile>
+    symlinks: Vec<WorkspaceCheckSymlinkOut>
+}
+
+pub struct WorkspaceCheckVerifiedFileOut {
+    path: str
+    mode: str
+    contentBase64: str
+}
+
+pub struct WorkspaceCheckVerifiedSnapshotOut {
+    header: WorkspaceCheckSnapshotHeaderOut
+    objects: Vec<WorkspaceCheckGitObjectOut>
+    files: Vec<WorkspaceCheckVerifiedFileOut>
+    symlinks: Vec<WorkspaceCheckSymlinkOut>
+    canonicalJSON: str
+    snapshotSHA256: str
+}
+
+struct WorkspaceCheckSnapshotBytes {
+    text: str
+    data: Vec<u8>
+}
+
+struct WorkspaceCheckTreeState {
+    used: Set<str>
+    paths: Map<str, str>
+    active: Set<str>
+    files: Vec<WorkspaceCheckStagedFile>
+    symlinks: Vec<WorkspaceCheckSymlinkOut>
+    entries: u64
+    expandedBytes: u64
+    commitLength: u64
+}
+
+// ---------------------------------------------------------------------------
+// Envelopes
+
+pub fn workspace_check_snapshot_success_json(value_json: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"error\":\"\",\"value\":${value_json}}"
+}
+
+pub fn workspace_check_snapshot_failure_json() -> str {
+    "{\"ok\":false,\"code\":\"INVALID_WORKSPACE_CHECK_SNAPSHOT\",\"error\":\"Committed workspace snapshot is invalid, unsupported or exceeds inspection limits.\"}"
+}
+
+// ---------------------------------------------------------------------------
+// Basic predicates
+
+pub fn workspace_check_snapshot_oid_text(text: str, length: u64) -> bool {
+    if !workspace_check_oid_text(text) { return false }
+    if length > 0u64 && text.len() != length { return false }
+    true
+}
+
+pub fn workspace_check_tree_mode_valid(mode: str) -> bool {
+    mode == "40000" || mode == "100644" || mode == "100755" || mode == "120000"
+}
+
+priv fn snapshot_ascii_lower_equals(name: str, expected: str) -> bool {
+    if name.len() != expected.len() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let lower: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lower != expected.byte(i) { return false }
+    }
+    true
+}
+
+priv fn snapshot_forbidden_byte(c: u8) -> bool {
+    c <= 31u8 || c == 127u8 || c == '\\' || c == '/' || c == ':'
+}
+
+pub fn workspace_check_tree_name_valid(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if snapshot_forbidden_byte(c) { return false }
+    }
+    if snapshot_ascii_lower_equals(name, ".git") { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Raw tree parsing
+
+priv fn snapshot_index_of(data: [u8], target: u8, from: u64) -> i64 {
+    if from >= data.len() { return -1 }
+    for i in from..data.len() {
+        if data[i] == target { return i.to_i64() }
+    }
+    -1
+}
+
+/// Raw tree framing shared by the bounded reader and complete graph verifier.
+pub fn workspace_check_tree_entries(data: [u8], oid_length: u64) -> Option<Vec<WorkspaceCheckTreeEntry>> {
+    if oid_length != 40u64 && oid_length != 64u64 { return .None }
+    let result: Vec<WorkspaceCheckTreeEntry> = []
+    let oid_bytes: u64 = oid_length / 2u64
+    let offset: u64 = 0
+    while offset < data.len() {
+        let space = snapshot_index_of(data, 32u8, offset)
+        let end_from: u64 = if space < 0 { 0u64 } else { (space + 1).to_u64() }
+        let end = snapshot_index_of(data, 0u8, end_from)
+        if space < offset.to_i64() || end < space ||
+            end + 1 + oid_bytes.to_i64() > data.len().to_i64() {
+            return .None
+        }
+        let mode_option: Option<str> = try {
+            .Some(std.text.from_utf8_slice(data[offset..space.to_u64()])?)
+        } catch { std.Malformed { .. } => .None }
+        let mode = match mode_option {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let name_option: Option<str> = try {
+            .Some(std.text.from_utf8_slice(data[(space + 1).to_u64()..end.to_u64()])?)
+        } catch { std.Malformed { .. } => .None }
+        let name = match name_option {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !workspace_check_tree_mode_valid(mode) || !workspace_check_tree_name_valid(name) {
+            return .None
+        }
+        let oid_start = (end + 1).to_u64()
+        let oid = std.enc.hex_str(data[oid_start..oid_start + oid_bytes])
+        result.push(WorkspaceCheckTreeEntry {
+            mode,
+            name,
+            oid,
+        })
+        if !snapshot_graph_entries(result.len().to_f64()) {
+            return .None
+        }
+        offset = oid_start + oid_bytes
+    }
+    .Some(result)
+}
+
+pub fn workspace_check_tree_entries_json(entries: Vec<WorkspaceCheckTreeEntry>) -> str {
+    let text: str = "["
+    for i in 0..entries.len() {
+        if i > 0u64 { text.push(",") }
+        text.push("{\"mode\":")
+        text.push(std.json.encode<str>(entries[i].mode.clone()))
+        text.push(",\"name\":")
+        text.push(std.json.encode<str>(entries[i].name.clone()))
+        text.push(",\"oid\":")
+        text.push(std.json.encode<str>(entries[i].oid.clone()))
+        text.push("}")
+    }
+    text.push("]")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Header parsing
+
+pub fn workspace_check_snapshot_header_fields(
+    root: std.json.Cursor,
+) -> Option<WorkspaceCheckSnapshotHeaderOut> {
+    let schema_version = match cursor_field(root, "schemaVersion") {
+        .Some(value) => match cursor_as_number(value) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if schema_version != 1.0 { return .None }
+    let mode = match cursor_field(root, "mode") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(v) => v,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if mode != "committed_only" { return .None }
+    let worktree = match cursor_field(root, "worktreeChanges") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(v) => v,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if worktree != "unverified" { return .None }
+    let repository_cursor = match cursor_field(root, "workspaceRepository") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let workspace_repository = match workspace_repository_parse_receipt_cursor(repository_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_commit = match workspace_repository.baseCommit {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let commit = match cursor_field(root, "commit") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(v) => if workspace_check_oid_text(v) { v } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let tree = match cursor_field(root, "tree") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(v) => if workspace_check_snapshot_oid_text(v, commit.len()) { v } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if base_commit.len() != commit.len() { return .None }
+    .Some(WorkspaceCheckSnapshotHeaderOut {
+        workspaceRepository: workspace_repository,
+        commit,
+        tree,
+    })
+}
+
+pub fn workspace_check_snapshot_header_cursor(
+    root: std.json.Cursor,
+) -> Option<WorkspaceCheckSnapshotHeaderOut> {
+    let header_keys: [str; 6] = ["schemaVersion", "mode", "worktreeChanges", "workspaceRepository", "commit", "tree"]
+    if !workspace_check_has_exact_fields(root, header_keys, []) { return .None }
+    workspace_check_snapshot_header_fields(root)
+}
+
+pub fn workspace_check_snapshot_header_json(header: WorkspaceCheckSnapshotHeaderOut) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"workspaceRepository\":"
+    text.push(workspace_repository_binding_json(header.workspaceRepository))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(header.commit.clone()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(header.tree.clone()))
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Git object digests and content decoding
+
+/// Git object identity: sha1/sha256 over "<type> <byteLength>\0<content>".
+pub fn workspace_check_object_digest(type_text: str, content: [u8], algorithm: str) -> Option<str> {
+    let normalized = std.text.ascii_lower_str(algorithm).replace("-", "")
+    if normalized != "sha1" && normalized != "sha256" { return .None }
+    let prefix: str = ""
+    prefix.push(type_text)
+    prefix.push(" ")
+    std.text.push_u64(mut prefix, content.len())
+    prefix.push("\0")
+    let buffer: Vec<u8> = []
+    buffer.push_str(prefix)
+    buffer.push_bytes(content)
+    if normalized == "sha1" {
+        let digest: [u8; 20] = std.crypto.sha1(buffer.view_of())
+        .Some(std.enc.hex_str(digest))
+    } else {
+        let digest: [u8; 32] = std.crypto.sha256(buffer.view_of())
+        .Some(std.enc.hex_str(digest))
+    }
+}
+
+priv fn workspace_check_snapshot_bytes(cursor: std.json.Cursor) -> Option<WorkspaceCheckSnapshotBytes> {
+    let text = match workspace_check_string_value(cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !snapshot_graph_encoded(utf16_length(text).to_f64()) { return .None }
+    let data: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)?
+    } catch { std.Malformed { .. } => { return .None } }
+    if !snapshot_graph_decoded(data.len().to_f64()) { return .None }
+    if std.enc.base64_str(data.view_of(), std.enc.Base64.Standard) != text { return .None }
+    .Some(WorkspaceCheckSnapshotBytes { text, data })
+}
+
+// ---------------------------------------------------------------------------
+// Graph construction

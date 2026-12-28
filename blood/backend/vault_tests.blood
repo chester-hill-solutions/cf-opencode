@@ -1,0 +1,34 @@
+namespace aboiteau.backend
+
+test "vault settings and seed resolve bound agents before reading mode" {
+    for seed in [0i32, 1] {
+        assert wasm_vault_route(seed, 1, 0, -1) == 0
+        assert wasm_vault_route(seed, 0, 0, -1) == 4
+        assert wasm_vault_route(seed, 0, 0, 0) == 1
+    }
+    assert wasm_vault_route(0, 0, 1, -1) == 1
+    assert wasm_vault_route(0, 0, 0, 1) == 3
+    assert wasm_vault_route(1, 0, 1, -1) == 4
+    assert wasm_vault_route(1, 0, 1, 1) == 2
+    assert wasm_vault_route(1, 0, 0, 1) == 2
+}
+
+test "vault config distinguishes empty and absent workspace from empty key" {
+    assert wasm_vault_configured(0, 1, 0) == 1
+    assert wasm_vault_configured(1, 1, 0) == 0
+    for master in [0i32, 1] {
+        assert wasm_vault_configured(master, 0, 0) == 0
+        assert wasm_vault_configured(master, 1, 1) == 1
+    }
+}
+
+test "vault namespace uses anchored settings grammar and tenancy errors" {
+    let out: [u8; 512] = [0; 512]
+    let n = wasm_vault_namespace(mut out)
+    let policy = auth_result(out, n)
+    assert policy.contains(r#"^tenant:([a-z0-9][a-z0-9_-]{0,63}):agent:([a-z0-9][a-z0-9_-]{0,63})$"#)
+    assert policy.contains(INVALID_AGENT_ID_ERROR)
+    assert policy.contains("strict tenancy refuses global settings")
+    let small: [u8; 1] = [0; 1]
+    assert wasm_vault_namespace(mut small) == -1
+}

@@ -1,6 +1,7 @@
 import { normalizeAgentName } from "./agent-name"
 import { nameSuggestions, suggestionAvailable } from "./agent-name-suggestion"
 import type { AuthActor } from "./auth-session"
+import { nameRoute, NameStep, type NameBody } from "./blood/api-agent-name-route"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import { changedRows, validAgentRef, type AgentRef, type TenancyDatabase } from "./tenancy"
@@ -9,79 +10,90 @@ import { DEFAULT_AGENT } from "./vault"
 
 type Actor = Extract<AuthActor, { kind: "session" }>
 const headers = { "cache-control": "private, no-store" }
-const error = (status: number, message: string) => Response.json({ error: message }, { status, headers })
-const denied = () => error(403, "Agent name access denied.")
-
-async function readBody(request: Request) {
-  const value = await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
-  return value
+function error(code: NameStep) {
+  const reply = nameRoute.error(code)
+  return Response.json({ error: reply.error }, { status: reply.status, headers })
 }
 
 function same(a: AgentRef, b: AgentRef) {
   return a.tenantID === b.tenantID && a.agentID === b.agentID
 }
 
-async function currentName(db: TenancyDatabase, actor: Actor, agent: AgentRef) {
+function scopeFor(actor: Actor, agent: AgentRef) {
   const home = actor.binding
-  if (!home || home.revokedAt !== null || home.userID !== actor.userID || home.sessionID !== actor.sessionID) return
-  // The caller has verified the selected grant. It never confers ownership.
-  const personal = same(home, agent)
-  if (!personal && !same(DEFAULT_AGENT, agent)) return
-  const row = await db.prepare(`SELECT a.name, t.owner_user_id FROM agents a
-    JOIN tenants t ON a.tenant_id = t.id JOIN "user" u ON u.id = ?3
-    WHERE t.id = ?1 AND a.id = ?2 AND u.email_verified = 1`)
-    .bind(agent.tenantID, agent.agentID, actor.userID).first<{ name: string; owner_user_id: string | null }>()
-  if (!row || (personal ? row.owner_user_id !== actor.userID : row.owner_user_id !== null)) return
-  return { name: row.name, canRename: personal }
+  return nameRoute.scope({
+    active: home?.revokedAt === null,
+    user: home?.userID === actor.userID,
+    session: home?.sessionID === actor.sessionID,
+    personal: !!home && same(home, agent),
+    fallback: same(DEFAULT_AGENT, agent),
+  })
 }
 
-async function rename(db: TenancyDatabase, actor: Actor, agent: AgentRef, body: object) {
-  if (Object.keys(body).length !== 2 || !("name" in body) || !("expectedName" in body) || typeof body.expectedName !== "string") {
-    return error(400, "Send the name and the previous name.")
-  }
-  const name = normalizeAgentName(body.name)
-  if (!name) return error(400, "Enter a valid agent name.")
+async function readBody(request: Request, action: NameBody) {
+  const value = await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
+  const object = !!value && typeof value === "object" && !Array.isArray(value)
+  const body = object ? value : {}
+  const expected = "expectedName" in body ? body.expectedName : undefined
+  const step = nameRoute.body(action, {
+    object, keys: Object.keys(body).length, name: "name" in body, expected: typeof expected === "string",
+  })
+  return { step, body, expected, input: "name" in body ? body.name : undefined }
+}
+
+async function nameView(env: Env, { agent, features }: Naming, name: string, canRename: boolean) {
+  return Response.json({
+    name, canRename, suggestionAvailable: canRename && features.nameSuggestions && await suggestionAvailable(env, agent),
+  }, { headers })
+}
+
+async function rename(db: TenancyDatabase, actor: Actor, workspace: Naming, data: { env: Env; input: unknown; expected: unknown }) {
+  const { agent } = workspace
+  const { env, input, expected } = data
+  const name = normalizeAgentName(input)
+  if (!name) return error(NameStep.Invalid)
   // Check both the owner and the original label in the same write as the rename.
   const result = await db.prepare(`UPDATE agents SET name = ?1
     WHERE tenant_id = ?2 AND id = ?3 AND name = ?4
       AND EXISTS (SELECT 1 FROM tenants t JOIN "user" u ON t.owner_user_id = u.id
         WHERE t.id = ?2 AND u.id = ?5 AND u.email_verified = 1)`)
-    .bind(name, agent.tenantID, agent.agentID, body.expectedName, actor.userID).run()
-  if (changedRows(result) !== 1) return error(409, "Agent name changed. Reload it before saving.")
-  return { name, canRename: true }
+    .bind(name, agent.tenantID, agent.agentID, expected, actor.userID).run()
+  const resultStep = nameRoute.written(changedRows(result))
+  return resultStep === NameStep.View ? nameView(env, workspace, name, true) : error(resultStep)
 }
 
-async function dispatch(request: Request, env: Env, actor: Actor, { agent, features }: Naming) {
+async function dispatch(request: Request, env: Env, actor: Actor, workspace: Naming) {
+  const { agent } = workspace
   const db = env.TENANCY
-  if (!db) return denied()
+  if (!db) return error(NameStep.Denied)
   const operation = request.method + " " + new URL(request.url).pathname
-  const suggestions = features.nameSuggestions
-  const current = await currentName(db, actor, agent)
-  if (!current) return denied()
-  const view = async (info: typeof current) => Response.json({
-    ...info, suggestionAvailable: info.canRename && suggestions && await suggestionAvailable(env, agent),
-  }, { headers })
-  if (operation === "GET /api/agent/name") return view(current)
-  if (!current.canRename) return denied()
-  if (operation === "GET /api/agent/name/suggest") return nameSuggestions(env, agent, "GET", {})
-  const body = await readBody(request)
-  if (!body) return error(400, "Send a JSON object.")
-  if (["POST /api/agent/name/suggest", "PUT /api/agent/name/suggest"].includes(operation)) return nameSuggestions(env, agent, request.method, body)
-  if (operation !== "PUT /api/agent/name") return error(400, "Unsupported name request.")
-  const result = await rename(db, actor, agent, body)
-  return result instanceof Response ? result : view(result)
+  const scope = scopeFor(actor, agent)
+  if (scope === NameStep.Denied) return error(scope)
+  const row = await db.prepare(`SELECT a.name, t.owner_user_id FROM agents a
+    JOIN tenants t ON a.tenant_id = t.id JOIN "user" u ON u.id = ?3
+    WHERE t.id = ?1 AND a.id = ?2 AND u.email_verified = 1`)
+    .bind(agent.tenantID, agent.agentID, actor.userID).first<{ name: string; owner_user_id: string | null }>()
+  if (!row) return error(NameStep.Denied)
+  const action = nameRoute.action(operation, scope, row.owner_user_id === actor.userID, row.owner_user_id === null)
+  if (action === NameStep.Denied) return error(action)
+  if (action === NameStep.View || action === NameStep.ReadOnly) return nameView(env, workspace, row.name, action === NameStep.View)
+  if (action === NameStep.Settings) return nameSuggestions(env, agent, "GET", {})
+
+  const { step, body, expected, input } = await readBody(request, action)
+  if (step === NameStep.Submit) return nameSuggestions(env, agent, request.method, body)
+  if (step !== NameStep.Rename) return error(step)
+  return rename(db, actor, workspace, { env, input, expected })
 }
 
 type Naming = Pick<WorkspaceRequest, "agent" | "features">
 
 /** Called only after workspace authorization verifies the session and selection epoch. */
 export async function agentNameRoute(request: Request, env: Env, actor: Actor, workspace: Naming): Promise<Response> {
-  if (!validAgentRef(workspace.agent)) return denied()
-  if (!workspace.features.nameSuggestions && new URL(request.url).pathname.endsWith("/suggest")) return denied()
+  if (!validAgentRef(workspace.agent)) return error(NameStep.Denied)
+  if (!workspace.features.nameSuggestions && new URL(request.url).pathname.endsWith("/suggest")) return error(NameStep.Denied)
   try {
     return await dispatch(request, env, actor, workspace)
   } catch {
-    return error(503, "Agent names are temporarily unavailable.")
+    return error(NameStep.Unavailable)
   }
 }

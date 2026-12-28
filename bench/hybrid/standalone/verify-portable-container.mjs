@@ -39,7 +39,7 @@ const SOURCE_MANIFEST_PATHS = [
   "scripts/standalone-workspace-lifecycle.ts",
   "scripts/standalone-workspace-ownership.ts",
   "scripts/importer-scope.ts",
-  "stow-workspace.ts",
+  "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts",
   "workspace-repository-import-stow.ts",
   "runtime/stow/s3-signing.ts",
   "runtime/stow/workspace.mjs",
@@ -52,7 +52,7 @@ const SOURCE_FILES = [
   "scripts/managed-workspace-routes.ts", "scripts/managed-stow.ts", "scripts/standalone-ledger-migration.ts", "scripts/standalone-ledger-owner.ts", "scripts/standalone-ledger-schema.ts", "scripts/standalone-state-lock.ts", "scripts/standalone-workspace-ledger.ts", "scripts/standalone-workspace-lifecycle.ts", "scripts/standalone-workspace-ownership.ts", "scripts/importer-scope.ts",
   "scripts/portability/packages.ts", "scripts/portability/matrix.json", "scripts/portability/runtime-guard.ts",
   "runtime/opencode/server.ts", "runtime/opencode/options.ts", "runtime/opencode/package.json", "runtime/opencode/bun.lock",
-  "stow-workspace.ts", "workspace-repository-import-stow.ts",
+  "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts", "workspace-repository-import-stow.ts",
   "bench/hybrid/standalone/portable-opencode-plugin.ts", "bench/hybrid/standalone/portable-opencode-verify.mjs",
   "bench/hybrid/standalone/portable-joined-accounting.ts", "bench/hybrid/standalone/portable-joined-hooks.mjs",
 ]

@@ -1,10 +1,8 @@
 import { recheckGitHubReviewSource, runGitHubReviewReport, type GitHubReviewReportOutcome, type GitHubReviewReportSource } from "../github-review-report"
-import { GitHubReviewAccounting, gitHubReviewPricing, gitHubReviewReserveCost, gitHubReviewUsageCost, type GitHubReviewProviderConfig } from "./github-review-accounting"
-import { GitHubReviewJournal, sameReviewScope, type PendingReview, type ReviewScope } from "./github-review-journal"
+import { GitHubReviewAccounting, gitHubReviewPricing, gitHubReviewUsageCost, type GitHubReviewProviderConfig, type GitHubReviewUsage } from "./github-review-accounting"
+import { GitHubReviewJournal, type PendingReview, type ReviewReceipt, type ReviewScope } from "./github-review-journal"
 import { reservationUSDForBound, type HoldPricing } from "../spend-catalog"
-
-const RETRY_MS = 30_000
-const SKIP_REASONS = new Set(["superseded", "base_changed", "draft", "closed", "missing-labels", "rule_or_scope_changed"])
+import { githubReviewRunnerBackend as backend } from "../blood/api-github-review-runner"
 
 export interface GitHubReviewRunnerOptions {
   conversationID: string
@@ -20,6 +18,16 @@ export interface GitHubReviewRunnerOptions {
 }
 
 type Admission = { reason?: string; recheck(source: GitHubReviewReportSource): Promise<string | undefined> }
+type ReviewReservation = NonNullable<PendingReview["reservation"]>
+function reviewPricing(reservation: ReviewReservation | undefined, config: GitHubReviewProviderConfig) {
+  return reservation?.pricing ?? gitHubReviewPricing(config)?.pricing
+}
+
+type ReservationPatch = { reservation: ReviewReservation }
+type MarkReceipt = { reservation: { id: string; date?: string }; source: GitHubReviewReportSource }
+type DispatchPatch = { phase: "dispatching"; reservation: ReviewReservation }
+type SettlingPatch = { phase: "settling"; finish: NonNullable<PendingReview["finish"]> }
+type QueuedPatch = { phase: "queued"; reservation: undefined }
 
 /** A remote call can only follow a durable dispatch marker. A recovered marker cannot send again. */
 export class GitHubReviewRunner {
@@ -33,14 +41,21 @@ export class GitHubReviewRunner {
 
   private async wakeAfter(done: boolean): Promise<{ rescheduleAt: number } | undefined> {
     const next = await this.options.journal.nextWake()
-    return next === undefined ? undefined : { rescheduleAt: done ? next : next + RETRY_MS }
+    const plan = backend.githubReviewRunnerWakeAfter({ done, next: next ?? null })
+    return plan.rescheduleAt === null ? undefined : { rescheduleAt: plan.rescheduleAt }
   }
 
   private async process(run: PendingReview): Promise<boolean> {
-    if (run.phase === "settling") return this.settle(run)
-    if (run.phase === "dispatching") return this.uncertain(run, "dispatch_recovered")
-    const config = run.reservation?.config ?? this.options.configuration()
-    if (!config) return this.finish(run, { kind: "blocked", reason: "admission_denied" }, "provider_not_configured")
+    const phase = backend.githubReviewRunnerProcessPhase({ run })
+    if (phase.action === "settle") return this.settle(run)
+    if (phase.action === "uncertain") return this.uncertain(run, phase.reason)
+    const reserved = backend.githubReviewRunnerReservedConfig<GitHubReviewProviderConfig>({ run })
+    const configuration = reserved.present ? null : this.options.configuration()
+    const gate = backend.githubReviewRunnerConfigGate<GitHubReviewProviderConfig>({
+      config: reserved.present ? reserved.config : configuration ?? null,
+    })
+    if (gate.action === "blocked") return this.finish(run, { kind: "blocked", reason: "admission_denied" }, "provider_not_configured")
+    const config = gate.config
     if (!await this.isCurrent(run)) return this.finish(run, { kind: "blocked", reason: "admission_denied" }, "rule_or_scope_changed")
 
     const intent = { conversationID: this.options.conversationID, task: run.rule.task, rule: run.rule, event: run.event }
@@ -57,40 +72,49 @@ export class GitHubReviewRunner {
 
   private async isCurrent(run: PendingReview): Promise<boolean> {
     const rule = (await this.options.journal.get()).rule
-    return Boolean(rule?.enabled && rule.ruleID === run.rule.ruleID && rule.revision === run.rule.revision &&
-      sameReviewScope(await this.options.scope(), run.rule.scope))
+    if (!backend.githubReviewRunnerRuleCurrent({ rule: rule ?? null, run })) return false
+    return backend.githubReviewRunnerScopeCurrent({ scope: (await this.options.scope()) ?? null, run })
   }
 
   private async admit(run: PendingReview, config: GitHubReviewProviderConfig, source: GitHubReviewReportSource, admission: Admission): Promise<boolean> {
-    const pricing = run.reservation?.pricing ?? gitHubReviewPricing(config)?.pricing
+    const pricing = reviewPricing(run.reservation, config)
     if (!pricing) {
       admission.reason = "price_unknown"
       return false
     }
     const active = await this.options.lock(async () => {
       if (!await this.isCurrent(run)) return undefined
-      const reservation = run.reservation
-        ? { ...run.reservation, pricing: run.reservation.pricing ?? pricing }
-        : { config, costUSD: gitHubReviewReserveCost(config), pricing }
-      return this.options.journal.update(run.runID, { phase: "reserving", reservation })
+      const plan = backend.githubReviewRunnerAdmitPlan<{ phase: "reserving"; reservation: ReviewReservation }>({ run, config })
+      const reservation = { ...plan.patch.reservation, pricing }
+      if (!run.reservation) reservation.costUSD = reservationUSDForBound(pricing.worstCaseUSD)
+      return this.options.journal.update(run.runID, { ...plan.patch, reservation })
     })
-    if (!active?.reservation) {
+    if (!active) {
       admission.reason = "rule_or_scope_changed"
       return false
     }
-    const reserved = await this.reserveReview(active.runID, active.reservation, active.reservation.pricing ?? pricing)
-    if (reserved.kind === "retry") throw new Error("GitHub review reservation acknowledgement unavailable")
-    if (reserved.kind === "denied") {
-      admission.reason = "budget_denied"
-      await this.options.journal.update(active.runID, { phase: "queued", reservation: undefined })
+    const gate = backend.githubReviewRunnerAdmissionGate({ active })
+    if (gate.action === "changed") {
+      admission.reason = gate.reason
       return false
     }
-    return this.markDispatch(active, { ...reserved.reservation, date: reserved.date }, source, admission)
+    if (!active.reservation) return false
+    const result = await this.reserveReview(gate.runID, active.reservation, pricing)
+    const decision = backend.githubReviewRunnerReservePlan<QueuedPatch, ReviewReservation>({
+      active: result.kind === "granted" ? { ...active, reservation: result.reservation } : active, result,
+    })
+    if (decision.action === "error") throw new Error(decision.error)
+    if (decision.action === "denied") {
+      admission.reason = decision.reason
+      await this.options.journal.update(active.runID, decision.patch)
+      return false
+    }
+    return this.markDispatch(active, decision.reservation, source, admission)
   }
 
-  private async markDispatch(run: PendingReview, reservation: NonNullable<PendingReview["reservation"]>, source: GitHubReviewReportSource, admission: Admission): Promise<boolean> {
-    const receipt = { reservation: { id: run.runID, date: reservation.date }, source }
-    await this.options.journal.update(run.runID, { reservation }, receipt)
+  private async markDispatch(run: PendingReview, reservation: ReviewReservation, source: GitHubReviewReportSource, admission: Admission): Promise<boolean> {
+    const mark = backend.githubReviewRunnerMarkReceiptPlan<ReservationPatch, MarkReceipt>({ run, reservation, source })
+    await this.options.journal.update(run.runID, mark.patch, mark.receipt)
     admission.reason = await admission.recheck(source)
     if (admission.reason) return false
     return this.options.lock(async () => {
@@ -98,20 +122,21 @@ export class GitHubReviewRunner {
         admission.reason = "rule_or_scope_changed"
         return false
       }
-      await this.options.journal.update(run.runID, {
-        phase: "dispatching", reservation: { ...reservation, dispatchedDate: new Date(this.options.now()).toISOString().slice(0, 10) },
-      }, { ...receipt, status: "running" })
+      const today = new Date(this.options.now()).toISOString().slice(0, 10)
+      const plan = backend.githubReviewRunnerDispatchUpdatePlan<DispatchPatch, Partial<ReviewReceipt>>({
+        reservation, receipt: mark.receipt, today,
+      })
+      await this.options.journal.update(run.runID, plan.patch, plan.receipt)
       return true
     })
   }
 
   private async finish(run: PendingReview, outcome: GitHubReviewReportOutcome, reason?: string): Promise<boolean> {
     const current = await this.options.journal.head()
-    if (current?.runID !== run.runID) return true
-    if (outcome.kind === "unreported" && !outcome.usage && outcome.reason !== "provider_not_contacted") {
-      return this.uncertain(current, outcome.reason)
-    }
-    const staged = await this.options.journal.update(run.runID, { phase: "settling", finish: { outcome, reason } }, { status: "settling" })
+    const plan = backend.githubReviewRunnerFinishPlan<SettlingPatch, { status: "settling" }>({ current: current ?? null, run, outcome, reason })
+    if (plan.action === "noop") return true
+    if (plan.action === "uncertain") return this.uncertain(current ?? run, plan.reason)
+    const staged = await this.options.journal.update(run.runID, plan.patch, plan.receipt)
     return this.settle(staged)
   }
 
@@ -122,16 +147,13 @@ export class GitHubReviewRunner {
 
   private async settle(run: PendingReview): Promise<boolean> {
     const { journal } = this.options
-    const finish = run.finish
-    if (!finish) throw new Error("GitHub review settlement has no stored result")
-    if (!await this.settleReservation(run, finish.outcome)) return false
-    const { outcome } = finish
-    if (outcome.kind === "reported") {
-      await journal.finish(run.runID, "completed", undefined, outcome.report)
+    const plan = backend.githubReviewRunnerSettlePlan<GitHubReviewReportOutcome>({ finish: run.finish ?? null })
+    if (plan.action === "error") throw new Error(plan.error)
+    if (!await this.settleReservation(run, plan.outcome)) return false
+    if (plan.status === "completed") {
+      await journal.finish(run.runID, "completed", undefined, plan.report)
     } else {
-      const reason = finish.reason ?? outcome.reason
-      const skipped = SKIP_REASONS.has(reason) || reason.startsWith("wrong-")
-      await journal.finish(run.runID, skipped ? "skipped" : "blocked", reason)
+      await journal.finish(run.runID, plan.status, plan.reason)
     }
     return true
   }
@@ -142,10 +164,10 @@ export class GitHubReviewRunner {
   // the rounded catalog bound and persists it before retrying once.
   private async reserveReview(
     runID: string,
-    reservation: NonNullable<PendingReview["reservation"]>,
+    reservation: ReviewReservation,
     pricing: HoldPricing,
   ): Promise<
-    { kind: "granted"; date: string; reservation: NonNullable<PendingReview["reservation"]> }
+    { kind: "granted"; date: string; reservation: ReviewReservation }
     | { kind: "denied" } | { kind: "retry" }
   > {
     const prepared = { ...reservation, pricing }
@@ -162,41 +184,41 @@ export class GitHubReviewRunner {
 
   private reserveOutcome(
     result: { kind: "granted"; date: string } | { kind: "denied" } | { kind: "invalid_pricing" } | { kind: "retry" },
-    reservation: NonNullable<PendingReview["reservation"]>,
-  ): { kind: "granted"; date: string; reservation: NonNullable<PendingReview["reservation"]> }
+    reservation: ReviewReservation,
+  ): { kind: "granted"; date: string; reservation: ReviewReservation }
     | { kind: "denied" } | { kind: "retry" } {
     if (result.kind === "granted") return { kind: "granted", date: result.date, reservation }
     if (result.kind === "denied") return { kind: "denied" }
     return { kind: "retry" }
   }
 
-  private async reservationDate(run: PendingReview, reservation: NonNullable<PendingReview["reservation"]>): Promise<
-    { kind: "ready"; date: string } | { kind: "retry" } | { kind: "denied" }
-  > {
-    if (reservation.date) return { kind: "ready", date: reservation.date }
-    const pricing = reservation.pricing ?? gitHubReviewPricing(reservation.config)?.pricing
-    if (!pricing) return { kind: "retry" }
-    const recovered = await this.reserveReview(run.runID, reservation, pricing)
-    if (recovered.kind === "retry") return { kind: "retry" }
-    if (recovered.kind === "denied") return { kind: "denied" }
-    await this.options.journal.update(run.runID, { reservation: { ...recovered.reservation, date: recovered.date } })
-    return { kind: "ready", date: recovered.date }
-  }
-
-  private async settledDate(run: PendingReview, outcome: GitHubReviewReportOutcome, reservation: NonNullable<PendingReview["reservation"]>): Promise<boolean> {
-    if (outcome.kind === "blocked" || !outcome.usage) return true
-    const cost = gitHubReviewUsageCost(reservation.config, outcome.usage)
-    if (!reservation.dispatchedDate) return false
-    return this.options.accounting.record(run.runID, reservation.dispatchedDate, cost)
+  private async recoverReservation(runID: string, reservation: ReviewReservation) {
+    const pricing = reviewPricing(reservation, reservation.config)
+    if (!pricing) return { action: "abort" as const }
+    const result = await this.reserveReview(runID, reservation, pricing)
+    return backend.githubReviewRunnerRecoveryPlan<ReservationPatch>({
+      reservation: result.kind === "granted" ? result.reservation : reservation, result,
+    })
   }
 
   private async settleReservation(run: PendingReview, outcome: GitHubReviewReportOutcome): Promise<boolean> {
-    const reservation = run.reservation
-    if (!reservation) return true
-    const state = await this.reservationDate(run, reservation)
-    if (state.kind === "retry") return false
-    if (state.kind === "denied") return true
-    if (!await this.settledDate(run, outcome, reservation)) return false
-    return this.options.accounting.release(run.runID, state.date)
+    const { accounting, journal } = this.options
+    const plan = backend.githubReviewRunnerSettlementPlan<ReviewReservation, GitHubReviewUsage>({
+      reservation: run.reservation ?? null, outcome,
+    })
+    if (plan.action === "done") return true
+    let date = plan.date
+    if (plan.needsRecovery) {
+      const decision = await this.recoverReservation(run.runID, plan.reservation)
+      if (decision.action === "abort") return false
+      if (decision.action === "done") return true
+      date = decision.date
+      await journal.update(run.runID, decision.patch)
+    }
+    if (plan.needsRecord) {
+      const cost = gitHubReviewUsageCost(plan.reservation.config, plan.usage)
+      if (!plan.recordReady || !await accounting.record(run.runID, plan.recordDate, cost)) return false
+    }
+    return accounting.release(run.runID, date)
   }
 }

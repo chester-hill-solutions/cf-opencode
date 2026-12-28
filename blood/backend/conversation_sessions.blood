@@ -1,0 +1,451 @@
+namespace aboiteau.backend
+
+// Pure conversation session lifecycle decisions from src/conversation/sessions.ts
+// and model-reference parsing from src/env.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   conversation_session_parse_model_ref  {"ref": str|null} -> ModelRef|null
+//   conversation_session_model_plan       {"model": str|null} -> {"kind":"none"}
+//        | {"kind":"requested","ref":str} | {"kind":"switch","model":ModelRef}
+//   conversation_session_model_matches    {"actual": ModelRef|null, "requested": ModelRef} -> bool
+//   conversation_session_model_listed     {"model": ModelRef, "models": [any]} -> bool
+//   conversation_session_title            {"text": str} -> JSON string
+//   conversation_session_not_found        {"isError":bool,"name":str|null,
+//        "hasSessionID":bool,"sessionID":any,"target":str} -> bool
+//   conversation_session_baseline         {"messages": any} -> {"kind":"invalid"}
+//        | {"kind":"ok","id":str|null}
+//   conversation_session_retention_ok     {"eventPersistence":any,
+//        "generation":any,"eventPersistenceGeneration":any} -> bool
+//   conversation_session_reset            {"sessionID":any} -> {"reset":bool,
+//        "ops":[{"key":str,"value":any,"clear":bool}]}
+
+priv fn cses_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn cses_string(document: std.json.Value, key: str) -> Option<str> {
+    match cses_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+struct CsesModelRef {
+    provider: str
+    id: str
+    variant: Option<str>
+}
+
+priv fn cses_parse_model_text(text: str) -> Option<CsesModelRef> {
+    if text.len() == 0 { return .None }
+    let first_hash: Option<u64> = .None
+    let second_hash: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == '#' {
+            if first_hash is .None {
+                first_hash = .Some(i)
+            } else {
+                second_hash = .Some(i)
+                break
+            }
+        }
+    }
+    let model_part: str = match first_hash {
+        .None => text,
+        .Some(hash) => text[0..hash],
+    }
+    let variant: Option<str> = match first_hash {
+        .None => .None,
+        .Some(hash) => {
+            let end: u64 = match second_hash {
+                .Some(found) => found,
+                .None => text.len(),
+            }
+            let raw = text[hash + 1..end].clone()
+            if raw.len() > 0 { .Some(raw) } else { .None }
+        }
+    }
+    let slash: i64 = -1
+    for i in 0..model_part.len() {
+        if model_part.byte(i) == '/' {
+            slash = i.to_i64()
+            break
+        }
+    }
+    if slash <= 0 || slash == model_part.len().to_i64() - 1 { return .None }
+    let cut = slash.to_u64()
+    .Some(CsesModelRef {
+        provider: model_part[0..cut].clone(),
+        id: model_part[cut + 1..model_part.len()].clone(),
+        variant,
+    })
+}
+
+priv fn cses_model_ref_json(model: CsesModelRef) -> str {
+    let o = std.json.object()
+    o.push("providerID", .Str { value: model.provider.clone() })
+    o.push("id", .Str { value: model.id.clone() })
+    match model.variant {
+        .Some(variant) => if variant.len() > 0 {
+            o.push("variant", .Str { value: variant.clone() })
+        },
+        .None => {}
+    }
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn cses_array_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let buffer: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { buffer.push(items[i].clone()) }
+    .List { items: buffer }
+}
+
+priv fn cses_model_field(object: std.json.Value, key: str) -> Option<str> {
+    cses_string(object, key)
+}
+
+pub fn conversation_session_parse_model_ref_value(document: std.json.Value) -> str {
+    let raw = cses_field(document, "ref") ?? .Null
+    match raw {
+        .Str { value } => match cses_parse_model_text(value) {
+            .Some(model) => cses_model_ref_json(model),
+            .None => "null",
+        },
+        _ => "null",
+    }
+}
+
+pub fn conversation_session_model_plan_value(document: std.json.Value) -> str {
+    let raw = cses_string(document, "model") ?? ""
+    match cses_parse_model_text(raw) {
+        .None => r#"{"kind":"none"}"#,
+        .Some(model) => match model.variant {
+            .Some(_) => "{\"kind\":\"requested\",\"ref\":${std.json.encode<str>(raw)}}",
+            .None => "{\"kind\":\"switch\",\"model\":${cses_model_ref_json(model)}}",
+        },
+    }
+}
+
+pub fn conversation_session_model_matches_value(document: std.json.Value) -> bool {
+    let requested = match cses_field(document, "requested") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let req_provider = match cses_model_field(requested, "providerID") { .Some(v) => v, .None => { return false } }
+    let req_id = match cses_model_field(requested, "id") { .Some(v) => v, .None => { return false } }
+    let actual = match cses_field(document, "actual") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !actual.is_object() { return false }
+    let act_provider = match cses_model_field(actual, "providerID") { .Some(v) => v, .None => { return false } }
+    let act_id = match cses_model_field(actual, "id") { .Some(v) => v, .None => { return false } }
+    if act_provider != req_provider || act_id != req_id { return false }
+    let req_variant = cses_field(requested, "variant") ?? .Null
+    if !json_truthy(req_variant) { return true }
+    let variant_text = match req_variant {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    let actual_model = match cses_field(document, "actual") { .Some(v) => v, .None => { return false } }
+    match cses_model_field(actual_model, "variant") {
+        .Some(v) => v == variant_text,
+        .None => false,
+    }
+}
+
+pub fn conversation_session_model_listed_value(document: std.json.Value) -> bool {
+    let model = match cses_field(document, "model") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !model.is_object() { return false }
+    let provider = match cses_model_field(model, "providerID") { .Some(v) => v, .None => { return false } }
+    let id = match cses_model_field(model, "id") { .Some(v) => v, .None => { return false } }
+    let models = match cses_field(document, "models") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    let listed: Option<std.json.Value> = .None
+    for i in 0..models.len() {
+        let item = models[i]
+        if !item.is_object() { continue }
+        let item_provider = cses_model_field(item, "providerID") ?? ""
+        let item_id = cses_model_field(item, "id") ?? ""
+        if item_provider == provider && item_id == id {
+            listed = .Some(models[i].clone())
+            break
+        }
+    }
+    let entry = match listed {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let enabled = match cses_field(entry, "enabled") {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+    if !enabled { return false }
+    match cses_field(entry, "type") {
+        .Some(v) => if json_truthy(v) {
+            match v {
+                .Str { value } => if value != "chat" { return false },
+                _ => { return false }
+            }
+        },
+        .None => {}
+    }
+    let variant = cses_field(model, "variant") ?? .Null
+    if !json_truthy(variant) { return true }
+    let wanted = match variant {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    let variants = match cses_field(entry, "variants") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    for i in 0..variants.len() {
+        let candidate = variants[i]
+        if !candidate.is_object() { continue }
+        if (cses_model_field(candidate, "id") ?? "") == wanted { return true }
+    }
+    false
+}
+
+priv fn cses_hex4(value: u32) -> str {
+    let out: str = ""
+    for shift in 0..4u32 {
+        let nibble = (value >> ((3u32 - shift) * 4u32)) & 15u32
+        out.push_scalar(std.enc.hex_digit_lower(nibble.to_u64()).to_u32())
+    }
+    out
+}
+
+pub fn conversation_session_title_value(text: str) -> str {
+    let collapsed: str = ""
+    let pending_space = false
+    for c in text.chars() {
+        if is_js_whitespace(c) {
+            if !pending_space {
+                collapsed.push(" ")
+                pending_space = true
+            }
+        } else {
+            collapsed.push_scalar(c)
+            pending_space = false
+        }
+    }
+    let units: u64 = 0
+    let at: u64 = 0
+    let end: u64 = 0
+    let split_high: u32 = 0
+    while at < collapsed.len() {
+        let decoded = std.text.decode_char(collapsed, at)
+        let width: u64 = if decoded.c > 0xFFFF { 2 } else { 1 }
+        if units + width > 80 {
+            if width == 2 && units == 79 {
+                split_high = 0xD800 + ((decoded.c - 0x10000) >> 10)
+            }
+            break
+        }
+        units += width
+        at += decoded.len
+        end = at
+    }
+    let prefix = collapsed[0..end]
+    let encoded = std.json.encode<str>(prefix)
+    if split_high == 0 { return encoded }
+    let body = encoded[0..encoded.len() - 1]
+    "${body}\\u${cses_hex4(split_high)}\""
+}
+
+pub fn conversation_session_not_found_value(document: std.json.Value) -> bool {
+    let is_error = match cses_field(document, "isError") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if !is_error { return false }
+    let name = cses_string(document, "name") ?? ""
+    if name != "SessionNotFoundError" { return false }
+    let has_session = match cses_field(document, "hasSessionID") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if !has_session { return false }
+    let target = match cses_string(document, "target") { .Some(v) => v, .None => { return false } }
+    let candidate = match cses_string(document, "sessionID") { .Some(v) => v, .None => { return false } }
+    candidate == target
+}
+
+pub fn conversation_session_baseline_value(document: std.json.Value) -> str {
+    let messages = match cses_field(document, "messages") {
+        .Some(.List { items }) => items,
+        _ => { return r#"{"kind":"invalid"}"# },
+    }
+    let index = messages.len()
+    while index > 0 {
+        index -= 1
+        let message = messages[index]
+        if !message.is_object() { continue }
+        let kind = cses_string(message, "type") ?? ""
+        if kind != "assistant" { continue }
+        match cses_string(message, "id") {
+            .Some(id) => if id.len() > 0 {
+                return "{\"kind\":\"ok\",\"id\":${std.json.encode<str>(id)}}"
+            },
+            .None => {}
+        }
+    }
+    r#"{"kind":"ok","id":null}"#
+}
+
+pub fn conversation_session_retention_ok_value(document: std.json.Value) -> bool {
+    match cses_field(document, "eventPersistence") {
+        .Some(.Bool { value: true }) => {},
+        _ => { return false },
+    }
+    let generation = match cses_string(document, "generation") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    if generation.len() == 0 { return false }
+    let proven = match cses_string(document, "eventPersistenceGeneration") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    proven == generation
+}
+
+priv fn cses_reset_op(key: str, value: std.json.Value, clear: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("key", .Str { value: key.clone() })
+    o.push("value", value)
+    o.push("clear", .Bool { value: clear })
+    o.finish()
+}
+
+pub fn conversation_session_reset_value(document: std.json.Value) -> str {
+    let session_raw = cses_field(document, "sessionID") ?? .Null
+    if !json_truthy(session_raw) {
+        return r#"{"reset":false,"ops":[]}"#
+    }
+    let ops: Vec<std.json.Value> = []
+    ops.push(cses_reset_op("pending", std.json.object().finish(), false))
+    ops.push(cses_reset_op("permissionNotifications", .Null, true))
+    ops.push(cses_reset_op("announcedForms", .List { items: std.buf.new<std.json.Value>() }, false))
+    ops.push(cses_reset_op("turnBaseline", .Null, true))
+    ops.push(cses_reset_op("lastReply", .Null, true))
+    ops.push(cses_reset_op("lastSlackReply", .Null, true))
+    ops.push(cses_reset_op("reportedError", .Null, true))
+    ops.push(cses_reset_op("usage", .Null, true))
+    ops.push(cses_reset_op("usageCursor", .Null, true))
+    ops.push(cses_reset_op("usageTerminal", .Null, true))
+    ops.push(cses_reset_op("usageExecution", .Null, true))
+    ops.push(cses_reset_op("usageError", .Null, true))
+    let o = std.json.object()
+    o.push("reset", .Bool { value: true })
+    o.push("ops", cses_array_value(ops))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+pub fn conversation_session_parse_model_ref_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(conversation_session_parse_model_ref_value(document), mut out)
+}
+
+pub fn conversation_session_model_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(conversation_session_model_plan_value(document), mut out)
+}
+
+pub fn conversation_session_model_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(if conversation_session_model_matches_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn conversation_session_model_listed_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(if conversation_session_model_listed_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn conversation_session_title_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let text = match cses_string(document, "text") { .Some(v) => v, .None => { return -2 } }
+    write_text(conversation_session_title_value(text), mut out)
+}
+
+pub fn conversation_session_not_found_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(if conversation_session_not_found_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn conversation_session_baseline_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(conversation_session_baseline_value(document), mut out)
+}
+
+pub fn conversation_session_retention_ok_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(if conversation_session_retention_ok_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn conversation_session_reset_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(conversation_session_reset_value(document), mut out)
+}
+
+@export("conversation_session_parse_model_ref")
+pub fn wasm_conversation_session_parse_model_ref(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_parse_model_ref_abi(input, mut out)
+}
+
+@export("conversation_session_model_plan")
+pub fn wasm_conversation_session_model_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_model_plan_abi(input, mut out)
+}
+
+@export("conversation_session_model_matches")
+pub fn wasm_conversation_session_model_matches(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_model_matches_abi(input, mut out)
+}
+
+@export("conversation_session_model_listed")
+pub fn wasm_conversation_session_model_listed(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_model_listed_abi(input, mut out)
+}
+
+@export("conversation_session_title")
+pub fn wasm_conversation_session_title(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_title_abi(input, mut out)
+}
+
+@export("conversation_session_not_found")
+pub fn wasm_conversation_session_not_found(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_not_found_abi(input, mut out)
+}
+
+@export("conversation_session_baseline")
+pub fn wasm_conversation_session_baseline(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_baseline_abi(input, mut out)
+}
+
+@export("conversation_session_retention_ok")
+pub fn wasm_conversation_session_retention_ok(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_retention_ok_abi(input, mut out)
+}
+
+@export("conversation_session_reset")
+pub fn wasm_conversation_session_reset(input: [u8], mut out: [u8]) -> i32 {
+    conversation_session_reset_abi(input, mut out)
+}

@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+/// Parse an unsigned 0x/0o/0b integer the way JavaScript's Number() does.
+priv fn parse_radix(text: str) -> Option<f64> {
+    if text.len() < 3 { return .None }
+    let marker = text.byte(1)
+    let base: u64 = if marker == 'x' || marker == 'X' { 16 }
+        else if marker == 'o' || marker == 'O' { 8 }
+        else if marker == 'b' || marker == 'B' { 2 }
+        else { return .None }
+    let acc: f64 = 0.0
+    for i in 2..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u64() }
+            else { return .None }
+        if digit >= base { return .None }
+        acc = acc * base.to_f64() + digit.to_f64()
+    }
+    .Some(acc)
+}
+
+/// JavaScript's Number() for the numeric subset Retry-After values use.
+pub fn parse_number(text: str) -> Option<f64> {
+    let s = text.trim()
+    if s.len() == 0 { return .None }
+    if s.byte(0) == '0' && s.len() >= 2 {
+        let marker = s.byte(1)
+        if marker == 'x' || marker == 'X' || marker == 'o' || marker == 'O' || marker == 'b' || marker == 'B' {
+            return parse_radix(s)
+        }
+    }
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Parse a Retry-After header text into seconds, bounded.
+pub fn retry_after_seconds(text: str, max: f64) -> f64 {
+    let parsed = match parse_number(text) { .Some(n) => n, .None => { return 1.0 } }
+    if !std.f64.is_finite(parsed) || parsed < 0.0 { return 1.0 }
+    if parsed < max { parsed } else { max }
+}
+
+@export("retry_after_seconds")
+pub fn wasm_retry_after_seconds(value: [u8], max: f64) -> f64 {
+    let text = match read_text(value) { .Some(t) => t, .None => { return 1.0 } }
+    retry_after_seconds(text, max)
+}

@@ -1,3 +1,4 @@
+import { dailyHeadroom } from "../src/blood/api-objective-authority"
 import { describe, expect, test } from "bun:test"
 import { branchScope } from "../src/branch-grant"
 import { decideObjectiveAuthority as decide, type ObjectiveAuthorityInput, type ObjectiveGrant } from "../src/objective-authority"
@@ -84,6 +85,42 @@ describe("objective authority", () => {
     expect(await decide(x)).toMatchObject({ decision: "deny", reason })
   })
 
+  test("checks the unique matching slot before parsing and preserves denial precedence", async () => {
+    const x = await fixture()
+    const selected = target(x)
+    const sibling = { ...structuredClone(selected), slot: "consumer" }
+    sibling.selection.repository = ""
+    x.scope.branches.unshift(sibling)
+    const allowed = await decide(x)
+    expect(allowed.decision).toBe("allow")
+    x.budget.requestedUSD = 1
+    expect((await decide(x)).reason).toBe("budget_exhausted")
+    selected.selection.repository = ""
+    x.scope.branches.push(selected)
+    expect(await decide(x)).toEqual({ ...allowed, decision: "deny", reason: "slot_denied" })
+    x.scope.branches.pop()
+    const key = selected.key
+    selected.key = "other"
+    expect((await decide(x)).reason).toBe("actor_mismatch")
+    x.parent.revoked = true
+    expect((await decide(x)).reason).toBe("parent_revoked")
+    selected.key = key
+    expect(await decide(x)).toEqual({ decision: "deny", reason: "invalid_input", fingerprint: null, policyRevision: null })
+  })
+
+  test("expiry precedes resource and slot failures; projection still runs first", async () => {
+    const x = await fixture()
+    x.scope.expiresAt = new Date(now).toISOString()
+    x.scope.baseBranch = "other"
+    target(x).slot = "consumer"
+    expect((await decide(x)).reason).toBe("branch_expired")
+    x.scope.expiresAt = new Date(now + 1).toISOString()
+    expect((await decide(x)).reason).toBe("resource_mismatch")
+    x.scope.expiresAt = new Date(now).toISOString()
+    delete target(x).selection.expectedBaseCommit
+    expect((await decide(x)).reason).toBe("invalid_input")
+  })
+
   test("S1 local claim and S7 fresh recovery give deterministic credential-free evidence", async () => {
     const x = await fixture()
     x.parent.budgetUSD = x.grant.budgetUSD = 0
@@ -124,5 +161,25 @@ describe("objective authority", () => {
     x.intent.operation = "cancel"
     x.budget = { spentUSD: 1, reservedUSD: 1, requestedUSD: 0 }
     expect((await decide(x)).decision).toBe("allow")
+  })
+})
+
+describe("live objective spending limits", () => {
+  const today = new Date().toISOString().slice(0, 10)
+  const totals = { date: today, admittedUSD: 0.1, historicalUsageUnreconciled: false }
+  test("matches reservation rounding and checks reconciliation even without a cap", () => {
+    expect(dailyHeadroom({ dailyBudgetUSD: 0.3 }, totals, 0.2)).toBeUndefined()
+    expect(dailyHeadroom({ dailyBudgetUSD: 0.3 }, totals, 0.201)).toBe("budget_exhausted")
+    expect(dailyHeadroom({ dailyBudgetUSD: 0 }, totals, 100)).toBeUndefined()
+    for (const change of [{ date: "yesterday" }, { admittedUSD: Infinity }, { admittedUSD: -1 },
+      { historicalUsageUnreconciled: true }, { historicalUsageUnreconciled: undefined }]) {
+      expect(dailyHeadroom({ dailyBudgetUSD: 0 }, { ...totals, ...change }, 1)).toBe("budget_unavailable")
+    }
+  })
+  test("invalid daily caps short-circuit usage getters", () => {
+    const trap = { get date() { throw new Error("unexpected usage read") } }
+    for (const dailyBudgetUSD of [NaN, Infinity, -1, "1", true, null, undefined]) {
+      expect(dailyHeadroom({ dailyBudgetUSD }, trap, 1)).toBe("budget_unavailable")
+    }
   })
 })

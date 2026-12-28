@@ -1,6 +1,8 @@
 import { Field, FieldLabel, Textarea } from "@aboiteau/ui"
 import type { Ref } from "react"
-import { parseWorkOrder, WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT, type WorkOrderDetails, type WorkOrderInput } from "../../src/work-order"
+import type { WorkOrderDetails, WorkOrderInput } from "../../src/work-order"
+import { parseWorkOrder } from "../shared/contracts/work-order"
+import { WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT } from "../../src/work-order-contract"
 
 export const workOrderFields = [
   { key: "context", label: "Context or source" },

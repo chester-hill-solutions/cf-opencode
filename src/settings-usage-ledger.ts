@@ -1,3 +1,4 @@
+import { workBackend as backend } from "./blood/api-work"
 import type { SettingsDefaults } from "./settings"
 import {
   handleSettingsReservationRequest,
@@ -121,27 +122,19 @@ export function validUsageDate(value: unknown, now = Date.now()): value is strin
   if (!isStoredUsageDate(value)) return false
   const today = new Date(now).toISOString().slice(0, 10)
   const cutoff = new Date(now - SETTINGS_USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-  return value <= today && value >= cutoff
+  return backend.settingsUsageValidDate(value, today, cutoff)
 }
 
 export function highWaterUsage(current: Partial<UsageAmounts> | undefined, next: UsageAmounts): UsageAmounts {
-  return {
-    costUSD: Math.max(current?.costUSD ?? 0, next.costUSD),
-    input: Math.max(current?.input ?? 0, next.input),
-    output: Math.max(current?.output ?? 0, next.output),
-  }
+  return backend.settingsUsageHighWater<UsageAmounts>(current ?? null, next)
 }
 
 export function usageCutoverReceiptKey(conversationID: string): string {
-  return `usage-cutover:${conversationID}`
+  return backend.settingsUsageReceiptKey(conversationID)
 }
 
 export function usageActualKey(key: string): { date: string; conversationID: string } | undefined {
-  const match = /^usage:(\d{4}-\d{2}-\d{2}):(.*)$/.exec(key)
-  const date = match?.[1]
-  const conversationID = match?.[2]
-  if (!isStoredUsageDate(date) || conversationID === undefined) return undefined
-  return { date, conversationID }
+  return backend.settingsUsageActualKey<{ date: string; conversationID: string }>(key) ?? undefined
 }
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -164,9 +157,10 @@ export async function readUsageCutoverSnapshot(
   now = Date.now(),
 ): Promise<UsageCutoverSnapshot> {
   const cutoffDate = new Date(now - SETTINGS_USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-  const { rows, holds, receipt, retirement } = await snapshotUsage(transaction, conversationID, cutoffDate, reservationID)
-  const blockers = rows.flatMap(row => row.sourced === true ? [] : invalidAmounts(row))
-  const legacyRows = rows.filter(row => row.sourced !== true && positiveUsage(row))
+  const { entries, holds, receipt, retirement } = await snapshotUsage(transaction, conversationID, cutoffDate, reservationID)
+  const { rows, blockers, legacyRows } = backend.settingsUsageSnapshotRows<Pick<UsageCutoverSnapshot, "rows" | "blockers" | "legacyRows">>({
+    conversationID, cutoffDate, rows: entries,
+  })
   const canonicalRows = rows.map(row => [
     row.date, canonicalSnapshotValue(row.costUSD), canonicalSnapshotValue(row.input), canonicalSnapshotValue(row.output),
     row.sourced === true, row.legacyOpening ?? null, row.cutoverID ?? null, row.updatedAt ?? null,
@@ -199,7 +193,7 @@ async function snapshotRecord<T>(transaction: SettingsReservationTransaction, ke
   return value
 }
 
-type SnapshotUsage = Pick<UsageCutoverSnapshot, "rows" | "holds">
+type SnapshotUsage = { entries: Array<{ key: string; row: UsageRow }>; holds: UsageCutoverHold[] }
 
 async function snapshotUsage(
   transaction: SettingsReservationTransaction,
@@ -207,7 +201,7 @@ async function snapshotUsage(
   cutoffDate: string,
   reservationID?: string,
 ) {
-  const snapshot: SnapshotUsage = { rows: [], holds: [] }
+  const snapshot: SnapshotUsage = { entries: [], holds: [] }
   try {
     for await (const page of settingsInventoryPages<UsageRow>(transaction, "usage:")) {
       for (const [key, value] of page) {
@@ -226,8 +220,7 @@ async function snapshotUsage(
       ? snapshotRecord<ReservationRetirement>(transaction, reservationRetirementKey(conversationID, reservationID))
       : Promise.resolve(undefined),
   ])
-  if (hold) snapshot.holds.push(newReservationHold(hold, conversationID))
-  snapshot.rows.sort((a, b) => a.date.localeCompare(b.date))
+  if (hold) snapshot.holds.push(backend.settingsUsageNewHold<UsageCutoverHold>({ newHold: hold, conversationID }))
   snapshot.holds.sort((a, b) => a.key.localeCompare(b.key))
   return { ...snapshot, receipt, retirement }
 }
@@ -242,30 +235,17 @@ function collectSnapshotEntry(snapshot: SnapshotUsage, input: {
   if (!record(value)) throw new UsageLedgerInventoryUnavailable("incomplete")
   if (legacyOwner !== undefined || value.reserved === true) {
     requireSnapshotSpace(snapshot)
-    snapshot.holds.push(legacyReservationHold({
+    snapshot.holds.push(backend.settingsUsageLegacyHold<UsageCutoverHold>({
       key, value, conversationID, actualReserved: legacyOwner === undefined, actualDate: actual?.date,
     }))
   } else if (actual && actual.date >= cutoffDate) {
     requireSnapshotSpace(snapshot)
-    snapshot.rows.push(makeUsageSnapshotRow(actual.date, value))
+    snapshot.entries.push({ key, row: value })
   }
 }
 
-function requireSnapshotSpace({ rows, holds }: SnapshotUsage) {
-  if (rows.length + holds.length >= RECONCILIATION_USAGE_LIMIT) throw new UsageLedgerInventoryUnavailable()
-}
-
-function makeUsageSnapshotRow(date: string, row: UsageRow): UsageCutoverRow {
-  return {
-    date,
-    costUSD: row.costUSD === undefined ? 0 : row.costUSD,
-    input: row.input === undefined ? 0 : row.input,
-    output: row.output === undefined ? 0 : row.output,
-    ...(row.sourced === true ? { sourced: true } : {}),
-    ...(row.legacyOpening ? { legacyOpening: row.legacyOpening } : {}),
-    ...(row.cutoverID ? { cutoverID: row.cutoverID } : {}),
-    ...(typeof row.updatedAt === "number" ? { updatedAt: row.updatedAt } : {}),
-  }
+function requireSnapshotSpace({ entries, holds }: SnapshotUsage) {
+  if (entries.length + holds.length >= RECONCILIATION_USAGE_LIMIT) throw new UsageLedgerInventoryUnavailable()
 }
 
 async function boundedList<T>(transaction: SettingsReservationTransaction, prefix: string): Promise<Map<string, T>> {
@@ -277,77 +257,6 @@ async function boundedList<T>(transaction: SettingsReservationTransaction, prefi
   }
   if (entries.size >= SNAPSHOT_LIST_LIMIT) throw new UsageLedgerInventoryUnavailable()
   return entries
-}
-
-function invalidAmounts(row: UsageCutoverRow): UsageCutoverBlocker[] {
-  const invalidFields = (["costUSD", "input", "output"] as const).filter(field => !validAmount(row[field]))
-  return invalidFields.length ? [{ date: row.date, invalidFields }] : []
-}
-
-function positiveUsage(row: UsageCutoverRow): boolean {
-  return [row.costUSD, row.input, row.output].some(amount => typeof amount === "number" && Number.isFinite(amount) && amount > 0)
-}
-
-function newReservationHold(newHold: UsageHoldRecord, conversationID: string): UsageCutoverHold {
-  const invalidFields = invalidReservationHoldFields(newHold, conversationID)
-  return {
-    key: `reservation:${conversationID}`, kind: "reservation",
-    conversationID: typeof newHold.conversationID === "string" ? newHold.conversationID : null,
-    reservationID: typeof newHold.reservationID === "string" ? newHold.reservationID : null,
-    date: isStoredUsageDate(newHold.date) ? newHold.date : null,
-    costUSD: validAmount(newHold.costUSD) ? newHold.costUSD : null,
-    updatedAt: typeof newHold.updatedAt === "number" && Number.isFinite(newHold.updatedAt) ? newHold.updatedAt : null,
-    ...(invalidFields.length ? { invalidFields } : {}),
-  }
-}
-
-function invalidReservationHoldFields(newHold: UsageHoldRecord, conversationID: string): string[] {
-  return [
-    ...(newHold.conversationID !== conversationID ? ["conversationID"] : []),
-    ...(!boundedID(newHold.reservationID) ? ["reservationID"] : []),
-    ...(!isStoredUsageDate(newHold.date) ? ["date"] : []),
-    ...(!validAmount(newHold.costUSD) ? ["costUSD"] : []),
-  ]
-}
-
-function legacyReservationHold(input: {
-  key: string; value: UsageRow; conversationID: string; actualReserved: boolean; actualDate?: string
-}): UsageCutoverHold {
-  const { key, value, conversationID, actualReserved, actualDate } = input
-  const legacyDate = legacyHoldDate(key, value, actualReserved, actualDate)
-  const invalidFields = legacyHoldInvalidFields(value, legacyDate)
-  return {
-    key, kind: "legacy-reservation", conversationID,
-    reservationID: holdReservationID(value),
-    date: legacyDate,
-    costUSD: holdCost(value),
-    reserved: value?.reserved === true,
-    updatedAt: holdUpdatedAt(value),
-    ...(invalidFields.length ? { invalidFields } : {}),
-  }
-}
-
-function legacyHoldDate(key: string, value: UsageRow, actualReserved: boolean, actualDate?: string): string | null {
-  if (isStoredUsageDate(value?.date)) return value.date
-  const matchDate = /^usage:(\d{4}-\d{2}-\d{2}):reserve:/.exec(key)?.[1]
-  if (isStoredUsageDate(matchDate)) return matchDate
-  return actualReserved ? actualDate ?? null : null
-}
-
-function legacyHoldInvalidFields(value: UsageRow, date: string | null): string[] {
-  return [...(date === null ? ["date"] : []), ...(!validAmount(value?.costUSD) ? ["costUSD"] : [])]
-}
-
-function holdReservationID(value: UsageRow): string | null {
-  return typeof value?.reservationID === "string" ? value.reservationID : null
-}
-
-function holdCost(value: UsageRow): number | null {
-  return validAmount(value?.costUSD) ? value.costUSD : null
-}
-
-function holdUpdatedAt(value: UsageRow): number | null {
-  return typeof value?.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : null
 }
 
 /** Portable POST /usage and GET /usage/cutover routes used by both Settings hosts. */
@@ -491,20 +400,16 @@ function holdEvidence(storedHold: unknown, sourceID: string): SourceReservation 
 }
 
 function sourcedKeys(input: SourcedInput): SourcedKeys {
-  return {
-    sourceKey: `usage-source:${JSON.stringify([input.conversationID, input.sessionID, input.sourceID])}`,
-    aggregateKey: `usage:${input.date}:${input.conversationID}`,
-  }
+  return backend.settingsUsageKeys<SourcedKeys>({
+    conversationID: input.conversationID,
+    sessionID: input.sessionID,
+    sourceID: input.sourceID,
+    date: input.date,
+  })
 }
 
 function receiptOutcome(input: SourcedInput, receipt?: UsageCutoverReceipt): SourcedResult | undefined {
-  if (!receipt) return undefined
-  const seq = input.body.seq
-  if (input.body.cutoverID !== receipt.cutoverID || typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
-    return { conflict: "epoch" }
-  }
-  if (input.sessionID === receipt.sessionID && seq <= receipt.throughSeq) return { covered: true }
-  return undefined
+  return backend.settingsUsageReceiptOutcome<SourcedResult>(input, receipt ?? null) ?? undefined
 }
 
 function getCoverage(
@@ -550,9 +455,11 @@ function sourcedUpdateConflict(
   previous: UsageSource | undefined,
   coverage: OperatorCoverage | undefined,
 ): string | undefined {
-  if (!previous && current?.sourced !== true && positiveUsageAmounts(current)) return "legacy"
-  if (coverage && previous && previous.assistantMessageID === undefined) return "coverage-identity"
-  return undefined
+  return backend.settingsUsageUpdateConflict<string>({
+    current: current ?? null,
+    previous: previous ?? null,
+    coverage: coverage ?? null,
+  }) ?? undefined
 }
 
 function makeUsageSource(input: {
@@ -591,11 +498,18 @@ function checkCoverage(input: {
   date: string; sourceID: string; messageID: unknown
 }): string | undefined {
   const { coverage, previous, date, sourceID, messageID } = input
-  if (!coverage) return undefined
-  if (coverage.date !== date) return "coverage-date"
-  if (coverage.linkedSourceID && coverage.linkedSourceID !== sourceID) return "coverage-source"
-  if (previous && previous.assistantMessageID !== messageID) return "coverage-identity"
-  return undefined
+  const previousAssistant = previous?.assistantMessageID
+  const previousAssistantPresent = typeof previousAssistant === "string"
+  return backend.settingsUsageCoverageConflict<string>({
+    coverage: coverage ?? null,
+    previous: previous ?? null,
+    date,
+    sourceID,
+    messageIDPresent: messageID !== undefined,
+    messageID: typeof messageID === "string" ? messageID : null,
+    previousAssistantPresent,
+    previousAssistant: previousAssistantPresent ? previousAssistant : null,
+  }) ?? undefined
 }
 
 async function hasOperatorOverlap(
@@ -608,33 +522,16 @@ async function hasOperatorOverlap(
 }
 
 function usageAfterCoverage(totals: UsageAmounts, coverage?: OperatorCoverage): UsageAmounts {
-  if (!coverage) return totals
-  return {
-    costUSD: Math.max(0, totals.costUSD - coverage.costUSD),
-    input: Math.max(0, totals.input - coverage.input),
-    output: Math.max(0, totals.output - coverage.output),
-  }
+  return backend.settingsUsageAfterCoverage<UsageAmounts>(totals, coverage ?? null)
 }
 
 function aggregateUsage(current: UsageRow | undefined, next: UsageAmounts, previous: UsageSource | undefined): UsageRow {
-  return {
-    ...current,
-    costUSD: aggregateAmount(current?.costUSD, next.costUSD, previous?.costUSD),
-    input: aggregateAmount(current?.input, next.input, previous?.input),
-    output: aggregateAmount(current?.output, next.output, previous?.output),
-  }
-}
-
-function aggregateAmount(current: number | undefined, next: number, previous: number | undefined): number {
-  return (current ?? 0) + next - (previous ?? 0)
+  const amounts = backend.settingsUsageAggregate<UsageAmounts>(current ?? null, next, previous ?? null)
+  return { ...(current ?? {}), ...amounts }
 }
 
 function validTotals(value: UsageAmounts): boolean {
-  return [value.costUSD, value.input, value.output].every(Number.isFinite)
-}
-
-function positiveUsageAmounts(value: Partial<UsageAmounts> | undefined): boolean {
-  return (value?.costUSD ?? 0) > 0 || (value?.input ?? 0) > 0 || (value?.output ?? 0) > 0
+  return backend.settingsUsageValidTotals(value)
 }
 
 function sourcedUsageResponse(result: SourcedResult): Response {

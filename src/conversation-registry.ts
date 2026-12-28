@@ -1,28 +1,33 @@
-import { branchReference, type BranchReference } from "./workspace-repository"
+import { registry, RegistryStep, type RegistryItem } from "./blood/api-conversation-registry"
+import { branchReference } from "./workspace-repository"
 
-interface RegistryItem { key: string; lastSeenAt: number; branch?: BranchReference }
-
-async function readRegistry(storage: DurableObjectStorage, scope: string | null) {
-  const stored = await storage.list<RegistryItem>({ prefix: "conversation:" + (scope ?? "") })
-  const entries = [...stored.values()].sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-  const conversations = scope ? entries : entries.map(({ key, lastSeenAt }) => ({ key, lastSeenAt }))
-  return Response.json({ conversations })
+function registryRequest(request: Request, url: URL) {
+  const layout = registry.layout()
+  const get = request.method === "GET"
+  const list = get && url.pathname === layout.list
+  const scope = list ? url.searchParams.get(layout.scope) : null
+  const step = registry.routeFacts(get, !list && request.method === "POST", list, scope)
+  return { layout, scope, step }
 }
 
 /** Called inside the Settings queue. Reads and ordinary activity must never
  * replace a previously confirmed branch identity with unverified input. */
 export async function conversationRegistry(storage: DurableObjectStorage, request: Request, url: URL): Promise<Response> {
-  if (request.method === "GET" && url.pathname === "/conversations") {
-    return readRegistry(storage, url.searchParams.get("agentPrefix"))
+  const { layout, scope, step } = registryRequest(request, url)
+  if (step === RegistryStep.Unsupported) return new Response(null, { status: step })
+  if (step !== RegistryStep.Post) {
+    const stored = await storage.list<RegistryItem>({ prefix: layout.prefix + (scope ?? "") })
+    return Response.json({ conversations: registry.conversations(stored.values(), step) })
   }
-  if (request.method !== "POST") return new Response(null, { status: 405 })
-  const { key, branch } = await request.json<{ key?: string; branch?: unknown }>()
-  if (!key) return Response.json({ error: "key is required" }, { status: 400 })
-  const id = "conversation:" + key
-  if (url.pathname === "/conversations/delete") await storage.delete(id)
+
+  const { key, branch } = await request.json<{ key: string; branch?: unknown }>()
+  const id = key && layout.prefix + key
+  const action = registry.write(key, key && url.pathname, branch)
+  if (action === RegistryStep.Missing) return Response.json(layout.missing, { status: action })
+  if (action === RegistryStep.Delete) await storage.delete(id)
   else {
-    const label = branch === undefined ? (await storage.get<RegistryItem>(id))?.branch : branchReference(branch)
-    await storage.put(id, { key, lastSeenAt: Date.now(), ...(label && { branch: label }) })
+    const label = action === RegistryStep.Retain ? (await storage.get<RegistryItem>(id))?.branch : branchReference(branch)
+    await storage.put(id, registry.item(key, Date.now(), label))
   }
-  return Response.json({ ok: true })
+  return Response.json(layout.success)
 }

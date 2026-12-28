@@ -17,85 +17,181 @@ const skipTurn = process.env.BENCH_TURN === "0"
 
 const headers = { authorization: `Bearer ${token}` }
 
-function stats(samples: number[]): { p50: number; p95: number; min: number; max: number } {
+export function stats(samples: number[]) {
+  if (!samples.length) throw new Error("no samples")
   const sorted = [...samples].sort((a, b) => a - b)
-  const at = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]!
-  return { p50: at(0.5), p95: at(0.95), min: sorted[0]!, max: sorted[sorted.length - 1]! }
+  // Keep the existing empirical quantile convention. Small samples can land on max.
+  function at(q: number) {
+    const value = sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]
+    if (value === undefined) throw new Error("missing sample")
+    return value
+  }
+  return { n: sorted.length, p50: at(0.5), p95: at(0.95), p99: at(0.99), min: at(0), max: at(1) }
 }
 
 const ms = (value: number) => `${value.toFixed(1)} ms`
 
+export function turnCount(raw: string | undefined, conversation?: string) {
+  if (raw === undefined) return 1
+  if (!/^(?:[1-9]\d?|100)$/.test(raw)) throw new Error("BENCH_TURNS must be an integer from 1 to 100")
+  if (Number(raw) > 1 && !conversation?.trim()) throw new Error("Repeated turns require an explicit isolated conversation key")
+  return Number(raw)
+}
+
+async function bounded<T>(label: string, timeoutMs: number, run: (signal: AbortSignal) => Promise<T>) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await run(controller.signal)
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error(`${label} timed out after ${timeoutMs} ms`)
+    throw error
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+  }
+}
+
 async function healthSamples(count = 50): Promise<number[]> {
   const samples: number[] = []
   for (let i = 0; i < count; i++) {
-    const start = performance.now()
-    const res = await fetch(`${base}/health`)
-    if (!res.ok) throw new Error(`/health ${res.status}`)
-    samples.push(performance.now() - start)
+    samples.push(await bounded("/health", 30_000, async (signal) => {
+      const start = performance.now()
+      const res = await fetch(`${base}/health`, { signal })
+      if (!res.ok) throw new Error(`/health ${res.status}`)
+      return performance.now() - start
+    }))
   }
   return samples
 }
 
-async function sseConnectSamples(count = 5): Promise<number[]> {
-  const samples: number[] = []
-  for (let i = 0; i < count; i++) {
-    const start = performance.now()
-    const res = await fetch(`${base}/api/conversations/${key}/events`, { headers })
-    if (!res.ok || !res.body) throw new Error(`/events ${res.status}`)
-    const reader = res.body.getReader()
-    await reader.read() // ": connected"
-    samples.push(performance.now() - start)
-    await reader.cancel()
-  }
-  return samples
+interface Client {
+  url: string
+  headers: Record<string, string>
+  fetcher: (input: string, init: RequestInit) => Promise<Response>
+  now: () => number
 }
 
-async function turn(text: string): Promise<{ first: number; settled: number }> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 180_000)
-  const start = performance.now()
+async function* frames(body: ReadableStream<Uint8Array>, now: Client["now"]) {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
   try {
-    const sse = await fetch(`${base}/api/conversations/${key}/events`, {
-      headers,
-      signal: controller.signal,
-    })
-    if (!sse.body) throw new Error("no SSE body")
-
-    const posted = fetch(`${base}/api/conversations/${key}/messages`, {
-      method: "POST",
-      headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ text }),
-    })
-
-    const reader = sse.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ""
-    let first: number | undefined
-
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
+      if (done) return
+      const at = now()
+      buffer = (buffer + decoder.decode(value, { stream: true })).replaceAll("\r\n", "\n")
       let index: number
       while ((index = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, index)
         buffer = buffer.slice(index + 2)
-        const event = frame
-          .split("\n")
-          .find((line) => line.startsWith("event: "))
-          ?.slice(7)
-        if (event === "assistant" && first === undefined) first = performance.now() - start
-        if (event === "settled") {
-          await posted.catch(() => {})
-          return { first: first ?? performance.now() - start, settled: performance.now() - start }
-        }
+        yield { frame, at }
       }
     }
-    await posted.catch(() => {})
-    throw new Error("stream ended before settled")
   } finally {
-    clearTimeout(timeout)
+    void reader.cancel().catch(() => {})
   }
+}
+
+async function connect(client: Client, signal: AbortSignal) {
+  const start = client.now()
+  const response = await client.fetcher(`${client.url}/events`, { headers: client.headers, signal })
+  if (!response.ok || !response.body) throw new Error(`/events ${response.status}`)
+  const stream = frames(response.body, client.now)
+  // EventReplay.open sends historical frames before this marker.
+  for (;;) {
+    const next = await stream.next()
+    if (next.done) throw new Error("stream ended before connected")
+    if (next.value.frame === ": connected") return { stream, connectMs: next.value.at - start }
+  }
+}
+
+async function sseConnectSamples(client: Client, count = 5) {
+  const samples: number[] = []
+  for (let i = 0; i < count; i++) {
+    samples.push(await bounded("/events", 30_000, async (signal) => {
+      const { stream, connectMs } = await connect(client, signal)
+      await stream.return(undefined)
+      return connectMs
+    }))
+  }
+  return samples
+}
+
+function turnEvent(frame: string) {
+  const lines = frame.split("\n")
+  const kind = lines.find(line => line.startsWith("event:"))?.slice(6).trimStart()
+  if (kind === "error" || kind === "reset") throw new Error(`SSE ${kind}`)
+  if (kind !== "assistant" && kind !== "settled") return
+  const data = lines.filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n")
+  let event: unknown
+  try {
+    event = data && JSON.parse(data)
+  } catch {
+    throw new Error("invalid SSE JSON")
+  }
+  return validateEvent(event, kind)
+}
+
+function hasText(event: object) {
+  return "text" in event && typeof event.text === "string" && event.text.length > 0
+}
+
+function validateEvent(event: unknown, kind: "assistant" | "settled") {
+  if (!event || typeof event !== "object" || !("type" in event) || event.type !== kind ||
+      !("turnID" in event) || typeof event.turnID !== "string") {
+    throw new Error("invalid turn event")
+  }
+  if (!event.turnID) throw new Error("missing turn ID")
+  return { kind, id: event.turnID, hasText: hasText(event) }
+}
+
+async function observe(stream: ReturnType<typeof frames>, start: number) {
+  let turnID: string | undefined
+  let first: number | undefined
+  let last = start
+  for await (const { frame, at } of stream) {
+    const event = turnEvent(frame)
+    if (!event) continue
+    turnID ??= event.id
+    if (turnID !== event.id || at < start) throw new Error("unexpected turn activity; use an isolated conversation")
+    if (event.kind === "settled") {
+      if (first === undefined) throw new Error("settled without assistant text")
+      return { turnID, firstTextMs: first - start, lastTextToSettledMs: at - last, settledMs: at - start }
+    }
+    if (event.hasText) {
+      first ??= at
+      last = at
+    }
+  }
+  throw new Error("stream ended before settled")
+}
+
+export async function measureTurn(client: Client) {
+  return bounded("turn", 180_000, async (signal) => {
+    const { stream, connectMs } = await connect(client, signal)
+    const start = client.now()
+    const post = async () => {
+      const response = await client.fetcher(`${client.url}/messages`, {
+        method: "POST",
+        redirect: "error",
+        headers: { ...client.headers, "content-type": "application/json" },
+        body: JSON.stringify({ text: "Reply with exactly: ok" }),
+        signal,
+      })
+      if (!response.ok) throw new Error(`/messages ${response.status}`)
+      const receipt: unknown = await response.json().catch(() => undefined)
+      if (!receipt || typeof receipt !== "object" || !("turn" in receipt) || !receipt.turn ||
+          typeof receipt.turn !== "object" || !("id" in receipt.turn) || typeof receipt.turn.id !== "string") {
+        throw new Error("missing turn receipt")
+      }
+      return { id: receipt.turn.id, postMs: client.now() - start }
+    }
+    const [receipt, { turnID, ...marks }] = await Promise.all([post(), observe(stream, start)])
+    if (receipt.id !== turnID) throw new Error("receipt and stream turn IDs differ")
+    return { connectMs, postMs: receipt.postMs, ...marks }
+  })
 }
 
 export interface IdleCloseMeasureOptions {
@@ -127,17 +223,12 @@ interface IdleSummary {
   min: number
   max: number
   p95?: number
+  p99?: number
 }
 
 function idleSummary(samples: number[]): IdleSummary {
-  const sorted = [...samples].sort((a, b) => a - b)
-  const at = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]!
-  return {
-    p50: at(0.5),
-    min: sorted[0]!,
-    max: sorted[sorted.length - 1]!,
-    ...(sorted.length >= 20 ? { p95: at(0.95) } : {}),
-  }
+  const { n, min, max, p50, p95, p99 } = stats(samples)
+  return { min, max, p50, ...(n >= 20 ? { p95 } : {}), ...(n >= 100 ? { p99 } : {}) }
 }
 
 async function readContext(
@@ -305,7 +396,8 @@ async function main(): Promise<void> {
       })
       const print = (label: string, summary: IdleSummary) => {
         const p95 = summary.p95 === undefined ? "" : `  p95 ${ms(summary.p95)}`
-        console.log(`${label.padEnd(15)} p50 ${ms(summary.p50)}${p95}  min ${ms(summary.min)}  max ${ms(summary.max)}`)
+        const p99 = summary.p99 === undefined ? "" : `  p99 ${ms(summary.p99)}`
+        console.log(`${label.padEnd(15)} p50 ${ms(summary.p50)}${p95}${p99}  min ${ms(summary.min)}  max ${ms(summary.max)}`)
       }
       console.log(`idle close/reopen: ${base}  conversation: ${key}`)
       console.log(`raw samples     ${JSON.stringify(result.samples)}`)
@@ -319,22 +411,46 @@ async function main(): Promise<void> {
     return
   }
 
-  const health = stats(await healthSamples())
-  const connect = stats(await sseConnectSamples())
-
+  const count = skipTurn ? 0 : turnCount(process.env.BENCH_TURNS, process.argv[2])
+  const client: Client = {
+    url: `${base}/api/conversations/${encodeURIComponent(key)}`,
+    headers,
+    fetcher: fetch,
+    now: () => performance.now(),
+  }
+  function print(label: string, values: number[]) {
+    const s = stats(values)
+    console.log(`${label.padEnd(22)} n=${s.n}  p50 ${ms(s.p50)}  p95 ${ms(s.p95)}  p99 ${ms(s.p99)}  min ${ms(s.min)}  max ${ms(s.max)}`)
+  }
   console.log(`harness: ${base}  conversation: ${key}`)
-  console.log(`/health        p50 ${ms(health.p50)}  p95 ${ms(health.p95)}  min ${ms(health.min)}  max ${ms(health.max)}`)
-  console.log(`SSE connect    p50 ${ms(connect.p50)}  p95 ${ms(connect.p95)}`)
+  print("/health", await healthSamples())
+  print("SSE connect", await sseConnectSamples(client))
 
   if (skipTurn) {
     console.log("turn           skipped (BENCH_TURN=0)")
   } else {
-    const result = await turn("Reply with exactly: ok")
-    console.log(`turn           first assistant ${ms(result.first)}  settled ${ms(result.settled)}`)
+    const samples = []
+    for (let i = 0; i < count; i++) {
+      const sample = await measureTurn(client)
+      console.log(`turn ${i + 1}/${count} ${JSON.stringify(sample)}`)
+      samples.push(sample)
+    }
+    print("turn SSE connect", samples.map(s => s.connectMs))
+    print("POST receipt", samples.map(s => s.postMs))
+    print("first assistant text", samples.map(s => s.firstTextMs))
+    print("last text to settled", samples.map(s => s.lastTextToSettledMs))
+    print("settled", samples.map(s => s.settledMs))
   }
 
   // SSE connections can keep the event loop alive after cancel.
   process.exit(0)
 }
 
-if (import.meta.main) await main()
+if (import.meta.main) {
+  try {
+    await main()
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : "benchmark failed")
+    process.exit(1)
+  }
+}

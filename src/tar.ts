@@ -1,21 +1,15 @@
 /**
- * Archive member validation.
+ * Archive member validation. The checks run in blood/backend/tar.blood.
  *
  * Restore archives come from R2 and are therefore attacker-controlled if the
  * bucket is ever compromised. `tar` will happily write `../../etc/passwd` or an
  * absolute path, so every archive is listed and checked before extraction.
  */
+import { baseBackend as backend } from "./blood/api-base"
 
 /** True when no member can escape the extraction root. */
 export function safeArchiveMembers(list: string): boolean {
-  for (const raw of list.split("\n")) {
-    const member = raw.replace(/\r$/, "")
-    if (!member) continue
-    if (member.startsWith("/") || member.startsWith("\\")) return false
-    if (/^[a-zA-Z]:[\\/]/.test(member)) return false
-    if (member.split(/[\\/]/).includes("..")) return false
-  }
-  return true
+  return backend.safeArchiveMembers(list)
 }
 
 export function assertSafeArchiveMembers(list: string): void {
@@ -30,10 +24,7 @@ export function assertSafeArchiveMembers(list: string): void {
  * member-name check alone does not cover them.
  */
 export function safeRelativeLink(target: string): boolean {
-  if (!target) return false
-  if (target.startsWith("/") || target.startsWith("\\")) return false
-  if (/^[a-zA-Z]:[\\/]/.test(target)) return false
-  return !target.split(/[\\/]/).includes("..")
+  return backend.safeRelativeLink(target)
 }
 
 /**
@@ -42,6 +33,5 @@ export function safeRelativeLink(target: string): boolean {
  * credentials through a path that never names the state root.
  */
 export function linkStaysInside(root: string, target: string): boolean {
-  const base = root.replace(/\/+$/, "")
-  return target === base || target.startsWith(`${base}/`)
+  return backend.linkStaysInside(root, target)
 }

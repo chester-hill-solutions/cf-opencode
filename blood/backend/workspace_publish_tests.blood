@@ -1,0 +1,619 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_publish.blood.
+
+priv fn wp_json(text: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(text) ?? .Null
+}
+
+priv fn wp_binding_json() -> str {
+    "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task\",\"schemaVersion\":1,\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"bound\",\"baseCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+}
+
+priv fn wp_binding_other_json() -> str {
+    "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task\",\"schemaVersion\":1,\"bindingID\":\"22222222-2222-4222-8222-222222222222\",\"status\":\"bound\",\"baseCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+}
+
+priv fn wp_revision_json(commit: str, tree: str, remote_head: str) -> str {
+    "{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"remoteHead\":${remote_head}}"
+}
+
+priv fn wp_input_json() -> str {
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    "{\"requestID\":\"33333333-3333-4333-8333-333333333333\",\"revision\":${wp_revision_json(commit, tree, "null")},\"title\":\"Reviewed draft\"}"
+}
+
+priv fn wp_legacy_json() -> str {
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    "{\"schemaVersion\":1,\"requestID\":\"33333333-3333-4333-8333-333333333333\",\"repository\":\"https://github.com/owner/repo\",\"branch\":\"aboiteau/task\",\"baseBranch\":\"main\",\"commit\":\"${commit}\",\"pullRequest\":{\"number\":5,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true},\"publishedAt\":1}"
+}
+
+priv fn wp_entry_json(stage: str, receipt: str) -> str {
+    let binding = wp_binding_json()
+    let input = wp_input_json()
+    if receipt.len() > 0 {
+        return "{\"input\":${input},\"binding\":${binding},\"stage\":\"${stage}\",\"receipt\":${receipt}}"
+    }
+    "{\"input\":${input},\"binding\":${binding},\"stage\":\"${stage}\"}"
+}
+
+priv fn wp_evidence_record_json(commit: str, tree: str, delivery: str, attempts: f64) -> str {
+    // Rebuild fields in the exact ReviewEvidenceRecord key set.
+    "{\"schemaVersion\":1,\"requestID\":\"33333333-3333-4333-8333-333333333333\",\"repository\":\"https://github.com/owner/repo\",\"branch\":\"aboiteau/task\",\"baseBranch\":\"main\",\"base\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"pullRequest\":{\"number\":5,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true},\"publishedAt\":1,\"checksState\":\"available\",\"checks\":[],\"delivery\":\"${delivery}\",\"commentID\":9,\"commentURL\":\"https://github.com/owner/repo/issues/5#issuecomment-9\",\"attempts\":${format_number(attempts)},\"updatedAt\":50}"
+}
+
+priv fn wp_check_json(request_id: str, commit: str, tree: str, result: str) -> str {
+    "{\"requestID\":\"${request_id}\",\"argv\":[\"bun\",\"test\"],\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"status\":\"completed\",\"comparison\":\"matches\",\"result\":${result}}"
+}
+
+priv fn wp_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "requestPlan" { workspace_publish_request_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "errorPlan" { workspace_publish_error_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "statusReply" { workspace_publish_status_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "publicationReply" { workspace_publish_publication_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "binding" { workspace_publish_binding_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "access" { workspace_publish_publication_access_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "selection" { workspace_publish_selection_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "projection" { workspace_publish_review_projection_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "records" { workspace_publish_evidence_records_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "summary" { workspace_publish_evidence_summary_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "evidenceSelection" { workspace_publish_evidence_selection_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "evidenceCheck" { workspace_publish_evidence_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "compose" { workspace_publish_compose_evidence_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "attempt" { workspace_publish_evidence_attempt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "delivery" { workspace_publish_evidence_delivery_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "evidenceSave" { workspace_publish_evidence_save_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "publishPlan" { workspace_publish_publish_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "journalRecord" { workspace_publish_journal_record_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "startPlan" { workspace_publish_start_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "startRemotePlan" { workspace_publish_start_remote_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resumePlan" { workspace_publish_resume_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reconcilePlan" { workspace_publish_reconcile_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "entryStage" { workspace_publish_entry_stage_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "controlPush" { workspace_publish_control_push_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pushResult" { workspace_publish_push_result_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "confirmGate" { workspace_publish_confirm_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pullRequest" { workspace_publish_pull_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "receipt" { workspace_publish_receipt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "journalReceipt" { workspace_publish_journal_receipt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retained" { workspace_publish_retained_metadata_abi(std.bytes.of_str(input)) }
+    else if kind == "sameBinding" { workspace_publish_same_binding_abi(std.bytes.of_str(input)) }
+    else if kind == "bindingEqual" { workspace_publish_binding_equal_abi(std.bytes.of_str(input)) }
+    else if kind == "evidenceBinding" { workspace_publish_evidence_binding_matches_abi(std.bytes.of_str(input)) }
+    else if kind == "evidenceRecordMatch" { workspace_publish_evidence_record_match_abi(std.bytes.of_str(input)) }
+    else if kind == "matchesRequest" { workspace_publish_matches_request_abi(std.bytes.of_str(input)) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    if kind == "retained" || kind == "sameBinding" || kind == "bindingEqual" ||
+        kind == "evidenceBinding" || kind == "evidenceRecordMatch" || kind == "matchesRequest" {
+        if n == 1 { return "1" }
+        return "0"
+    }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "workspace publish routes, error precedence and reply bodies are exact" {
+    let get = wp_request_plan_value("GET")
+    assert get.action == "status" && get.status == 0.0 && get.allow == ""
+    let post = wp_request_plan_value("POST")
+    assert post.action == "publish" && post.status == 0.0
+    let put = wp_request_plan_value("PUT")
+    assert put.action == "method_not_allowed" && put.status == 405.0
+    assert put.message == "method not allowed" && put.allow == "GET, POST"
+
+    let id = "33333333-3333-4333-8333-333333333333"
+    let invalid = wp_error_plan_value("invalid_publication", .None, .None, .None, false)
+    assert invalid.status == 400.0 && invalid.cacheControl == "no-store"
+    assert invalid.body == r#"{"error":"Publication metadata is invalid.","code":"INVALID_PUBLICATION"}"#
+    let not_bound = wp_error_plan_value("not_bound", .None, .None, .None, false)
+    assert not_bound.status == 409.0
+    assert not_bound.body == r#"{"error":"Publish a reviewed revision from a materialized repository binding.","code":"WORKSPACE_NOT_BOUND"}"#
+    let required = wp_error_plan_value("review_required", .None, .None, .None, false)
+    assert required.body == r#"{"error":"New publication requires the reviewed binding, base, commit, tree and expected remote head.","code":"WORKSPACE_PUBLICATION_REVIEW_REQUIRED"}"#
+    let nothing = wp_error_plan_value("nothing_to_publish", .None, .None, .None, false)
+    assert nothing.body == r#"{"error":"The reviewed commit equals the repository base.","code":"WORKSPACE_NOTHING_TO_PUBLISH"}"#
+    let conflict = wp_error_plan_value("conflict", .Some(id.clone()), .None, .None, false)
+    assert conflict.status == 409.0
+    assert conflict.body == "{\"error\":\"This request ID belongs to another publication.\",\"code\":\"WORKSPACE_PUBLICATION_CONFLICT\",\"requestID\":\"${id}\"}"
+    let pending = wp_error_plan_value("pending", .Some(id.clone()), .None, .None, false)
+    assert pending.status == 503.0
+    assert pending.body == "{\"error\":\"Publication is pending. Retry this request to verify the working branch and pull request.\",\"code\":\"WORKSPACE_PUBLICATION_PENDING\",\"requestID\":\"${id}\"}"
+    let restore_pending = wp_error_plan_value("pending", .Some(id.clone()), .None, .None, true)
+    assert restore_pending.status == 503.0
+    assert restore_pending.body.contains("The workspace could not be restored for publication.")
+    let unsupported = wp_error_plan_value("unsupported", .Some(id.clone()), .None, .None, false)
+    assert unsupported.status == 503.0
+    assert unsupported.body.contains("Upgrade the runtime, then retry this request.")
+    let stale_none = wp_error_plan_value("stale", .Some(id.clone()), .None, .None, false)
+    assert stale_none.status == 409.0
+    assert stale_none.body == "{\"error\":\"The bound checkout or remote head no longer matches the reviewed revision. Refresh Review before publishing.\",\"code\":\"WORKSPACE_PUBLICATION_STALE\",\"requestID\":\"${id}\"}"
+    let stale_possible = wp_error_plan_value("stale", .Some(id.clone()), .Some("possible"), .None, false)
+    assert stale_possible.body == "{\"error\":\"The remote branch changed while publication was unresolved. Inspect GitHub for partial effects before starting a new publication.\",\"code\":\"WORKSPACE_PUBLICATION_STALE\",\"requestID\":\"${id}\",\"effect\":\"possible\"}"
+    let stale_branch = wp_error_plan_value("stale", .Some(id.clone()), .Some("branch_verified"), .None, false)
+    assert stale_branch.body.contains("The reviewed remote head was verified but the branch has since changed.")
+    let stale_pr = wp_error_plan_value("stale", .Some(id.clone()), .Some("pull_request_verified"), .None, false)
+    assert stale_pr.body.contains("The pull request was verified, then the branch changed.")
+    let unknown_effect = wp_error_plan_value("stale", .Some(id.clone()), .Some("other"), .None, false)
+    assert unknown_effect.body.contains("The bound checkout or remote head no longer matches the reviewed revision.")
+    let unavailable = wp_error_plan_value("github_unavailable", .None, .None, .None, false)
+    assert unavailable.status == 502.0 && unavailable.body.contains("GITHUB_UNAVAILABLE")
+    let changed = wp_error_plan_value("binding_changed", .None, .None, .None, false)
+    assert changed.body == r#"{"code":"WORKSPACE_REVIEW_BINDING_CHANGED","error":"The repository binding changed. Refresh Review before publishing."}"#
+    let busy = wp_error_plan_value("blocked", .None, .None, .Some("WORKSPACE_BUSY"), false)
+    assert busy.body == r#"{"code":"WORKSPACE_BUSY","error":"Wait for work and settlement to finish, then refresh Review before publishing."}"#
+    let credential = wp_error_plan_value("blocked", .None, .None, .Some("GITHUB_CREDENTIAL_UNAVAILABLE"), false)
+    assert credential.body.contains("Ask your operator about GitHub access")
+    let unknown_block = wp_error_plan_value("blocked", .None, .None, .Some("OTHER"), false)
+    assert unknown_block.body.contains("Publishing is unavailable.")
+    let restore = wp_error_plan_value("restore_unavailable", .None, .None, .None, false)
+    assert restore.status == 503.0
+    assert restore.body == r#"{"code":"WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE"}"#
+
+    let empty = wp_status_reply_value(.Null, .Null, .Null, .None, .Null)
+    assert empty.status == 200.0 && empty.cacheControl == "no-store"
+    assert empty.body == r#"{"selection":null,"pending":null,"publication":null}"#
+    let full = wp_status_reply_value(wp_json("{\"a\":1}"), wp_json("{\"b\":2}"), wp_json("null"), .Some("WORKSPACE_BUSY"), wp_json("{\"state\":\"delivered\"}"))
+    assert full.body == r#"{"selection":{"a":1},"pending":{"b":2},"publication":null,"blocked":"WORKSPACE_BUSY","evidence":{"state":"delivered"}}"#
+    let publication = wp_publication_reply_value(wp_json("{\"requestID\":\"x\"}"), .Null)
+    assert publication.body == r#"{"publication":{"requestID":"x"}}"#
+    let publication_evidence = wp_publication_reply_value(wp_json("{\"requestID\":\"x\"}"), wp_json("{\"state\":\"pending\"}"))
+    assert publication_evidence.body == r#"{"publication":{"requestID":"x"},"evidence":{"state":"pending"}}"#
+}
+
+test "workspace publish retained metadata, binding, access and selection gates" {
+    let binding = wp_binding_json()
+    let legacy = wp_legacy_json()
+    let entry = wp_entry_json("completed", legacy)
+    let stale = wp_entry_json("stale", "")
+    // journal stale entry is still structurally valid; completed requires matching requestID.
+    let bad_receipt = wp_entry_json("completed", "{\"schemaVersion\":1,\"requestID\":\"99999999-9999-4999-8999-999999999999\",\"repository\":\"https://github.com/owner/repo\",\"branch\":\"aboiteau/task\",\"baseBranch\":\"main\",\"commit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"pullRequest\":{\"number\":5,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true},\"publishedAt\":1}")
+    let record = wp_evidence_record_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccccccc", "failed", 1.0)
+    let malformed = "{\"schemaVersion\":1}"
+    let history: str = "[${entry}]"
+    let many: str = "[${entry},${entry},${entry},${entry},${entry},${entry},${entry},${entry},${entry}]"
+    assert wp_retained_metadata_value("workspacePublication", wp_json(legacy))
+    assert !wp_retained_metadata_value("workspacePublication", wp_json(malformed))
+    assert !wp_retained_metadata_value("workspacePublication", .Null)
+    assert wp_retained_metadata_value("workspaceReviewEvidence", wp_json("[${record}]"))
+    assert !wp_retained_metadata_value("workspaceReviewEvidence", wp_json("[${malformed}]"))
+    assert !wp_retained_metadata_value("workspaceReviewEvidence", wp_json("[${record},${record},${record},${record},${record},${record},${record},${record},${record}]"))
+    assert wp_retained_metadata_value("workspacePublicationJournal", wp_json(history))
+    assert wp_retained_metadata_value("workspacePublicationJournal", wp_json("[${stale}]"))
+    assert !wp_retained_metadata_value("workspacePublicationJournal", wp_json("[${bad_receipt}]"))
+    assert !wp_retained_metadata_value("workspacePublicationJournal", wp_json(many))
+    assert !wp_retained_metadata_value("other", wp_json(history))
+    assert !wp_retained_metadata_value("workspacePublicationJournal", .Null)
+
+    let parsed = wp_binding_value(true, wp_json(binding))
+    assert parsed.kind == "binding"
+    assert wp_binding_value(false, wp_json(binding)).kind == "none"
+    assert wp_binding_value(true, wp_json("{\"status\":\"pending\"}")).kind == "none"
+    assert wp_binding_value(true, .Null).kind == "none"
+    assert wp_same_binding_value(wp_json(entry), wp_json(binding))
+    assert !wp_same_binding_value(wp_json(entry), wp_json(wp_binding_other_json()))
+    assert !wp_same_binding_value(wp_json("{}"), wp_json(binding))
+    assert !wp_same_binding_value(.Null, wp_json(binding))
+    assert wp_encode_value(wp_json(binding)) == wp_encode_value(wp_json(binding))
+
+    let busy = wp_publication_access_value(false, .Some("token"))
+    assert busy.blocked == .Some("WORKSPACE_BUSY") && busy.token == .None
+    assert busy.error.contains("Wait for work and settlement")
+    let missing = wp_publication_access_value(true, .None)
+    assert missing.blocked == .Some("GITHUB_CREDENTIAL_UNAVAILABLE") && missing.token == .None
+    let blank = wp_publication_access_value(true, .Some("  \t\n"))
+    assert blank.blocked == .Some("GITHUB_CREDENTIAL_UNAVAILABLE")
+    let ok = wp_publication_access_value(true, .Some(" gho_x "))
+    assert ok.blocked == .None && ok.token == .Some(" gho_x ")
+
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    assert wp_selection_plan_value(wp_json(binding), .Null, false, .None).kind == "none"
+    assert wp_selection_plan_value(wp_json(binding), wp_json("{\"commit\":\"${base}\",\"tree\":\"${tree}\"}"), false, .None).kind == "none"
+    let observe = wp_selection_plan_value(wp_json(binding), wp_json("{\"commit\":\"${commit}\",\"tree\":\"${tree}\"}"), false, .None)
+    assert observe.kind == "observe" && observe.selection == .None
+    let selected = wp_selection_plan_value(wp_json(binding), wp_json("{\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"observedAt\":1}"), true, .None)
+    assert selected.kind == "selection"
+    match selected.selection {
+        .Some(value) => {
+            assert wp_text(value, "bindingID") == .Some("11111111-1111-4111-8111-111111111111")
+            assert wp_text(value, "base") == .Some(base.clone())
+            assert wp_text(value, "commit") == .Some(commit.clone())
+            assert wp_text(value, "tree") == .Some(tree.clone())
+            assert wp_revision_remote_head(selected.selection ?? .Null) == .None
+        },
+        .None => assert false,
+    }
+    let with_remote = wp_selection_plan_value(wp_json(binding), wp_json("{\"commit\":\"${commit}\",\"tree\":\"${tree}\"}"), true, .Some("dddddddddddddddddddddddddddddddddddddddd"))
+    assert with_remote.kind == "selection"
+    match with_remote.selection {
+        .Some(value) => assert wp_revision_remote_head(value) == .Some("dddddddddddddddddddddddddddddddddddddddd"),
+        .None => assert false,
+    }
+}
+
+test "workspace publish review projection orders active, completed, stale and legacy" {
+    let binding = wp_binding_json()
+    let legacy = wp_legacy_json()
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let active = wp_entry_json("prepared", "")
+    let completed = wp_entry_json("completed", legacy)
+    let stale = wp_entry_json("stale", "")
+    let stale_other_binding = "{\"input\":${wp_input_json()},\"binding\":${wp_binding_other_json()},\"stage\":\"stale\"}"
+    let project = wp_review_projection_value(wp_json("[${stale_other_binding},${completed},${active}]"), .Null, wp_json(binding))
+    assert project.publicationPresent
+    assert project.publication != .Null
+    assert project.stale == .Null
+    assert wp_text(project.pending, "requestID") == .Some("33333333-3333-4333-8333-333333333333")
+    let pending_rev = json_property(project.pending, "revision") ?? .Null
+    assert wp_text(pending_rev, "commit") == .Some(commit.clone())
+
+    let completed_only = wp_review_projection_value(wp_json("[${stale},${completed}]"), .Null, wp_json(binding))
+    assert completed_only.publicationPresent
+    assert wp_text(completed_only.stale, "requestID") == .Some("33333333-3333-4333-8333-333333333333")
+    assert completed_only.publicationPresent
+
+    let legacy_only = wp_review_projection_value(.Null, wp_json(legacy), wp_json(binding))
+    assert legacy_only.publicationPresent && legacy_only.pending == .Null && legacy_only.stale == .Null
+    let legacy_mismatch = "{\"schemaVersion\":1,\"requestID\":\"33333333-3333-4333-8333-333333333333\",\"repository\":\"https://github.com/owner/repo\",\"branch\":\"aboiteau/other\",\"baseBranch\":\"main\",\"commit\":\"${commit}\",\"pullRequest\":{\"number\":5,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true},\"publishedAt\":1}"
+    let legacy_miss = wp_review_projection_value(.Null, wp_json(legacy_mismatch), wp_json(binding))
+    assert !legacy_miss.publicationPresent && legacy_miss.publication == .Null
+    let empty = wp_review_projection_value(.Null, .Null, wp_json(binding))
+    assert !empty.publicationPresent && empty.pending == .Null && empty.stale == .Null
+    let malformed = wp_review_projection_value(wp_json("{}"), .Null, wp_json(binding))
+    assert !malformed.publicationPresent
+}
+
+test "workspace publish start, resume, reconcile and stage plans preserve precedence" {
+    let binding = wp_binding_json()
+    let input = wp_input_json()
+    let legacy = wp_legacy_json()
+    let binding_val = wp_json(binding)
+    let input_val = wp_json(input)
+    let legacy_val = wp_json(legacy)
+    let id = "33333333-3333-4333-8333-333333333333"
+    let empty_history: Vec<std.json.Value> = []
+
+    let start = wp_start_plan_value(empty_history, binding_val, input_val)
+    assert start.action == "proceed" && start.requestID == id
+    assert wp_stage(start.intent) == .Some("prepared")
+    let start_review = wp_start_plan_value(empty_history, binding_val, wp_json("{\"requestID\":\"${id}\"}"))
+    assert start_review.action == "review_required"
+    let start_stale = wp_start_plan_value(empty_history, binding_val, wp_json("{\"requestID\":\"${id}\",\"revision\":{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"dddddddddddddddddddddddddddddddddddddddd\",\"commit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tree\":\"cccccccccccccccccccccccccccccccccccccccc\",\"remoteHead\":null}}"))
+    assert start_stale.action == "stale" && start_stale.requestID == id
+    let start_nothing = wp_start_plan_value(empty_history, binding_val, wp_json("{\"requestID\":\"${id}\",\"revision\":{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"tree\":\"cccccccccccccccccccccccccccccccccccccccc\",\"remoteHead\":null}}"))
+    assert start_nothing.action == "nothing_to_publish"
+
+    let active_entry = wp_json(wp_entry_json("prepared", ""))
+    let mut_history: Vec<std.json.Value> = []
+    mut_history.push(active_entry.clone())
+    let active = wp_start_plan_value(mut_history, binding_val, input_val)
+    assert active.action == "pending" && active.requestID == id
+    assert wp_running_value(active_entry)
+    assert !wp_running_value(wp_json(wp_entry_json("stale", "")))
+
+    let proceed_intent = start.intent.clone()
+    let remote_ok = wp_start_remote_plan_value(proceed_intent, true, .None)
+    assert remote_ok.action == "proceed" && remote_ok.requestID == id
+    assert wp_start_remote_plan_value(proceed_intent, false, .None).action == "github_unavailable"
+    assert wp_start_remote_plan_value(proceed_intent, true, .Some("dddddddddddddddddddddddddddddddddddddddd")).action == "stale"
+
+    let publish_start = wp_publish_plan_value([], binding_val, input_val, .Null)
+    assert publish_start.action == "start"
+    let legacy_replay = wp_publish_plan_value([], binding_val, wp_json("{\"requestID\":\"${id}\"}"), legacy_val)
+    assert legacy_replay.action == "legacy_replay" && legacy_replay.publication != .Null
+    let legacy_conflict = wp_publish_plan_value([], binding_val, input_val, legacy_val)
+    assert legacy_conflict.action == "conflict"
+    let prior_entry = wp_json(wp_entry_json("prepared", ""))
+    let resume = wp_publish_plan_value([prior_entry], binding_val, input_val, .Null)
+    assert resume.action == "resume" && resume.prior != .Null
+    let conflict = wp_publish_plan_value([wp_json(wp_entry_json("prepared", ""))], wp_json(wp_binding_other_json()), input_val, .Null)
+    assert conflict.action == "conflict" && conflict.requestID == id
+    // Another request ID finds no prior entry and starts normally.
+    let other_input = wp_json("{\"requestID\":\"44444444-4444-4444-8444-444444444444\"}")
+    let other = wp_publish_plan_value([wp_json(wp_entry_json("prepared", ""))], binding_val, other_input, .Null)
+    assert other.action == "start"
+
+    let pending_prior = wp_json(wp_entry_json("prepared", ""))
+    let resume_conflict = wp_resume_plan_value(pending_prior, wp_json("{\"requestID\":\"${id}\",\"title\":\"Other\"}"))
+    assert resume_conflict.action == "conflict"
+    let resume_only = wp_resume_plan_value(pending_prior, wp_json("{\"requestID\":\"${id}\"}"))
+    assert resume_only.action == "reconcile" && resume_only.intent != .Null
+    assert wp_matches_request_value(wp_json(input), wp_json("{\"requestID\":\"${id}\"}"))
+    assert wp_matches_request_value(wp_json(input), wp_json(input))
+    assert !wp_matches_request_value(wp_json(input), wp_json("{\"requestID\":\"${id}\",\"body\":\"x\"}"))
+    let completed_prior = wp_json(wp_entry_json("completed", wp_legacy_json()))
+    let resume_completed = wp_resume_plan_value(completed_prior, wp_json("{\"requestID\":\"${id}\"}"))
+    assert resume_completed.action == "completed"
+    assert resume_completed.binding != .Null && resume_completed.revision != .Null && resume_completed.receipt != .Null
+    let stale_prior = wp_json("{\"input\":${input},\"binding\":${binding},\"stage\":\"stale\",\"effect\":\"possible\"}")
+    let resume_stale = wp_resume_plan_value(stale_prior, wp_json("{\"requestID\":\"${id}\"}"))
+    assert resume_stale.action == "stale" && resume_stale.effect == .Some("possible")
+
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let head = "dddddddddddddddddddddddddddddddddddddddd"
+    let prepared = wp_json(wp_entry_json("prepared", ""))
+    let attempting = wp_json(wp_entry_json("attempting", ""))
+    let pushed = wp_json(wp_entry_json("pushed", ""))
+    let attempting_head = "{\"input\":{\"requestID\":\"${id}\",\"revision\":${wp_revision_json(commit, "cccccccccccccccccccccccccccccccccccccccc", "\"${head}\"")}},\"binding\":${binding},\"stage\":\"attempting\"}"
+    assert wp_reconcile_plan_value(attempting, false, .None).action == "pending"
+    assert wp_reconcile_plan_value(wp_json(attempting_head), true, .Some(commit.clone())).action == "confirm"
+    assert wp_reconcile_plan_value(wp_json(attempting_head), true, .Some(head.clone())).action == "push"
+    let other_remote = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    assert wp_reconcile_plan_value(wp_json(attempting_head), true, .Some(other_remote.clone())).action == "stale"
+    assert wp_reconcile_plan_value(wp_json(attempting_head), true, .Some(other_remote)).effect == .Some("possible")
+    let attempting_no_remote = wp_json(wp_entry_json("attempting", ""))
+    assert wp_reconcile_plan_value(attempting_no_remote, true, .None).action == "push"
+    assert wp_reconcile_plan_value(pushed, true, .Some(commit.clone())).action == "confirm"
+    let pushed_other = wp_reconcile_plan_value(pushed, true, .Some(head.clone()))
+    assert pushed_other.action == "stale" && pushed_other.effect == .Some("branch_verified")
+    let prepared_other = wp_reconcile_plan_value(prepared, true, .Some(head.clone()))
+    assert prepared_other.action == "stale" && prepared_other.effect == .None
+
+    let transition = wp_entry_stage_value(wp_json(wp_entry_json("prepared", "")), "stale", .Some("possible"), .Null, false)
+    assert wp_stage(transition.entry) == .Some("stale")
+    assert wp_text(transition.entry, "effect") == .Some("possible")
+    assert wp_text(transition.entry, "requestID") == .None
+    let completed = wp_entry_stage_value(wp_json(wp_entry_json("prepared", "")), "completed", .None, wp_json(legacy), true)
+    assert wp_stage(completed.entry) == .Some("completed")
+    assert json_property(completed.entry, "receipt") != .None
+}
+
+test "workspace publish journal record, control push, push result and confirm plans" {
+    let id = "33333333-3333-4333-8333-333333333333"
+    let other = "44444444-4444-4444-8444-444444444444"
+    let entry_a = wp_json(wp_entry_json("prepared", ""))
+    let entry_b = wp_json("{\"input\":{\"requestID\":\"${other}\",\"revision\":${wp_revision_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccccccc", "null")}},\"binding\":${wp_binding_json()},\"stage\":\"prepared\"}")
+    let mut_history: Vec<std.json.Value> = []
+    for i in 0..9 {
+        mut_history.push(entry_b.clone())
+    }
+    let recorded = wp_journal_record_value(mut_history, entry_a)
+    assert recorded.history.len() == 8
+    assert wp_entry_request_id(recorded.history[0].clone()) == .Some(id.clone())
+    assert wp_entry_request_id(recorded.history[1].clone()) == .Some(other.clone())
+    let replaced = wp_journal_record_value(recorded.history, wp_json(wp_entry_json("stale", "")))
+    assert replaced.history.len() == 8
+    assert wp_stage(replaced.history[0].clone()) == .Some("stale")
+    assert wp_entry_request_id(replaced.history[1].clone()) == .Some(other.clone())
+
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert wp_control_push_value(404.0, false, commit, .Null).kind == "unsupported"
+    assert wp_control_push_value(405.0, false, commit, .Null).kind == "unsupported"
+    assert wp_control_push_value(200.0, true, commit, wp_json("{\"commit\":\"${commit}\",\"pushed\":true}")).kind == "verified"
+    assert wp_control_push_value(200.0, true, commit, wp_json("{\"commit\":\"${commit}\",\"pushed\":false}")).kind == "verified"
+    assert wp_control_push_value(200.0, true, commit, wp_json("{\"commit\":\"dddddddddddddddddddddddddddddddddddddddd\",\"pushed\":true}")).kind == "unknown"
+    assert wp_control_push_value(200.0, true, commit, wp_json("{\"commit\":\"${commit}\",\"pushed\":\"true\"}")).kind == "unknown"
+    assert wp_control_push_value(200.0, true, commit, .Null).kind == "unknown"
+    assert wp_control_push_value(409.0, false, commit, wp_json("{\"code\":\"WORKSPACE_PUBLICATION_STALE\"}")).kind == "stale"
+    assert wp_control_push_value(409.0, false, commit, wp_json("{\"code\":\"WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE\"}")).kind == "restore-unavailable"
+    assert wp_control_push_value(500.0, false, commit, wp_json("{\"code\":\"WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE\"}")).kind == "restore-unavailable"
+    assert wp_control_push_value(409.0, false, commit, wp_json("{\"code\":\"OTHER\"}")).kind == "unknown"
+    assert wp_control_push_value(503.0, false, commit, .Null).kind == "unknown"
+
+    let prepared = wp_json(wp_entry_json("prepared", ""))
+    let attempting = wp_json(wp_entry_json("attempting", ""))
+    let stale_prepared = wp_push_result_plan_value(prepared, "stale")
+    assert stale_prepared.action == "stale" && stale_prepared.effect == .None && stale_prepared.hasRecord
+    let stale_attempting = wp_push_result_plan_value(attempting, "stale")
+    assert stale_attempting.action == "stale" && stale_attempting.effect == .Some("possible") && stale_attempting.hasRecord
+    let unsupported_prepared = wp_push_result_plan_value(prepared, "unsupported")
+    assert unsupported_prepared.action == "unsupported" && unsupported_prepared.hasRecord
+    assert wp_stage(unsupported_prepared.recordEntry) == .Some("prepared")
+    let unsupported_attempting = wp_push_result_plan_value(attempting, "unsupported")
+    assert unsupported_attempting.action == "unsupported" && !unsupported_attempting.hasRecord
+    let restore_prepared = wp_push_result_plan_value(prepared, "restore-unavailable")
+    assert restore_prepared.action == "pending" && restore_prepared.restoreUnavailable && restore_prepared.hasRecord
+    let restore_attempting = wp_push_result_plan_value(attempting, "restore-unavailable")
+    assert restore_attempting.action == "pending" && restore_attempting.restoreUnavailable && !restore_attempting.hasRecord
+    let unknown = wp_push_result_plan_value(wp_json(wp_entry_json("prepared", "")), "unknown")
+    assert unknown.action == "pending" && !unknown.restoreUnavailable && !unknown.hasRecord
+    let verified = wp_push_result_plan_value(wp_json(wp_entry_json("prepared", "")), "verified")
+    assert verified.action == "confirm" && !verified.hasRecord
+
+    assert wp_confirm_gate_value(commit, false, .None, "branch_verified").action == "pending"
+    let gate_stale = wp_confirm_gate_value(commit, true, .None, "branch_verified")
+    assert gate_stale.action == "stale" && gate_stale.effect == .Some("branch_verified")
+    let gate_stale_pr = wp_confirm_gate_value(commit, true, .Some("dddddddddddddddddddddddddddddddddddddddd"), "pull_request_verified")
+    assert gate_stale_pr.action == "stale" && gate_stale_pr.effect == .Some("pull_request_verified")
+    assert wp_confirm_gate_value(commit, true, .Some(commit.clone()), "branch_verified").action == "proceed"
+
+    let request_default = wp_pull_request_value(wp_json(wp_binding_json()), wp_json(wp_input_json()), wp_json("{\"base\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"commit\":\"${commit}\"}"))
+    assert request_default.repository == "https://github.com/owner/repo"
+    assert request_default.branch == "aboiteau/task" && request_default.baseBranch == "main"
+    assert request_default.commit == commit
+    assert request_default.title == "Reviewed draft"
+    let request_defaults = wp_pull_request_value(wp_json(wp_binding_json()), wp_json("{\"requestID\":\"${id}\"}"), wp_json("{\"base\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"commit\":\"${commit}\"}"))
+    assert request_defaults.title == "Aboiteau: aboiteau/task"
+    assert request_defaults.body == "Opened by Aboiteau from a reviewed workspace.\n\nBase: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nHead: ${commit}"
+    let request_custom = wp_pull_request_value(wp_json(wp_binding_json()), wp_json("{\"requestID\":\"${id}\",\"title\":\"T\",\"body\":\"B\"}"), wp_json("{\"base\":\"a\",\"commit\":\"${commit}\"}"))
+    assert request_custom.title == "T" && request_custom.body == "B"
+    let receipt = wp_receipt_value(wp_json(wp_binding_json()), wp_json(wp_input_json()), wp_json("{\"commit\":\"${commit}\"}"), wp_json("{\"number\":5,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true}"), 123.0)
+    assert receipt.schemaVersion == 1.0 && receipt.requestID == id && receipt.publishedAt == 123.0
+    assert receipt.repository == "https://github.com/owner/repo" && receipt.branch == "aboiteau/task"
+    assert wp_number(receipt.pullRequest, "number") == .Some(5.0)
+
+    let completed_entry = "{\"input\":${wp_input_json()},\"binding\":${wp_binding_json()},\"stage\":\"completed\",\"receipt\":${wp_legacy_json()}}"
+    let journal_plan = wp_journal_receipt_value(wp_json("[${completed_entry}]"))
+    assert journal_plan.found && journal_plan.receipt != .Null
+    let no_completed = wp_journal_receipt_value(wp_json("[${wp_entry_json("stale", "")}]"))
+    assert !no_completed.found && no_completed.receipt == .Null
+    assert !wp_journal_receipt_value(.Null).found
+}
+
+test "workspace publish evidence records, selection, checks and summary" {
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    let other = "dddddddddddddddddddddddddddddddddddddddd"
+    let record = wp_evidence_record_json(commit, tree, "delivered", 2.0)
+    let record_other = wp_evidence_record_json(commit, other, "failed", 1.0)
+    let malformed = "{\"schemaVersion\":1}"
+    let records = wp_evidence_records_value(wp_json("[${malformed},${record},${record_other}]"))
+    assert records.records.len() == 2
+    assert records.records[0].requestID == "33333333-3333-4333-8333-333333333333"
+    assert wp_records_from_saved(wp_json("{}")).len() == 0
+
+    let receipt = wp_json(wp_legacy_json())
+    let binding_val = wp_json(wp_binding_json())
+    assert wp_evidence_binding_matches_value(binding_val, receipt)
+    let wrong_receipt = wp_json("{\"requestID\":\"x\",\"repository\":\"https://github.com/owner/repo\",\"branch\":\"other\",\"baseBranch\":\"main\",\"commit\":\"${commit}\",\"pullRequest\":{\"number\":5,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true},\"publishedAt\":1}")
+    assert !wp_evidence_binding_matches_value(binding_val, wrong_receipt)
+    assert wp_evidence_record_matches_value(wp_json(record), receipt)
+    let record_wrong_tree = wp_json(wp_evidence_record_json(commit, other, "delivered", 2.0))
+    assert wp_evidence_record_matches_value(record_wrong_tree, receipt)
+    let record_bad_pr = wp_evidence_record_matches_value(wp_json(record), wp_json("{\"schemaVersion\":1,\"requestID\":\"33333333-3333-4333-8333-333333333333\",\"repository\":\"https://github.com/owner/repo\",\"branch\":\"aboiteau/task\",\"baseBranch\":\"main\",\"commit\":\"${commit}\",\"pullRequest\":{\"number\":6,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true},\"publishedAt\":1}"))
+    assert !record_bad_pr
+    assert !wp_evidence_record_matches_value(.Null, receipt)
+
+    let summary = wp_evidence_summary_value(receipt, records.records)
+    assert summary.found
+    match summary.summary {
+        .Some(value) => {
+            assert value.state == "delivered" && value.commit == commit.clone() && value.tree == tree.clone()
+            assert value.commentURL == .Some("https://github.com/owner/repo/issues/5#issuecomment-9")
+        },
+        .None => assert false,
+    }
+    let summary_other = wp_evidence_summary_value(wp_json("{\"schemaVersion\":1,\"requestID\":\"33333333-3333-4333-8333-333333333333\",\"repository\":\"https://github.com/owner/repo\",\"branch\":\"aboiteau/task\",\"baseBranch\":\"main\",\"commit\":\"${other}\",\"pullRequest\":{\"number\":5,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true},\"publishedAt\":1}"), records.records)
+    assert !summary_other.found && summary_other.summary == .None
+
+    let revision = wp_json("{\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    let selection = wp_evidence_selection_value(records.records, receipt, revision)
+    assert selection.existingFound && selection.reusable && selection.delivered
+    match selection.deliveredSummary {
+        .Some(value) => assert value.state == "delivered",
+        .None => assert false,
+    }
+    match selection.existing {
+        .Some(value) => {
+            assert value.attempts == 2.0
+            let next_records = wp_evidence_save_value(records.records, value)
+            assert next_records.records.len() == 1
+            assert next_records.records[0].tree == tree.clone()
+        },
+        .None => assert false,
+    }
+    let selection_other_tree = wp_evidence_selection_value(records.records, receipt, wp_json("{\"commit\":\"${commit}\",\"tree\":\"${other}\"}"))
+    assert selection_other_tree.existingFound && !selection_other_tree.reusable && !selection_other_tree.delivered
+    let selection_missing = wp_evidence_selection_value([], receipt, revision)
+    assert !selection_missing.existingFound && selection_missing.existing == .None
+
+    let check_null = wp_evidence_check_value(wp_json(wp_check_json("44444444-4444-4444-8444-444444444444", commit, tree, "null")))
+    assert check_null.ok
+    assert wp_text(check_null.check, "outcome") == .None
+    assert json_property(check_null.check, "outcome") == .Some(.Null)
+    let result_json = "{\"outcome\":\"passed\",\"exitCode\":0,\"finishedAt\":10,\"provenance\":\"local_operator\",\"cleanup\":\"confirmed\"}"
+    let check_done = wp_evidence_check_value(wp_json(wp_check_json("44444444-4444-4444-8444-444444444444", commit, tree, result_json)))
+    assert check_done.ok
+    assert wp_text(check_done.check, "outcome") == .Some("passed")
+    assert !wp_evidence_check_value(.Null).ok
+    assert !wp_evidence_check_value(wp_json("{\"requestID\":\"x\",\"argv\":\"bad\",\"status\":\"completed\"}")).ok
+}
+
+test "workspace publish evidence composition and update plans match source order" {
+    let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tree = "cccccccccccccccccccccccccccccccccccccccc"
+    let other = "dddddddddddddddddddddddddddddddddddddddd"
+    let receipt = wp_json(wp_legacy_json())
+    let revision = wp_json("{\"base\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}")
+    let check_id = "44444444-4444-4444-8444-444444444444"
+    let result_json = "{\"outcome\":\"passed\",\"exitCode\":0,\"finishedAt\":10,\"provenance\":\"local_operator\",\"cleanup\":\"confirmed\"}"
+    let matching = wp_json(wp_check_json(check_id, commit, tree, result_json))
+    let other_commit = wp_json(wp_check_json(check_id, other, tree, result_json))
+    let mut_retained: Vec<std.json.Value> = []
+    mut_retained.push(matching); mut_retained.push(other_commit)
+    let produced = wp_compose_evidence_value(receipt, revision, true, mut_retained, 500.0)
+    assert produced.ok
+    match produced.record {
+        .Some(record) => {
+            assert record.requestID == "33333333-3333-4333-8333-333333333333"
+            assert record.checksState == "available"
+            assert record.checks.len() == 1
+            assert record.checks[0].requestID == check_id && record.checks[0].outcome == .Some("passed")
+            assert record.delivery == "pending" && record.attempts == 0.0 && record.updatedAt == 500.0
+            assert record.commentID == .None && record.commentURL == .None
+        },
+        .None => assert false,
+    }
+    let unavailable = wp_compose_evidence_value(receipt, revision, false, [], 500.0)
+    assert unavailable.ok
+    match unavailable.record {
+        .Some(record) => assert record.checksState == "unavailable" && record.checks.len() == 0,
+        .None => assert false,
+    }
+    // Invalid retained check row (missing result fields) degrades to an unavailable record.
+    let malformed_check = wp_json("{\"requestID\":\"${check_id}\",\"argv\":[\"bun\",\"test\"],\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"status\":\"completed\",\"result\":{\"outcome\":\"bogus\"}}")
+    let mut_bad: Vec<std.json.Value> = []
+    mut_bad.push(malformed_check); mut_bad.push(.Null)
+    let degraded = wp_compose_evidence_value(receipt, revision, true, mut_bad, 500.0)
+    assert degraded.ok
+    match degraded.record {
+        .Some(record) => assert record.checksState == "unavailable" && record.checks.len() == 0,
+        .None => assert false,
+    }
+    // Null result projects explicit nulls for all five result fields.
+    let null_result = wp_json(wp_check_json(check_id, commit, tree, "null"))
+    let mut_null: Vec<std.json.Value> = []
+    mut_null.push(null_result); mut_null.push(.Null)
+    let with_null = wp_compose_evidence_value(receipt, revision, true, mut_null, 500.0)
+    assert with_null.ok
+    match with_null.record {
+        .Some(record) => {
+            assert record.checks.len() == 1
+            assert record.checks[0].outcome == .None && record.checks[0].exitCode == .None
+            assert record.checks[0].provenance == .None && record.checks[0].cleanup == .None
+        },
+        .None => assert false,
+    }
+
+    let base_record = wp_json(wp_evidence_record_json(commit, tree, "failed", 1.0))
+    let parsed_record = match wp_parse_evidence_record(base_record) {
+        .Some(value) => value,
+        .None => wp_evidence_attempt_value(ReviewEvidenceRecordOut {
+            schemaVersion: 1.0, requestID: "", repository: "", branch: "", baseBranch: "", base: "",
+            commit: "", tree: "", pullRequest: ReviewEvidencePullRequestOut { number: 0.0, url: "", draft: false },
+            publishedAt: 0.0, checksState: "", checks: [], delivery: "", commentID: .None,
+            commentURL: .None, attempts: 0.0, updatedAt: 0.0,
+        }, 0.0),
+    }
+    let attempted = wp_evidence_attempt_value(parsed_record, 900.0)
+    assert attempted.attempts == 2.0 && attempted.updatedAt == 900.0
+    let delivered = wp_evidence_delivery_value(attempted, true, .Some(77.0), .Some("https://github.com/owner/repo/issues/5#issuecomment-77"), 901.0)
+    assert delivered.delivery == "delivered" && delivered.commentID == .Some(77.0)
+    assert delivered.commentURL == .Some("https://github.com/owner/repo/issues/5#issuecomment-77")
+    assert delivered.attempts == 2.0 && delivered.updatedAt == 901.0
+    let failed = wp_evidence_delivery_value(delivered, false, .None, .None, 902.0)
+    assert failed.delivery == "failed" && failed.commentID == .Some(77.0)
+    assert failed.commentURL == .Some("https://github.com/owner/repo/issues/5#issuecomment-77")
+    assert failed.updatedAt == 902.0
+    let saved_one = wp_evidence_save_value([], parsed_record)
+    assert saved_one.records.len() == 1
+    let saved_same = wp_evidence_save_value([parsed_record.clone(), parsed_record.clone()], parsed_record)
+    assert saved_same.records.len() == 1
+    let mut_many: Vec<ReviewEvidenceRecordOut> = []
+    for i in 0..10 {
+        let copy = parsed_record.clone()
+        copy.requestID = "44444444-4444-4444-8444-444444444444"
+        copy.attempts = i.to_f64()
+        mut_many.push(copy)
+    }
+    let capped = wp_evidence_save_value(mut_many, parsed_record)
+    assert capped.records.len() == 8
+    assert capped.records[0].requestID == "33333333-3333-4333-8333-333333333333"
+    assert capped.records[1].attempts == 0.0
+}
+
+test "workspace publish malformed JSON and tiny output refusals" {
+    for kind in ["requestPlan","errorPlan","statusReply","publicationReply","retained","binding",
+        "sameBinding","bindingEqual","access","selection","projection","records","evidenceBinding",
+        "summary","evidenceSelection","evidenceRecordMatch","evidenceCheck","compose","attempt",
+        "delivery","evidenceSave","publishPlan","journalRecord","startPlan","startRemotePlan",
+        "resumePlan","matchesRequest","reconcilePlan","entryStage","controlPush","pushResult",
+        "confirmGate","pullRequest","receipt","journalReceipt"] {
+        assert wp_out(kind, "{") == "REFUSED:-2"
+    }
+    let out: [u8; 4] = [0; 4]
+    assert workspace_publish_error_plan_abi(std.bytes.of_str(r#"{"kind":"not_bound"}"#), mut out) == -1
+}

@@ -1,0 +1,43 @@
+namespace aboiteau.backend
+
+test "access reads isolate home and active team from legacy failures" {
+    assert agent_bound(1, 0, 1, 1, 1)
+    assert !agent_bound(1, 1, 1, 1, 0)
+    assert agent_selection(1, 0, 0)
+    assert !agent_selection(1, 1, 0)
+    assert !agent_selection(0, 0, 0)
+    assert agent_reads(1, 0, 1, 0) == 0
+    assert agent_reads(1, 1, 1, 0) == 1
+    assert agent_reads(2, 1, 0, 0) == 3
+    assert agent_reads(2, 1, 1, 1) == 3
+    assert agent_reads(2, 1, 1, 0) == 4
+    assert agent_reads(3, 1, 1, 0) == 0
+    assert agent_reads(4, 1, 1, 1) == 2
+}
+
+test "agent switch validates shape before freshness and freshness before authority" {
+    assert agent_switch(1, ACCESS_BROWSER) == 1
+    assert agent_switch(0, ACCESS_BROWSER) == -1
+    assert agent_switch(1, ACCESS_READ) == -1
+    assert agent_destination(3, 1, 1, 1) == -2
+    assert agent_destination(2, 1, 0, 0) == -2
+    assert agent_destination(2, 1, 1, 1) == 3
+    assert agent_destination(2, 1, 1, 0) == 4
+    assert agent_commit(0, 1, 0, 0) == -5
+    assert agent_commit(1, 0, 0, 0) == -5
+    assert agent_commit(1, 1, 0, 0) == -3
+    assert agent_commit(1, 1, 1, 1) == 3
+    assert agent_commit(1, 1, 1, 0) == 4
+}
+
+priv fn aa_plan(rows: Vec<u8>, grant: i32, personal: i32, fresh: i32) -> str {
+    aa_options(rows, grant, personal, fresh, 0)
+}
+
+test "home excluded before deduplication, first selector wins, stale grants stay inactive" {
+    assert aa_plan([1,1,1,1, 0,1,1,0, 0,0,1,1], 1, 0, 1) == r#"{"keep":[1,2],"legacy":false,"active":1,"next":2}"#
+    assert aa_plan([0,1,0,0], 1, 0, 1) == r#"{"keep":[0],"legacy":false,"active":-1,"next":-1}"#
+    assert aa_plan([], 1, 0, 0) == r#"{"keep":[],"legacy":true,"active":-1,"next":-3}"#
+    assert aa_plan([], 1, 0, 1) == r#"{"keep":[],"legacy":true,"active":-3,"next":-3}"#
+    assert aa_plan([], 0, 1, 0) == r#"{"keep":[],"legacy":false,"active":-2,"next":-1}"#
+}

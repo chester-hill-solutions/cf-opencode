@@ -5,6 +5,7 @@
  * this file only decides which provider owns a path, so it never changes when
  * one of them grows.
  */
+import { workerRoutesBackend as backend } from "./blood/api-worker-routes"
 import { handleEmailAuthRoute } from "./auth-email"
 import { handleSlackAuthRoute } from "./auth-slack"
 import type { Env } from "./env"
@@ -14,8 +15,7 @@ export const AUTH_ROUTE_PREFIX = "/api/auth"
 /** Route /api/auth/* to its provider, or undefined for every other path. */
 export function authRoute(request: Request, env: Env): Promise<Response> | undefined {
   const pathname = new URL(request.url).pathname
-  if (pathname !== AUTH_ROUTE_PREFIX && !pathname.startsWith(`${AUTH_ROUTE_PREFIX}/`)) return undefined
-  return pathname === `${AUTH_ROUTE_PREFIX}/slack` || pathname.startsWith(`${AUTH_ROUTE_PREFIX}/slack/`)
-    ? handleSlackAuthRoute(request, env)
-    : handleEmailAuthRoute(request, env)
+  const provider = backend.workerRouteStep("authProvider", pathname)
+  if (!provider) return undefined
+  return provider === "slack" ? handleSlackAuthRoute(request, env) : handleEmailAuthRoute(request, env)
 }

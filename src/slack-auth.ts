@@ -1,4 +1,9 @@
-/** Slack approval authorization: channel membership is the access boundary. */
+/**
+ * Slack approval authorization: channel membership is the access boundary.
+ * The pure verdicts run in blood/backend/slack_auth.blood; fetching channel
+ * membership stays here because it is network I/O.
+ */
+import { policyBackend as backend } from "./blood/api-policy"
 
 export interface SlackMembersPage {
   ok?: boolean
@@ -57,10 +62,16 @@ export interface ApprovalCheck {
 
 /** Any member of the channel may approve; nobody outside it may. */
 export function approvalVerdict(check: ApprovalCheck): ApprovalVerdict {
-  if (!check.userId || !check.channelId) return "unverifiable"
-  if (check.buttonChannel && check.buttonChannel !== check.channelId) return "wrong_channel"
-  if (!check.members) return "unverifiable"
-  return check.members.has(check.userId) ? "allow" : "deny"
+  const code = backend.approvalVerdict({
+    userId: check.userId,
+    channelId: check.channelId,
+    buttonChannel: check.buttonChannel,
+    members: check.members === undefined ? undefined : [...check.members],
+  })
+  if (code === 0) return "allow"
+  if (code === 1) return "deny"
+  if (code === 3) return "wrong_channel"
+  return "unverifiable"
 }
 
 /**
@@ -83,23 +94,16 @@ export interface SlackActorCheck {
 
 export type SlackActorVerdict = "allow" | "deny_team" | "deny_user" | "deny_channel"
 
-/** An unset list allows; a set list requires an exact, non-empty match. */
-function listed(csv: string | undefined, value: string | undefined): boolean {
-  if (csv === undefined) return true
-  const entries = csv.split(",").map((entry) => entry.trim()).filter(Boolean)
-  if (entries.length === 0) return false
-  return value !== undefined && entries.includes(value)
-}
-
 /** Explicit channel allowlist membership; an unset list activates nothing. */
 export function slackChannelAllowlisted(allowedChannels: string | undefined, channelId: string | undefined): boolean {
-  if (allowedChannels === undefined) return false
-  return listed(allowedChannels, channelId)
+  return backend.slackChannelAllowlisted(allowedChannels, channelId)
 }
 
 export function slackActorVerdict(check: SlackActorCheck): SlackActorVerdict {
-  if (!listed(check.allowedTeams, check.teamId)) return "deny_team"
-  if (!listed(check.allowedUsers, check.userId)) return "deny_user"
-  if (!listed(check.allowedChannels, check.channelId)) return "deny_channel"
-  return "allow"
+  const code = backend.slackActorVerdict(check)
+  if (code === 0) return "allow"
+  if (code === 1) return "deny_team"
+  if (code === 2) return "deny_user"
+  if (code === 3) return "deny_channel"
+  throw new Error("Blood backend returned an unknown Slack actor verdict")
 }

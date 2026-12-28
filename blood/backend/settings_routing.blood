@@ -1,0 +1,56 @@
+namespace aboiteau.backend
+
+// First matching route terminates dispatch. Probes continue only on a miss.
+// Null methods delegate every verb to the domain handler.
+priv const SETTINGS_DISPATCH: str = r#"[
+    ["exact", "@intake", null, "intake"],
+    ["exact", "/credentials/use", "POST", "credential"],
+    ["probe", "provider"],
+    ["probe", "accounting"],
+    ["exact", "/slack/canary-thread", "POST", "canary"],
+    ["exact", "/check-conversations", "GET", "checkConversations"],
+    ["exact", "/check-collector-owner", "GET", "owner"],
+    ["exact", "/check-collector-owner/acquire", "POST", "acquireOwner"],
+    ["exact", "/check-collector-owner/release", "POST", "releaseOwner"],
+    ["prefix", "/agent-access/", null, "access"],
+    ["exact", "/agent-internet", null, "internet"],
+    ["exact", "/agent-providers", null, "providers"],
+    ["exact", "/agent-name-quota", null, "quota"],
+    ["exact", "/get", null, "get"],
+    ["exact", "/preferences", null, "preferences"],
+    ["exact", "/put", "POST", "put"],
+    ["exact", "/onboarding", "POST", "onboarding"],
+    ["exact", "/usage/cutover", "POST", "cutover"],
+    ["exact", "/usage/reconciliation", "GET", "snapshot"],
+    ["exact", "/usage/reconciliation", "POST", "reconcile"],
+    ["exact", "/usage/cancel", "POST", "cancel"],
+    ["exact", "/usage/today", "GET", "today"],
+    ["exact", "/metrics", "POST", "increment"],
+    ["exact", "/metrics", "GET", "metrics"],
+    ["exact", "/leases/acquire", "POST", "acquireLease"],
+    ["exact", "/leases/release", "POST", "releaseLease"],
+    ["exact", "/leases", "GET", "leases"],
+    ["exact", "/alerts/check", "POST", "checkAlerts"],
+    ["exact", "/alerts", "GET", "alerts"],
+    ["exact", "/alerts", "DELETE", "clearAlerts"],
+    ["exact", "/automation-sources", null, "sources"],
+    ["exact", "/conversations", null, "registry"],
+    ["exact", "/conversations/delete", null, "registry"],
+    ["exact", "/memory", null, "memory"],
+    ["exact", "/secrets", "GET", "keys"],
+    ["exact", "/secrets/put", "POST", "putSecret"],
+    ["exact", "/secrets/get", "POST", "readSecret"],
+    ["exact", "/secrets/delete", "POST", "deleteSecret"],
+    ["exact", "/oauth-state", "POST", "oauth"],
+    ["exact", "/oauth-state/consume", "POST", "consume"],
+    ["fallback", "auth"]
+]"#
+
+priv fn settings_dispatch() -> str {
+    SETTINGS_DISPATCH.replace("@intake", SI_PATH)
+}
+
+@export("settings_dispatch")
+pub fn wasm_settings_dispatch(mut out: [u8]) -> i32 {
+    write_text(settings_dispatch(), mut out)
+}

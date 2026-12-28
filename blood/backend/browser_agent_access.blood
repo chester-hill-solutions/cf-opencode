@@ -1,0 +1,35 @@
+namespace aboiteau.backend
+
+// Opaque session and scope values never cross the ABI. Equality is the
+// host's strict JS comparison, including for missing vs empty headers.
+@export("browser_access_constants")
+pub fn wasm_browser_access_constants(mut out: [u8]) -> i32 {
+    write_text(r#"{"headers":{"cache-control":"private, no-store"},"sessionHeader":"x-aboiteau-session-id","scopeHeader":"x-aboiteau-agent-scope","initial":"initial","required":{"status":400,"body":{"error":"Browser session required."}},"signin":{"status":401,"body":{"error":"Sign in again."}},"reload":{"status":409,"body":{"error":"Reload the active agent.","code":"agent_scope_changed"}},"unavailable":{"status":503,"body":{"error":"Agent access is unavailable."}}}"#, mut out)
+}
+
+@export("browser_session_allowed")
+pub fn wasm_browser_session_allowed(session: i32, personal: i32, bound: i32) -> bool {
+    session != 0 && (personal == 0 || bound != 0)
+}
+
+@export("browser_session_current")
+pub fn wasm_browser_session_current(present: i32, matches: i32) -> bool {
+    present == 0 || matches != 0
+}
+
+@export("browser_scope_current")
+pub fn wasm_browser_scope_current(matches: i32, initial: i32, identified: i32) -> bool {
+    matches != 0 && (initial != 0 || identified != 0)
+}
+
+// Select the full home binding only for the exact personal agent. Otherwise
+// project the unmodified active reference (including a null selection).
+@export("browser_home_binding")
+pub fn wasm_browser_home_binding(active: i32, tenant: i32, agent: i32) -> bool {
+    active != 0 && tenant != 0 && agent != 0
+}
+
+@export("browser_defer_tenant")
+pub fn wasm_browser_defer_tenant(decoded: [u8]) -> bool {
+    parse_conversation_key_text(read_text(decoded)).is_some()
+}

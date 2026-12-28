@@ -1,0 +1,416 @@
+namespace aboiteau.backend
+
+// Pure harness feedback intake policy from
+// src/conversation/harness-feedback-intake.ts.
+//
+// Availability/method/report gates, storage key construction, daily-quota
+// claim precedence (prior state, UTC day selection, used-count threshold,
+// ordered quota + filing put), replay/unconfirmed/daily-limit/declined
+// response plans and created/rejected/unknown write outcome plans live here.
+// TypeScript retains env/config reads, bounded body reading, SHA-256
+// fingerprinting, the clock and UTC day serialization, Durable Object storage
+// transactions/reads/writes, GitHub issue creation I/O, Response construction
+// and async orchestration. Reuses conversation_admissions.blood JSON/ordered
+// object helpers, control_plane.blood JS string coercion/number values,
+// slack_forms.blood JS number parsing/formatting and abi.blood JSON helpers.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON, a non-object top-level or a
+// wrong field type returns -2, a too-small output buffer returns -1):
+//   harness_feedback_intake_constants {}
+//     -> {dailyIssueLimit,quotaKey,issueKeyPrefix}
+//   harness_feedback_intake_availability_gate {repository?,token?}
+//     -> {action:"continue"|"reply",response}
+//   harness_feedback_intake_method_gate {method?}
+//     -> {action:"continue"|"reply",response}
+//   harness_feedback_intake_invalid_report_plan {} -> Response
+//   harness_feedback_intake_storage_key {repository?,reference?} -> {key}
+//   harness_feedback_intake_prior_claim {prior?,reference?}
+//     -> {done,response}
+//   harness_feedback_intake_quota_claim {key?,quota?,day?}
+//     -> {action:"new"|"daily-limit",put,response}
+//   harness_feedback_intake_write_plan {key?,write?,reference?}
+//     -> {action:"store"|"delete"|"reply",record,response}
+// Response = {status:number,json:bool,body:any,allow:str|null,cacheControl:str|null}
+
+const HFI_DAILY_ISSUE_LIMIT: f64 = 10.0
+const HFI_QUOTA_KEY: str = "harnessFeedbackDailyQuota"
+const HFI_ISSUE_KEY_PREFIX: str = "harnessFeedbackIssue:"
+const HFI_NO_STORE: str = "no-store"
+const HFI_UNAVAILABLE_ERROR: str = "Harness feedback is unavailable."
+const HFI_INVALID_REPORT_ERROR: str = "Invalid harness feedback report."
+const HFI_DAILY_LIMIT_ERROR: str = "The daily harness feedback limit has been reached."
+const HFI_PENDING_ERROR: str = "The issue write is pending or unconfirmed. Use the reference to locate it in GitHub."
+const HFI_DECLINED_ERROR: str = "GitHub declined the report."
+
+@derive(std.Json)
+pub struct HfiAvailabilityIn {
+    repository: Option<str> = .None
+    token: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct HfiMethodIn {
+    method: str = ""
+}
+
+@derive(std.Json)
+pub struct HfiStorageKeyIn {
+    repository: str = ""
+    reference: str = ""
+}
+
+@derive(std.Json)
+pub struct HfiPriorIn {
+    prior: std.json.Value = .Null
+    reference: str = ""
+}
+
+@derive(std.Json)
+pub struct HfiQuotaIn {
+    key: str = ""
+    quota: std.json.Value = .Null
+    day: str = ""
+}
+
+@derive(std.Json)
+pub struct HfiWriteIn {
+    key: str = ""
+    write: std.json.Value = .Null
+    reference: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Response and body helpers
+
+priv fn hfi_response(
+    status: f64,
+    json: bool,
+    body: std.json.Value,
+    allow: std.json.Value,
+    cache_control: std.json.Value,
+) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", ctrlp_num(status))
+    let out = ca_set(out, "json", ctrlp_bool(json))
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "allow", allow)
+    ca_set(out, "cacheControl", cache_control)
+}
+
+priv fn hfi_json_response(status: f64, body: std.json.Value) -> std.json.Value {
+    hfi_response(status, true, body, .Null, ctrlp_str(HFI_NO_STORE))
+}
+
+priv fn hfi_error_body(message: str) -> std.json.Value {
+    ca_set(ca_empty_object(), "error", ctrlp_str(message))
+}
+
+priv fn hfi_unconfirmed_body(reference: str) -> std.json.Value {
+    let body = hfi_error_body(HFI_PENDING_ERROR)
+    ca_set(body, "reference", ctrlp_str(reference))
+}
+
+priv fn hfi_unconfirmed_response(reference: str) -> std.json.Value {
+    hfi_json_response(409.0, hfi_unconfirmed_body(reference))
+}
+
+priv fn hfi_gate_reply(response: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str("reply"))
+    ca_set(out, "response", response)
+}
+
+priv fn hfi_gate_continue() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str("continue"))
+    ca_set(out, "response", .Null)
+}
+
+// ---------------------------------------------------------------------------
+// Constants, gates and keys
+
+pub fn harness_feedback_intake_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "dailyIssueLimit", ctrlp_num(HFI_DAILY_ISSUE_LIMIT))
+    let out = ca_set(out, "quotaKey", ctrlp_str(HFI_QUOTA_KEY))
+    ca_set(out, "issueKeyPrefix", ctrlp_str(HFI_ISSUE_KEY_PREFIX))
+}
+
+pub fn harness_feedback_intake_availability_gate_value(input: HfiAvailabilityIn) -> std.json.Value {
+    let repository_ok = false
+    match input.repository {
+        .Some(text) => if text.len() > 0 { repository_ok = true },
+        .None => {}
+    }
+    let token_ok = false
+    match input.token {
+        .Some(text) => if text.len() > 0 { token_ok = true },
+        .None => {}
+    }
+    if repository_ok && token_ok { return hfi_gate_continue() }
+    let response = hfi_json_response(503.0, hfi_error_body(HFI_UNAVAILABLE_ERROR))
+    hfi_gate_reply(response)
+}
+
+pub fn harness_feedback_intake_method_gate_value(input: HfiMethodIn) -> std.json.Value {
+    if input.method == "POST" { return hfi_gate_continue() }
+    let response = hfi_response(405.0, false, .Null, ctrlp_str("POST"), .Null)
+    hfi_gate_reply(response)
+}
+
+pub fn harness_feedback_intake_invalid_report_plan_value() -> std.json.Value {
+    hfi_json_response(400.0, hfi_error_body(HFI_INVALID_REPORT_ERROR))
+}
+
+pub fn harness_feedback_intake_storage_key_value(input: HfiStorageKeyIn) -> std.json.Value {
+    let key: str = HFI_ISSUE_KEY_PREFIX.clone()
+    key.push(input.repository)
+    key.push(":")
+    key.push(input.reference)
+    ca_set(ca_empty_object(), "key", ctrlp_str(key))
+}
+
+// ---------------------------------------------------------------------------
+// Claim decisions
+
+pub fn harness_feedback_intake_prior_claim_value(input: HfiPriorIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if !json_truthy(input.prior) {
+        let out = ca_set(out, "done", ctrlp_bool(false))
+        return ca_set(out, "response", .Null)
+    }
+    let filed = false
+    if input.prior.is_object() {
+        match ca_field_string(input.prior, "status") {
+            .Some(text) => if text == "filed" { filed = true },
+            .None => {}
+        }
+    }
+    let body = ca_empty_object()
+    let status: f64 = 0.0
+    if filed {
+        match ca_opt_field(input.prior, "issue") {
+            .Some(issue) => { body = ca_set(body, "issue", issue) },
+            .None => {}
+        }
+        let body = ca_set(body, "reference", ctrlp_str(input.reference))
+        let body = ca_set(body, "replayed", ctrlp_bool(true))
+        status = 200.0
+        let out = ca_set(out, "done", ctrlp_bool(true))
+        return ca_set(out, "response", hfi_json_response(status, body))
+    }
+    let body = ca_set(body, "error", ctrlp_str(HFI_PENDING_ERROR))
+    let body = ca_set(body, "reference", ctrlp_str(input.reference))
+    status = 409.0
+    let out = ca_set(out, "done", ctrlp_bool(true))
+    ca_set(out, "response", hfi_json_response(status, body))
+}
+
+priv fn hfi_filing_state() -> std.json.Value {
+    ca_set(ca_empty_object(), "status", ctrlp_str("filing"))
+}
+
+pub fn harness_feedback_intake_quota_claim_value(input: HfiQuotaIn) -> std.json.Value {
+    let matched = false
+    if input.quota.is_object() {
+        match ca_opt_field(input.quota, "day") {
+            .Some(.Str { value: text }) => if text == input.day { matched = true },
+            _ => {}
+        }
+    }
+    let limit_reached = false
+    let next_count: std.json.Value = ctrlp_num(1.0)
+    if matched {
+        match ca_opt_field(input.quota, "count") {
+            .Some(.Number { value: number }) => {
+                let used = match number_as_f64(number) {
+                    .Some(value) => value,
+                    .None => std.f64.NAN,
+                }
+                if used >= HFI_DAILY_ISSUE_LIMIT {
+                    limit_reached = true
+                } else {
+                    let next = used + 1.0
+                    if std.f64.is_finite(next) { next_count = ctrlp_num(next) } else { next_count = .Null }
+                }
+            },
+            .Some(.Str { value: text }) => {
+                if js_number(text) >= HFI_DAILY_ISSUE_LIMIT {
+                    limit_reached = true
+                } else {
+                    let next: str = text.clone()
+                    next.push("1")
+                    next_count = ctrlp_str(next)
+                }
+            },
+            .Some(.Bool { value: flag }) => {
+                let used: f64 = if flag { 1.0 } else { 0.0 }
+                next_count = ctrlp_num(used + 1.0)
+            },
+            .Some(.Null) => { next_count = ctrlp_num(1.0) },
+            .Some(other) => {
+                let primitive = ctrlp_js_string(other)
+                if js_number(primitive) >= HFI_DAILY_ISSUE_LIMIT {
+                    limit_reached = true
+                } else {
+                    let next: str = primitive.clone()
+                    next.push("1")
+                    next_count = ctrlp_str(next)
+                }
+            },
+            .None => { next_count = .Null },
+        }
+    }
+    let out = ca_empty_object()
+    if limit_reached {
+        let out = ca_set(out, "action", ctrlp_str("daily-limit"))
+        let out = ca_set(out, "put", .Null)
+        return ca_set(out, "response", hfi_json_response(429.0, hfi_error_body(HFI_DAILY_LIMIT_ERROR)))
+    }
+    let quota_entry = ca_empty_object()
+    let quota_entry = ca_set(quota_entry, "day", ctrlp_str(input.day))
+    let quota_entry = ca_set(quota_entry, "count", next_count)
+    let put = ca_empty_object()
+    let put = ca_set(put, HFI_QUOTA_KEY, quota_entry)
+    let put = ca_set(put, input.key, hfi_filing_state())
+    let out = ca_set(out, "action", ctrlp_str("new"))
+    let out = ca_set(out, "put", put)
+    ca_set(out, "response", .Null)
+}
+
+// ---------------------------------------------------------------------------
+// Issue write outcome plans
+
+pub fn harness_feedback_intake_write_plan_value(input: HfiWriteIn) -> std.json.Value {
+    let status = ""
+    if input.write.is_object() {
+        match ca_field_string(input.write, "status") {
+            .Some(text) => status = text,
+            .None => {}
+        }
+    }
+    let out = ca_empty_object()
+    if status == "created" {
+        let receipt = ca_opt_field(input.write, "receipt")
+        let record = ca_set(ca_empty_object(), "status", ctrlp_str("filed"))
+        let body = ca_empty_object()
+        match receipt {
+            .Some(value) => {
+                record = ca_set(record, "issue", value)
+                body = ca_set(body, "issue", value)
+            },
+            .None => {}
+        }
+        let body = ca_set(body, "reference", ctrlp_str(input.reference))
+        let out = ca_set(out, "action", ctrlp_str("store"))
+        let out = ca_set(out, "record", record)
+        return ca_set(out, "response", hfi_json_response(201.0, body))
+    }
+    if status == "rejected" {
+        let body = hfi_error_body(HFI_DECLINED_ERROR)
+        let body = ca_set(body, "reference", ctrlp_str(input.reference))
+        let out = ca_set(out, "action", ctrlp_str("delete"))
+        let out = ca_set(out, "record", .Null)
+        return ca_set(out, "response", hfi_json_response(502.0, body))
+    }
+    let out = ca_set(out, "action", ctrlp_str("reply"))
+    let out = ca_set(out, "record", .Null)
+    ca_set(out, "response", hfi_unconfirmed_response(input.reference))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn harness_feedback_intake_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(harness_feedback_intake_constants_value()), mut out)
+}
+
+@export("harness_feedback_intake_constants")
+pub fn wasm_harness_feedback_intake_constants(input: [u8], mut out: [u8]) -> i32 {
+    harness_feedback_intake_constants_abi(input, mut out)
+}
+
+pub fn harness_feedback_intake_availability_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: HfiAvailabilityIn = try { std.json.decode_bytes<HfiAvailabilityIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(harness_feedback_intake_availability_gate_value(parsed)), mut out)
+}
+
+@export("harness_feedback_intake_availability_gate")
+pub fn wasm_harness_feedback_intake_availability_gate(input: [u8], mut out: [u8]) -> i32 {
+    harness_feedback_intake_availability_gate_abi(input, mut out)
+}
+
+pub fn harness_feedback_intake_method_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: HfiMethodIn = try { std.json.decode_bytes<HfiMethodIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(harness_feedback_intake_method_gate_value(parsed)), mut out)
+}
+
+@export("harness_feedback_intake_method_gate")
+pub fn wasm_harness_feedback_intake_method_gate(input: [u8], mut out: [u8]) -> i32 {
+    harness_feedback_intake_method_gate_abi(input, mut out)
+}
+
+pub fn harness_feedback_intake_invalid_report_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(harness_feedback_intake_invalid_report_plan_value()), mut out)
+}
+
+@export("harness_feedback_intake_invalid_report_plan")
+pub fn wasm_harness_feedback_intake_invalid_report_plan(input: [u8], mut out: [u8]) -> i32 {
+    harness_feedback_intake_invalid_report_plan_abi(input, mut out)
+}
+
+pub fn harness_feedback_intake_storage_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: HfiStorageKeyIn = try { std.json.decode_bytes<HfiStorageKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(harness_feedback_intake_storage_key_value(parsed)), mut out)
+}
+
+@export("harness_feedback_intake_storage_key")
+pub fn wasm_harness_feedback_intake_storage_key(input: [u8], mut out: [u8]) -> i32 {
+    harness_feedback_intake_storage_key_abi(input, mut out)
+}
+
+pub fn harness_feedback_intake_prior_claim_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: HfiPriorIn = try { std.json.decode_bytes<HfiPriorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(harness_feedback_intake_prior_claim_value(parsed)), mut out)
+}
+
+@export("harness_feedback_intake_prior_claim")
+pub fn wasm_harness_feedback_intake_prior_claim(input: [u8], mut out: [u8]) -> i32 {
+    harness_feedback_intake_prior_claim_abi(input, mut out)
+}
+
+pub fn harness_feedback_intake_quota_claim_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: HfiQuotaIn = try { std.json.decode_bytes<HfiQuotaIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(harness_feedback_intake_quota_claim_value(parsed)), mut out)
+}
+
+@export("harness_feedback_intake_quota_claim")
+pub fn wasm_harness_feedback_intake_quota_claim(input: [u8], mut out: [u8]) -> i32 {
+    harness_feedback_intake_quota_claim_abi(input, mut out)
+}
+
+pub fn harness_feedback_intake_write_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: HfiWriteIn = try { std.json.decode_bytes<HfiWriteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(harness_feedback_intake_write_plan_value(parsed)), mut out)
+}
+
+@export("harness_feedback_intake_write_plan")
+pub fn wasm_harness_feedback_intake_write_plan(input: [u8], mut out: [u8]) -> i32 {
+    harness_feedback_intake_write_plan_abi(input, mut out)
+}

@@ -1,0 +1,51 @@
+namespace aboiteau.backend
+
+// One observation per step. Distinct binding and routing states carry
+// whether account checks are required, with no state held across D1 awaits.
+priv const IH_OK: i32 = 0
+priv const IH_SECRET: i32 = 1
+priv const IH_SIGNUP_SET: i32 = 2
+priv const IH_ROUTING_BINDING: i32 = 3
+priv const IH_ACCOUNT_BINDING: i32 = 4
+priv const IH_STRICT: i32 = 5
+priv const IH_AUTH: i32 = 6
+priv const IH_DISABLED: i32 = 7
+priv const IH_SIGNUP: i32 = 8
+priv const IH_ROUTING_ONLY: i32 = 9
+priv const IH_ROUTING_FIRST: i32 = 10
+priv const IH_ACCOUNT: i32 = 11
+priv const IH_MISSING: i32 = -1
+priv const IH_BAD_AUTH: i32 = -2
+priv const IH_BAD_SIGNUP: i32 = -3
+priv const IH_UNAVAILABLE: i32 = -4
+
+@export("identity_step")
+pub fn identity_step(step: i32, yes: bool) -> i32 {
+    match step {
+        IH_SECRET => if yes { IH_ACCOUNT_BINDING } else { IH_SIGNUP_SET }
+        IH_SIGNUP_SET => if yes { IH_ACCOUNT_BINDING } else { IH_ROUTING_BINDING }
+        IH_ROUTING_BINDING => if yes { IH_ROUTING_ONLY } else { IH_STRICT }
+        IH_ACCOUNT_BINDING => if yes { IH_AUTH } else { IH_MISSING }
+        IH_STRICT => if yes { IH_MISSING } else { IH_OK }
+        IH_AUTH => if yes { IH_DISABLED } else { IH_BAD_AUTH }
+        IH_DISABLED => if yes { IH_ROUTING_FIRST } else { IH_SIGNUP }
+        IH_SIGNUP => if yes { IH_ROUTING_FIRST } else { IH_BAD_SIGNUP }
+        IH_ROUTING_FIRST => if yes { IH_ACCOUNT } else { IH_UNAVAILABLE }
+        IH_ROUTING_ONLY | IH_ACCOUNT => if yes { IH_OK } else { IH_UNAVAILABLE }
+        _ => IH_UNAVAILABLE
+    }
+}
+
+priv fn identity_detail_text(code: i32) -> str {
+    match code {
+        IH_MISSING => "TENANCY binding missing"
+        IH_BAD_AUTH => "account configuration incomplete"
+        IH_BAD_SIGNUP => "signup configuration incomplete"
+        _ => "TENANCY unavailable or migrations incomplete"
+    }
+}
+
+@export("identity_detail")
+pub fn identity_detail(code: i32, mut out: [u8]) -> i32 {
+    write_text(identity_detail_text(code), mut out)
+}

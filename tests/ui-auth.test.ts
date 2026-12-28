@@ -15,6 +15,7 @@ import {
   verifyEmail,
   type SessionState,
 } from "../web/shared/session"
+import { localDevelopmentOrigin } from "../src/auth-origins"
 import { authConfigRoute } from "../src/auth-config"
 import { homeSessionLink, readHomeSession } from "../web/home-session"
 
@@ -252,6 +253,31 @@ describe("public auth config", () => {
       { ...ready, EMAIL: undefined }, { ...ready, EMAIL_FROM: " " }, { ...ready, SIGNUP_ENABLED: "false" },
       { ...ready, BETTER_AUTH_SECRET: "short" }, { ...ready, APP_ORIGIN: "http://app.test" }]) {
       expect(await config(missing)?.json()).toEqual({ slack: false, signup: false })
+    }
+  })
+
+  test("preserves lazy config reads and counts UTF-16 units", async () => {
+    const disabled = {
+      SIGNUP_ENABLED: "false",
+      get EMAIL_FROM(): string { throw new Error("unexpected sender read") },
+      get TENANCY(): never { throw new Error("unexpected database read") },
+      get SLACK_REDIRECT_URI(): string { throw new Error("unexpected redirect read") },
+      EMAIL: {},
+    }
+    expect(await config(disabled)?.json()).toEqual({ slack: false, signup: false })
+    const ready = { TENANCY: {}, APP_ORIGIN: "https://app.test", EMAIL: {}, EMAIL_FROM: "test@example.test" }
+    for (const units of [31, 32]) {
+      const secret = "🔑".repeat(15) + "x".repeat(units - 30)
+      expect(await config({ ...ready, BETTER_AUTH_SECRET: secret })?.json()).toEqual({ slack: false, signup: units === 32 })
+    }
+  })
+
+  test("opts in only for canonical HTTP loopback hosts", () => {
+    for (const host of ["LOCALHOST", "127.1", "0x7f000001", "[::1]"]) {
+      expect(localDevelopmentOrigin(`http://${host}:3000`)).toBe(true)
+    }
+    for (const origin of ["https://localhost", "http://localhost.", "http://localhost@remote.test", "http://127.0.0.2", "invalid"]) {
+      expect(localDevelopmentOrigin(origin)).toBe(false)
     }
   })
 

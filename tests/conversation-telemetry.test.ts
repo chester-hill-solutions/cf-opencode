@@ -1,4 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { workerTraceId } from "../src/blood/api-conversation-telemetry"
+
+test("Worker trace IDs exclude empty and all-zero values without enforcing lifecycle hex rules", () => {
+  for (const id of [undefined, "", "0", "0".repeat(32)]) expect(workerTraceId(id)).toBeUndefined()
+  for (const id of ["01", "0\n", "span", "0".repeat(31) + "a"]) expect(workerTraceId(id)).toBe(id)
+})
 
 const { emitConversationTelemetry } = await import("../src/conversation/telemetry")
 

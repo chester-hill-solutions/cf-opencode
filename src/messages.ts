@@ -1,4 +1,7 @@
-/** Message-shape helpers shared by the reply pump and its tests. */
+/** Message-shape helpers shared by the reply pump and its tests. The parsing and selection run in blood/backend/messages.blood. */
+import { policyBackend } from "./blood/api-policy"
+import { baseBackend } from "./blood/api-base"
+import type { TurnFailureJson } from "./blood/types"
 
 export interface MessageInfo {
   /** Stable message id; used to find the start of the current turn. */
@@ -19,52 +22,97 @@ export interface MessageInfo {
   tokens?: { input?: number; output?: number }
 }
 
+function query(messages: MessageInfo[], afterID?: string, runStartedAt?: number, now?: number) {
+  // The Blood reader walks fields in document order with Cursor; keep the
+  // message array last so scalar lookups never scan past it.
+  return {
+    has_after: afterID !== undefined,
+    after_id: afterID ?? "",
+    reply_has_after: afterID !== undefined,
+    reply_after_id: afterID ?? "",
+    has_run_started: runStartedAt !== undefined && Boolean(runStartedAt),
+    run_started_at: runStartedAt ?? 0,
+    now: now ?? runStartedAt ?? 0,
+    messages,
+  }
+}
+
+function projectFailure(messages: MessageInfo[], start: number, result: TurnFailureJson): TurnFailure | undefined {
+  if (!result.present) return undefined
+  const at = result.at_present ? result.at : undefined
+  const id = result.id_present ? result.id : undefined
+  const kind = selectedFailureKind(messages.slice(start), id, at)
+  return {
+    ...(kind ? { kind } : {}),
+    message: result.message,
+    ...(result.at_present ? { at } : {}),
+    ...(result.id_present ? { id } : {}),
+  }
+}
+
+// Blood selects the last failing assistant before falling back to idle.
+// Match the selected message even when neither error has an ID.
+function selectedFailureKind(turn: MessageInfo[], id?: string, at?: number) {
+  const assistant = turn.filter(item => item.type === "assistant" && item.error).at(-1)
+  const source = assistant && assistant.id === id && assistant.time?.created === at
+    ? assistant : turn.filter(item => item.type === "idle" && item.error).at(-1)
+  return source?.error ? failureKindForError(source.error) : undefined
+}
+
+export interface TurnObservation {
+  start: number
+  reply: string
+  settled: boolean
+  failure: TurnFailure | undefined
+  toolActivityAt: number | undefined
+}
+
+export interface ObserveTurnOptions {
+  baseline: string | null
+  replyBaseline?: string | null
+  runStartedAt?: number
+  now?: number
+}
+
+/**
+ * One Blood call for every value the conversation poll reads from the same
+ * message list: turn start, public reply, settlement, failure and tool activity.
+ */
+export function observeTurnMessages(messages: MessageInfo[], options: ObserveTurnOptions): TurnObservation {
+  const baseline = options.baseline
+  const replyBaseline = options.replyBaseline === undefined ? baseline : options.replyBaseline
+  const result = policyBackend.observeMessages({
+    has_after: baseline !== null,
+    after_id: baseline ?? "",
+    reply_has_after: replyBaseline !== null,
+    reply_after_id: replyBaseline ?? "",
+    has_run_started: options.runStartedAt !== undefined && Boolean(options.runStartedAt),
+    run_started_at: options.runStartedAt ?? 0,
+    now: options.now ?? Date.now(),
+    messages,
+  })
+  return {
+    start: result.start,
+    reply: result.reply,
+    settled: result.settled,
+    failure: projectFailure(messages, result.start, result.failure),
+    toolActivityAt: result.tool_activity_present ? result.tool_activity : undefined,
+  }
+}
+
 /**
  * OpenCode timestamps are documented as milliseconds but some responses use
  * Unix seconds. Normalise before comparing with `Date.now()`.
  */
 export function toMillis(value: number): number {
-  return value < 1e12 ? value * 1000 : value
-}
-
-const MIN_TOOL_ACTIVITY_AT = Date.UTC(2000, 0, 1)
-const TOOL_ACTIVITY_FUTURE_SKEW_MS = 5 * 60_000
-
-function validToolTimestamp(value: unknown, now: number): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined
-  const at = toMillis(value)
-  return Number.isFinite(at) && at >= MIN_TOOL_ACTIVITY_AT && at <= now + TOOL_ACTIVITY_FUTURE_SKEW_MS ? at : undefined
-}
-
-function toolPartActivityAt(part: NonNullable<MessageInfo["content"]>[number], now: number): number | undefined {
-  if (part?.type !== "tool") return undefined
-  let latest: number | undefined
-  for (const value of [part.time?.created, part.time?.ran, part.time?.completed]) {
-    const at = validToolTimestamp(value, now)
-    if (at !== undefined && (latest === undefined || at > latest)) latest = at
-  }
-  return latest
+  return baseBackend.toMillis(value)
 }
 
 /** Most recent bounded timestamp from a tool part in the current turn. */
 export function latestToolActivityAt(messages: MessageInfo[], afterID?: string, now = Date.now()): number | undefined {
-  let latest: number | undefined
-  for (const message of turnMessages(messages, afterID)) {
-    if (message.type !== "assistant") continue
-    for (const part of Array.isArray(message.content) ? message.content : []) {
-      const at = toolPartActivityAt(part, now)
-      if (at !== undefined && (latest === undefined || at > latest)) latest = at
-    }
-  }
-  return latest
+  const at = baseBackend.latestToolActivityAt(query(messages, afterID, undefined, now))
+  return Number.isNaN(at) ? undefined : at
 }
-
-/**
- * Assistant finishes that mean the turn is over. `tool-calls` is deliberately
- * absent: an assistant step that hands off to tools is followed by another
- * assistant step, so settling on it would cut a multi-step turn short.
- */
-const TERMINAL_FINISH = new Set(["stop", "length", "content-filter", "error", "unknown"])
 
 /**
  * The messages that belong to the current turn. When the caller knows the last
@@ -72,59 +120,24 @@ const TERMINAL_FINISH = new Set(["stop", "length", "content-filter", "error", "u
  * Otherwise fall back to everything after the latest user message.
  */
 export function turnMessages(messages: MessageInfo[], afterID?: string): MessageInfo[] {
-  if (afterID) {
-    const index = messages.findIndex((message) => message.id === afterID)
-    if (index >= 0) return messages.slice(index + 1)
-  }
-  let lastUser = -1
-  for (let i = 0; i < messages.length; i++) if (messages[i]?.type === "user") lastUser = i
-  return messages.slice(lastUser + 1)
+  const start = baseBackend.turnMessagesStart(query(messages, afterID))
+  return messages.slice(start)
 }
 
 /** All assistant text emitted during the current turn. */
 export function latestAssistantReply(messages: MessageInfo[], afterID?: string): string {
-  return turnMessages(messages, afterID)
-    .filter((message) => message.type === "assistant")
-    .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
-    .filter((part) => part?.type === "text" && typeof part.text === "string")
-    .map((part) => part.text as string)
-    .join("\n\n")
-    .trim()
+  return baseBackend.latestAssistantReply(query(messages, afterID))
 }
 
 /** The user prompt and the assistant reply that belong to the latest turn. */
 export function lastTurnPair(messages: MessageInfo[]): { user: string; assistant: string } | undefined {
-  let lastUser = -1
-  for (let i = 0; i < messages.length; i++) if (messages[i]?.type === "user") lastUser = i
-  if (lastUser < 0) return undefined
-  const user = textOf(messages[lastUser])
-  const assistant = messages.slice(lastUser + 1)
-    .filter((message) => message.type === "assistant")
-    .map((message) => textOf(message))
-    .filter((text) => text.length > 0)
-    .join("\n\n")
-    .trim()
-  return user && assistant ? { user, assistant } : undefined
-}
-
-function textOf(message: MessageInfo | undefined): string {
-  const parts = Array.isArray(message?.content) ? message.content : []
-  return parts
-    .filter((part): part is { type?: string; text: string } => part?.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("\n")
-    .trim()
+  const pair = baseBackend.lastTurnPair(query(messages))
+  return pair.present ? { user: pair.user, assistant: pair.assistant } : undefined
 }
 
 /** A run is settled once the current turn's latest assistant step completed. */
 export function isSettled(messages: MessageInfo[], afterID?: string): boolean {
-  const assistant = turnMessages(messages, afterID)
-    .filter((message) => message.type === "assistant")
-    .at(-1)
-  if (!assistant) return false
-  const completed = Boolean(assistant.time?.completed)
-  if (!completed && !assistant.finish) return false
-  return assistant.finish ? TERMINAL_FINISH.has(assistant.finish) : completed
+  return baseBackend.isSettled(query(messages, afterID))
 }
 
 export type TurnFailureKind = "denied_tool" | "intentional_end" | "transient_interruption" | "failure"
@@ -249,44 +262,12 @@ export function turnFailure(
   afterID?: string,
   runStartedAt?: number,
 ): TurnFailure | undefined {
-  const turn = turnMessages(messages, afterID)
-
-  // A step that failed still produces a terminal assistant message with an
-  // empty body, so settlement succeeds with nothing to deliver. Surface the
-  // attached error instead of going quiet.
-  const assistant = turn
-    .filter((message) => message.type === "assistant" && message.error)
-    .at(-1)
-  if (assistant?.error) {
-    const at = assistant.time?.created
-    if (!runStartedAt || typeof at !== "number" || toMillis(at) >= runStartedAt) {
-      return recordTurnFailure(assistant.error, at, assistant.id)
-    }
-  }
-
-  const idle = turn.filter((message) => message.type === "idle" && message.error).at(-1)
-  if (!idle?.error) return undefined
-  const at = idle.time?.created
-  if (runStartedAt && typeof at === "number" && toMillis(at) < runStartedAt) return undefined
-  return recordTurnFailure(idle.error, at, idle.id)
-}
-
-function recordTurnFailure(
-  error: NonNullable<MessageInfo["error"]>,
-  at: number | undefined,
-  id: string | undefined,
-): TurnFailure {
-  const kind = failureKindForError(error)
-  return { message: errorText(error), at, id, ...(kind ? { kind } : {}) }
-}
-
-function errorText(error: NonNullable<MessageInfo["error"]>): string {
-  const message =
-    typeof error === "string" ? error : (error.message ?? error.type ?? "run failed")
-  return message || "run failed"
+  const input = query(messages, afterID, runStartedAt)
+  const result = baseBackend.turnFailure(input)
+  return result.present ? projectFailure(messages, baseBackend.turnMessagesStart(input), result) : undefined
 }
 
 /** Stable identity for a failure, so a redelivered poll does not repeat it. */
 export function failureKey(failure: TurnFailure): string {
-  return `${failure.at ?? "unknown"}:${failure.message}`
+  return baseBackend.failureKey(failure.at !== undefined, failure.at ?? 0, failure.message)
 }

@@ -1,4 +1,5 @@
 import type { ModelInfo, SessionPromptInput } from "@opencode/client"
+import { workBackend as backend } from "./blood/api-work"
 
 export const SLACK_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 export const SLACK_IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000
@@ -145,32 +146,22 @@ export function checkSlackImageModel(
   selected: SelectedModel | undefined,
   models: readonly ModelInfo[] | undefined,
 ): ImageModelCheck {
-  const suggestions = (models ?? []).filter(isEnabledChatVisionModel).slice(0, 5)
-  if (!selected || !models) return { status: "unknown", suggestions }
-  const model = models.find((item) => item.providerID === selected.providerID && item.id === selected.id)
-  if (!model || !model.enabled || (model.type !== undefined && model.type !== "chat")) {
+  const result = backend.checkSlackImageModel(selected, models)
+  const suggestions = result.suggestionIndices.flatMap((index) => {
+    const model = models?.[index]
+    return model === undefined ? [] : [model]
+  })
+  if (result.status === "compatible") {
+    const model = models?.[result.modelIndex]
+    if (model !== undefined) return { status: "compatible", model }
     return { status: "unknown", suggestions }
   }
-  if (!validImageCapabilities(model)) return { status: "unknown", suggestions }
-  if (!hasImageInput(model)) return { status: "unsupported", suggestions }
-  return { status: "compatible", model }
+  if (result.status === "unsupported") return { status: "unsupported", suggestions }
+  return { status: "unknown", suggestions }
 }
 
 export function formatSlackImageModelSuggestions(models: readonly ModelInfo[]): string {
-  return models.map((model) => `${model.providerID}/${model.id}`).join(", ")
-}
-
-function isEnabledChatVisionModel(model: ModelInfo): boolean {
-  return model.enabled && (model.type === undefined || model.type === "chat") && validImageCapabilities(model) && hasImageInput(model)
-}
-
-function hasImageInput(model: ModelInfo): boolean {
-  return model.capabilities.input.some((input) => input.startsWith("image"))
-}
-
-function validImageCapabilities(model: ModelInfo): boolean {
-  const input: unknown = model.capabilities?.input
-  return Array.isArray(input) && input.every((item) => typeof item === "string")
+  return backend.formatSlackImageModelSuggestions(models)
 }
 
 function normalizeSupportedMime(value: string | undefined): "image/png" | "image/jpeg" | undefined {
@@ -244,9 +235,9 @@ async function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T
 }
 
 function sniffImageMime(bytes: Uint8Array): "image/png" | "image/jpeg" | undefined {
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
-      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return "image/png"
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg"
+  const sniffed = backend.sniffImageMime(bytes)
+  if (sniffed === 1) return "image/png"
+  if (sniffed === 2) return "image/jpeg"
   return undefined
 }
 

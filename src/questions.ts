@@ -1,5 +1,6 @@
-import { isSecretField, visibleFields, type Form, type FormField } from "./slack-forms"
-import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, repositoryInspectionRequest } from "./repository-inspection"
+import { turnsBackend as backend } from "./blood/api-turns"
+import { isSecretField, type Form, type FormField } from "./slack-forms"
+import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, repositoryInspectionRequest } from "./repository-inspection"
 
 /**
  * Caller-facing pending interactions (R1-4a D4).
@@ -77,45 +78,13 @@ function projectPatterns({ action, save }: PendingInteractionSummary) {
 export function browserPermission(permission: PendingInteractionSummary, scope: BrowserPermissionScope) {
   const { action } = permission
   const save = scope.canPersist ? projectPatterns(permission) : undefined
-  const options = permissionOptions(action, scope.repositoryActions).filter(option => {
+  // The Blood ABI uses turn presence to select repository actions.
+  const options = backend.permissionOptions(action, scope.repositoryActions ? "active" : undefined).filter(option => {
     if (option === "always") return Boolean(save)
     if (option === ALLOW_REPOSITORY_INSPECTION) return Boolean(repositoryInspectionRequest(permission))
     return true
   })
   return { action, options, ...(save ? { save } : {}) }
-}
-
-function permissionPrompt(permission: PendingInteractionSummary): string {
-  const resources = permission.resources.filter(Boolean)
-  return resources.length
-    ? `${permission.action}: ${resources.join(", ")}`
-    : permission.action
-}
-
-function permissionOptions(action: string, repositoryActions: boolean): string[] {
-  if (repositoryActions && action === REPOSITORY_INSPECTION) return ["once", ALLOW_REPOSITORY_INSPECTION, "reject"]
-  if (repositoryActions && action === "shell") return [...PERMISSION_OPTIONS, USE_REPOSITORY_TOOLS]
-  return [...PERMISSION_OPTIONS]
-}
-
-function formOptions(fields: QuestionField[]): string[] {
-  const options = fields.flatMap((field) => field.options?.map((option) => option.value) ?? [])
-  // A free-text question has no enumerated answer; naming its fields is more
-  // useful to a caller than reporting an empty option list.
-  return options.length ? options : fields.map((field) => field.key)
-}
-
-/** The browser gets field definitions, without form metadata, hidden fields or external URLs. */
-function questionField(field: FormField): QuestionField {
-  const { key, type, title, description, required, options, custom, when,
-    minimum, maximum, minItems, maxItems, minLength, maxLength, placeholder } = field
-  return {
-    key, type, title, description, required, custom, minimum, maximum,
-    minItems, maxItems, minLength, maxLength, placeholder,
-    default: isSecretField(field) ? undefined : field.default,
-    options: options?.map(({ value, label, description }) => ({ value, label, description })),
-    when: when?.map(({ key, op, value }) => ({ key, op, value })),
-  }
 }
 
 export function projectQuestions(input: {
@@ -124,28 +93,24 @@ export function projectQuestions(input: {
   browser?: BrowserPermissionScope
   turnID?: string
 }): PendingQuestion[] {
-  const turn = input.turnID ? { turnID: input.turnID } : {}
-  const forms = (input.forms ?? []).map((form) => {
-    // Only a browser manager may see credential-request field metadata. API,
-    // MCP and ordinary member callers see a redacted prompt and no field keys.
-    const restricted = (!input.browser || !input.browser.canPersist) && form.fields.some(isSecretField)
-    const fields = restricted ? [] : visibleFields(form).map(questionField)
-    const prompt = restricted ? form.title + " This credential request requires a workspace owner or admin." : form.title
-    return { id: form.id, kind: "question" as const, prompt, options: formOptions(fields), fields, ...turn }
+  const forms = (input.forms ?? []).map(({ id, title, fields }) => {
+    if (!input.browser?.canPersist && fields.some(isSecretField)) {
+      return { id, title: title + " This credential request requires a workspace owner or admin.", fields: [] }
+    }
+    return { id, title, fields: fields.map(field => isSecretField(field) ? { ...field, default: undefined } : field) }
   })
-  const permissions = (input.permissions ?? []).map((permission) => ({
-    id: permission.id,
-    kind: "permission" as const,
-    prompt: permissionPrompt(permission),
-    ...(input.browser ? browserPermission(permission, input.browser) : { options: permissionOptions(permission.action, Boolean(input.turnID)) }),
-    ...turn,
-  }))
-  // A form id and a permission id are both runtime-owned UUIDs; a duplicate
-  // would mean the same interaction was reported twice, so keep the first.
-  const seen = new Set<string>()
-  return [...forms, ...permissions].filter((question) => {
-    if (seen.has(question.id)) return false
-    seen.add(question.id)
-    return true
+  const permissions = input.permissions ?? []
+  const projected = backend.projectQuestions<PendingQuestion[]>({
+    forms, turnID: input.turnID,
+    permissions: permissions.map(({ id, action, resources }) => ({ id, action, resources })),
+  })
+  const browser = input.browser
+  if (!browser) return projected
+  // Projection keeps the first occurrence of each ID across both lists.
+  return projected.map(question => {
+    if (question.kind !== "permission") return question
+    const permission = permissions.find(item => item.id === question.id)
+    if (!permission) throw new Error("Missing permission for projected question")
+    return { ...question, ...browserPermission(permission, browser) }
   })
 }

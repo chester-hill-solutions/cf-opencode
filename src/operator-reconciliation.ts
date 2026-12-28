@@ -1,5 +1,5 @@
-/** Closed contract for the internal, operator-reviewed usage reconciliation path. */
-import { validCalendarDate as validDate } from "./calendar-date"
+/** Closed contract for the internal, operator-reviewed usage reconciliation path. Validation, canonical JSON and key builders run in blood/backend/operator_reconciliation.blood. */
+import { policyBackend as backend } from "./blood/api-policy"
 
 export type OperatorReconciliationKind = "observed_actual" | "acknowledged_unknown"
 
@@ -52,75 +52,12 @@ export interface OperatorReconciliationSource {
   operatorReceiptID?: string
 }
 
-const PROPOSAL_FIELDS = [
-  "receiptID",
-  "conversationID",
-  "sessionID",
-  "reservationID",
-  "originDate",
-  "usageDate",
-  "expectedLedgerSnapshotID",
-  "expectedLocalSnapshotID",
-  "quiescence",
-  "quiescenceDigest",
-  "kind",
-  "actualCostUSD",
-  "input",
-  "output",
-  "assistantMessageID",
-  "evidenceReference",
-  "evidenceSHA256",
-  "operator",
-  "approvalReference",
-  "acceptUnknownRisk",
-] as const
-
 export type ParseProposalResult =
   | { ok: true; value: OperatorReconciliationProposal }
   | { ok: false; error: string }
 
-function boundedText(value: unknown, max = 256): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= max
-}
-
-function validAmountOrNull(value: unknown): value is number | null {
-  return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0)
-}
-
-function isSha256(value: unknown): value is string {
-  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value)
-}
-
-function parseQuiescenceProof(value: unknown, sessionID: string): OperatorQuiescenceProof | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
-  const proof = value as Record<string, unknown>
-  const keys = ["sessionID", "runtimeGeneration", "contextDigest", "waited", "inboxEmpty", "permissionsEmpty", "formsEmpty"]
-  if (Object.keys(proof).length !== keys.length || Object.keys(proof).some((key) => !keys.includes(key)) ||
-    proof.sessionID !== sessionID || !boundedText(proof.runtimeGeneration) || !isSha256(proof.contextDigest) ||
-    proof.waited !== true || proof.inboxEmpty !== true || proof.permissionsEmpty !== true || proof.formsEmpty !== true) {
-    return undefined
-  }
-  return {
-    sessionID: proof.sessionID as string,
-    runtimeGeneration: proof.runtimeGeneration as string,
-    contextDigest: proof.contextDigest,
-    waited: true,
-    inboxEmpty: true,
-    permissionsEmpty: true,
-    formsEmpty: true,
-  }
-}
-
 export function canonicalOperatorQuiescenceProof(proof: OperatorQuiescenceProof): string {
-  return JSON.stringify([
-    ["sessionID", proof.sessionID],
-    ["runtimeGeneration", proof.runtimeGeneration],
-    ["contextDigest", proof.contextDigest],
-    ["waited", proof.waited],
-    ["inboxEmpty", proof.inboxEmpty],
-    ["permissionsEmpty", proof.permissionsEmpty],
-    ["formsEmpty", proof.formsEmpty],
-  ])
+  return backend.canonicalOperatorQuiescenceProof(proof)
 }
 
 export async function hashOperatorQuiescence(proof: OperatorQuiescenceProof): Promise<string> {
@@ -132,82 +69,47 @@ export async function hashOperatorQuiescence(proof: OperatorQuiescenceProof): Pr
 export const operatorQuiescenceDigest = hashOperatorQuiescence
 
 export function parseOperatorReconciliationProposal(value: unknown): ParseProposalResult {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return { ok: false, error: "reconciliation proposal must be an object" }
-  }
-  const body = value as Record<string, unknown>
-  if (Object.keys(body).some((key) => !(PROPOSAL_FIELDS as readonly string[]).includes(key))) {
-    return { ok: false, error: "reconciliation proposal contains unknown fields" }
-  }
-  if (![body.receiptID, body.conversationID, body.sessionID, body.reservationID].every((id) => boundedText(id))) {
-    return { ok: false, error: "receiptID, conversationID, sessionID, and reservationID are required" }
-  }
-  if (!validDate(body.originDate)) return { ok: false, error: "originDate must be a valid UTC date" }
-  if (body.usageDate !== null && !validDate(body.usageDate)) {
-    return { ok: false, error: "usageDate must be a valid UTC date or null" }
-  }
-  if (!isSha256(body.expectedLedgerSnapshotID) || !isSha256(body.expectedLocalSnapshotID)) {
-    return { ok: false, error: "both expected snapshots must be SHA-256 digests" }
-  }
-  if (!isSha256(body.quiescenceDigest)) return { ok: false, error: "quiescenceDigest must be a SHA-256 digest" }
-  const quiescence = parseQuiescenceProof(body.quiescence, body.sessionID as string)
-  if (!quiescence) return { ok: false, error: "quiescence proof must match the session and prove all four empty/wait checks" }
-  if (body.kind !== "observed_actual" && body.kind !== "acknowledged_unknown") {
-    return { ok: false, error: "kind must be observed_actual or acknowledged_unknown" }
-  }
-  if (![body.actualCostUSD, body.input, body.output].every(validAmountOrNull)) {
-    return { ok: false, error: "amount and token fields must be finite nonnegative values or null" }
-  }
-  if (!boundedText(body.evidenceReference, 1024) || !isSha256(body.evidenceSHA256) ||
-    !boundedText(body.operator, 256) || !boundedText(body.approvalReference, 1024)) {
-    return { ok: false, error: "evidence, operator, approval reference, and evidence digest are required" }
-  }
-
-  if (body.kind === "observed_actual") {
-    if (body.usageDate === null || body.actualCostUSD === null || body.input === null || body.output === null ||
-      !boundedText(body.assistantMessageID)) {
-      return { ok: false, error: "observed_actual requires measured amounts and assistantMessageID" }
-    }
-    if (body.acceptUnknownRisk !== undefined) {
-      return { ok: false, error: "acceptUnknownRisk is only valid for acknowledged_unknown" }
-    }
-  } else {
-    if (body.usageDate !== null || body.actualCostUSD !== null || body.input !== null || body.output !== null ||
-      body.assistantMessageID !== undefined || body.acceptUnknownRisk !== true) {
-      return { ok: false, error: "acknowledged_unknown requires null amounts, no assistant id, and acceptUnknownRisk true" }
-    }
-  }
-
+  const result = backend.parseOperatorReconciliationProposal(value)
+  if (!result.ok) return { ok: false, error: result.error }
+  const parsed = result.value
   return {
     ok: true,
     value: {
-      receiptID: body.receiptID as string,
-      conversationID: body.conversationID as string,
-      sessionID: body.sessionID as string,
-      reservationID: body.reservationID as string,
-      originDate: body.originDate,
-      usageDate: body.usageDate as string | null,
-      expectedLedgerSnapshotID: body.expectedLedgerSnapshotID,
-      expectedLocalSnapshotID: body.expectedLocalSnapshotID,
-      quiescence,
-      quiescenceDigest: body.quiescenceDigest,
-      kind: body.kind,
-      actualCostUSD: body.actualCostUSD as number | null,
-      input: body.input as number | null,
-      output: body.output as number | null,
-      ...(body.assistantMessageID === undefined ? {} : { assistantMessageID: body.assistantMessageID as string }),
-      evidenceReference: body.evidenceReference as string,
-      evidenceSHA256: body.evidenceSHA256,
-      operator: body.operator as string,
-      approvalReference: body.approvalReference as string,
-      ...(body.acceptUnknownRisk === true ? { acceptUnknownRisk: true } : {}),
+      receiptID: parsed.receiptID,
+      conversationID: parsed.conversationID,
+      sessionID: parsed.sessionID,
+      reservationID: parsed.reservationID,
+      originDate: parsed.originDate,
+      usageDate: parsed.usageDate,
+      expectedLedgerSnapshotID: parsed.expectedLedgerSnapshotID,
+      expectedLocalSnapshotID: parsed.expectedLocalSnapshotID,
+      quiescence: {
+        sessionID: parsed.quiescence.sessionID,
+        runtimeGeneration: parsed.quiescence.runtimeGeneration,
+        contextDigest: parsed.quiescence.contextDigest,
+        waited: true,
+        inboxEmpty: true,
+        permissionsEmpty: true,
+        formsEmpty: true,
+      },
+      quiescenceDigest: parsed.quiescenceDigest,
+      kind: parsed.kind === "acknowledged_unknown" ? "acknowledged_unknown" : "observed_actual",
+      actualCostUSD: parsed.actualCostUSD,
+      input: parsed.input,
+      output: parsed.output,
+      ...(parsed.assistantMessageID !== null ? { assistantMessageID: parsed.assistantMessageID } : {}),
+      evidenceReference: parsed.evidenceReference,
+      evidenceSHA256: parsed.evidenceSHA256,
+      operator: parsed.operator,
+      approvalReference: parsed.approvalReference,
+      ...(parsed.acceptUnknownRisk === true ? { acceptUnknownRisk: true as const } : {}),
     },
   }
 }
 
 /** Fixed field order binds exactly the allowed proposal, independent of JSON key order. */
 export function canonicalOperatorReconciliationProposal(proposal: OperatorReconciliationProposal): string {
-  return JSON.stringify(PROPOSAL_FIELDS.map((field) => [field, proposal[field] ?? null]))
+  return backend.canonicalOperatorReconciliationProposal(proposal)
 }
 
 export async function operatorReconciliationDigest(proposal: OperatorReconciliationProposal): Promise<string> {
@@ -217,17 +119,17 @@ export async function operatorReconciliationDigest(proposal: OperatorReconciliat
 }
 
 export function operatorReceiptKey(receiptID: string): string {
-  return `operator-reconciliation:receipt:${receiptID}`
+  return backend.operatorReceiptKey(receiptID)
 }
 
 export function operatorOwnerKey(conversationID: string, reservationID: string): string {
-  return `operator-reconciliation:owner:${JSON.stringify([conversationID, reservationID])}`
+  return backend.operatorOwnerKey(conversationID, reservationID)
 }
 
 export function operatorCoverageKey(conversationID: string, sessionID: string, assistantMessageID: string): string {
-  return `operator-reconciliation:coverage:${JSON.stringify([conversationID, sessionID, assistantMessageID])}`
+  return backend.operatorCoverageKey(conversationID, sessionID, assistantMessageID)
 }
 
 export function operatorOverlapWarningKey(conversationID: string, sessionID: string): string {
-  return `operator-reconciliation:overlap:${JSON.stringify([conversationID, sessionID])}`
+  return backend.operatorOverlapWarningKey(conversationID, sessionID)
 }

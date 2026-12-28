@@ -5,9 +5,9 @@
  */
 
 import { agentCredentialConsentApiPath } from "./agent-credential-consent"
-import { KEY_PATTERN, safeDecode } from "./conversation-key"
-import type { Env } from "./env"
 import { githubConsentMode, githubConsentPausedResponse, requestUsesGithubCredential } from "./github-consent-mode"
+import { agentToolsBackend as backend } from "./blood/api-agent-tools"
+import type { Env } from "./env"
 import { conversationStub } from "./worker-routes"
 import { WORKSPACE_STATUS_AGENT_PATH } from "./workspace-access"
 
@@ -18,7 +18,9 @@ const AGENT_PATHS = new Set([
 ])
 
 export function isAgentToolRoute(path: string): boolean {
-  return AGENT_PATHS.has(path)
+  // Keep the public inventory explicit while Blood covers the original routes.
+  if (!AGENT_PATHS.has(path)) return false
+  return path === "/api/agent/turn-extension" || path === agentCredentialConsentApiPath || backend.agentToolRouteMatches(path)
 }
 
 async function pausedAgentToolResponse(request: Request, env: Env, pathname: string): Promise<Response | undefined> {
@@ -29,15 +31,16 @@ async function pausedAgentToolResponse(request: Request, env: Env, pathname: str
 }
 
 export async function agentToolRoute(request: Request, env: Env): Promise<Response> {
-  const key = safeDecode(request.headers.get("x-aboiteau-conversation") ?? "")
-  if (!key || !KEY_PATTERN.test(key)) return Response.json({ error: "invalid conversation key" }, { status: 400 })
+  const plan = backend.agentToolRouteKey(request.headers.get("x-aboiteau-conversation") ?? "")
+  if ("status" in plan) return Response.json(plan.body, { status: plan.status })
   const pathname = new URL(request.url).pathname
   const paused = await pausedAgentToolResponse(request, env, pathname)
   if (paused) return paused
-  const path = pathname.replace(/^\/api/, "")
-  return conversationStub(env, key).fetch(`https://conversation${path}`, {
+  const target = backend.agentToolRouteTarget(pathname)
+  return conversationStub(env, plan.key).fetch(target, {
     method: request.method,
     headers: { authorization: request.headers.get("authorization") ?? "", "content-type": "application/json" },
-    ...(request.method === "GET" || request.method === "HEAD" ? {} : { body: request.body }),
+    ...(backend.agentToolRouteOmitBody(request.method, false) || backend.agentToolRouteOmitBody(request.method, true)
+      ? {} : { body: request.body }),
   })
 }

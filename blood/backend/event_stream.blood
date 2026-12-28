@@ -1,0 +1,349 @@
+namespace aboiteau.backend
+
+// Pure conversation event-stream decisions from src/conversation/event-stream.ts.
+//
+// Last-Event-ID cursor parsing, reset/replay/connected open plans, response
+// headers, subscriber slow-queue/backpressure/drop decisions, heartbeat job
+// scheduling plans and heartbeat frame decisions live here. Reuses
+// events.blood for SSE frame construction and the slow-subscriber threshold,
+// slack_forms.blood for JavaScript Number parsing/formatting,
+// conversation_admissions.blood JSON field readers, messages.blood
+// json_property and abi.blood text/JSON helpers.
+//
+// TypeScript retains EventReplayStore storage/store reads, ReadableStream and
+// Response construction, TextEncoder encoding, lifecycle job RPC, Date.now()
+// clocks, subscriber Set membership and async orchestration.
+//
+// ABI exports (JSON in/out unless noted; malformed JSON or invalid wrapper
+// shape returns -2, a too-small output buffer returns -1):
+//   event_stream_constants          (no input) -> {heartbeatJobID, heartbeatFN,
+//                                     heartbeatIntervalMs, connectedChunk,
+//                                     heartbeatChunk}
+//   event_stream_last_event_id      {"header": string|null} -> f64 (raw number,
+//                                     not JSON text; malformed input yields 0)
+//   event_stream_open_plan          {lastID, oldestPresent, oldest,
+//                                     replay:[{seq,event}]} -> {reset, chunks}
+//   event_stream_response_plan      (no input) -> {status, headers}
+//   event_stream_enqueue_plan       {subscribed, desiredSize} -> {action}
+//   event_stream_post_enqueue_plan  {desiredSize} -> {action}
+//   event_stream_drop_plan          {deleted, close} -> {removed, close}
+//   event_stream_heartbeat_plan     {subscribers, scheduled, now}
+//                                     -> {action, job}
+//   event_stream_job_plan           {fn} -> {sendHeartbeat, chunk}
+//   event_stream_reschedule_plan    {fn, subscribers, now}
+//                                     -> {rescheduleAt}
+
+pub const ES_HEARTBEAT_JOB_ID: str = "sse:heartbeat"
+pub const ES_HEARTBEAT_FN: str = "heartbeat"
+pub const ES_HEARTBEAT_INTERVAL_MS: f64 = 15_000.0
+pub const ES_CONNECTED_CHUNK: str = ": connected\n\n"
+pub const ES_HEARTBEAT_CHUNK: str = ": heartbeat\n\n"
+const ES_RESPONSE_PLAN_JSON: str = "{\"status\":200,\"headers\":{\"content-type\":\"text/event-stream\",\"cache-control\":\"no-cache\",\"connection\":\"keep-alive\"}}"
+const ES_RESET_WRAPPER: str = "{\"event\":{\"type\":\"reset\"},\"seq_present\":false,\"seq\":0}"
+
+@derive(std.Json)
+pub struct EsOpenPlanOut {
+    reset: bool
+    chunks: Vec<str>
+}
+
+@derive(std.Json)
+pub struct EsActionOut {
+    action: str
+}
+
+@derive(Copy, std.Json)
+pub struct EsDropOut {
+    removed: bool
+    close: bool
+}
+
+priv fn es_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+/// Number(header ?? "0") || 0: falsy zero (including -0 and underflow) is +0,
+/// NaN/invalid text becomes 0, while Infinity stays truthy.
+pub fn event_stream_last_event_id_text(header: str) -> f64 {
+    let parsed = js_number(header)
+    if parsed == 0.0 || std.f64.is_nan(parsed) { 0.0 } else { parsed }
+}
+
+pub fn event_stream_last_event_id_value(document: std.json.Value) -> f64 {
+    match json_property(document, "header") {
+        .Some(.Str { value }) => event_stream_last_event_id_text(value),
+        _ => event_stream_last_event_id_text("0"),
+    }
+}
+
+pub fn event_stream_constants_value() -> str {
+    "{\"heartbeatJobID\":${std.json.encode<str>(ES_HEARTBEAT_JOB_ID.clone())},\"heartbeatFN\":${std.json.encode<str>(ES_HEARTBEAT_FN.clone())},\"heartbeatIntervalMs\":${js_number_to_string(ES_HEARTBEAT_INTERVAL_MS)},\"connectedChunk\":${std.json.encode<str>(ES_CONNECTED_CHUNK.clone())},\"heartbeatChunk\":${std.json.encode<str>(ES_HEARTBEAT_CHUNK.clone())}}"
+}
+
+pub fn event_stream_open_plan_value(document: std.json.Value) -> Option<EsOpenPlanOut> {
+    if !document.is_object() { return .None }
+    let entries = match json_property(document, "replay") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let last_id = match ca_field_number(document, "lastID") {
+        .Some(value) => value,
+        .None => std.f64.NAN
+    }
+    let oldest_present = ca_field_bool(document, "oldestPresent") ?? false
+    let oldest = match ca_field_number(document, "oldest") {
+        .Some(value) => value,
+        .None => std.f64.NAN
+    }
+    let reset = last_id > 0.0 && oldest_present && last_id < oldest - 1.0
+    let chunks: Vec<str> = []
+    if reset {
+        match format_sse_text(std.bytes.of_str(ES_RESET_WRAPPER)) {
+            .Some(frame) => chunks.push(frame),
+            .None => { return .None }
+        }
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if !entry.is_object() { return .None }
+        let event = match json_property(entry, "event") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let seq_field = json_property(entry, "seq")
+        let seq_present = match seq_field {
+            .Some(_) => true,
+            .None => false
+        }
+        let seq: f64 = match seq_field {
+            .Some(.Number { value: number }) => number_as_f64(number) ?? 0.0,
+            _ => 0.0
+        }
+        let wrapper: str = "{\"event\":"
+        wrapper.push(std.json.encode<std.json.Value>(event))
+        wrapper.push(",\"seq_present\":")
+        wrapper.push(es_bool_text(seq_present))
+        wrapper.push(",\"seq\":")
+        wrapper.push(js_number_to_string(seq))
+        wrapper.push("}")
+        match format_sse_text(std.bytes.of_str(wrapper)) {
+            .Some(frame) => chunks.push(frame),
+            .None => { return .None }
+        }
+    }
+    chunks.push(ES_CONNECTED_CHUNK.clone())
+    .Some(EsOpenPlanOut { reset, chunks })
+}
+
+priv fn es_desired_size_slow(document: std.json.Value) -> bool {
+    match json_property(document, "desiredSize") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(size) => slow_subscriber(size, true),
+            .None => slow_subscriber(0.0, false)
+        },
+        _ => slow_subscriber(0.0, false)
+    }
+}
+
+pub fn event_stream_enqueue_plan_value(document: std.json.Value) -> Option<EsActionOut> {
+    if !document.is_object() { return .None }
+    let subscribed = match ca_field_bool(document, "subscribed") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let action = if !subscribed { "ignore" }
+        else if es_desired_size_slow(document) { "drop-close" }
+        else { "enqueue" }
+    .Some(EsActionOut { action: action })
+}
+
+pub fn event_stream_post_enqueue_plan_value(document: std.json.Value) -> Option<EsActionOut> {
+    if !document.is_object() { return .None }
+    let action = if es_desired_size_slow(document) { "drop-close" } else { "keep" }
+    .Some(EsActionOut { action: action })
+}
+
+pub fn event_stream_drop_plan_value(document: std.json.Value) -> Option<EsDropOut> {
+    if !document.is_object() { return .None }
+    let deleted = match ca_field_bool(document, "deleted") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let close = match ca_field_bool(document, "close") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    .Some(EsDropOut { removed: deleted, close: deleted && close })
+}
+
+pub fn event_stream_heartbeat_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let subscribers = match ca_field_number(document, "subscribers") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let scheduled = match ca_field_bool(document, "scheduled") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let now = match ca_field_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if subscribers == 0.0 {
+        return .Some("{\"action\":\"cancel\",\"job\":null}")
+    }
+    if scheduled {
+        return .Some("{\"action\":\"keep\",\"job\":null}")
+    }
+    let time_text = js_number_to_string(now + ES_HEARTBEAT_INTERVAL_MS)
+    .Some("{\"action\":\"push\",\"job\":{\"id\":${std.json.encode<str>(ES_HEARTBEAT_JOB_ID.clone())},\"fn\":${std.json.encode<str>(ES_HEARTBEAT_FN.clone())},\"time\":${time_text},\"retry\":{\"maxAttempts\":1},\"singleflight\":true}}")
+}
+
+pub fn event_stream_job_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let fn_name = match ca_field_string(document, "fn") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if fn_name != ES_HEARTBEAT_FN {
+        return .Some("{\"sendHeartbeat\":false,\"chunk\":\"\"}")
+    }
+    let chunk_json = std.json.encode<str>(ES_HEARTBEAT_CHUNK.clone())
+    .Some("{\"sendHeartbeat\":true,\"chunk\":${chunk_json}}")
+}
+
+pub fn event_stream_reschedule_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let fn_name = match ca_field_string(document, "fn") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let subscribers = match ca_field_number(document, "subscribers") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let now = match ca_field_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if fn_name != ES_HEARTBEAT_FN || subscribers == 0.0 {
+        return .Some("{\"rescheduleAt\":null}")
+    }
+    .Some("{\"rescheduleAt\":${js_number_to_string(now + ES_HEARTBEAT_INTERVAL_MS)}}")
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn event_stream_constants_abi(mut out: [u8]) -> i32 {
+    write_text(event_stream_constants_value(), mut out)
+}
+
+@export("event_stream_constants")
+pub fn wasm_event_stream_constants(mut out: [u8]) -> i32 {
+    event_stream_constants_abi(mut out)
+}
+
+pub fn event_stream_last_event_id_abi(input: [u8]) -> f64 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return 0.0 } }
+    event_stream_last_event_id_value(document)
+}
+
+@export("event_stream_last_event_id")
+pub fn wasm_event_stream_last_event_id(input: [u8]) -> f64 {
+    event_stream_last_event_id_abi(input)
+}
+
+pub fn event_stream_open_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match event_stream_open_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(std.json.encode<EsOpenPlanOut>(result), mut out)
+}
+
+@export("event_stream_open_plan")
+pub fn wasm_event_stream_open_plan(input: [u8], mut out: [u8]) -> i32 {
+    event_stream_open_plan_abi(input, mut out)
+}
+
+pub fn event_stream_response_plan_abi(mut out: [u8]) -> i32 {
+    write_text(ES_RESPONSE_PLAN_JSON, mut out)
+}
+
+@export("event_stream_response_plan")
+pub fn wasm_event_stream_response_plan(mut out: [u8]) -> i32 {
+    event_stream_response_plan_abi(mut out)
+}
+
+pub fn event_stream_enqueue_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match event_stream_enqueue_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(std.json.encode<EsActionOut>(result), mut out)
+}
+
+@export("event_stream_enqueue_plan")
+pub fn wasm_event_stream_enqueue_plan(input: [u8], mut out: [u8]) -> i32 {
+    event_stream_enqueue_plan_abi(input, mut out)
+}
+
+pub fn event_stream_post_enqueue_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match event_stream_post_enqueue_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(std.json.encode<EsActionOut>(result), mut out)
+}
+
+@export("event_stream_post_enqueue_plan")
+pub fn wasm_event_stream_post_enqueue_plan(input: [u8], mut out: [u8]) -> i32 {
+    event_stream_post_enqueue_plan_abi(input, mut out)
+}
+
+pub fn event_stream_drop_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match event_stream_drop_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(std.json.encode<EsDropOut>(result), mut out)
+}
+
+@export("event_stream_drop_plan")
+pub fn wasm_event_stream_drop_plan(input: [u8], mut out: [u8]) -> i32 {
+    event_stream_drop_plan_abi(input, mut out)
+}
+
+pub fn event_stream_heartbeat_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match event_stream_heartbeat_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("event_stream_heartbeat_plan")
+pub fn wasm_event_stream_heartbeat_plan(input: [u8], mut out: [u8]) -> i32 {
+    event_stream_heartbeat_plan_abi(input, mut out)
+}
+
+pub fn event_stream_job_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match event_stream_job_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("event_stream_job_plan")
+pub fn wasm_event_stream_job_plan(input: [u8], mut out: [u8]) -> i32 {
+    event_stream_job_plan_abi(input, mut out)
+}
+
+pub fn event_stream_reschedule_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match event_stream_reschedule_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("event_stream_reschedule_plan")
+pub fn wasm_event_stream_reschedule_plan(input: [u8], mut out: [u8]) -> i32 {
+    event_stream_reschedule_plan_abi(input, mut out)
+}

@@ -1,0 +1,53 @@
+namespace aboiteau.backend
+
+test "feedback github: link, optional pull request projection and event gates" {
+    assert feedback_github_labels(100.0)
+    assert !feedback_github_labels(101.0)
+    assert feedback_github_link(true, true, true, true)
+    assert !feedback_github_link(false, true, true, true)
+    assert !feedback_github_link(true, false, true, true)
+    assert !feedback_github_link(true, true, true, false)
+    assert feedback_github_details(true, 128.0, 8000.0, true, false, true) == 1
+    assert feedback_github_details(true, 0.0, 0.0, true, true, true) == 2
+    assert feedback_github_details(true, 0.0, 0.0, true, true, false) == 0
+    assert feedback_github_details(true, 129.0, 0.0, true, false, true) == 0
+    assert feedback_github_details(true, 0.0, 8001.0, true, false, true) == 0
+    assert feedback_github_details(true, -1.0, 0.0, true, false, true) == 0
+    assert feedback_github_details(false, 0.0, 0.0, true, false, true) == 0
+    assert feedback_github_event(true, true, true, true, true, true, true)
+    assert !feedback_github_event(true, true, false, true, true, true, true)
+    assert !feedback_github_event(true, true, true, true, true, false, true)
+    assert !feedback_github_event(true, true, true, true, true, true, false)
+}
+
+test "feedback github: approval and live issue identity" {
+    let hex = "0123456789abcdef"
+    let digest = std.bytes.of_str("${hex}${hex}${hex}${hex}")
+    assert feedback_github_approved(true, true, digest, true, true)
+    assert !feedback_github_approved(false, true, digest, true, true)
+    assert !feedback_github_approved(true, false, digest, true, true)
+    assert !feedback_github_approved(true, true, digest, false, true)
+    assert !feedback_github_approved(true, true, digest, true, false)
+    assert !feedback_github_approved(true, true, std.bytes.of_str(hex), true, true)
+    assert feedback_github_current(true, true, true)
+    assert !feedback_github_current(true, false, true)
+}
+
+test "feedback github: ambiguous writes and lookup delays" {
+    assert feedback_github_receipt(false, true) == 0
+    assert feedback_github_receipt(true, false) == 1
+    assert feedback_github_receipt(true, true) == 2
+    assert feedback_github_write(201.0) == 1
+    assert feedback_github_write(422.0) == 2
+    assert feedback_github_write(500.0) == 0
+    assert feedback_github_transient(408.0)
+    assert feedback_github_transient(503.0)
+    assert !feedback_github_transient(429.0)
+    assert !feedback_github_limited(403.0, false, false)
+    assert feedback_github_limited(403.0, false, true)
+    assert feedback_github_limited(429.0, false, false)
+    assert feedback_github_delay(false, 1.0, 0.0) == 2000.0
+    assert feedback_github_delay(true, 0.0, -1.0) == 60000.0
+    assert feedback_github_delay(true, 2.5, 3000.0) == 3000.0
+    assert feedback_github_delay(true, 2.5, 1.0) == 2500.0
+}

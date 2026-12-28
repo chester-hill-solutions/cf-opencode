@@ -1,3 +1,4 @@
+import { slackWorkspaceReviewBackend as backend } from "./blood/api-slack-workspace-review"
 import { mrkdwnEscape } from "./adapters/slack"
 import { PUBLICATION_COMMIT, type PublicationReceipt } from "./workspace-publication-contract"
 import { WORKSPACE_UUID } from "./workspace-profile"
@@ -87,7 +88,20 @@ function unpublishedHeadLine(head: WorkspaceReview["head"], publication: Publica
     : ["Observed head differs from the published commit; no evidence is attached to the observed head yet."]
 }
 
-export function formatSlackWorkspaceReview({ review, publication }: SlackWorkspaceReview): string {
+type BloodReview = Parameters<typeof backend.formatSlackWorkspaceReview>[0]
+
+function supportsReview(input: SlackWorkspaceReview): input is SlackWorkspaceReview & BloodReview {
+  const { publication } = input
+  const evidence = publication?.evidence?.state
+  return !publication?.pending?.draftRejection && evidence !== "failed" && evidence !== "disabled"
+    && !input.review.checks.some(check => check.result?.outcome === "cancelled")
+}
+
+export function formatSlackWorkspaceReview(input: SlackWorkspaceReview): string {
+  return supportsReview(input) ? backend.formatSlackWorkspaceReview(input) : reviewWithPublicationGuidance(input)
+}
+
+function reviewWithPublicationGuidance({ review, publication }: SlackWorkspaceReview): string {
   const { repository, head } = review
   const lines = ["*Workspace review*"]
   if (!repository) return [...lines, "No repository is bound to this workspace. Use `!repo` to inspect setup."].join("\n")
@@ -112,11 +126,11 @@ export function formatSlackWorkspaceReview({ review, publication }: SlackWorkspa
 }
 
 export async function slackWorkspaceReview(rawArgs: string, read?: () => Promise<SlackWorkspaceReview>): Promise<string> {
-  if (rawArgs.trim()) return "Use `!review` with no arguments to read the workspace review."
-  if (!read) return "Workspace review is unavailable here."
+  const reply = backend.slackReviewGate(rawArgs, Boolean(read))
+  if (reply || !read) return reply
   try {
     return formatSlackWorkspaceReview(await read())
   } catch {
-    return "Workspace review is unavailable right now. Run `!review` to try again."
+    return backend.slackReviewGate(rawArgs, true, true)
   }
 }

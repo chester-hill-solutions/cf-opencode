@@ -1,0 +1,100 @@
+namespace aboiteau.backend
+
+// Settlement status projection from src/settlement.ts.
+
+pub const BACKOFF_AFTER_MS: f64 = 1_200_000.0
+
+@derive(std.Json)
+pub struct SettlementInput {
+    settlementError: Option<str> = .None
+    settlementProgress: std.json.Value = .Null
+    closedTurnPresent: bool = false
+    hasBudgetReservation: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SettlementOutput {
+    present: bool
+    state: str
+    reason: str
+    attempts: f64
+    pausedAt: Option<f64>
+    lastAttemptAt: Option<f64>
+    nextRetryAt: Option<f64>
+    hold: bool
+}
+
+priv fn absent_settlement() -> SettlementOutput {
+    SettlementOutput { present: false, state: "", reason: "", attempts: 0.0,
+        pausedAt: .None, lastAttemptAt: .None, nextRetryAt: .None, hold: false }
+}
+
+priv fn timestamp_property(source: std.json.Value, key: str) -> Option<f64> {
+    match json_property(source, key) {
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => if std.f64.is_finite(n) && n > 0.0 { .Some(n) } else { .None },
+                .None => .None,
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn number_property_or_zero(source: std.json.Value, key: str) -> f64 {
+    match json_property(source, key) {
+        .Some(v) => match v {
+            .Number { value } => number_as_f64(value) ?? 0.0,
+            _ => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+/// Project the retry state of an unresolved usage settlement.
+pub fn settlement_status_value(input: SettlementInput, now: f64) -> SettlementOutput {
+    let reason: str = match input.settlementError {
+        .Some(value) => value.clone(),
+        .None => { return absent_settlement() }
+    }
+    if reason.len() == 0 { return absent_settlement() }
+    let progress = input.settlementProgress.clone()
+    let paused_at = timestamp_property(progress, "pausedAt")
+    let last_attempt = timestamp_property(progress, "lastAttemptAt")
+    let next_retry = timestamp_property(progress, "nextRetryAt")
+    let exhausted = match json_property(progress, "exhausted") {
+        .Some(v) => match v { .Bool { value } => value, _ => false },
+        .None => false,
+    }
+    let attempts = number_property_or_zero(progress, "attempts")
+    let state: str = if exhausted || input.closedTurnPresent {
+        "needs_operator"
+    } else if paused_at is .Some(value) {
+        if now - value < BACKOFF_AFTER_MS { "progressing" } else { "retrying" }
+    } else {
+        "retrying"
+    }
+    SettlementOutput {
+        present: true,
+        state,
+        reason,
+        attempts,
+        pausedAt: paused_at,
+        lastAttemptAt: last_attempt,
+        nextRetryAt: next_retry,
+        hold: input.hasBudgetReservation,
+    }
+}
+
+@export("settlement_backoff_after_ms")
+pub fn wasm_settlement_backoff_after_ms() -> f64 { BACKOFF_AFTER_MS }
+
+@export("settlement_status")
+pub fn wasm_settlement_status(input: [u8], now: f64, mut out: [u8]) -> i32 {
+    let parsed: SettlementInput = try { std.json.decode_bytes<SettlementInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = settlement_status_value(parsed, now)
+    write_text(std.json.encode<SettlementOutput>(result), mut out)
+}

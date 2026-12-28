@@ -1,3 +1,4 @@
+import { runtimeQuiescenceBackend as backend } from "./blood/api-runtime-quiescence"
 import type { makeClient } from "./opencode"
 import { hashOperatorQuiescence, type OperatorQuiescenceProof } from "./operator-reconciliation"
 
@@ -34,9 +35,9 @@ export class RuntimeQuiescenceError extends Error {
  * sessions, permissions, inbox items, forms, providers, or budget state.
  */
 export async function proveRuntimeQuiescence(input: RuntimeQuiescenceInput): Promise<RuntimeQuiescenceResult> {
-  if (!input.sessionID.trim()) throw new RuntimeQuiescenceError("session id is required")
-  const timeoutMs = Math.min(input.timeoutMs ?? 10_000, 10_000)
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RuntimeQuiescenceError("invalid quiescence timeout")
+  verify({ stage: "start", valid: Boolean(input.sessionID.trim()) })
+  const timeoutMs = backend.runtimeQuiescenceTimeout(input.timeoutMs)
+  verify({ stage: "timeout", valid: Boolean(timeoutMs) })
 
   const controller = new AbortController()
   const abortFromCaller = () => controller.abort()
@@ -52,70 +53,84 @@ export async function proveRuntimeQuiescence(input: RuntimeQuiescenceInput): Pro
     await call(input.client.experimental.session.wait({ sessionID: input.sessionID }, { signal }), "wait for session idle")
 
     const session = await call(input.client.session.get({ sessionID: input.sessionID }, { signal }), "read session")
-    if (!session || session.id !== input.sessionID) throw new RuntimeQuiescenceError("session response did not match the requested session")
+    verify({ stage: "session", valid: Boolean(session && session.id === input.sessionID) })
 
     const context = await call(input.client.session.context({ sessionID: input.sessionID }, { signal }), "read session context")
-    if (!Array.isArray(context)) throw new RuntimeQuiescenceError("session context was unreadable")
+    verify({ stage: "context", valid: Array.isArray(context) })
 
     const inbox = await call(input.client.session.inbox.list({ sessionID: input.sessionID }, { signal }), "read session inbox")
-    if (!Array.isArray(inbox)) throw new RuntimeQuiescenceError("session inbox was unreadable")
-    if (inbox.length > 0) throw new RuntimeQuiescenceError("session inbox is not empty")
+    verifyInbox(inbox)
 
     const permissionResponse = await call(
       input.client.permission.request.list({ location: { directory: session.location.directory } }, { signal }),
       "read pending permissions",
     )
-    if (!permissionResponse || !Array.isArray(permissionResponse.data)) {
-      throw new RuntimeQuiescenceError("pending permissions were unreadable")
-    }
-    for (const permission of permissionResponse.data) {
-      if (!permission || typeof permission.sessionID !== "string") {
-        throw new RuntimeQuiescenceError("pending permission record was unreadable")
-      }
-      if (permission.sessionID === input.sessionID) throw new RuntimeQuiescenceError("session has a pending permission request")
-    }
+    verifyPermissions(permissionResponse, input)
 
     const forms = await call(input.client.session.form.list({ sessionID: input.sessionID }, { signal }), "read session forms")
-    if (!Array.isArray(forms)) throw new RuntimeQuiescenceError("session forms were unreadable")
+    verify({ stage: "forms", valid: Array.isArray(forms) })
     for (const form of forms) {
-      if (!form || form.sessionID !== input.sessionID || typeof form.id !== "string") {
-        throw new RuntimeQuiescenceError("session form record was unreadable")
-      }
+      verifyFormRecord(form, input)
       const detail = await call(input.client.session.form.get({ sessionID: input.sessionID, formID: form.id }, { signal }), "read form status")
-      if (!detail || detail.id !== form.id || detail.sessionID !== input.sessionID || !detail.state ||
-        !["pending", "answered", "cancelled"].includes(detail.state.status)) {
-        throw new RuntimeQuiescenceError("session form status was unreadable")
-      }
-      if (detail.state.status === "pending") throw new RuntimeQuiescenceError("session has a pending form")
+      verifyForm(detail, form, input)
     }
 
     const lastGeneration = await call(input.getRuntimeGeneration(signal), "recheck runtime generation")
     requireGeneration(lastGeneration)
-    if (firstGeneration !== lastGeneration) throw new RuntimeQuiescenceError("runtime generation changed during quiescence check")
+    verify({ stage: "stable", valid: firstGeneration === lastGeneration })
 
     const contextDigest = await digestRuntimeContext(context)
-    const proof: OperatorQuiescenceProof = {
-      sessionID: input.sessionID,
-      runtimeGeneration: firstGeneration,
-      contextDigest,
-      waited: true,
-      inboxEmpty: true,
-      permissionsEmpty: true,
-      formsEmpty: true,
-    }
+    const proof = backend.runtimeQuiescenceProof()
+    proof.sessionID = input.sessionID
+    proof.runtimeGeneration = firstGeneration
+    proof.contextDigest = contextDigest
     return { proof, digest: await hashOperatorQuiescence(proof), session, context }
   } catch (error) {
-    if (signal.aborted) throw new RuntimeQuiescenceError("quiescence check timed out or was cancelled")
-    if (error instanceof RuntimeQuiescenceError) throw error
-    throw new RuntimeQuiescenceError("native quiescence evidence could not be verified")
+    const aborted = signal.aborted
+    verify({ stage: "failure", aborted, known: !aborted && error instanceof RuntimeQuiescenceError })
+    throw error
   } finally {
     clearTimeout(timer)
     input.signal?.removeEventListener("abort", abortFromCaller)
   }
 }
 
+function verify(evidence: Parameters<typeof backend.runtimeQuiescenceError>[0]): void {
+  const message = backend.runtimeQuiescenceError(evidence)
+  if (message) throw new RuntimeQuiescenceError(message)
+}
+
 function requireGeneration(value: unknown): asserts value is string {
-  if (typeof value !== "string" || !value.trim()) throw new RuntimeQuiescenceError("runtime generation is unavailable")
+  verify({ stage: "generation", valid: typeof value === "string" && Boolean(value.trim()) })
+}
+
+function verifyInbox(inbox: unknown) {
+  const valid = Array.isArray(inbox)
+  verify({ stage: "inbox", valid, occupied: valid && inbox.length > 0 })
+}
+
+function verifyFormRecord(form: { sessionID: string; id: string }, input: RuntimeQuiescenceInput) {
+  const valid = Boolean(form && form.sessionID === input.sessionID)
+  verify({ stage: "form", valid, stringID: valid && typeof form.id === "string" })
+}
+
+function verifyPermissions(response: Awaited<ReturnType<RuntimeQuiescenceClient["permission"]["request"]["list"]>>, input: RuntimeQuiescenceInput) {
+  verify({ stage: "permissions", valid: Boolean(response && Array.isArray(response.data)) })
+  for (const permission of response.data) {
+    const valid = Boolean(permission && typeof permission.sessionID === "string")
+    verify({ stage: "permission", valid, matches: valid && permission.sessionID === input.sessionID })
+  }
+}
+
+function verifyForm(detail: Awaited<ReturnType<RuntimeQuiescenceClient["session"]["form"]["get"]>>, form: { id: string }, input: RuntimeQuiescenceInput) {
+  const valid = Boolean(detail && detail.id === form.id)
+  const sameSession = valid && detail.sessionID === input.sessionID
+  const hasState = sameSession && Boolean(detail.state)
+  const status = hasState ? detail.state.status : undefined
+  verify({
+    stage: "detail", valid, sameSession, hasState,
+    pending: status === "pending", answered: status === "answered", cancelled: status === "cancelled",
+  })
 }
 
 function waitWithinDeadline<T>(promise: Promise<T>, signal: AbortSignal, operation: string): Promise<T> {
@@ -141,8 +156,9 @@ function canonicalJson(value: unknown, seen = new Set<object>()): string {
   if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null"
   if (typeof value === "undefined") return "null"
   if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item, seen)).join(",")}]`
-  if (typeof value !== "object") throw new RuntimeQuiescenceError("session context was not valid JSON")
-  if (seen.has(value)) throw new RuntimeQuiescenceError("session context was not valid JSON")
+  if (typeof value !== "object" || seen.has(value)) {
+    throw new RuntimeQuiescenceError(backend.runtimeQuiescenceError({ stage: "json", valid: false }))
+  }
   seen.add(value)
   const record = value as Record<string, unknown>
   const fields = Object.keys(record).filter((key) => record[key] !== undefined).sort()

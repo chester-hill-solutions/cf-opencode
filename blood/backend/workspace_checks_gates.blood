@@ -1,0 +1,615 @@
+namespace aboiteau.backend
+
+@derive(std.Json)
+pub struct WcReviewEvidenceOut {
+    kind: str
+    status: f64
+    message: str
+    cancel: bool
+}
+
+@derive(std.Json)
+pub struct WcReviewPayloadIn {
+    binding: std.json.Value = .Null
+    revision: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcReviewPayloadOut {
+    body: str
+}
+
+@derive(std.Json)
+pub struct WcIntentionGateOut {
+    kind: str
+    status: f64
+    code: str
+}
+
+// ---------------------------------------------------------------------------
+// Generic helpers
+
+priv fn wc_gate_ok() -> WcGateOut {
+    WcGateOut { ok: true, status: 0.0, code: "" }
+}
+
+priv fn wc_gate(status: f64, code: str) -> WcGateOut {
+    WcGateOut { ok: false, status, code: code.clone() }
+}
+
+priv fn wc_str_json(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+priv fn wc_opt_str_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => std.json.encode<str>(text),
+        .None => "null",
+    }
+}
+
+priv fn wc_prop(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    json_property(value, key)
+}
+
+priv fn wc_string_prop(candidate: std.json.Value, key: str) -> Option<str> {
+    match wc_prop(candidate, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn wc_bool_prop(candidate: std.json.Value, key: str) -> Option<bool> {
+    match wc_prop(candidate, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn wc_number_prop(value: std.json.Value, key: str) -> Option<f64> {
+    match wc_prop(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn wc_safe_integer(value: f64) -> bool {
+    std.f64.is_finite(value) && std.f64.floor(value) == value && std.f64.abs(value) <= 9_007_199_254_740_991.0
+}
+
+priv fn wc_value_is_truthy(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn wc_option_text_truthy(value: Option<str>) -> bool {
+    match value {
+        .Some(text) => text.len() > 0,
+        .None => false,
+    }
+}
+
+priv fn wc_set_string_field(mut keys: buf<str>, mut values: buf<str>, key: str, value: str) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+priv fn wc_string_object_json(keys: buf<str>, values: buf<str>) -> str {
+    let out: str = "{"
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(keys[i].clone()))
+        out.push(":")
+        out.push(std.json.encode<str>(values[i].clone()))
+    }
+    out.push("}")
+    out
+}
+
+priv fn wc_receipt_from_value(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    if !value.is_object() { return .None }
+    let text = std.json.encode<std.json.Value>(value)
+    workspace_repository_parse_receipt_cursor(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+priv fn wc_binding_from_value(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    if !value.is_object() { return .None }
+    let text = std.json.encode<std.json.Value>(value)
+    workspace_repository_parse_binding_cursor(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+priv fn wc_request_from_value(value: std.json.Value) -> Option<CheckRequestOut> {
+    if !value.is_object() { return .None }
+    let text = std.json.encode<std.json.Value>(value)
+    parse_workspace_check_request_cursor(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+priv fn wc_intent_from_value(value: std.json.Value) -> Option<CheckIntentOut> {
+    if !value.is_object() { return .None }
+    let text = std.json.encode<std.json.Value>(value)
+    parse_workspace_check_intent_cursor(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+priv fn wc_same_binding(left: WorkspaceRepositoryBindingOut, right: WorkspaceRepositoryBindingOut) -> bool {
+    left == right
+}
+
+priv fn wc_bindings_equal_values(left: std.json.Value, right: std.json.Value) -> bool {
+    let parsed_left = match wc_receipt_from_value(left) { .Some(v) => v, .None => { return false } }
+    let parsed_right = match wc_receipt_from_value(right) { .Some(v) => v, .None => { return false } }
+    wc_same_binding(parsed_left, parsed_right)
+}
+
+priv fn wc_owner_field(value: std.json.Value, key: str) -> Option<str> {
+    wc_string_prop(value, key)
+}
+
+priv fn wc_owner_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    let fields: [str; 4] = ["turnID", "sessionID", "operationID", "revisionID"]
+    for key in fields {
+        if wc_owner_field(left, key) != wc_owner_field(right, key) { return false }
+    }
+    true
+}
+
+priv fn wc_js_number_string(text: str) -> f64 {
+    let trimmed = trim_js(text)
+    if trimmed.len() == 0 { return 0.0 }
+    match parse_number(trimmed) {
+        .Some(value) => value,
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn wc_js_number_value(candidate: std.json.Value) -> f64 {
+    match candidate {
+        .Null => 0.0,
+        .Bool { value: flag } => if flag { 1.0 } else { 0.0 },
+        .Number { value: number } => number_as_f64(number) ?? std.f64.NAN,
+        .Str { value: text } => wc_js_number_string(text),
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn wc_head_revision(value: std.json.Value) -> Option<str> { wc_string_prop(value, "revisionID") }
+priv fn wc_head_commit(value: std.json.Value) -> Option<str> { wc_string_prop(value, "commit") }
+priv fn wc_head_tree(value: std.json.Value) -> Option<str> { wc_string_prop(value, "tree") }
+
+priv fn wc_heads_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    wc_head_revision(left) == wc_head_revision(right) &&
+        wc_head_commit(left) == wc_head_commit(right) &&
+        wc_head_tree(left) == wc_head_tree(right)
+}
+
+priv fn wc_source_identity_matches(intent: CheckIntentOut, source: std.json.Value) -> bool {
+    if !source.is_object() { return false }
+    let repository_value = match wc_prop(source, "workspaceRepository") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let repository = match wc_receipt_from_value(repository_value) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !wc_same_binding(repository, intent.binding) { return false }
+    let commit = match wc_string_prop(source, "commit") { .Some(v) => v, .None => { return false } }
+    if commit != intent.request.commitOID { return false }
+    match intent.source {
+        .Some(expected) => {
+            let tree = match wc_string_prop(source, "tree") { .Some(v) => v, .None => { return false } }
+            let digest = match wc_string_prop(source, "snapshotSHA256") { .Some(v) => v, .None => { return false } }
+            if tree != expected.treeOID || digest != expected.sourceSHA256 { return false }
+        },
+        .None => {}
+    }
+    true
+}
+
+priv fn wc_is_project_setup_argv(request: std.json.Value) -> bool {
+    match wc_prop(request, "argv") {
+        .Some(.List { items }) => {
+            if items.len() == 0 { return false }
+            match items[0] {
+                .Str { value } => value == WORKSPACE_PROJECT_SETUP_SOURCE_MARKER,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn wc_target_defined(request: std.json.Value) -> bool {
+    match wc_prop(request, "target") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants and keys
+
+pub fn workspace_checks_constants_value() -> WcConstantsOut {
+    WcConstantsOut {
+        rowPrefix: WC_ROW_PREFIX.clone(),
+        ownerPrefix: WC_OWNER_PREFIX.clone(),
+        maxIntents: WC_MAX_INTENTS,
+        legacySourceBytes: WC_LEGACY_SOURCE_BYTES,
+        sourceTimeoutMs: WC_SOURCE_TIMEOUT_MS,
+        headTimeoutMs: WC_HEAD_TIMEOUT_MS,
+        reviewTimeoutMs: WC_REVIEW_TIMEOUT_MS,
+        exportTimeoutMs: WC_EXPORT_TIMEOUT_MS,
+        sourceUnavailableStatus: 503.0,
+        sourceUnavailableCode: WC_SOURCE_UNAVAILABLE.clone(),
+        sourceTimeoutStatus: 503.0,
+        sourceTimeoutCode: WC_SOURCE_TIMEOUT.clone(),
+        sizeLimitStatus: 413.0,
+        sizeLimitCode: WC_SIZE_LIMIT.clone(),
+    }
+}
+
+pub fn workspace_checks_keys_value(input: WcKeysIn) -> WcKeysOut {
+    let row_key = "${WC_ROW_PREFIX}${input.id}"
+    let owner_key = "${WC_OWNER_PREFIX}${input.id}"
+    let source_key = "workspaces/${input.workspaceID}/checks/${input.id}.json"
+    WcKeysOut { rowKey: row_key, ownerKey: owner_key, sourceKey: source_key }
+}
+
+// ---------------------------------------------------------------------------
+// Turn owner matching and owner validation
+
+pub fn workspace_checks_turn_owner_matches_value(input: WcTurnOwnerIn) -> bool {
+    let state = input.state
+    let owner = input.owner
+    if !state.is_object() || !owner.is_object() { return false }
+    let owner_turn = match wc_owner_field(owner, "turnID") { .Some(v) => v, .None => { return false } }
+    let owner_session = match wc_owner_field(owner, "sessionID") { .Some(v) => v, .None => { return false } }
+    let owner_operation = match wc_owner_field(owner, "operationID") { .Some(v) => v, .None => { return false } }
+    if wc_string_prop(state, "turnID") != .Some(owner_turn.clone()) { return false }
+    if wc_string_prop(state, "sessionID") != .Some(owner_session.clone()) { return false }
+    if wc_string_prop(state, "phase") != .Some("running") { return false }
+    let turn_found: bool = false
+    let turn = std.json.Value.Null
+    match wc_prop(state, "turns") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                if wc_string_prop(items[i], "id") == .Some(owner_turn.clone()) {
+                    turn = items[i].clone()
+                    turn_found = true
+                    break
+                }
+            }
+        },
+        _ => {}
+    }
+    if !turn_found { return false }
+    if wc_string_prop(turn, "sessionID") != .Some(owner_session.clone()) { return false }
+    let turn_state = wc_string_prop(turn, "state")
+    if turn_state != .Some("dispatched") && turn_state != .Some("running") { return false }
+    let reservation = match wc_prop(state, "budgetReservation") { .Some(v) => v, .None => { return false } }
+    if !reservation.is_object() { return false }
+    if wc_string_prop(reservation, "reservationID") != .Some(owner_operation.clone()) { return false }
+    match wc_bool_prop(reservation, "dispatched") {
+        .Some(true) => {},
+        _ => { return false }
+    }
+    if wc_string_prop(turn, "reservationID") != .Some(owner_operation.clone()) { return false }
+    match wc_prop(turn, "cancellation") {
+        .Some(cancellation) => {
+            if wc_value_is_truthy(wc_prop(cancellation, "requested")) { return false }
+        },
+        .None => {}
+    }
+    if wc_value_is_truthy(wc_prop(state, "lifecycleJobsSealed")) { return false }
+    if wc_value_is_truthy(wc_prop(state, "checkpointPending")) { return false }
+    match wc_prop(state, "pending") {
+        .Some(.Object { keys, .. }) => if keys.len() != 0 { return false },
+        .Some(.List { items }) => if items.len() != 0 { return false },
+        .Some(.Str { value }) => if value.len() != 0 { return false },
+        .Some(_) => return false,
+        .None => {}
+    }
+    let binding_value = match wc_prop(state, "workspaceRepository") { .Some(v) => v, .None => { return false } }
+    wc_bindings_equal_values(binding_value, input.binding)
+}
+
+pub fn workspace_checks_parse_owner_value(input: WcValueIn) -> Option<str> {
+    let value = input.value
+    if !value.is_object() {
+        return .Some("{\"ok\":false,\"owner\":null}")
+    }
+    let text = std.json.encode<std.json.Value>(value)
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let required: [str; 4] = ["turnID", "sessionID", "operationID", "revisionID"]
+    if !workspace_check_has_exact_fields(cursor, required, []) {
+        return .Some("{\"ok\":false,\"owner\":null}")
+    }
+    let turn_id = match cursor_string(cursor, "turnID") { .Some(v) => v, .None => { return .Some("{\"ok\":false,\"owner\":null}") } }
+    let session_id = match cursor_string(cursor, "sessionID") { .Some(v) => v, .None => { return .Some("{\"ok\":false,\"owner\":null}") } }
+    let operation_id = match cursor_string(cursor, "operationID") { .Some(v) => v, .None => { return .Some("{\"ok\":false,\"owner\":null}") } }
+    let revision_id = match cursor_string(cursor, "revisionID") { .Some(v) => v, .None => { return .Some("{\"ok\":false,\"owner\":null}") } }
+    if !turn_id.starts_with("turn_") || !workspace_check_uuid_text(turn_id[5..turn_id.len()].clone()) {
+        return .Some("{\"ok\":false,\"owner\":null}")
+    }
+    let session_len = utf16_length(session_id)
+    if session_len == 0 || session_len > 256 {
+        return .Some("{\"ok\":false,\"owner\":null}")
+    }
+    if !workspace_check_uuid_text(operation_id) || !workspace_check_uuid_text(revision_id) {
+        return .Some("{\"ok\":false,\"owner\":null}")
+    }
+    let out: str = "{\"ok\":true,\"owner\":{\"turnID\":"
+    out.push(wc_str_json(turn_id))
+    out.push(",\"sessionID\":")
+    out.push(wc_str_json(session_id))
+    out.push(",\"operationID\":")
+    out.push(wc_str_json(operation_id))
+    out.push(",\"revisionID\":")
+    out.push(wc_str_json(revision_id))
+    out.push("}}")
+    .Some(out)
+}
+
+pub fn workspace_checks_owner_lookup_gate_value(input: WcOwnerLookupGateIn) -> WcGateOut {
+    if input.ownerPresent && !input.intentPresent {
+        return wc_gate(503.0, WC_STATE_UNAVAILABLE.clone())
+    }
+    wc_gate_ok()
+}
+
+pub fn workspace_checks_binding_decision_value(input: WcBindingDecisionIn) -> WcBindingDecisionOut {
+    let repository = match wc_receipt_from_value(input.workspaceRepository) {
+        .Some(v) => v,
+        .None => { return WcBindingDecisionOut { kind: "invalid" } }
+    }
+    let binding = match wc_receipt_from_value(input.binding) {
+        .Some(v) => v,
+        .None => { return WcBindingDecisionOut { kind: "mismatch" } }
+    }
+    WcBindingDecisionOut { kind: if wc_same_binding(repository, binding) { "match" } else { "mismatch" } }
+}
+
+pub fn workspace_checks_assert_binding_value(input: WcAssertBindingIn) -> Option<str> {
+    let repository = match wc_receipt_from_value(input.workspaceRepository) {
+        .Some(v) => v,
+        .None => {
+            return .Some("{\"ok\":false,\"status\":409,\"code\":\"${WC_TURN_AUTHORITY_CONFLICT}\",\"binding\":null}")
+        }
+    }
+    if json_truthy(input.expectedBinding) {
+        let expected = match wc_receipt_from_value(input.expectedBinding) {
+            .Some(v) => v,
+            .None => {
+                return .Some("{\"ok\":false,\"status\":409,\"code\":\"${WC_TURN_AUTHORITY_CONFLICT}\",\"binding\":null}")
+            }
+        }
+        if !wc_same_binding(repository, expected) {
+            return .Some("{\"ok\":false,\"status\":409,\"code\":\"${WC_TURN_AUTHORITY_CONFLICT}\",\"binding\":null}")
+        }
+    }
+    let out: str = "{\"ok\":true,\"status\":0,\"code\":\"\",\"binding\":"
+    out.push(workspace_repository_binding_json(repository))
+    out.push("}")
+    .Some(out)
+}
+
+pub fn workspace_checks_binding_conflict_value(input: WcBindingConflictIn) -> WcGateOut {
+    if wc_bindings_equal_values(input.current, input.selected) { return wc_gate_ok() }
+    wc_gate(409.0, WC_BINDING_CONFLICT.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Public request projection and freshness
+
+pub fn workspace_checks_public_request_value(input: WcValueIn) -> Option<str> {
+    let request = match wc_request_from_value(input.value) {
+        .Some(v) => v,
+        .None => return .Some("{\"ok\":false,\"kind\":\"invalid\",\"status\":0,\"code\":\"\",\"request\":null}"),
+    }
+    match request.target {
+        .Some(target) => {
+            if target == "bound_base" {
+                return .Some("{\"ok\":false,\"kind\":\"error\",\"status\":403,\"code\":\"${WC_BASE_OPERATOR_REQUIRED}\",\"request\":null}")
+            }
+        },
+        .None => {}
+    }
+    let out: str = "{\"ok\":true,\"kind\":\"ok\",\"status\":0,\"code\":\"\",\"request\":"
+    out.push(workspace_check_request_json(request))
+    out.push("}")
+    .Some(out)
+}
+
+priv fn wc_freshness_status(intent: CheckIntentOut, head: std.json.Value) -> WcFreshnessStatusOut {
+    if !head.is_object() {
+        return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None }
+    }
+    let commit = match wc_string_prop(head, "commit") {
+        .Some(v) => v,
+        .None => { return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None } }
+    }
+    let tree = match wc_string_prop(head, "tree") {
+        .Some(v) => v,
+        .None => { return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None } }
+    }
+    let current = commit == intent.request.commitOID
+    if current {
+        match intent.source {
+            .Some(source) => if tree != source.treeOID { current = false },
+            .None => {}
+        }
+    }
+    WcFreshnessStatusOut {
+        status: if current { "current" } else { "stale" },
+        observedCommitOID: .Some(commit),
+        observedTreeOID: .Some(tree),
+    }
+}
+
+pub fn workspace_checks_freshness_status_value(input: WcFreshnessStatusIn) -> WcFreshnessStatusOut {
+    let intent = match wc_intent_from_value(input.intent) {
+        .Some(v) => v,
+        .None => return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None },
+    }
+    match input.bindingMatches {
+        .Some(false) => WcFreshnessStatusOut { status: "stale", observedCommitOID: .None, observedTreeOID: .None },
+        .Some(true) => wc_freshness_status(intent, input.head),
+        .None => WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None },
+    }
+}
+
+pub fn workspace_checks_embedded_freshness_status_value(input: WcEmbeddedFreshnessStatusIn) -> WcFreshnessStatusOut {
+    let intent = match wc_intent_from_value(input.intent) {
+        .Some(v) => v,
+        .None => return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None },
+    }
+    match input.bindingMatches {
+        .Some(false) => {
+            return WcFreshnessStatusOut { status: "stale", observedCommitOID: .None, observedTreeOID: .None }
+        },
+        .Some(true) => {},
+        .None => {
+            return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None }
+        },
+    }
+    let owner_revision = match input.ownerRevision {
+        .Some(v) => v,
+        .None => { return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None } }
+    }
+    let head = input.head
+    if !head.is_object() {
+        return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None }
+    }
+    let revision = match wc_head_revision(head) {
+        .Some(v) => v,
+        .None => { return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None } }
+    }
+    let commit = match wc_head_commit(head) {
+        .Some(v) => v,
+        .None => { return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None } }
+    }
+    let tree = match wc_head_tree(head) {
+        .Some(v) => v,
+        .None => { return WcFreshnessStatusOut { status: "unknown", observedCommitOID: .None, observedTreeOID: .None } }
+    }
+    let current = revision == owner_revision && commit == intent.request.commitOID
+    if current {
+        match intent.source {
+            .Some(source) => if tree != source.treeOID { current = false },
+            .None => {}
+        }
+    }
+    WcFreshnessStatusOut {
+        status: if current { "current" } else { "stale" },
+        observedCommitOID: .Some(commit),
+        observedTreeOID: .Some(tree),
+    }
+}
+
+pub fn workspace_checks_freshness_body_value(input: WcFreshnessBodyIn) -> Option<str> {
+    let intent = match wc_intent_from_value(input.intent) { .Some(v) => v, .None => { return .None } }
+    let out: str = "{\"requestID\":"
+    out.push(wc_str_json(intent.request.requestID))
+    out.push(",\"expectedBindingID\":")
+    out.push(wc_str_json(intent.request.expectedBindingID))
+    out.push(",\"commitOID\":")
+    out.push(wc_str_json(intent.request.commitOID))
+    out.push(",\"observedCommitOID\":")
+    out.push(wc_opt_str_json(input.observedCommitOID))
+    out.push(",\"observedTreeOID\":")
+    out.push(wc_opt_str_json(input.observedTreeOID))
+    out.push(",\"status\":")
+    out.push(wc_str_json(input.status))
+    out.push(",\"mode\":\"committed_only\",\"checksNotRun\":true,\"worktreeChanges\":\"unverified\"")
+    match intent.request.target {
+        .Some(target) => {
+            out.push(",\"target\":")
+            out.push(wc_str_json(target))
+        },
+        .None => {}
+    }
+    out.push("}")
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Read, upload and stream validation
+
+pub fn workspace_checks_read_start_value(input: WcReadStartIn) -> WcReadStartOut {
+    if !input.streamPresent {
+        return WcReadStartOut { ok: false, timeoutMs: 0.0, status: 503.0, code: WC_SOURCE_UNAVAILABLE.clone() }
+    }
+    let timeout = if input.timeoutMs < WC_SOURCE_TIMEOUT_MS { input.timeoutMs } else { WC_SOURCE_TIMEOUT_MS }
+    WcReadStartOut { ok: true, timeoutMs: timeout, status: 0.0, code: "" }
+}
+
+pub fn workspace_checks_read_chunk_value(input: WcReadChunkIn) -> WcReadChunkOut {
+    let size = input.current + input.chunkBytes
+    if size > input.limit {
+        return WcReadChunkOut { size, exceeded: true, status: 413.0, code: WC_SIZE_LIMIT.clone() }
+    }
+    WcReadChunkOut { size, exceeded: false, status: 0.0, code: "" }
+}
+
+pub fn workspace_checks_upload_descriptor_value(input: WcUploadDescriptorIn) -> WcUploadDescriptorOut {
+    let digest_text = match input.digest { .Some(v) => v, .None => "" }
+    let bytes = match input.bytesHeader {
+        .Some(text) => wc_js_number_string(text),
+        .None => 0.0,
+    }
+    let valid = input.bodyPresent && (input.digest is .Some(_)) && workspace_check_digest_text(digest_text) &&
+        wc_safe_integer(bytes) && bytes > 0.0 && bytes <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES.to_f64()
+    if !valid {
+        return WcUploadDescriptorOut {
+            ok: false, bytes: 0.0, digest: "", status: 503.0, code: WC_SOURCE_UNAVAILABLE.clone(),
+        }
+    }
+    WcUploadDescriptorOut { ok: true, bytes, digest: digest_text.clone(), status: 0.0, code: "" }
+}
+
+pub fn workspace_checks_stored_source_metadata_value(input: WcStoredSourceMetadataIn) -> WcGateOut {
+    if !std.f64.is_finite(input.objectSize) || input.objectSize > input.encryptedLimit {
+        return wc_gate(503.0, WC_SOURCE_UNAVAILABLE.clone())
+    }
+    let metadata = input.metadata
+    if !metadata.is_object() {
+        return wc_gate(503.0, WC_SOURCE_UNAVAILABLE.clone())
+    }
+    if wc_string_prop(metadata, "encrypted") != .Some("1") ||
+        wc_string_prop(metadata, "kind") != .Some("workspace-check-source") ||
+        wc_string_prop(metadata, "requestID") != .Some(input.requestID.clone()) ||
+        wc_string_prop(metadata, "requestSHA256") != .Some(input.requestSHA256.clone()) {
+        return wc_gate(503.0, WC_SOURCE_UNAVAILABLE.clone())
+    }
+    wc_gate_ok()
+}
+
+pub fn workspace_checks_stored_stream_length_value(input: WcStoredStreamLengthIn) -> WcStoredStreamLengthOut {
+    let bytes = wc_js_number_value(input.sourceBytes)
+    let valid = wc_safe_integer(bytes) && bytes > 0.0 &&
+        bytes <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES.to_f64() &&
+        std.f64.is_finite(input.objectSize) && archive_encrypted_length(bytes, input.chunkSize) == input.objectSize
+    if !valid {
+        return WcStoredStreamLengthOut { ok: false, bytes: 0.0, message: "source length mismatch" }
+    }
+    WcStoredStreamLengthOut { ok: true, bytes, message: "" }
+}
+
+pub fn workspace_checks_stream_accept_value(input: WcStreamAcceptIn) -> WcStreamAcceptOut {
+    let intent = match wc_intent_from_value(input.intent) {
+        .Some(v) => v,
+        .None => return WcStreamAcceptOut { sourceConflict: true, digestMismatch: false },
+    }
+    let source_conflict = !wc_source_identity_matches(intent, input.identity)
+    let digest: Option<str> = if input.identity.is_object() { wc_string_prop(input.identity, "snapshotSHA256") } else { .None }
+    let digest_mismatch = digest != input.expectedDigest
+    WcStreamAcceptOut { sourceConflict: source_conflict, digestMismatch: digest_mismatch }
+}

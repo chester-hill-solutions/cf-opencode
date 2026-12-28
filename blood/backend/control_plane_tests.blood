@@ -1,0 +1,434 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/control_plane.blood.
+
+priv fn ctrlpt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { control_plane_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "denialFeedback" { control_plane_denial_feedback_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "answerInput" { control_plane_answer_input_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "answerPlan" { control_plane_answer_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "answerError" { control_plane_answer_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "ownerGate" { control_plane_owner_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pendingFormsAccess" { control_plane_pending_forms_access_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "questionsPrecheck" { control_plane_questions_precheck_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "questionsPlan" { control_plane_questions_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "questionsUnavailable" { control_plane_questions_unavailable_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "slackInputGate" { control_plane_slack_input_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "slackBlocked" { control_plane_slack_blocked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "slackFormIndex" { control_plane_slack_form_index_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "slackFormPlan" { control_plane_slack_form_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "slackCatchPlan" { control_plane_slack_catch_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionUnknown" { control_plane_permission_unknown_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionFallback" { control_plane_permission_fallback_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionOwnerSession" { control_plane_permission_owner_session_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionReplyDecision" { control_plane_permission_reply_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionLivePlan" { control_plane_permission_live_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionErrorPlan" { control_plane_permission_error_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionGenericGate" { control_plane_permission_generic_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionScopedResult" { control_plane_permission_scoped_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionResolvedTelemetry" { control_plane_permission_resolved_telemetry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionClearFailed" { control_plane_permission_clear_failed_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "repositoryTurnId" { control_plane_repository_turn_id_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "replyUpgradeGate" { control_plane_reply_upgrade_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "replyFormPlan" { control_plane_reply_form_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "formObservationPlan" { control_plane_form_observation_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "okResponse" { control_plane_ok_response_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn ctrlpt_bool(kind: str, input: str) -> bool {
+    let out: [u8; 1] = [0; 1]
+    let n: i32 = if kind == "blockingPhase" { control_plane_blocking_phase_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pendingForm" { control_plane_pending_form_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "slackCancel" { control_plane_slack_cancel_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "permissionScoped" { control_plane_permission_scoped_abi(std.bytes.of_str(input), mut out) }
+    else { return false }
+    n == 1
+}
+
+const ctrlpt_denied: str = "The operator declined this tool call. Continue the original task without it or take a different approach. Do not repeat the same call."
+const ctrlpt_form: str = r#"{"id":"f1","sessionID":"ses_q","title":"Choose","state":{"status":"pending"},"fields":[{"key":"branch","type":"string","options":[{"value":"main","label":"Main"},{"value":"next","label":"Next"}]}]}"#
+const ctrlpt_free_form: str = r#"{"id":"f2","sessionID":"ses_q","title":"Notes","state":{"status":"pending"},"fields":[{"key":"notes","type":"string"}]}"#
+
+test "control plane constants, phases and denial feedback bounds" {
+    assert ctrlpt_out("constants", "{}") ==
+        "{\"permissionFeedbackMax\":500,\"deniedFeedback\":\"${ctrlpt_denied}\",\"repositoryInspection\":\"repository_inspection\",\"allowRepositoryInspection\":\"allow_repository_inspection\",\"useRepositoryTools\":\"use_repository_tools\",\"formCompletionPollMs\":1000,\"formCancelMessage\":\"Cancelled from Slack\",\"upgradePendingReplyMessage\":\"A runtime upgrade is pending. Resume it before answering or cancelling a form.\"}"
+    assert ctrlpt_bool("blockingPhase", r#"{"phase":"running"}"#)
+    assert ctrlpt_bool("blockingPhase", r#"{"phase":"settling"}"#)
+    assert ctrlpt_bool("blockingPhase", r#"{"phase":"admitting"}"#)
+    assert !ctrlpt_bool("blockingPhase", r#"{"phase":"idle"}"#)
+    assert !ctrlpt_bool("blockingPhase", "{}")
+    assert !ctrlpt_bool("blockingPhase", r#"{"phase":null}"#)
+
+    assert ctrlpt_out("denialFeedback", r#"{"message":"  Use rg  "}"#) ==
+        r#"{"present":true,"message":"Use rg"}"#
+    assert ctrlpt_out("denialFeedback", r#"{"message":" \n\t "}"#) == r#"{"present":false,"message":""}"#
+    assert ctrlpt_out("denialFeedback", r#"{"message":null}"#) == r#"{"present":false,"message":""}"#
+    assert ctrlpt_out("denialFeedback", r#"{"message":5}"#) == r#"{"present":false,"message":""}"#
+    assert ctrlpt_out("denialFeedback", "{}") == r#"{"present":false,"message":""}"#
+
+    let long: str = ""
+    for _ in 0..600 { long.push("x") }
+    let cut: str = ""
+    for _ in 0..500 { cut.push("x") }
+    assert ctrlpt_out("denialFeedback", "{\"message\":\"  ${long}  \"}") ==
+        "{\"present\":true,\"message\":\"${cut}\"}"
+}
+
+test "control plane answer input validation and fallback order" {
+    assert ctrlpt_out("answerInput", r#"{"body":null}"#) ==
+        r#"{"ok":false,"kind":"","decision":"","turnIDPresent":false,"turnID":"","messagePresent":false,"message":"","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("answerInput", r#"{"body":"x"}"#).contains(r#""ok":false"#)
+    assert ctrlpt_out("answerInput", r#"{"body":[]}"#).contains(r#""ok":false"#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"once","turnID":"turn_1"}}"#) ==
+        r#"{"ok":true,"kind":"permission","decision":"once","turnIDPresent":true,"turnID":"turn_1","messagePresent":false,"message":"","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"always","answer":{"branch":"main"}}}"#) ==
+        r#"{"ok":true,"kind":"permission","decision":"always","turnIDPresent":false,"turnID":"","messagePresent":false,"message":"","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"reject","message":"  Use rg  ","turnID":"t"}}"#) ==
+        r#"{"ok":true,"kind":"permission","decision":"reject","turnIDPresent":true,"turnID":"t","messagePresent":true,"message":"Use rg","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"reject","message":"   "}}"#) ==
+        r#"{"ok":true,"kind":"permission","decision":"reject","turnIDPresent":false,"turnID":"","messagePresent":false,"message":"","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"reject","message":7}}"#).contains(r#""messagePresent":false"#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"allow_repository_inspection","turnID":"t"}}"#).contains(r#""kind":"repository_inspection","decision":"allow_repository_inspection""#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"use_repository_tools"}}"#).contains(r#""kind":"repository_inspection","decision":"use_repository_tools""#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"maybe","answer":{"branch":"main"},"turnID":"t"}}"#) ==
+        r#"{"ok":true,"kind":"question","decision":"","turnIDPresent":true,"turnID":"t","messagePresent":false,"message":"","answerPresent":true,"answer":{"branch":"main"}}"#
+    assert ctrlpt_out("answerInput", r#"{"body":{"answer":{"branch":"main"}}}"#).contains(r#""kind":"question""#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"unknown","answer":[]}}"#).contains(r#""ok":false"#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"unknown","answer":null}}"#).contains(r#""ok":false"#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"unknown"}}"#).contains(r#""ok":false"#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"once","turnID":null}}"#).contains(r#""ok":false"#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"once","turnID":""}}"#).contains(r#""ok":false"#)
+    assert ctrlpt_out("answerInput", r#"{"body":{"decision":"once","turnID":12}}"#).contains(r#""ok":false"#)
+}
+
+test "control plane answer plan state and repository turn gates" {
+    assert ctrlpt_out("answerPlan", r#"{"state":{},"body":{"decision":"once"}}"#) ==
+        r#"{"action":"stale","status":409,"body":{"error":"stale"},"sessionID":"","turnIDPresent":false,"turnID":"","decision":"","messagePresent":false,"message":"","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("answerPlan", r#"{"state":{"sessionID":"ses_q"},"body":null}"#) ==
+        r#"{"action":"invalid","status":400,"body":{"error":"answer or decision is required"},"sessionID":"ses_q","turnIDPresent":false,"turnID":"","decision":"","messagePresent":false,"message":"","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("answerPlan", r#"{"state":{"sessionID":"ses_q"},"body":{"decision":"allow_repository_inspection"}}"#) ==
+        r#"{"action":"missing_turn","status":400,"body":{"error":"turnID is required for repository inspection decisions"},"sessionID":"ses_q","turnIDPresent":false,"turnID":"","decision":"allow_repository_inspection","messagePresent":false,"message":"","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("answerPlan", r#"{"state":{"sessionID":"ses_q"},"body":{"decision":"allow_repository_inspection","turnID":"turn_1"}}"#) ==
+        r#"{"action":"repository_inspection","status":0,"body":null,"sessionID":"ses_q","turnIDPresent":true,"turnID":"turn_1","decision":"allow_repository_inspection","messagePresent":false,"message":"","answerPresent":false,"answer":null}"#
+    let reject = ctrlpt_out("answerPlan", r#"{"state":{"sessionID":"ses_q"},"body":{"decision":"reject","message":"  stop  ","turnID":"turn_1"}}"#)
+    assert reject.contains(r#""action":"permission""#)
+    assert reject.contains(r#""message":"stop""#)
+    let question = ctrlpt_out("answerPlan", r#"{"state":{"sessionID":"ses_q"},"body":{"answer":{"notes":"hi"}}}"#)
+    assert question.contains(r#""action":"question""#)
+    assert question.contains(r#""answerPresent":true"#)
+    assert question.contains(r#""answer":{"notes":"hi"}"#)
+}
+
+test "control plane answer error classification precedence" {
+    assert ctrlpt_out("answerError", r#"{"conflict":"stale","secretField":true,"formNotFound":true}"#) ==
+        r#"{"status":409,"body":{"error":"stale"}}"#
+    assert ctrlpt_out("answerError", r#"{"conflict":"not_pending"}"#) ==
+        r#"{"status":409,"body":{"error":"not_pending"}}"#
+    assert ctrlpt_out("answerError", r#"{"secretField":true,"formNotFound":true}"#) ==
+        r#"{"status":400,"body":{"error":"invalid_answer"}}"#
+    assert ctrlpt_out("answerError", r#"{"formNotFound":true}"#) ==
+        r#"{"status":409,"body":{"error":"not_pending"}}"#
+    assert ctrlpt_out("answerError", r#"{"formAlreadySettled":true}"#) ==
+        r#"{"status":409,"body":{"error":"not_pending"}}"#
+    assert ctrlpt_out("answerError", r#"{"permissionNotFound":true}"#) ==
+        r#"{"status":409,"body":{"error":"not_pending"}}"#
+    assert ctrlpt_out("answerError", r#"{"formInvalidAnswer":true}"#) ==
+        r#"{"status":400,"body":{"error":"invalid_answer"}}"#
+    assert ctrlpt_out("answerError", "{}") ==
+        r#"{"status":503,"body":{"error":"questions_unavailable"}}"#
+}
+
+test "control plane owner gates and form gates" {
+    assert ctrlpt_out("ownerGate", r#"{"state":{"sessionID":"ses_b","phase":"running","turnID":"t"},"owner":{"sessionID":"ses_a"}}"#) ==
+        r#"{"ok":false,"code":"stale","message":"This question belongs to an older session."}"#
+    assert ctrlpt_out("ownerGate", r#"{"state":{"sessionID":"ses_a","phase":"idle"},"owner":{"sessionID":"ses_a"}}"#) ==
+        r#"{"ok":true,"code":"","message":""}"#
+    assert ctrlpt_out("ownerGate", r#"{"state":{"sessionID":"ses_a","phase":"idle","turnID":"t"},"owner":{"sessionID":"ses_a","turnID":""}}"#) ==
+        r#"{"ok":true,"code":"","message":""}"#
+    assert ctrlpt_out("ownerGate", r#"{"state":{"sessionID":"ses_a","phase":"idle","turnID":"t"},"owner":{"sessionID":"ses_a","turnID":"t"}}"#) ==
+        r#"{"ok":false,"code":"foreign_turn","message":"foreign_turn"}"#
+    assert ctrlpt_out("ownerGate", r#"{"state":{"sessionID":"ses_a","phase":"running","turnID":"t"},"owner":{"sessionID":"ses_a","turnID":"t"}}"#) ==
+        r#"{"ok":true,"code":"","message":""}"#
+    assert ctrlpt_out("ownerGate", r#"{"state":{"sessionID":"ses_a","phase":"settling","turnID":"t"},"owner":{"sessionID":"ses_a","turnID":"t"}}"#) ==
+        r#"{"ok":true,"code":"","message":""}"#
+    assert ctrlpt_out("ownerGate", r#"{"state":{"sessionID":"ses_a","phase":"admitting","turnID":"t"},"owner":{"sessionID":"ses_a","turnID":"t"}}"#) ==
+        r#"{"ok":true,"code":"","message":""}"#
+    assert ctrlpt_out("ownerGate", r#"{"state":{"sessionID":"ses_a","phase":"running","turnID":"t2"},"owner":{"sessionID":"ses_a","turnID":"t"}}"#) ==
+        r#"{"ok":false,"code":"foreign_turn","message":"foreign_turn"}"#
+
+    assert ctrlpt_bool("pendingForm", "{\"sessionID\":\"ses_q\",\"form\":${ctrlpt_form}}")
+    assert !ctrlpt_bool("pendingForm", r#"{"sessionID":"ses_other","form":{"id":"f1","sessionID":"ses_q","state":{"status":"pending"}}}"#)
+    assert !ctrlpt_bool("pendingForm", r#"{"sessionID":"ses_q","form":{"id":"f1","sessionID":"ses_q","state":{"status":"settled"}}}"#)
+    assert !ctrlpt_bool("pendingForm", r#"{"sessionID":"ses_q","form":{"id":"f1","sessionID":"ses_q"}}"#)
+    assert !ctrlpt_bool("pendingForm", r#"{"sessionID":"ses_q","form":null}"#)
+    assert ctrlpt_out("pendingFormsAccess", r#"{"access":"warm"}"#) == r#"{"mode":"warm"}"#
+    assert ctrlpt_out("pendingFormsAccess", r#"{"access":"prepare"}"#) == r#"{"mode":"prepare"}"#
+    assert ctrlpt_out("pendingFormsAccess", "{}") == r#"{"mode":"prepare"}"#
+    assert ctrlpt_out("pendingFormsAccess", r#"{"access":"weird"}"#) == r#"{"mode":"prepare"}"#
+}
+
+test "control plane question precheck, plan filtering and projection" {
+    assert ctrlpt_out("questionsPrecheck", r#"{"state":{"phase":"idle","sessionID":"ses_q"}}"#) ==
+        r#"{"action":"empty","status":200,"body":{"questions":[]},"sessionID":"ses_q"}"#
+    assert ctrlpt_out("questionsPrecheck", r#"{"state":{"phase":"running"}}"#) ==
+        r#"{"action":"empty","status":200,"body":{"questions":[]},"sessionID":""}"#
+    assert ctrlpt_out("questionsPrecheck", r#"{"state":{"phase":"running","sessionID":"ses_q"}}"#) ==
+        r#"{"action":"read","status":200,"body":null,"sessionID":"ses_q"}"#
+    assert ctrlpt_out("questionsPrecheck", r#"{"state":{"phase":"settling","sessionID":"ses_q"}}"#).contains(r#""action":"read""#)
+    assert ctrlpt_out("questionsPrecheck", r#"{"state":{"phase":"admitting","sessionID":"ses_q"}}"#).contains(r#""action":"read""#)
+    assert ctrlpt_out("questionsUnavailable", "{}") ==
+        r#"{"status":503,"body":{"error":"questions_unavailable"}}"#
+
+    let initial = r#"{"phase":"running","sessionID":"ses_q","turnID":"turn_1","pending":{"perm-1":"ses_q","perm-other":"other"}}"#
+    assert ctrlpt_out("questionsPlan", "{\"initial\":${initial},\"current\":{\"phase\":\"running\",\"sessionID\":\"ses_other\",\"turnID\":\"turn_1\",\"pending\":{}},\"forms\":[],\"permissions\":[]}") ==
+        r#"{"status":503,"body":{"error":"questions_unavailable"}}"#
+    assert ctrlpt_out("questionsPlan", "{\"initial\":${initial},\"current\":{\"phase\":\"running\",\"sessionID\":\"ses_q\",\"turnID\":\"turn_2\",\"pending\":{}},\"forms\":[],\"permissions\":[]}") ==
+        r#"{"status":503,"body":{"error":"questions_unavailable"}}"#
+    assert ctrlpt_out("questionsPlan", "{\"initial\":${initial},\"current\":{\"phase\":\"idle\",\"sessionID\":\"ses_q\",\"turnID\":\"turn_1\",\"pending\":{}},\"forms\":[],\"permissions\":[]}") ==
+        r#"{"status":200,"body":{"questions":[]}}"#
+    let permission = r#"{"id":"perm-1","action":"bash","resources":["ls"]}"#
+    let other = r#"{"id":"perm-other","action":"bash","resources":["pwd"]}"#
+    let current = r#"{"phase":"running","sessionID":"ses_q","turnID":"turn_1","pending":{"perm-1":"ses_q","perm-other":"other"}}"#
+    let plan = ctrlpt_out("questionsPlan", "{\"initial\":${initial},\"current\":${current},\"forms\":[${ctrlpt_form}],\"permissions\":[${permission},${other}]}")
+    assert plan.contains(r#""status":200"#)
+    assert plan.contains(r#""id":"f1","kind":"question","prompt":"Choose","options":["main","next"]"#)
+    assert plan.contains(r#""id":"perm-1","kind":"permission","prompt":"bash: ls","options":["once","always","reject"]"#)
+    assert plan.contains(r#""turnID":"turn_1""#)
+    assert !plan.contains("perm-other")
+    let no_turn = r#"{"phase":"running","sessionID":"ses_q","turnID":"","pending":{"perm-1":"ses_q"}}"#
+    let no_turn_plan = ctrlpt_out("questionsPlan", "{\"initial\":${no_turn},\"current\":${no_turn},\"forms\":[],\"permissions\":[${permission}]}")
+    assert no_turn_plan.contains(r#""options":["once","always","reject"]"#)
+    assert !no_turn_plan.contains("turnID")
+    assert ctrlpt_out("questionsPlan", "{\"initial\":${initial},\"current\":${current},\"forms\":[],\"permissions\":\"bad\"}") ==
+        r#"{"status":503,"body":{"error":"questions_unavailable"}}"#
+    assert ctrlpt_out("questionsPlan", "{\"initial\":${initial},\"current\":${current},\"forms\":\"bad\",\"permissions\":[]}") ==
+        r#"{"status":503,"body":{"error":"questions_unavailable"}}"#
+}
+
+test "control plane Slack form route gates and validation" {
+    let state = r#"{"phase":"running","sessionID":"ses_q","slack":{"channel":"C1"}}"#
+    assert ctrlpt_out("slackInputGate", r#"{"pendingUpgrade":true,"input":null}"#) ==
+        r#"{"blocked":true,"status":409,"body":{"error":"runtime upgrade is pending"}}"#
+    assert ctrlpt_out("slackInputGate", r#"{"pendingUpgrade":false,"input":{"sessionID":"ses_q"}}"#) ==
+        r#"{"blocked":true,"status":400,"body":{"error":"invalid question"}}"#
+    assert ctrlpt_out("slackInputGate", r#"{"pendingUpgrade":false,"input":{"sessionID":"ses_q","formID":"f1"}}"#) ==
+        r#"{"blocked":false,"status":0,"body":null}"#
+    assert ctrlpt_out("slackBlocked", r#"{"pendingUpgrade":true,"input":null,"state":null}"#) ==
+        r#"{"blocked":true,"status":409,"body":{"error":"runtime upgrade is pending"}}"#
+    assert ctrlpt_out("slackBlocked", "{\"pendingUpgrade\":false,\"input\":null,\"state\":${state}}") ==
+        r#"{"blocked":true,"status":400,"body":{"error":"invalid question"}}"#
+    assert ctrlpt_out("slackBlocked", "{\"pendingUpgrade\":false,\"input\":{\"formID\":\"f1\"},\"state\":${state}}") ==
+        r#"{"blocked":true,"status":400,"body":{"error":"invalid question"}}"#
+    assert ctrlpt_out("slackBlocked", "{\"pendingUpgrade\":false,\"input\":{\"sessionID\":\"ses_q\",\"formID\":1},\"state\":${state}}") ==
+        r#"{"blocked":true,"status":400,"body":{"error":"invalid question"}}"#
+    assert ctrlpt_out("slackBlocked", "{\"pendingUpgrade\":false,\"input\":{\"sessionID\":\"ses_old\",\"formID\":\"f1\",\"channel\":\"C1\"},\"state\":${state}}") ==
+        r#"{"blocked":true,"status":409,"body":{"error":"stale question or wrong channel"}}"#
+    assert ctrlpt_out("slackBlocked", r#"{"pendingUpgrade":false,"input":{"sessionID":"ses_q","formID":"f1","channel":"C1"},"state":{"sessionID":"ses_q"}}"#) ==
+        r#"{"blocked":true,"status":409,"body":{"error":"stale question or wrong channel"}}"#
+    assert ctrlpt_out("slackBlocked", "{\"pendingUpgrade\":false,\"input\":{\"sessionID\":\"ses_q\",\"formID\":\"f1\",\"channel\":\"C2\"},\"state\":${state}}") ==
+        r#"{"blocked":true,"status":409,"body":{"error":"stale question or wrong channel"}}"#
+    assert ctrlpt_out("slackBlocked", "{\"pendingUpgrade\":false,\"input\":{\"sessionID\":\"ses_q\",\"formID\":\"f1\",\"channel\":\"C1\"},\"state\":${state}}") ==
+        r#"{"blocked":false,"status":0,"body":null}"#
+    assert ctrlpt_out("slackBlocked", r#"{"pendingUpgrade":false,"input":{"sessionID":"ses_q","formID":"f1"},"state":{"sessionID":"ses_q","slack":{}}}"#) ==
+        r#"{"blocked":false,"status":0,"body":null}"#
+
+    assert ctrlpt_bool("slackCancel", r#"{"input":{"cancel":true}}"#)
+    assert !ctrlpt_bool("slackCancel", r#"{"input":{"cancel":"true"}}"#)
+    assert !ctrlpt_bool("slackCancel", r#"{"input":{"cancel":false}}"#)
+    assert !ctrlpt_bool("slackCancel", "{}")
+
+    assert ctrlpt_out("slackFormIndex", r#"{"forms":[{"id":"a"},{"id":"b"},{"id":"b"}],"formID":"b"}"#) == r#"{"index":1}"#
+    assert ctrlpt_out("slackFormIndex", r#"{"forms":[{"id":"a"}],"formID":"z"}"#) == r#"{"index":-1}"#
+    assert ctrlpt_out("slackFormIndex", r#"{"forms":[],"formID":"z"}"#) == r#"{"index":-1}"#
+    assert ctrlpt_out("slackFormIndex", "{}") == r#"{"index":-1}"#
+    assert ctrlpt_out("slackFormIndex", r#"{"forms":[{"id":1}],"formID":"1"}"#) == r#"{"index":-1}"#
+
+    let field = r#"{"key":"branch","type":"string","options":[{"value":"main","label":"Main"},{"value":"next","label":"Next"}]}"#
+    assert ctrlpt_out("slackFormPlan", "{\"form\":null,\"input\":{\"field\":\"branch\",\"value\":\"main\"}}") ==
+        r#"{"action":"error","status":400,"body":{"error":"invalid question answer"},"error":"invalid question answer","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("slackFormPlan", "{\"form\":{\"id\":\"f1\",\"fields\":[{\"key\":\"secret:provider:resend:apiKey\",\"type\":\"string\"}]},\"input\":{\"field\":\"secret:provider:resend:apiKey\",\"value\":\"v\"}}") ==
+        r#"{"action":"error","status":409,"body":{"error":"credential_request_requires_work"},"error":"credential_request_requires_work","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("slackFormPlan", "{\"form\":${ctrlpt_form},\"input\":{\"field\":\"wrong\",\"value\":\"main\"}}") ==
+        r#"{"action":"error","status":400,"body":{"error":"invalid question answer"},"error":"invalid question answer","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("slackFormPlan", "{\"form\":${ctrlpt_form},\"input\":{\"field\":\"branch\"}}") ==
+        r#"{"action":"error","status":400,"body":{"error":"invalid question answer"},"error":"invalid question answer","answerPresent":false,"answer":null}"#
+    assert ctrlpt_out("slackFormPlan", "{\"form\":${ctrlpt_form},\"input\":{\"field\":\"branch\",\"value\":null}}") ==
+        r#"{"action":"error","status":400,"body":{"error":"invalid question answer"},"error":"invalid question answer","answerPresent":false,"answer":null}"#
+    let invalid_option = ctrlpt_out("slackFormPlan", "{\"form\":${ctrlpt_form},\"input\":{\"field\":\"branch\",\"value\":\"bad\"}}")
+    assert invalid_option.contains(r#""action":"error","status":400"#)
+    assert invalid_option.contains(r#""action":"error""#)
+    assert ctrlpt_out("slackFormPlan", "{\"form\":${ctrlpt_free_form},\"input\":{\"field\":\"notes\",\"value\":\"hello\"}}") ==
+        r#"{"action":"reply","status":0,"body":null,"error":"","answerPresent":true,"answer":{"notes":"hello"}}"#
+    let bool_form = r#"{"id":"f3","sessionID":"ses_q","title":"Run?","state":{"status":"pending"},"fields":[{"key":"flag","type":"boolean"}]}"#
+    assert ctrlpt_out("slackFormPlan", "{\"form\":${bool_form},\"input\":{\"field\":\"flag\",\"value\":true}}") ==
+        r#"{"action":"reply","status":0,"body":null,"error":"","answerPresent":true,"answer":{"flag":true}}"#
+    let bad_bool = ctrlpt_out("slackFormPlan", "{\"form\":${bool_form},\"input\":{\"field\":\"flag\",\"value\":\"maybe\"}}")
+    assert bad_bool == r#"{"action":"error","status":400,"body":{"error":"`flag` expects yes or no."},"error":"`flag` expects yes or no.","answerPresent":false,"answer":null}"#
+    let number_form = r#"{"id":"f4","sessionID":"ses_q","title":"Count","state":{"status":"pending"},"fields":[{"key":"count","type":"number"}]}"#
+    assert ctrlpt_out("slackFormPlan", "{\"form\":${number_form},\"input\":{\"field\":\"count\",\"value\":7}}") ==
+        r#"{"action":"reply","status":0,"body":null,"error":"","answerPresent":true,"answer":{"count":7}}"#
+    let multi_form = "{\"id\":\"f5\",\"sessionID\":\"ses_q\",\"title\":\"Two\",\"state\":{\"status\":\"pending\"},\"fields\":[${field},{\"key\":\"notes\",\"type\":\"string\"}]}"
+    assert ctrlpt_out("slackFormPlan", "{\"form\":${multi_form},\"input\":{\"field\":\"branch\",\"value\":\"main\"}}") ==
+        r#"{"action":"error","status":400,"body":{"error":"invalid question answer"},"error":"invalid question answer","answerPresent":false,"answer":null}"#
+    let hidden_secret = r#"{"id":"f6","sessionID":"ses_q","title":"Hidden","state":{"status":"pending"},"fields":[{"key":"notes","type":"string"},{"key":"secret:x:y","type":"string","hidden":true}]}"#
+    assert ctrlpt_out("slackFormPlan", "{\"form\":${hidden_secret},\"input\":{\"field\":\"notes\",\"value\":\"hi\"}}").contains(r#""error":"credential_request_requires_work""#)
+
+    assert ctrlpt_out("slackCatchPlan", r#"{"message":"boom"}"#) ==
+        r#"{"status":409,"body":{"error":"boom"}}"#
+    assert ctrlpt_out("slackCatchPlan", "{}") ==
+        r#"{"status":409,"body":{"error":""}}"#
+}
+
+test "control plane permission session, scoped, unknown and fallback decisions" {
+    assert ctrlpt_bool("permissionScoped", r#"{"decision":"allow_repository_inspection"}"#)
+    assert ctrlpt_bool("permissionScoped", r#"{"decision":"use_repository_tools"}"#)
+    assert !ctrlpt_bool("permissionScoped", r#"{"decision":"once"}"#)
+    assert !ctrlpt_bool("permissionScoped", r#"{"decision":"reject"}"#)
+    assert !ctrlpt_bool("permissionScoped", r#"{"decision":"repository_inspection"}"#)
+    assert !ctrlpt_bool("permissionScoped", "{}")
+
+    assert ctrlpt_out("permissionUnknown", "{}") ==
+        r#"{"status":404,"body":{"ok":false,"error":"unknown request"},"telemetry":{"event":"permission.reply.blocked","result":"blocked","reasonCode":"unknown_request"}}"#
+    assert ctrlpt_out("permissionFallback", r#"{"peeked":"ses_a","inputSessionID":"ses_b"}"#) ==
+        r#"{"ok":true,"sessionID":"ses_a"}"#
+    assert ctrlpt_out("permissionFallback", r#"{"peeked":null,"inputSessionID":"ses_b"}"#) ==
+        r#"{"ok":true,"sessionID":"ses_b"}"#
+    assert ctrlpt_out("permissionFallback", r#"{"peeked":"","inputSessionID":"ses_b"}"#) ==
+        r#"{"ok":false,"sessionID":""}"#
+    assert ctrlpt_out("permissionFallback", r#"{"peeked":null,"inputSessionID":null}"#) ==
+        r#"{"ok":false,"sessionID":""}"#
+    assert ctrlpt_out("permissionFallback", r#"{"peeked":null,"inputSessionID":""}"#) ==
+        r#"{"ok":false,"sessionID":""}"#
+
+    let state = r#"{"phase":"running","sessionID":"ses_q","turnID":"turn_1","pending":{"perm-1":"ses_q","perm-other":"other","empty":"","zero":0}}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${state},\"owner\":{\"sessionID\":\"ses_q\"},\"requestID\":\"perm-1\"}") ==
+        r#"{"ok":true,"code":"","message":"","sessionID":"ses_q"}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${state},\"owner\":{\"sessionID\":\"ses_q\"},\"requestID\":\"missing\"}") ==
+        r#"{"ok":false,"code":"not_pending","message":"not_pending","sessionID":""}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${state},\"owner\":{\"sessionID\":\"ses_q\"},\"requestID\":\"empty\"}") ==
+        r#"{"ok":false,"code":"not_pending","message":"not_pending","sessionID":""}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${state},\"owner\":{\"sessionID\":\"ses_q\"},\"requestID\":\"zero\"}") ==
+        r#"{"ok":false,"code":"not_pending","message":"not_pending","sessionID":""}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${state},\"owner\":{\"sessionID\":\"ses_other\"},\"requestID\":\"perm-1\"}") ==
+        r#"{"ok":false,"code":"stale","message":"This question belongs to an older session.","sessionID":""}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${state},\"owner\":{\"sessionID\":\"ses_q\",\"turnID\":\"turn_2\"},\"requestID\":\"perm-1\"}") ==
+        r#"{"ok":false,"code":"foreign_turn","message":"foreign_turn","sessionID":""}"#
+    let idle_state = r#"{"phase":"idle","sessionID":"ses_q","turnID":"turn_1","pending":{"perm-1":"ses_q"}}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${idle_state},\"owner\":{\"sessionID\":\"ses_q\",\"turnID\":\"turn_1\"},\"requestID\":\"perm-1\"}") ==
+        r#"{"ok":false,"code":"foreign_turn","message":"foreign_turn","sessionID":""}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${state},\"owner\":{\"sessionID\":\"ses_q\",\"turnID\":\"turn_1\"},\"requestID\":\"perm-1\"}") ==
+        r#"{"ok":true,"code":"","message":"","sessionID":"ses_q"}"#
+    let foreign_pending = r#"{"phase":"running","sessionID":"ses_q","pending":{"perm-1":"ses_other"}}"#
+    assert ctrlpt_out("permissionOwnerSession", "{\"state\":${foreign_pending},\"owner\":{\"sessionID\":\"ses_q\"},\"requestID\":\"perm-1\"}") ==
+        r#"{"ok":false,"code":"foreign_turn","message":"foreign_turn","sessionID":""}"#
+}
+
+test "control plane permission reply, live decision and error plans" {
+    assert ctrlpt_out("permissionReplyDecision", r#"{"decision":"once"}"#) ==
+        r#"{"ok":true,"status":0,"body":null}"#
+    assert ctrlpt_out("permissionReplyDecision", r#"{"decision":"always"}"#).contains(r#""ok":true"#)
+    assert ctrlpt_out("permissionReplyDecision", r#"{"decision":"reject"}"#).contains(r#""ok":true"#)
+    assert ctrlpt_out("permissionReplyDecision", r#"{"decision":"bad"}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"stale"}}"#
+    assert ctrlpt_out("permissionReplyDecision", "{}") ==
+        r#"{"ok":false,"status":409,"body":{"error":"stale"}}"#
+
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"once","requestID":"perm-1","sessionID":"ses_q","live":null}"#) ==
+        r#"{"action":"respond","status":503,"body":{"error":"questions_unavailable"},"messagePresent":false,"message":"","telemetry":null}"#
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"once","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_other","id":"perm-1","action":"shell"}}"#) ==
+        r#"{"action":"respond","status":503,"body":{"error":"questions_unavailable"},"messagePresent":false,"message":"","telemetry":null}"#
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"once","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-2","action":"shell"}}"#) ==
+        r#"{"action":"respond","status":503,"body":{"error":"questions_unavailable"},"messagePresent":false,"message":"","telemetry":null}"#
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"once","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-1"}}"#) ==
+        r#"{"action":"respond","status":503,"body":{"error":"questions_unavailable"},"messagePresent":false,"message":"","telemetry":null}"#
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"once","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-1","action":""}}"#) ==
+        r#"{"action":"respond","status":503,"body":{"error":"questions_unavailable"},"messagePresent":false,"message":"","telemetry":null}"#
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"always","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-1","action":"repository_inspection"}}"#) ==
+        r#"{"action":"respond","status":409,"body":{"error":"repository_inspection_requires_turn_grant"},"messagePresent":false,"message":"","telemetry":{"event":"permission.reply.blocked","result":"blocked","reasonCode":"repository_inspection_requires_turn_grant"}}"#
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"reject","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-1","action":"repository_inspection"}}"#) ==
+        "{\"action\":\"reply\",\"status\":0,\"body\":null,\"messagePresent\":true,\"message\":\"${ctrlpt_denied}\",\"telemetry\":null}"
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"reject","message":"  Use rg  ","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-1","action":"shell"}}"#) ==
+        r#"{"action":"reply","status":0,"body":null,"messagePresent":true,"message":"Use rg","telemetry":null}"#
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"reject","message":"   ","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-1","action":"shell"}}"#).contains("declined this tool call")
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"once","message":"ignored","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-1","action":"shell"}}"#) ==
+        r#"{"action":"reply","status":0,"body":null,"messagePresent":false,"message":"","telemetry":null}"#
+    assert ctrlpt_out("permissionLivePlan", r#"{"decision":"always","requestID":"perm-1","sessionID":"ses_q","live":{"sessionID":"ses_q","id":"perm-1","action":"shell"}}"#) ==
+        r#"{"action":"reply","status":0,"body":null,"messagePresent":false,"message":"","telemetry":null}"#
+
+    assert ctrlpt_out("permissionErrorPlan", r#"{"permissionNotFound":true,"errorRequestIDPresent":true,"errorRequestID":"perm-1","requestID":"perm-1"}"#) ==
+        r#"{"action":"clear","status":409,"body":{"error":"not_pending"},"telemetry":null}"#
+    assert ctrlpt_out("permissionErrorPlan", r#"{"permissionNotFound":true,"errorRequestIDPresent":true,"errorRequestID":"perm-2","requestID":"perm-1"}"#) ==
+        r#"{"action":"fail","status":503,"body":{"error":"questions_unavailable"},"telemetry":{"event":"permission.reply.failed","result":"failed","reasonCode":"upstream_rejected"}}"#
+    assert ctrlpt_out("permissionErrorPlan", r#"{"permissionNotFound":false,"errorRequestIDPresent":true,"errorRequestID":"perm-1","requestID":"perm-1"}"#).contains(r#""action":"fail""#)
+    assert ctrlpt_out("permissionErrorPlan", r#"{"permissionNotFound":true,"errorRequestIDPresent":false,"errorRequestID":"","requestID":"perm-1"}"#).contains(r#""action":"fail""#)
+    assert ctrlpt_out("permissionErrorPlan", r#"{"permissionNotFound":true,"errorRequestIDPresent":true,"errorRequestID":"","requestID":""}"#).contains(r#""action":"clear""#)
+    assert ctrlpt_out("permissionErrorPlan", "{}").contains(r#""action":"fail""#)
+}
+
+test "control plane permission telemetry, generic gate and scoped result" {
+    assert ctrlpt_out("permissionGenericGate", r#"{"pendingUpgrade":true}"#) ==
+        r#"{"blocked":true,"status":409,"body":{"error":"runtime upgrade is pending"},"telemetry":{"event":"permission.reply.blocked","result":"blocked","reasonCode":"runtime_upgrade_pending"}}"#
+    assert ctrlpt_out("permissionGenericGate", r#"{"pendingUpgrade":false}"#) ==
+        r#"{"blocked":false,"status":0,"body":null,"telemetry":null}"#
+    assert ctrlpt_out("permissionScopedResult", r#"{"ok":true}"#) ==
+        r#"{"ok":true,"success":{"status":200,"body":{"ok":true}},"telemetry":{"event":"permission.resolved","result":"approved"}}"#
+    assert ctrlpt_out("permissionScopedResult", r#"{"ok":false}"#) ==
+        r#"{"ok":false,"success":null,"telemetry":{"event":"permission.resolved","result":"blocked","reasonCode":"scoped_inspection_refused"}}"#
+    assert ctrlpt_out("permissionResolvedTelemetry", r#"{"decision":"reject"}"#) ==
+        r#"{"event":"permission.resolved","result":"denied"}"#
+    assert ctrlpt_out("permissionResolvedTelemetry", r#"{"decision":"once"}"#) ==
+        r#"{"event":"permission.resolved","result":"approved"}"#
+    assert ctrlpt_out("permissionResolvedTelemetry", r#"{"decision":"always"}"#).contains(r#""result":"approved""#)
+    assert ctrlpt_out("permissionResolvedTelemetry", "{}").contains(r#""result":"approved""#)
+    assert ctrlpt_out("permissionClearFailed", "{}") ==
+        r#"{"event":"permission.reply.failed","result":"failed","reasonCode":"local_clear_failed"}"#
+    assert ctrlpt_out("okResponse", "{}") == r#"{"status":200,"body":{"ok":true}}"#
+}
+
+test "control plane repository turn, reply upgrade/form gates and observation plan" {
+    assert ctrlpt_out("repositoryTurnId", r#"{"state":{"turnID":"turn_1"}}"#) == r#"{"turnID":"turn_1"}"#
+    assert ctrlpt_out("repositoryTurnId", r#"{"state":{"turnID":null}}"#) == r#"{"turnID":""}"#
+    assert ctrlpt_out("repositoryTurnId", "{}") == r#"{"turnID":""}"#
+    assert ctrlpt_out("repositoryTurnId", r#"{"state":{"turnID":""}}"#) == r#"{"turnID":""}"#
+
+    assert ctrlpt_out("replyUpgradeGate", r#"{"pendingUpgrade":true}"#) ==
+        r#"{"blocked":true,"message":"A runtime upgrade is pending. Resume it before answering or cancelling a form."}"#
+    assert ctrlpt_out("replyUpgradeGate", r#"{"pendingUpgrade":false}"#) ==
+        r#"{"blocked":false,"message":""}"#
+
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_other","form":{"sessionID":"ses_q","state":{"status":"pending"}},"answer":{"a":"b"}}"#) ==
+        r#"{"ok":false,"conflict":"not_pending","message":"This question is no longer waiting for an answer.","action":"","cancelMessage":""}"#
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_q","form":{"sessionID":"ses_q","state":{"status":"settled"}},"answer":{"a":"b"}}"#).contains(r#""conflict":"not_pending""#)
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_q","form":{"sessionID":"ses_q","state":{"status":"pending"}},"answer":{"a":"b"}}"#) ==
+        r#"{"ok":true,"conflict":"","message":"","action":"reply","cancelMessage":""}"#
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_q","form":{"sessionID":"ses_q","state":{"status":"pending"}},"answer":{}}"#).contains(r#""action":"reply""#)
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_q","form":{"sessionID":"ses_q","state":{"status":"pending"}},"answer":null}"#) ==
+        r#"{"ok":true,"conflict":"","message":"","action":"cancel","cancelMessage":"Cancelled from Slack"}"#
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_q","form":{"sessionID":"ses_q","state":{"status":"pending"}}}"#).contains(r#""action":"cancel""#)
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_q","form":{"sessionID":"ses_q","state":{"status":"pending"}},"answer":""}"#).contains(r#""action":"cancel""#)
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_q","form":{"sessionID":"ses_q","state":{"status":"pending"}},"answer":false}"#).contains(r#""action":"cancel""#)
+    assert ctrlpt_out("replyFormPlan", r#"{"sessionID":"ses_q","form":{"sessionID":"ses_q","state":{"status":"pending"}},"answer":0}"#).contains(r#""action":"cancel""#)
+
+    assert ctrlpt_out("formObservationPlan", r#"{"state":{"phase":"running","sessionID":"ses_q"},"sessionID":"ses_q"}"#) ==
+        r#"{"delayMs":1000,"payload":{"reservationID":{"__aboiteauUndefined__":true},"reservationDate":{"__aboiteauUndefined__":true},"sessionID":"ses_q","reason":"form-completion-poll"}}"#
+    assert ctrlpt_out("formObservationPlan", r#"{"state":{"budgetReservation":{"reservationID":"res-1","date":"2026-12-24"}},"sessionID":"ses_q"}"#) ==
+        r#"{"delayMs":1000,"payload":{"reservationID":"res-1","reservationDate":"2026-12-24","sessionID":"ses_q","reason":"form-completion-poll"}}"#
+    assert ctrlpt_out("formObservationPlan", r#"{"state":{"budgetReservation":null},"sessionID":"ses_q"}"#).contains(r#""reservationID":{"__aboiteauUndefined__":true}"#)
+    assert ctrlpt_out("formObservationPlan", r#"{"state":{"budgetReservation":{"reservationID":"res-1"}},"sessionID":"ses_q"}"#) ==
+        r#"{"delayMs":1000,"payload":{"reservationID":"res-1","reservationDate":{"__aboiteauUndefined__":true},"sessionID":"ses_q","reason":"form-completion-poll"}}"#
+    assert ctrlpt_out("formObservationPlan", r#"{"state":{"budgetReservation":"weird"},"sessionID":"ses_q"}"#).contains(r#""reservationID":{"__aboiteauUndefined__":true}"#)
+}
+
+test "control plane refuses malformed input and small buffers" {
+    assert ctrlpt_out("answerInput", "{") == "REFUSED:-2"
+    assert ctrlpt_out("answerInput", "[]") == "REFUSED:-2"
+    let out: [u8; 2] = [0; 2]
+    let n = control_plane_constants_abi(std.bytes.of_str("{}"), mut out)
+    assert n == -1
+    let bool_out: [u8; 1] = [0; 1]
+    assert control_plane_blocking_phase_abi(std.bytes.of_str("{"), mut bool_out) == -2
+}

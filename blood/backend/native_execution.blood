@@ -1,0 +1,39 @@
+namespace aboiteau.backend
+
+// Caller-visible projection of native execution evidence (src/native-execution.ts).
+
+@derive(std.Json)
+pub struct NativeExecutionInput {
+    state: str = ""
+    startedAt: Option<f64> = .None
+    stoppedAt: Option<f64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NativeExecutionSummaryOut {
+    state: str
+    starts: Option<f64>
+    activeMs: Option<f64>
+    costUSD: Option<f64>
+}
+
+pub fn summarize_native_execution_value(sample: NativeExecutionInput) -> NativeExecutionSummaryOut {
+    if sample.state == "pending" {
+        return NativeExecutionSummaryOut { state: "pending", starts: .None, activeMs: .None, costUSD: .None }
+    }
+    if sample.state == "not_started" {
+        return NativeExecutionSummaryOut { state: "not_started", starts: .Some(0.0), activeMs: .Some(0.0), costUSD: .Some(0.0) }
+    }
+    let started = match sample.startedAt { .Some(v) => v, .None => 0.0 }
+    let stopped = match sample.stoppedAt { .Some(v) => v, .None => 0.0 }
+    NativeExecutionSummaryOut { state: "measured", starts: .Some(1.0), activeMs: .Some(stopped - started), costUSD: .None }
+}
+
+@export("summarize_native_execution")
+pub fn wasm_summarize_native_execution(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: NativeExecutionInput = try { std.json.decode_bytes<NativeExecutionInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = summarize_native_execution_value(parsed)
+    write_text(std.json.encode<NativeExecutionSummaryOut>(result), mut out)
+}

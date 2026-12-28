@@ -1,0 +1,351 @@
+namespace aboiteau.backend
+
+// Usage event validation and cost reconciliation from src/usage.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DurableUsageReport {
+    sourceID: str
+    sessionID: str
+    date: str
+    costUSD: f64
+    input: f64
+    output: f64
+    seq: f64
+    assistantMessageID: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UsageEventResult {
+    outcome: str
+    error: str
+    report: DurableUsageReport
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReconciledUsageCost {
+    error: str
+    costUSD: Option<f64>
+    knownUSD: f64
+    unknownSourceIDs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct UsageEventInput {
+    event: std.json.Value = .Null
+    expected: str
+}
+
+pub struct PriceSlot {
+    source_id: str
+    is_null: bool
+    price: f64
+}
+
+priv fn empty_report() -> DurableUsageReport {
+    DurableUsageReport { sourceID: "", sessionID: "", date: "", costUSD: 0.0, input: 0.0,
+        output: 0.0, seq: 0.0, assistantMessageID: .None }
+}
+
+priv fn error_result(message: str) -> UsageEventResult {
+    UsageEventResult { outcome: "error", error: message.clone(), report: empty_report() }
+}
+
+priv fn no_usage_result() -> UsageEventResult {
+    UsageEventResult { outcome: "none", error: "", report: empty_report() }
+}
+
+/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+priv fn pad_number(n: i64, width: u64) -> str {
+    let digits: str = ""
+    digits.push_i64(n)
+    let out: str = ""
+    let pad = if width > digits.len() { width - digits.len() } else { 0 }
+    for _ in 0..pad { out.push("0") }
+    out.push(digits)
+    out
+}
+
+/// UTC YYYY-MM-DD, matching new Date(ms).toISOString().slice(0, 10).
+pub fn iso_date(ms: f64) -> str {
+    let days = std.f64.floor(ms / 86_400_000.0).to_i64()
+    let (year, month, day) = civil_from_days(days)
+    "${pad_number(year, 4)}-${pad_number(month, 2)}-${pad_number(day, 2)}"
+}
+
+priv fn data_property(data: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match data {
+        .Some(value) => json_property(value, key),
+        .None => .None,
+    }
+}
+
+priv fn cost_is_nullish(cost: Option<std.json.Value>) -> bool {
+    match cost {
+        .None => true,
+        .Some(v) => match v {
+            .Null => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn finite_nonnegative(candidate: Option<std.json.Value>) -> Option<f64> {
+    match candidate {
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => if std.f64.is_finite(n) && n >= 0.0 { .Some(n) } else { .None },
+                .None => .None,
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn cost_is_zero(cost: Option<std.json.Value>) -> bool {
+    match cost {
+        .None => false,
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => n == 0.0,
+                .None => false,
+            },
+            _ => false,
+        },
+    }
+}
+
+/// A failed step can precede provider usage: no totals at all is not usage.
+priv fn failed_without_usage(kind: str, cost: Option<std.json.Value>, has_tokens: bool) -> bool {
+    kind == "session.step.failed" && !has_tokens &&
+        (cost_is_nullish(cost) || cost_is_zero(cost))
+}
+
+pub fn durable_usage_event(event: std.json.Value, expected_session_id: str) -> UsageEventResult {
+    match event {
+        .Object { .. } => {},
+        .List { .. } => {},
+        _ => { return error_result("durable usage event is unreadable") }
+    }
+    let event_type: str = match json_property(event, "type") {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => { return no_usage_result() }
+        },
+        .None => { return no_usage_result() }
+    }
+    let known_type = event_type == "session.step.ended" || event_type == "session.step.failed" || event_type == "session.usage.recorded"
+    if !known_type { return no_usage_result() }
+    let data: Option<std.json.Value> = json_property(event, "data")
+
+    // Sequence: durable.seq must be a positive safe integer.
+    let durable = json_property(event, "durable")
+    let seq_value = data_property(durable, "seq")
+    let seq: f64 = match seq_value {
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n && n >= 1.0 && n <= 9_007_199_254_740_991.0 { n } else { return error_result("durable event sequence is unreadable") },
+                .None => { return error_result("durable event sequence is unreadable") }
+            },
+            _ => { return error_result("durable event sequence is unreadable") }
+        },
+        .None => { return error_result("durable event sequence is unreadable") }
+    }
+
+    // Session must match the expected one.
+    let session_value = data_property(data, "sessionID")
+    let session_id: str = match session_value {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => { return error_result("durable event session does not match") }
+        },
+        .None => { return error_result("durable event session does not match") }
+    }
+    if session_id != expected_session_id { return error_result("durable event session does not match") }
+
+    // Event id is the durable source identity.
+    let source_id: str = match json_property(event, "id") {
+        .Some(v) => match v {
+            .Str { value } => if value.len() > 0 { value } else { return error_result("durable usage event id is unreadable") },
+            _ => { return error_result("durable usage event id is unreadable") }
+        },
+        .None => { return error_result("durable usage event id is unreadable") }
+    }
+
+    // Date from event.created (seconds or milliseconds).
+    let created: f64 = match json_property(event, "created") {
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => if std.f64.is_finite(n) && n > 0.0 { n } else { return error_result("durable usage event date is unreadable") },
+                .None => { return error_result("durable usage event date is unreadable") }
+            },
+            _ => { return error_result("durable usage event date is unreadable") }
+        },
+        .None => { return error_result("durable usage event date is unreadable") }
+    }
+    let millis = if created < 1.0e12 { created * 1000.0 } else { created }
+    if !std.f64.is_finite(millis) || std.f64.abs(millis) > 8_640_000_000_000_000.0 {
+        return error_result("durable usage event date is unreadable")
+    }
+    let date = iso_date(millis)
+
+    // Tokens and price.
+    let tokens = data_property(data, "tokens")
+    let cost = data_property(data, "cost")
+    let has_tokens = tokens.is_some()
+    let token_values: Option<(f64, f64)> = match tokens {
+        .Some(v) => match v {
+            .Object { .. } => {
+                let input = finite_nonnegative(json_property(v, "input"))
+                let output = finite_nonnegative(json_property(v, "output"))
+                match input {
+                    .Some(i) => match output {
+                        .Some(o) => Option.Some((i, o)),
+                        .None => Option.None,
+                    },
+                    .None => Option.None,
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let counted = token_values.is_some()
+    let priced = finite_nonnegative(cost)
+
+    let mut_cost: f64 = 0.0
+    let mut_input: f64 = 0.0
+    let mut_output: f64 = 0.0
+    if counted && priced.is_some() {
+        let pair = token_values ?? (0.0, 0.0)
+        mut_cost = priced ?? 0.0
+        mut_input = pair.0
+        mut_output = pair.1
+        true
+    } else if failed_without_usage(event_type, cost, has_tokens) {
+        return no_usage_result()
+    } else if has_tokens && !counted {
+        return error_result("durable usage event totals are unreadable")
+    } else if counted && cost_is_nullish(cost) {
+        let unknown = empty_report()
+        unknown.sourceID = source_id.clone()
+        return UsageEventResult { outcome: "unknown_price", error: "", report: unknown }
+    } else {
+        return error_result("durable usage event totals are unreadable")
+    }
+
+    // Optional assistant message id.
+    let assistant_message: Option<str> = match data_property(data, "assistantMessageID") {
+        .Some(v) => match v {
+            .Str { value } => if value.len() > 0 { .Some(value) } else { return error_result("durable assistant message id is unreadable") },
+            _ => { return error_result("durable assistant message id is unreadable") }
+        },
+        .None => .None,
+    }
+    UsageEventResult {
+        outcome: "usage",
+        error: "",
+        report: DurableUsageReport {
+            sourceID: source_id,
+            sessionID: session_id,
+            date,
+            costUSD: mut_cost,
+            input: mut_input,
+            output: mut_output,
+            seq,
+            assistantMessageID: assistant_message,
+        },
+    }
+}
+
+pub fn reconcile_usage_cost_value(input: std.json.Value) -> ReconciledUsageCost {
+    let items = match input {
+        .List { items } => items,
+        _ => { return ReconciledUsageCost { error: "usage cost part has no source identity", costUSD: .None, knownUSD: 0.0, unknownSourceIDs: [] } }
+    }
+    let keys: Vec<str> = []
+    let is_null: Vec<bool> = []
+    let prices: Vec<f64> = []
+    for i in 0..items.len() {
+        let item = items[i].clone();
+        let source_id: str = match json_property(item, "sourceID") {
+            .Some(v) => match v {
+                .Str { value } => if value.len() > 0 { value } else { return ReconciledUsageCost { error: "usage cost part has no source identity", costUSD: .None, knownUSD: 0.0, unknownSourceIDs: [] } },
+                _ => { return ReconciledUsageCost { error: "usage cost part has no source identity", costUSD: .None, knownUSD: 0.0, unknownSourceIDs: [] } }
+            },
+            .None => { return ReconciledUsageCost { error: "usage cost part has no source identity", costUSD: .None, knownUSD: 0.0, unknownSourceIDs: [] } }
+        }
+        let price_value = json_property(item, "costUSD")
+        let null_cost: bool = match price_value.clone() {
+            .Some(v) => match v { .Null => true, _ => false },
+            .None => { return ReconciledUsageCost { error: "usage cost part price is unreadable", costUSD: .None, knownUSD: 0.0, unknownSourceIDs: [] } }
+        }
+        let price: f64 = if null_cost {
+            0.0
+        } else {
+            match finite_nonnegative(price_value) {
+                .Some(n) => n,
+                .None => { return ReconciledUsageCost { error: "usage cost part price is unreadable", costUSD: .None, knownUSD: 0.0, unknownSourceIDs: [] } }
+            }
+        }
+        let found: i64 = -1
+        for j in 0..keys.len() {
+            if keys[j] == source_id {
+                found = j.to_i64()
+                break
+            }
+        }
+        if found >= 0 {
+            let index = found.to_u64()
+            if null_cost {
+                // A replay with an unknown price keeps the recorded price.
+            } else if is_null[index] {
+                is_null[index] = false
+                prices[index] = price
+            } else if price > prices[index] {
+                prices[index] = price
+            }
+        } else {
+            keys.push(source_id)
+            is_null.push(null_cost)
+            prices.push(price)
+        }
+    }
+    let known_usd: f64 = 0.0
+    let unknown: Vec<str> = []
+    for j in 0..keys.len() {
+        if is_null[j] { unknown.push(keys[j].clone()) } else { known_usd += prices[j] }
+    }
+    let cost: Option<f64> = if unknown.len() > 0 { .None } else { .Some(known_usd) }
+    ReconciledUsageCost { error: "", costUSD: cost, knownUSD: known_usd, unknownSourceIDs: unknown }
+}
+
+@export("durable_usage_event")
+pub fn wasm_durable_usage_event(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: UsageEventInput = try { std.json.decode_bytes<UsageEventInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = durable_usage_event(parsed.event, parsed.expected)
+    write_text(std.json.encode<UsageEventResult>(result), mut out)
+}
+
+@export("reconcile_usage_cost")
+pub fn wasm_reconcile_usage_cost(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let result = reconcile_usage_cost_value(document)
+    write_text(std.json.encode<ReconciledUsageCost>(result), mut out)
+}

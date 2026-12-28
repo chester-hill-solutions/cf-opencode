@@ -1,0 +1,614 @@
+namespace aboiteau.backend
+
+// Pure conversation-automation policy from src/conversation/automations.ts.
+//
+// Rule fences, scope/owner gates, destination fences, run receipt projection,
+// admission receipts, queue-owner descriptors, delivery plans and status views
+// live here. Intl schedule planning, storage/DO transactions and locks, clocks,
+// random UUIDs, Slack/GitHub/workspace I/O, error-class/Response construction
+// and orchestration stay in TypeScript.
+
+pub const AM_STORAGE_KEY: str = "conversationAutomation"
+pub const AM_REMOVED_RULE: str = "removedAutomationRule"
+pub const AM_RECEIPT_LIMIT: f64 = 200.0
+pub const AM_DELIVERY_ATTEMPTS: f64 = 10.0
+pub const AM_DELIVERY_RETRY_MS: f64 = 60_000.0
+pub const AM_DELIVERY_WAIT_MS: f64 = 30_000.0
+pub const AM_DELIVERY_TEXT_LIMIT: u64 = 12_000
+
+pub const AM_WEBHOOK_INGEST_PATH: str = "/automation-webhook-ingest"
+pub const AM_WEBHOOK_SETTINGS_PATH: str = "/automation-webhook-settings"
+pub const AM_AUTOMATION_PATH: str = "/workspace/automation"
+pub const AM_INDEX_PATH: str = "/workspace/automation/index"
+pub const AM_PREVIEW_PATH: str = "/workspace/automation/preview"
+pub const AM_REVIEW_PREVIEW_PATH: str = "/workspace/automation/github/preview"
+pub const AM_DESTINATION_VERIFY_PATH: str = "/workspace/automation/slack-destination/verify"
+pub const AM_MANUAL_RUN_PATH: str = "/workspace/automation/run"
+priv const AM_MANUAL_LOOKUP_PATH: str = "/automation/manual-lookup"
+
+// ---------------------------------------------------------------------------
+// Small JSON helpers
+
+priv fn am_is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn am_is_null(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn am_prop(value: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(value, key) {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+priv fn am_has_prop(value: std.json.Value, key: str) -> bool {
+    match ca_opt_field(value, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn am_str_prop(value: std.json.Value, key: str) -> Option<str> {
+    match ca_opt_field(value, key) {
+        .Some(.Str { value: text }) => .Some(text),
+        _ => .None,
+    }
+}
+
+priv fn am_num_prop(value: std.json.Value, key: str) -> Option<f64> {
+    match ca_opt_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn am_bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    match ca_opt_field(value, key) {
+        .Some(.Bool { value: flag }) => .Some(flag),
+        _ => .None,
+    }
+}
+
+priv fn am_truthy_prop(value: std.json.Value, key: str) -> bool {
+    match ca_opt_field(value, key) {
+        .Some(found) => json_truthy(found),
+        .None => false,
+    }
+}
+
+priv fn am_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn am_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn am_number(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn am_copy_field(base: std.json.Value, source: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(source, key) {
+        .Some(found) => ca_set(base, key, found),
+        .None => base,
+    }
+}
+
+priv fn am_copy_as(base: std.json.Value, source: std.json.Value, source_key: str, target_key: str) -> std.json.Value {
+    match ca_opt_field(source, source_key) {
+        .Some(found) => ca_set(base, target_key, found),
+        .None => base,
+    }
+}
+
+priv fn am_prop_eq(left: std.json.Value, right: std.json.Value, key: str) -> bool {
+    ca_strict_option_eq(ca_opt_field(left, key), ca_opt_field(right, key))
+}
+
+priv fn am_chain_url(root: std.json.Value) -> Option<std.json.Value> {
+    match ca_opt_field(root, "slackDestination") {
+        .Some(destination) => match destination {
+            .Object { .. } => ca_opt_field(destination, "url"),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn am_list_items(value: std.json.Value) -> buf<std.json.Value> {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn am_string_list_item(item: std.json.Value) -> Option<str> {
+    match item {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants, control path and routing
+
+pub fn automations_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "storageKey", am_str(AM_STORAGE_KEY))
+    let out = ca_set(out, "removedRule", am_str(AM_REMOVED_RULE))
+    let out = ca_set(out, "receiptLimit", am_number(AM_RECEIPT_LIMIT))
+    let out = ca_set(out, "deliveryAttempts", am_number(AM_DELIVERY_ATTEMPTS))
+    let out = ca_set(out, "deliveryRetryMs", am_number(AM_DELIVERY_RETRY_MS))
+    let out = ca_set(out, "deliveryWaitMs", am_number(AM_DELIVERY_WAIT_MS))
+    let out = ca_set(out, "deliveryTextLimit", am_number(AM_DELIVERY_TEXT_LIMIT.to_f64()))
+    out
+}
+
+pub fn automations_is_control_value(document: std.json.Value) -> Option<bool> {
+    let method = match ca_field_string(document, "method") { .Some(v) => v, .None => { return .None } }
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return .None } }
+    // Receipt lookup validates the method and body before any lifecycle or wake restoration.
+    if path == AM_MANUAL_LOOKUP_PATH || path == AM_WEBHOOK_INGEST_PATH || path == AM_WEBHOOK_SETTINGS_PATH {
+        return .Some(true)
+    }
+    if method == "GET" && (path == AM_AUTOMATION_PATH || path == AM_INDEX_PATH) {
+        return .Some(true)
+    }
+    .Some(path == AM_PREVIEW_PATH || path == AM_REVIEW_PREVIEW_PATH || path == AM_DESTINATION_VERIFY_PATH)
+}
+
+priv fn am_route(kind: str, status: f64, message: str, allow: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "kind", am_str(kind))
+    let out = ca_set(out, "status", am_number(status))
+    let out = ca_set(out, "message", am_str(message))
+    ca_set(out, "allow", am_str(allow))
+}
+
+pub fn automations_route_value(document: std.json.Value) -> Option<std.json.Value> {
+    let method = match ca_field_string(document, "method") { .Some(v) => v, .None => { return .None } }
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return .None } }
+    if path == AM_WEBHOOK_INGEST_PATH || path == AM_WEBHOOK_SETTINGS_PATH {
+        return .Some(am_route("webhook", 0.0, "", ""))
+    }
+    if path == AM_INDEX_PATH {
+        if method == "GET" { return .Some(am_route("index", 0.0, "", "")) }
+        return .Some(am_route("index_method", 405.0, "", ""))
+    }
+    if path == AM_PREVIEW_PATH {
+        if method != "POST" { return .Some(am_route("method_not_allowed", 405.0, "method not allowed", "POST")) }
+        return .Some(am_route("preview", 0.0, "", ""))
+    }
+    if path == AM_REVIEW_PREVIEW_PATH {
+        return .Some(am_route("review_preview", 0.0, "", ""))
+    }
+    if path == AM_DESTINATION_VERIFY_PATH {
+        if method != "POST" { return .Some(am_route("method_not_allowed", 405.0, "method not allowed", "POST")) }
+        return .Some(am_route("verify_destination", 0.0, "", ""))
+    }
+    if path == AM_MANUAL_RUN_PATH {
+        if method != "POST" { return .Some(am_route("method_not_allowed", 405.0, "method not allowed", "POST")) }
+        return .Some(am_route("manual_run", 0.0, "", ""))
+    }
+    if path != AM_AUTOMATION_PATH {
+        return .Some(am_route("not_found", 404.0, "not found", ""))
+    }
+    if method == "GET" { return .Some(am_route("read", 0.0, "", "")) }
+    if method == "DELETE" { return .Some(am_route("remove", 0.0, "", "")) }
+    if method == "PUT" { return .Some(am_route("save", 0.0, "", "")) }
+    .Some(am_route("method_not_allowed", 405.0, "method not allowed", "GET, PUT, DELETE"))
+}
+
+// ---------------------------------------------------------------------------
+// Reply plans and exact error envelopes
+
+priv fn am_error_body(message: str) -> str {
+    let out = "{\"error\":"
+    out.push(ca_str_json(message))
+    out.push("}")
+    out
+}
+
+priv fn am_reply_plan(status: f64, body: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", am_number(status))
+    let out = ca_set(out, "cacheControl", am_str("no-store"))
+    ca_set(out, "body", am_str(body))
+}
+
+priv fn am_reply_error(status: f64, message: str) -> std.json.Value {
+    am_reply_plan(status, am_error_body(message))
+}
+
+/// Known reply kinds; Null when the kind is unknown.
+pub fn am_reply_kind_value(kind: str) -> std.json.Value {
+    if kind == "stale_rule" { return am_reply_error(409.0, "The automation changed. Refresh before trying again.") }
+    if kind == "invalid_settings" { return am_reply_error(400.0, "Invalid automation settings.") }
+    if kind == "invalid_manual_run" { return am_reply_error(400.0, "A UUID requestID is required.") }
+    if kind == "remove_fence" { return am_reply_error(400.0, "Choose the current schedule and revision.") }
+    if kind == "remove_busy" { return am_reply_error(409.0, "Wait for pending runs and deliveries before removing the automation.") }
+    if kind == "preview_input" { return am_reply_error(400.0, "Choose at least one day, a local time and an IANA time zone.") }
+    if kind == "preview_range" { return am_reply_error(400.0, "Check the cron expression and time zone. Choose a time that can occur.") }
+    if kind == "index_error" { return am_reply_error(503.0, "Could not read the automation.") }
+    if kind == "save_scope" { return am_reply_error(409.0, "The active workspace scope changed.") }
+    if kind == "save_revision" { return am_reply_error(409.0, "The automation revision is stale.") }
+    if kind == "slack_unconfigured" { return am_reply_error(404.0, "Slack delivery is not configured for this workspace.") }
+    if kind == "slack_destination_changed" { return am_reply_error(409.0, "The Slack destination changed. Refresh and try again.") }
+    if kind == "invalid_schedule" { return am_reply_error(400.0, "Invalid automation schedule or time zone.") }
+    if kind == "run_before_save" { return am_reply_error(409.0, "Save an automation before running it.") }
+    if kind == "run_slack_busy" { return am_reply_error(409.0, "Wait for pending Slack deliveries before starting another run.") }
+    if kind == "save_register" { return am_reply_error(503.0, "Could not register the automation. No changes saved.") }
+    if kind == "destination_unconfigured" { return am_reply_error(404.0, "Slack destination verification is not configured for this workspace.") }
+    if kind == "destination_changed" { return am_reply_error(409.0, "The schedule or Slack destination changed. Refresh and try again.") }
+    if kind == "destination_invalid" { return am_reply_error(400.0, "Invalid Slack destination verification request.") }
+    if kind == "destination_unverified" { return am_reply_error(503.0, "Slack couldn’t verify this thread. Try again or keep delivery in Work.") }
+    if kind == "removed" { return am_reply_plan(200.0, "{\"ok\":true}") }
+    if kind == "index_empty" { return am_reply_plan(200.0, "null") }
+    .Null
+}
+
+pub fn automations_reply_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let kind = match ca_field_string(document, "kind") { .Some(v) => v, .None => { return .None } }
+    let plan = am_reply_kind_value(kind)
+    if am_is_null(plan) { return .None }
+    .Some(plan)
+}
+
+// ---------------------------------------------------------------------------
+// Scope, verification and validation gates
+
+pub fn automations_same_scope_values(left: std.json.Value, right: std.json.Value) -> bool {
+    if !json_truthy(left) || !json_truthy(right) { return false }
+    ca_strict_option_eq(ca_opt_field(left, "profileID"), ca_opt_field(right, "profileID")) &&
+        ca_strict_option_eq(ca_opt_field(left, "bindingID"), ca_opt_field(right, "bindingID"))
+}
+
+pub fn automations_same_scope_value(document: std.json.Value) -> Option<bool> {
+    if !am_has_prop(document, "left") || !am_has_prop(document, "right") { return .None }
+    .Some(automations_same_scope_values(am_prop(document, "left"), am_prop(document, "right")))
+}
+
+pub fn automations_work_scope_value(document: std.json.Value) -> Option<std.json.Value> {
+    let profile = match ca_opt_field(document, "profile") { .Some(v) => v, .None => { return .None } }
+    let state = match ca_opt_field(document, "state") { .Some(v) => v, .None => { return .None } }
+    let onboarding = ca_truthy_field(document, "onboarding")
+    if !profile.is_object() || !state.is_object() { return .Some(.Null) }
+    if am_str_prop(profile, "status") != .Some("active") { return .Some(.Null) }
+    if am_str_prop(profile, "retention") != .Some("persistent") { return .Some(.Null) }
+    if onboarding { return .Some(.Null) }
+    if am_truthy_prop(state, "slack") || am_truthy_prop(state, "slackEngaged") { return .Some(.Null) }
+    if am_str_prop(state, "transport") == .Some("slack") { return .Some(.Null) }
+    let out = ca_empty_object()
+    let out = match ca_opt_field(profile, "profileID") {
+        .Some(value) => ca_set(out, "profileID", value),
+        .None => out,
+    }
+    let binding: std.json.Value = .Null
+    match ca_opt_field(state, "workspaceRepository") {
+        .Some(repo) => if repo.is_object() {
+            match ca_opt_field(repo, "bindingID") {
+                .Some(value) => if !am_is_null(value) { binding = value },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    .Some(ca_set(out, "bindingID", binding))
+}
+
+pub fn automations_verify_scope_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let current = am_prop(document, "currentScope")
+    let owner = match ca_opt_field(document, "ownerScope") { .Some(v) => v, .None => { return .None } }
+    if !automations_same_scope_values(current, owner) { return .Some(am_str("scope_changed")) }
+    if ca_strict_option_eq(ca_opt_field(owner, "bindingID"), .Some(.Null)) {
+        return .Some(am_str("done"))
+    }
+    .Some(am_str("check_binding"))
+}
+
+pub fn automations_verify_binding_value(document: std.json.Value) -> Option<bool> {
+    let binding = am_prop(document, "binding")
+    if !json_truthy(binding) || !binding.is_object() { return .Some(false) }
+    let actual = ca_opt_field(binding, "bindingID")
+    let expected = ca_opt_field(document, "expectedBindingID")
+    .Some(ca_strict_option_eq(actual, expected))
+}
+
+pub fn automations_verify_head_value(document: std.json.Value) -> Option<std.json.Value> {
+    let failed = ca_truthy_field(document, "failed")
+    let head: std.json.Value = match ca_opt_field(document, "head") { .Some(v) => v, .None => .Null }
+    if failed || am_is_null(head) { return .Some(am_str("repository_unavailable")) }
+    .Some(.Null)
+}
+
+pub fn automations_review_scope_ready_value(document: std.json.Value) -> Option<bool> {
+    let scope = am_prop(document, "scope")
+    .Some(json_truthy(scope) && am_truthy_prop(scope, "bindingID"))
+}
+
+pub fn automations_review_binding_matches_value(document: std.json.Value) -> Option<bool> {
+    let scope = am_prop(document, "scope")
+    let binding = am_prop(document, "binding")
+    if !json_truthy(scope) || !json_truthy(binding) { return .Some(false) }
+    .Some(am_prop_eq(scope, binding, "bindingID"))
+}
+
+priv fn am_rule_fence_fail() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", am_bool(false))
+    let out = ca_set(out, "expectedRuleID", am_str(""))
+    ca_set(out, "expectedRevision", am_number(0.0))
+}
+
+pub fn automations_parse_rule_fence_value(input: [u8]) -> std.json.Value {
+    let root = std.json.Cursor.new(input)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => { return am_rule_fence_fail() } }
+    if kind != .Object { return am_rule_fence_fail() }
+    let allowed: [str; 2] = ["expectedRuleID", "expectedRevision"]
+    if !cursor_only_fields(root, allowed) { return am_rule_fence_fail() }
+    let rule_id = match cursor_string(root, "expectedRuleID") {
+        .Some(value) => value,
+        .None => { return am_rule_fence_fail() }
+    }
+    if !branch_uuid_text(rule_id) { return am_rule_fence_fail() }
+    let revision = match cursor_field(root, "expectedRevision") {
+        .Some(field) => match cursor_safe_integer(field) {
+            .Some(value) => value,
+            .None => { return am_rule_fence_fail() }
+        },
+        .None => { return am_rule_fence_fail() }
+    }
+    if revision <= 0.0 { return am_rule_fence_fail() }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", am_bool(true))
+    let out = ca_set(out, "expectedRuleID", am_str(rule_id))
+    ca_set(out, "expectedRevision", am_number(revision))
+}
+
+pub fn automations_parse_run_value(input: [u8]) -> std.json.Value {
+    let fail = am_run_parse_fail()
+    let root = std.json.Cursor.new(input)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => { return fail } }
+    if kind != .Object { return am_run_parse_fail() }
+    let allowed: [str; 3] = ["requestID", "expectedRuleID", "expectedRevision"]
+    if !cursor_only_fields(root, allowed) { return am_run_parse_fail() }
+    let request_id = match cursor_string(root, "requestID") {
+        .Some(value) => value,
+        .None => { return am_run_parse_fail() }
+    }
+    if !branch_uuid_text(request_id) { return am_run_parse_fail() }
+    let rule_id_field = cursor_field(root, "expectedRuleID")
+    let revision_field = cursor_field(root, "expectedRevision")
+    let has_rule = match rule_id_field { .Some(_) => true, .None => false }
+    let has_revision = match revision_field { .Some(_) => true, .None => false }
+    if has_rule != has_revision { return am_run_parse_fail() }
+    if !has_rule {
+        return am_run_parse_success(request_id, false, "", 0.0)
+    }
+    let rule_id = match cursor_string(root, "expectedRuleID") {
+        .Some(value) => value,
+        .None => { return am_run_parse_fail() }
+    }
+    if !branch_uuid_text(rule_id) { return am_run_parse_fail() }
+    let revision = match revision_field {
+        .Some(field) => match cursor_safe_integer(field) {
+            .Some(value) => value,
+            .None => { return am_run_parse_fail() }
+        },
+        .None => { return am_run_parse_fail() }
+    }
+    if revision <= 0.0 { return am_run_parse_fail() }
+    am_run_parse_success(request_id, true, rule_id, revision)
+}
+
+priv fn am_run_parse_fail() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", am_bool(false))
+    let out = ca_set(out, "requestID", am_str(""))
+    let out = ca_set(out, "hasExpectedRule", am_bool(false))
+    let out = ca_set(out, "expectedRuleID", am_str(""))
+    ca_set(out, "expectedRevision", am_number(0.0))
+}
+
+priv fn am_run_parse_success(request_id: str, has_rule: bool, rule_id: str, revision: f64) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", am_bool(true))
+    let out = ca_set(out, "requestID", am_str(request_id))
+    let out = ca_set(out, "hasExpectedRule", am_bool(has_rule))
+    let out = ca_set(out, "expectedRuleID", am_str(rule_id))
+    ca_set(out, "expectedRevision", am_number(revision))
+}
+
+pub fn automations_matches_rule_value(document: std.json.Value) -> Option<bool> {
+    let rule = am_prop(document, "rule")
+    let expected = am_prop(document, "expected")
+    if !rule.is_object() || !expected.is_object() { return .Some(false) }
+    let rule_id = ca_strict_option_eq(ca_opt_field(rule, "ruleID"), ca_opt_field(expected, "expectedRuleID"))
+    let revision = ca_strict_option_eq(ca_opt_field(rule, "revision"), ca_opt_field(expected, "expectedRevision"))
+    .Some(rule_id && revision)
+}
+
+pub fn automations_rule_enabled_value(document: std.json.Value) -> Option<bool> {
+    let rule = am_prop(document, "rule")
+    .Some(am_truthy_prop(rule, "enabled"))
+}
+
+priv fn am_stale_schedule(rule: std.json.Value, input: std.json.Value) -> bool {
+    if rule.is_object() && am_num_prop(rule, "schemaVersion") == .Some(2.0) {
+        if !am_has_prop(input, "cron") || !am_has_prop(input, "scheduleEnabled") { return true }
+    }
+    if am_has_prop(input, "expectedRuleID") {
+        let expected = am_prop(input, "expectedRuleID")
+        let actual: std.json.Value = match ca_opt_field(rule, "ruleID") {
+            .Some(value) => if am_is_null(value) { .Null } else { value },
+            .None => .Null,
+        }
+        if !ca_strict_json_eq(expected, actual) { return true }
+    }
+    false
+}
+
+pub fn automations_stale_schedule_value(document: std.json.Value) -> Option<bool> {
+    let rule = am_prop(document, "rule")
+    let input = match ca_opt_field(document, "input") { .Some(v) if v.is_object() => v, _ => { return .None } }
+    .Some(am_stale_schedule(rule, input))
+}
+
+pub fn automations_save_removed_gate_value(document: std.json.Value) -> Option<bool> {
+    let removed = am_prop(document, "removed")
+    .Some(json_truthy(removed))
+}
+
+pub fn automations_slack_opt_in_value(document: std.json.Value) -> Option<bool> {
+    let input = match ca_opt_field(document, "input") { .Some(v) if v.is_object() => v, _ => { return .None } }
+    .Some(am_truthy_prop(input, "slackDelivery"))
+}
+
+pub fn automations_saved_destination_value(document: std.json.Value) -> Option<std.json.Value> {
+    let input = match ca_opt_field(document, "input") { .Some(v) if v.is_object() => v, _ => { return .None } }
+    let configured_present = ca_truthy_field(document, "configuredPresent")
+    let configured_url = match ca_field_string(document, "configuredURL") { .Some(v) => v, .None => "" }
+    let out = ca_empty_object()
+    if !am_truthy_prop(input, "slackDelivery") {
+        let out = ca_set(out, "action", am_str("none"))
+        return .Some(ca_set(out, "reply", .Null))
+    }
+    if !configured_present {
+        let out = ca_set(out, "action", am_str("error"))
+        return .Some(ca_set(out, "reply", am_reply_kind_value("slack_unconfigured")))
+    }
+    let expected = ca_opt_field(input, "expectedSlackDestinationURL")
+    if !ca_strict_option_eq(expected, .Some(am_str(configured_url))) {
+        let out = ca_set(out, "action", am_str("error"))
+        return .Some(ca_set(out, "reply", am_reply_kind_value("slack_destination_changed")))
+    }
+    let out = ca_set(out, "action", am_str("ok"))
+    .Some(ca_set(out, "reply", .Null))
+}
+
+pub fn automations_prepare_stored_value(document: std.json.Value) -> Option<std.json.Value> {
+    let current_scope = am_prop(document, "currentScope")
+    let prior = am_prop(document, "prior")
+    let rule = match ca_opt_field(document, "rule") { .Some(v) => v, .None => { return .None } }
+    let slack_destination = am_prop(document, "slackDestination")
+    let out = ca_empty_object()
+    let out = ca_set(out, "rule", rule)
+    let out = ca_set(out, "scope", current_scope)
+    if prior.is_object() {
+        match ca_opt_field(prior, "processedThrough") {
+            .Some(value) => if json_truthy(value) { out = ca_set(out, "processedThrough", value) },
+            .None => {}
+        }
+    }
+    if json_truthy(slack_destination) {
+        out = ca_set(out, "slackDestination", slack_destination)
+    }
+    if prior.is_object() && am_truthy_prop(prior, "webhook") {
+        let prior_scope = am_prop(prior, "scope")
+        if automations_same_scope_values(current_scope, prior_scope) {
+            out = ca_set(out, "webhook", am_prop(prior, "webhook"))
+        }
+    }
+    let empty_runs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .Some(ca_set(out, "runs", .List { items: empty_runs }))
+}
+
+pub fn automations_save_fence_value(document: std.json.Value) -> Option<std.json.Value> {
+    let input = match ca_opt_field(document, "input") { .Some(v) if v.is_object() => v, _ => { return .None } }
+    let current_scope = am_prop(document, "currentScope")
+    let prior = am_prop(document, "prior")
+    let expected = ca_empty_object()
+    let expected = am_copy_as(expected, input, "expectedProfileID", "profileID")
+    let expected = am_copy_as(expected, input, "expectedBindingID", "bindingID")
+    if !automations_same_scope_values(expected, current_scope) {
+        return .Some(am_reply_kind_value("save_scope"))
+    }
+    let prior_rule = am_prop(prior, "rule")
+    if am_stale_schedule(prior_rule, input) { return .Some(am_reply_kind_value("stale_rule")) }
+    let prior_revision: std.json.Value = match ca_opt_field(prior_rule, "revision") {
+        .Some(value) => if am_is_null(value) { .Null } else { value },
+        .None => .Null,
+    }
+    let expected_revision = ca_opt_field(input, "expectedRevision")
+    if !ca_strict_option_eq(.Some(prior_revision), expected_revision) {
+        return .Some(am_reply_kind_value("save_revision"))
+    }
+    .Some(.Null)
+}
+
+pub fn automations_save_effects_value(document: std.json.Value) -> Option<std.json.Value> {
+    let rule: std.json.Value = match ca_opt_field(document, "rule") { .Some(v) => v, .None => .Null }
+    let enabled = am_truthy_prop(rule, "enabled")
+    let out = ca_empty_object()
+    let out = ca_set(out, "arm", am_bool(enabled))
+    .Some(ca_set(out, "cancel", am_bool(!enabled)))
+}
+
+pub fn automations_prior_runs_value(document: std.json.Value) -> Option<std.json.Value> {
+    let previous = am_prop(document, "previous")
+    let stored = am_prop(document, "stored")
+    if !previous.is_object() { let empty: buf<std.json.Value> = std.buf.new<std.json.Value>(); return .Some(.List { items: empty }) }
+    let previous_destination = am_prop(previous, "slackDestination")
+    let previous_url: Option<std.json.Value> = if previous_destination.is_object() {
+        ca_opt_field(previous_destination, "url")
+    } else {
+        .None
+    }
+    let stored_url: Option<std.json.Value> = if stored.is_object() {
+        match ca_opt_field(stored, "slackDestination") {
+            .Some(destination) => if destination.is_object() {
+                ca_opt_field(destination, "url")
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let same_destination = json_truthy(previous_destination) &&
+        ca_strict_option_eq(previous_url, stored_url) &&
+        automations_same_scope_values(am_prop(previous, "scope"), am_prop(stored, "scope"))
+    let previous_runs = am_list_items(am_prop(previous, "runs"))
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if same_destination {
+        for i in 0..previous_runs.len() { out.push(previous_runs[i].clone()) }
+    } else {
+        for i in 0..previous_runs.len() {
+            out.push(am_block_pending(previous_runs[i].clone()))
+        }
+    }
+    .Some(.List { items: out })
+}
+
+// ---------------------------------------------------------------------------
+// Run receipts, projection and bounded history
+
+pub fn am_block_pending(run: std.json.Value) -> std.json.Value {
+    if am_str_prop(run, "slackDelivery") == .Some("pending") {
+        let updated = ca_set(run, "slackDelivery", am_str("blocked"))
+        return ca_set(updated, "slackDeliveryReason", am_str("scope_changed"))
+    }
+    run.clone()
+}
+
+pub fn am_pending_delivery(run: std.json.Value, stored: std.json.Value) -> std.json.Value {
+    if json_truthy(am_prop(stored, "slackDestination")) {
+        return ca_set(run, "slackDelivery", am_str("pending"))
+    }
+    run.clone()
+}

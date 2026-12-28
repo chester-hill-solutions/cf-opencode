@@ -1,0 +1,601 @@
+namespace aboiteau.backend
+
+// Workspace-check JSON-lines stream framing and validation from
+// src/workspace-check-stream.ts.
+//
+// The stream is a newline-framed JSON-lines encoding of the canonical snapshot
+// header, the canonical object JSON values, and a closing "]}" line. This module
+// owns the pure stream decisions (constants, output plan, line framing,
+// header/object/end validation, byte/line limits, ordering and finish gates).
+// TypeScript retains storage/R2/DO I/O, ReadableStream/TransformStream plumbing,
+// SHA-256 hashing, the stateful snapshot graph builder, TextDecoder/JSON.parse
+// error-class mapping and orchestration.
+//
+// ABI exports:
+//   workspace_check_stream_constants(input, out) -> JSON object
+//   workspace_check_stream_plan(input, out) -> JSON plan object
+//   workspace_check_stream_start(input, out) -> JSON gate
+//   workspace_check_stream_add_line(line, lineLen, previous, previousLen,
+//     flags, commitLen, out, outLen) -> JSON envelope (raw bytes in)
+//   workspace_check_stream_chunk(input, out) -> JSON received plan
+//   workspace_check_stream_line(input, out) -> JSON line action
+//   workspace_check_stream_flush(input, out) -> JSON gate
+//   workspace_check_stream_finish_gate(input, out) -> JSON gate
+//
+// JSON inputs refuse malformed UTF-8/JSON with -2 and small output buffers with
+// -1. The raw line export always reports malformed UTF-8 as a domain envelope
+// ("error":"utf8") so the TypeScript wrapper can raise the original TypeError.
+// Reuses workspace_check_snapshot.blood for header parsing/canonical JSON and
+// snapshot limits, workspace_check.blood for field/oid helpers and
+// workspace_check_dispatch.blood/messages.blood JSON property helpers.
+
+pub const WORKSPACE_CHECK_STREAM_FORMAT: str = "json-lines-v1"
+pub const WORKSPACE_CHECK_FORMAT_HEADER: str = "x-workspace-check-format"
+pub const WORKSPACE_CHECK_DIGEST_HEADER: str = "x-workspace-check-sha256"
+pub const WORKSPACE_CHECK_BYTES_HEADER: str = "x-workspace-check-bytes"
+pub const WORKSPACE_CHECK_EXPORT_TIMEOUT_MS: f64 = 90000.0
+pub const WORKSPACE_CHECK_STREAM_SUFFIX: str = ",\"objects\":["
+pub const WORKSPACE_CHECK_STREAM_CLOSE: str = "]}"
+pub const WORKSPACE_CHECK_STREAM_MAX_HEADER_LINE: u64 = 2048
+// 4 * ceil(objectBytes / 3) + 256
+pub const WORKSPACE_CHECK_STREAM_MAX_LINE: u64 = 5_592_664
+pub const WORKSPACE_CHECK_STREAM_MAX_BASE64_LENGTH: u64 = 5_592_408
+
+pub const FLAG_CLOSED: i32 = 1
+pub const FLAG_HAS_GRAPH: i32 = 2
+pub const FLAG_LAST_OBJECT: i32 = 4
+
+@derive(std.Json)
+pub struct WcsConstantsOut {
+    format: str
+    formatHeader: str
+    digestHeader: str
+    bytesHeader: str
+    exportTimeoutMs: f64
+    suffix: str
+    close: str
+    maxLine: f64
+    maxHeaderLine: f64
+    wireBytes: f64
+    objectBytes: f64
+    maxBase64Length: f64
+}
+
+@derive(std.Json)
+pub struct WcsPlanIn {
+    header: std.json.Value
+    canonicalBytes: std.json.Value
+    objectCount: std.json.Value
+}
+
+@derive(std.Json)
+pub struct WcsPlanOut {
+    ok: bool
+    bytes: f64
+    headerLine: str
+    objectSeparator: str
+    lastObjectSeparator: str
+    closeLine: str
+    maxLine: f64
+}
+
+@derive(std.Json)
+pub struct WcsStartIn {
+    bytes: std.json.Value
+}
+
+@derive(Copy, std.Json)
+pub struct WcsGateOut {
+    ok: bool
+}
+
+@derive(Copy, std.Json)
+pub struct WcsChunkIn {
+    received: f64
+    chunkBytes: f64
+    bytes: f64
+}
+
+@derive(Copy, std.Json)
+pub struct WcsChunkOut {
+    ok: bool
+    received: f64
+}
+
+@derive(Copy, std.Json)
+pub struct WcsLineIn {
+    used: f64
+    partBytes: f64
+    complete: bool
+}
+
+@derive(std.Json)
+pub struct WcsLineOut {
+    ok: bool
+    action: str
+    used: f64
+}
+
+@derive(Copy, std.Json)
+pub struct WcsFlushIn {
+    received: f64
+    bytes: f64
+    used: f64
+}
+
+@derive(Copy, std.Json)
+pub struct WcsFinishGateIn {
+    closed: bool
+    headerPresent: bool
+    treePresent: bool
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+
+pub fn workspace_check_stream_constants_value() -> WcsConstantsOut {
+    WcsConstantsOut {
+        format: WORKSPACE_CHECK_STREAM_FORMAT.clone(),
+        formatHeader: WORKSPACE_CHECK_FORMAT_HEADER.clone(),
+        digestHeader: WORKSPACE_CHECK_DIGEST_HEADER.clone(),
+        bytesHeader: WORKSPACE_CHECK_BYTES_HEADER.clone(),
+        exportTimeoutMs: WORKSPACE_CHECK_EXPORT_TIMEOUT_MS,
+        suffix: WORKSPACE_CHECK_STREAM_SUFFIX.clone(),
+        close: WORKSPACE_CHECK_STREAM_CLOSE.clone(),
+        maxLine: WORKSPACE_CHECK_STREAM_MAX_LINE.to_f64(),
+        maxHeaderLine: WORKSPACE_CHECK_STREAM_MAX_HEADER_LINE.to_f64(),
+        wireBytes: WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES.to_f64(),
+        objectBytes: WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES.to_f64(),
+        maxBase64Length: WORKSPACE_CHECK_STREAM_MAX_BASE64_LENGTH.to_f64(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output plan
+
+priv fn wcs_safe_integer_value(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => {
+            let parsed = match number_as_f64(number) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                std.f64.abs(parsed) <= 9_007_199_254_740_991.0 {
+                .Some(parsed)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn wcs_header_prefix_from_value(header: std.json.Value) -> Option<str> {
+    if !header.is_object() { return .None }
+    let keys: [str; 6] = [
+        "schemaVersion", "mode", "worktreeChanges", "workspaceRepository",
+        "commit", "tree",
+    ]
+    let text: str = "{"
+    let wrote: bool = false
+    for key in keys {
+        match json_property(header, key) {
+            .Some(value) => {
+                if wrote { text.push(",") }
+                text.push(std.json.encode<str>(key.clone()))
+                text.push(":")
+                text.push(std.json.encode<std.json.Value>(value))
+                wrote = true
+            },
+            .None => {}
+        }
+    }
+    text.push("}")
+    let prefix = text[0..text.len() - 1u64].clone()
+    prefix.push(WORKSPACE_CHECK_STREAM_SUFFIX)
+    .Some(prefix)
+}
+
+pub fn workspace_check_stream_plan_value(input: WcsPlanIn) -> WcsPlanOut {
+    let failed = WcsPlanOut {
+        ok: false,
+        bytes: 0.0,
+        headerLine: "",
+        objectSeparator: "",
+        lastObjectSeparator: "",
+        closeLine: "",
+        maxLine: WORKSPACE_CHECK_STREAM_MAX_LINE.to_f64(),
+    }
+    let canonical_bytes = match wcs_safe_integer_value(input.canonicalBytes) {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    let object_count = match wcs_safe_integer_value(input.objectCount) {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    if canonical_bytes < 0.0 || object_count < 0.0 { return failed }
+    let bytes = canonical_bytes + object_count + 2.0
+    if !std.f64.is_finite(bytes) || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES.to_f64() {
+        return failed
+    }
+    let prefix = match wcs_header_prefix_from_value(input.header) {
+        .Some(v) => v,
+        .None => { return failed }
+    }
+    let header_line = prefix.clone()
+    header_line.push("\n")
+    let close_line = WORKSPACE_CHECK_STREAM_CLOSE.clone()
+    close_line.push("\n")
+    WcsPlanOut {
+        ok: true,
+        bytes,
+        headerLine: header_line,
+        objectSeparator: ",\n",
+        lastObjectSeparator: "\n",
+        closeLine: close_line,
+        maxLine: WORKSPACE_CHECK_STREAM_MAX_LINE.to_f64(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input size gates
+
+pub fn workspace_check_stream_start_value(input: WcsStartIn) -> WcsGateOut {
+    let bytes = match wcs_safe_integer_value(input.bytes) {
+        .Some(v) => v,
+        .None => { return WcsGateOut { ok: false } }
+    }
+    if bytes <= 0.0 || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES.to_f64() {
+        return WcsGateOut { ok: false }
+    }
+    WcsGateOut { ok: true }
+}
+
+pub fn workspace_check_stream_chunk_value(input: WcsChunkIn) -> WcsChunkOut {
+    let received = input.received + input.chunkBytes
+    if !std.f64.is_finite(received) || received > input.bytes {
+        return WcsChunkOut { ok: false, received }
+    }
+    WcsChunkOut { ok: true, received }
+}
+
+pub fn workspace_check_stream_line_value(input: WcsLineIn) -> WcsLineOut {
+    let next = input.used + input.partBytes
+    if !std.f64.is_finite(next) || next > WORKSPACE_CHECK_STREAM_MAX_LINE.to_f64() {
+        return WcsLineOut { ok: false, action: "", used: input.used }
+    }
+    if input.complete && input.used == 0.0 {
+        return WcsLineOut { ok: true, action: "direct", used: 0.0 }
+    }
+    if !input.complete {
+        return WcsLineOut { ok: true, action: "buffer", used: next }
+    }
+    WcsLineOut { ok: true, action: "flush", used: 0.0 }
+}
+
+pub fn workspace_check_stream_flush_value(input: WcsFlushIn) -> WcsGateOut {
+    if input.received != input.bytes || input.used != 0.0 {
+        return WcsGateOut { ok: false }
+    }
+    WcsGateOut { ok: true }
+}
+
+pub fn workspace_check_stream_finish_gate_value(input: WcsFinishGateIn) -> WcsGateOut {
+    if !input.closed || !input.headerPresent || !input.treePresent {
+        return WcsGateOut { ok: false }
+    }
+    WcsGateOut { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Line framing and validation
+
+priv fn wcs_ends_with(bytes: [u8], suffix: str) -> bool {
+    if bytes.len() < suffix.len() { return false }
+    let offset = bytes.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if bytes[offset + i] != suffix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn wcs_line_failure(error: str, context: str) -> str {
+    let text: str = "{\"ok\":false,\"action\":\"\",\"error\":"
+    text.push(std.json.encode<str>(error))
+    text.push(",\"context\":")
+    text.push(std.json.encode<str>(context))
+    text.push("}")
+    text
+}
+
+priv fn wcs_line_start(header_json: Option<str>) -> str {
+    let header_text = match header_json {
+        .Some(v) => v,
+        .None => { return wcs_line_failure("invalid", "") }
+    }
+    let text: str = "{\"ok\":true,\"action\":\"start\",\"error\":\"\",\"context\":\"\",\"header\":"
+    text.push(header_text)
+    text.push("}")
+    text
+}
+
+priv fn wcs_line_end() -> str {
+    "{\"ok\":true,\"action\":\"end\",\"error\":\"\",\"context\":\"\"}"
+}
+
+priv fn wcs_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn wcs_line_object(
+    comma: bool,
+    oid: str,
+    canonical: str,
+) -> str {
+    let text: str = "{\"ok\":true,\"action\":\"object\",\"error\":\"\",\"context\":\"\",\"comma\":"
+    text.push(wcs_bool_text(comma))
+    text.push(",\"oid\":")
+    text.push(std.json.encode<str>(oid))
+    text.push(",\"object\":")
+    text.push(canonical)
+    text.push("}")
+    text
+}
+
+priv fn wcs_decode_line(line: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(line)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn wcs_start_line(line: [u8], line_text: str) -> str {
+    if !wcs_ends_with(line, WORKSPACE_CHECK_STREAM_SUFFIX) ||
+        utf16_length(line_text) > WORKSPACE_CHECK_STREAM_MAX_HEADER_LINE {
+        return wcs_line_failure("invalid", "")
+    }
+    let header_len = line_text.len() - WORKSPACE_CHECK_STREAM_SUFFIX.len()
+    let header_text = line_text[0..header_len].clone()
+    header_text.push("}")
+    let header_bytes = std.bytes.of_str(header_text)
+    match read_json(header_bytes) {
+        .Some(_) => {},
+        .None => { return wcs_line_failure("json", "header") }
+    }
+    let header = match workspace_check_snapshot_header_cursor(
+        std.json.Cursor.new(header_bytes),
+    ) {
+        .Some(v) => v,
+        .None => { return wcs_line_failure("invalid", "") }
+    }
+    let header_json = workspace_check_snapshot_header_json(header)
+    let prefix = header_json[0..header_json.len() - 1u64].clone()
+    prefix.push(WORKSPACE_CHECK_STREAM_SUFFIX)
+    if prefix != line_text { return wcs_line_failure("invalid", "") }
+    wcs_line_start(.Some(header_json))
+}
+
+priv fn wcs_object_line(
+    line: [u8],
+    line_text: str,
+    previous_oid: str,
+    commit_length: u64,
+) -> str {
+    let comma = line_text.len() > 0u64 && line_text.byte(line_text.len() - 1u64) == ','
+    let body_text = if comma {
+        line_text[0..line_text.len() - 1u64].clone()
+    } else {
+        line_text.clone()
+    }
+    let body_bytes = std.bytes.of_str(body_text)
+    let value: std.json.Value = try {
+        std.json.decode_bytes<std.json.Value>(body_bytes)?
+    } catch { std.json.Bad { .. } => { return wcs_line_failure("json", "object") } }
+    let oid: str = ""
+    let type_text: str = ""
+    let content: str = ""
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != 3u64 {
+                return wcs_line_failure("invalid", "")
+            }
+            let has_oid = false
+            let has_type = false
+            let has_content = false
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key == "oid" { has_oid = true }
+                else if key == "type" { has_type = true }
+                else if key == "contentBase64" { has_content = true }
+                else { return wcs_line_failure("invalid", "") }
+            }
+            if !has_oid || !has_type || !has_content {
+                return wcs_line_failure("invalid", "")
+            }
+            let found_oid = false
+            let found_type = false
+            let found_content = false
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let item = values[i].clone()
+                if key == "oid" {
+                    match item {
+                        .Str { value: text } => {
+                            oid = text.clone()
+                            found_oid = true
+                        },
+                        _ => { return wcs_line_failure("invalid", "") }
+                    }
+                } else if key == "type" {
+                    match item {
+                        .Str { value: text } => {
+                            type_text = text.clone()
+                            found_type = true
+                        },
+                        _ => { return wcs_line_failure("invalid", "") }
+                    }
+                } else if key == "contentBase64" {
+                    match item {
+                        .Str { value: text } => {
+                            content = text.clone()
+                            found_content = true
+                        },
+                        _ => { return wcs_line_failure("invalid", "") }
+                    }
+                }
+            }
+            if !found_oid || !found_type || !found_content {
+                return wcs_line_failure("invalid", "")
+            }
+        },
+        _ => { return wcs_line_failure("invalid", "") }
+    }
+    if !workspace_check_snapshot_oid_text(oid, commit_length) {
+        return wcs_line_failure("invalid", "")
+    }
+    if type_text != "commit" && type_text != "tree" && type_text != "blob" {
+        return wcs_line_failure("invalid", "")
+    }
+    if utf16_length(content) > WORKSPACE_CHECK_STREAM_MAX_BASE64_LENGTH {
+        return wcs_line_failure("invalid", "")
+    }
+    if objective_evidence_compare(oid, previous_oid) != .Greater {
+        return wcs_line_failure("invalid", "")
+    }
+    let canonical: str = "{\"oid\":"
+    canonical.push(std.json.encode<str>(oid))
+    canonical.push(",\"type\":")
+    canonical.push(std.json.encode<str>(type_text))
+    canonical.push(",\"contentBase64\":")
+    canonical.push(std.json.encode<str>(content))
+    canonical.push("}")
+    if canonical != body_text { return wcs_line_failure("invalid", "") }
+    wcs_line_object(comma, oid, canonical)
+}
+
+pub fn workspace_check_stream_add_line_value(
+    line: [u8],
+    previous: [u8],
+    flags: i32,
+    commit_length: i32,
+) -> str {
+    let line_text = match wcs_decode_line(line) {
+        .Some(v) => v,
+        .None => { return wcs_line_failure("utf8", "") }
+    }
+    if (flags & FLAG_CLOSED) != 0 { return wcs_line_failure("invalid", "") }
+    let previous_oid = match wcs_decode_line(previous) {
+        .Some(v) => v,
+        .None => ""
+    }
+    if (flags & FLAG_HAS_GRAPH) == 0 {
+        return wcs_start_line(line, line_text)
+    }
+    if (flags & FLAG_LAST_OBJECT) != 0 {
+        if line_text != WORKSPACE_CHECK_STREAM_CLOSE {
+            return wcs_line_failure("invalid", "")
+        }
+        return wcs_line_end()
+    }
+    let commit_len: u64 = if commit_length == 64 { 64u64 } else if commit_length == 40 { 40u64 } else { 0u64 }
+    wcs_object_line(line, line_text, previous_oid, commit_len)
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export functions wrap them)
+
+pub fn workspace_check_stream_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<WcsConstantsOut>(workspace_check_stream_constants_value()), mut out)
+}
+
+pub fn workspace_check_stream_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcsPlanIn = try { std.json.decode_bytes<WcsPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcsPlanOut>(workspace_check_stream_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_check_stream_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcsStartIn = try { std.json.decode_bytes<WcsStartIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcsGateOut>(workspace_check_stream_start_value(parsed)), mut out)
+}
+
+pub fn workspace_check_stream_add_line_abi(
+    line: [u8],
+    previous: [u8],
+    flags: i32,
+    commit_length: i32,
+    mut out: [u8],
+) -> i32 {
+    write_text(
+        workspace_check_stream_add_line_value(line, previous, flags, commit_length),
+        mut out,
+    )
+}
+
+pub fn workspace_check_stream_chunk_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcsChunkIn = try { std.json.decode_bytes<WcsChunkIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcsChunkOut>(workspace_check_stream_chunk_value(parsed)), mut out)
+}
+
+pub fn workspace_check_stream_line_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcsLineIn = try { std.json.decode_bytes<WcsLineIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcsLineOut>(workspace_check_stream_line_value(parsed)), mut out)
+}
+
+pub fn workspace_check_stream_flush_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcsFlushIn = try { std.json.decode_bytes<WcsFlushIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcsGateOut>(workspace_check_stream_flush_value(parsed)), mut out)
+}
+
+pub fn workspace_check_stream_finish_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcsFinishGateIn = try { std.json.decode_bytes<WcsFinishGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcsGateOut>(workspace_check_stream_finish_gate_value(parsed)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("workspace_check_stream_constants")
+pub fn wasm_workspace_check_stream_constants(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_stream_constants_abi(input, mut out)
+}
+
+@export("workspace_check_stream_plan")
+pub fn wasm_workspace_check_stream_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_stream_plan_abi(input, mut out)
+}
+
+@export("workspace_check_stream_start")
+pub fn wasm_workspace_check_stream_start(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_stream_start_abi(input, mut out)
+}
+
+@export("workspace_check_stream_add_line")
+pub fn wasm_workspace_check_stream_add_line(
+    line: [u8],
+    previous: [u8],
+    flags: i32,
+    commit_length: i32,
+    mut out: [u8],
+) -> i32 {
+    workspace_check_stream_add_line_abi(line, previous, flags, commit_length, mut out)
+}
+
+@export("workspace_check_stream_chunk")
+pub fn wasm_workspace_check_stream_chunk(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_stream_chunk_abi(input, mut out)
+}
+
+@export("workspace_check_stream_line")
+pub fn wasm_workspace_check_stream_line(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_stream_line_abi(input, mut out)
+}
+
+@export("workspace_check_stream_flush")
+pub fn wasm_workspace_check_stream_flush(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_stream_flush_abi(input, mut out)
+}
+
+@export("workspace_check_stream_finish_gate")
+pub fn wasm_workspace_check_stream_finish_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_stream_finish_gate_abi(input, mut out)
+}

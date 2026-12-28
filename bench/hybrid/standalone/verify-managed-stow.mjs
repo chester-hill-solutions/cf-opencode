@@ -27,7 +27,7 @@ const sourceFiles = [
   "scripts/managed-stow-authority.ts",
   "scripts/importer-scope.ts", "scripts/provision-import-scope.ts", "workspace-repository-import-service.ts",
   "workspace-repository-import.ts", "workspace-repository-import-stow.ts", "workspace-repository.ts",
-  "workspace-check-snapshot.ts", "stow-workspace.ts", "runtime/stow/s3-signing.ts",
+  "workspace-check-snapshot.ts", "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts", "runtime/stow/s3-signing.ts",
   "src/control-auth.ts", "src/http-json.ts", "src/workspace-file-limits.ts", "src/workspace-revision-snapshot.ts",
   "src/stow-workspace-check-source.ts", "src/workspace-check-snapshot.ts", "src/workspace-repository.ts",
   "runtime/stow/workspace.mjs", "runtime/stow/workspace-core.mjs", "runtime/stow/workspace-format.mjs",
@@ -137,7 +137,7 @@ async function stagePublicHarness(publicRoot, cacheRoot) {
       filter: source => !source.endsWith("/.wrangler") && !source.includes("/.wrangler/") && !source.endsWith("/node_modules"),
     }),
     ...[...runtimeInputs, "workspace-repository.ts", "workspace-repository-import.ts", "workspace-repository-import-service.ts",
-      "workspace-repository-import-stow.ts", "workspace-check-snapshot.ts", "workspace-sync.ts", "stow-workspace.ts"]
+      "workspace-repository-import-stow.ts", "workspace-check-snapshot.ts", "workspace-sync.ts", "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts"]
       .map(file => cp(join(repo, file), join(publicRoot, file))),
   ])
   // The staged Worker imports both product and harness dependencies.

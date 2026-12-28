@@ -1,0 +1,666 @@
+namespace aboiteau.backend
+
+priv fn model_summary(provider: str, id: str) -> ModelSummaryIn {
+    ModelSummaryIn { providerID: provider.clone(), id: id.clone() }
+}
+
+priv fn session_list(ids: Vec<str>) -> Vec<SessionSummaryIn> {
+    let sessions: Vec<SessionSummaryIn> = []
+    for id in ids {
+        sessions.push(SessionSummaryIn { id: id.clone() })
+    }
+    sessions
+}
+
+priv fn invalid_command(text: str) -> bool {
+    let out = parse_slack_command_value(text)
+    !out.valid && out.name == "" && out.args == ""
+}
+
+// --- model_ref_value ---
+
+test "slack model ref joins provider and model" {
+    assert model_ref_value(ModelRefIn { providerID: "opencode-go", id: "deepseek-v4.1-flash" }) == "opencode-go/deepseek-v4.1-flash"
+    assert model_ref_value(ModelRefIn { providerID: "p", id: "m", variant: .None }) == "p/m"
+}
+
+test "slack model ref includes non-empty variants only" {
+    assert model_ref_value(ModelRefIn { providerID: "p", id: "m", variant: .Some("high") }) == "p/m#high"
+    assert model_ref_value(ModelRefIn { providerID: "p", id: "m", variant: .Some("") }) == "p/m"
+    assert model_ref_value(ModelRefIn { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: .Some("high") }) == "opencode-go/deepseek-v4.1-flash#high"
+}
+
+test "slack model ref handles empty provider or id" {
+    assert model_ref_value(ModelRefIn { providerID: "", id: "" }) == "/"
+    assert model_ref_value(ModelRefIn { providerID: "", id: "" , variant: .Some("x") }) == "/#x"
+    assert model_ref_value(ModelRefIn { providerID: "p", id: "" }) == "p/"
+    assert model_ref_value(ModelRefIn { providerID: "", id: "m" }) == "/m"
+}
+
+// --- clean_arg ---
+
+test "slack clean arg trims whitespace and wrapping punctuation" {
+    assert clean_arg("  ses_abc  ") == "ses_abc"
+    assert clean_arg("`ses_abc`") == "ses_abc"
+    assert clean_arg("'ses_abc'") == "ses_abc"
+    assert clean_arg("\"ses_abc\"") == "ses_abc"
+    assert clean_arg("<ses_abc>") == "ses_abc"
+    assert clean_arg("(ses_abc)") == "ses_abc"
+    assert clean_arg("[ses_abc]") == "ses_abc"
+    assert clean_arg("ses_abc.") == "ses_abc"
+    assert clean_arg("ses_abc,") == "ses_abc"
+    assert clean_arg("ses_abc;") == "ses_abc"
+    assert clean_arg("ses_abc:") == "ses_abc"
+    assert clean_arg("ses_abc!") == "ses_abc"
+    assert clean_arg("ses_abc?") == "ses_abc"
+    assert clean_arg("  `p/m#high`.  ") == "p/m#high"
+    assert clean_arg("\"`ses_abc`.\"") == "ses_abc"
+}
+
+test "slack clean arg only strips wrapping characters at the ends" {
+    assert clean_arg("a`b") == "a`b"
+    assert clean_arg("`a`b`") == "a`b"
+    assert clean_arg("`a'<b>") == "a'<b"
+    assert clean_arg("(((inner)))") == "inner"
+}
+
+test "slack clean arg handles wrapper-only and empty input" {
+    assert clean_arg("") == ""
+    assert clean_arg("   ") == ""
+    assert clean_arg("...") == ""
+    assert clean_arg("!!!") == ""
+    assert clean_arg("```") == ""
+    assert clean_arg("`'\"<([]") == ""
+}
+
+// --- relative_time_value ---
+
+test "slack relative time scales seconds minutes hours days" {
+    let now: f64 = 1_700_000_000_000.0
+    assert relative_time_value(.Some(now - 5_000.0), now) == "just now"
+    assert relative_time_value(.Some(now - 300_000.0), now) == "5m ago"
+    assert relative_time_value(.Some(now - 10_800_000.0), now) == "3h ago"
+    assert relative_time_value(.Some(now - 172_800_000.0), now) == "2d ago"
+}
+
+test "slack relative time boundaries around 45 seconds, 59 minutes and 24 hours" {
+    let now: f64 = 1_700_000_000_000.0
+    assert relative_time_value(.Some(now - 30_000.0), now) == "just now"
+    assert relative_time_value(.Some(now - 44_000.0), now) == "just now"
+    assert relative_time_value(.Some(now - 44_499.0), now) == "just now"
+    assert relative_time_value(.Some(now - 44_500.0), now) == "1m ago"
+    assert relative_time_value(.Some(now - 45_000.0), now) == "1m ago"
+    assert relative_time_value(.Some(now - 89_000.0), now) == "1m ago"
+    assert relative_time_value(.Some(now - 89_500.0), now) == "2m ago"
+    assert relative_time_value(.Some(now - 90_000.0), now) == "2m ago"
+    assert relative_time_value(.Some(now - 3_540_000.0), now) == "59m ago"
+    assert relative_time_value(.Some(now - 3_569_000.0), now) == "59m ago"
+    assert relative_time_value(.Some(now - 3_570_000.0), now) == "1h ago"
+    assert relative_time_value(.Some(now - 3_600_000.0), now) == "1h ago"
+    assert relative_time_value(.Some(now - 82_800_000.0), now) == "23h ago"
+    assert relative_time_value(.Some(now - 84_600_000.0), now) == "1d ago"
+    assert relative_time_value(.Some(now - 86_400_000.0), now) == "1d ago"
+    assert relative_time_value(.Some(now - 129_600_000.0), now) == "2d ago"
+    assert relative_time_value(.Some(now - 864_000_000.0), now) == "10d ago"
+}
+
+test "slack relative time clamps future timestamps and rejects non-finite values" {
+    let now: f64 = 1_700_000_000_000.0
+    assert relative_time_value(.None, now) == ""
+    assert relative_time_value(.Some(now + 5_000.0), now) == "just now"
+    assert relative_time_value(.Some(now + 172_800_000.0), now) == "just now"
+    assert relative_time_value(.Some(std.f64.from_bits(0x7ff8000000000000)), now) == ""
+    assert relative_time_value(.Some(std.f64.from_bits(0x7ff0000000000000)), now) == ""
+    assert relative_time_value(.Some(std.f64.from_bits(0xfff0000000000000)), now) == ""
+}
+
+// --- format_model_list_value ---
+
+test "slack model list renders header, names and current marker" {
+    let input = ModelListInput {
+        models: [
+            ModelSummaryIn { providerID: "opencode-go", id: "deepseek-v4.1-flash", name: .Some("DeepSeek V4.1 Flash") },
+            ModelSummaryIn { providerID: "anthropic", id: "claude-sonnet", name: .Some("Claude Sonnet") },
+        ],
+        current: .Some("opencode-go/deepseek-v4.1-flash"),
+    }
+    let expected = "*Models* — switch with `!model provider/model` (add `#variant` for a variant):\n• `opencode-go/deepseek-v4.1-flash` — DeepSeek V4.1 Flash  ← current\n• `anthropic/claude-sonnet` — Claude Sonnet"
+    assert format_model_list_value(input) == expected
+}
+
+test "slack model list suppresses duplicate and empty names" {
+    let input = ModelListInput {
+        models: [
+            ModelSummaryIn { providerID: "p", id: "same", name: .Some("same") },
+            ModelSummaryIn { providerID: "p", id: "empty", name: .Some("") },
+            ModelSummaryIn { providerID: "p", id: "none" },
+        ],
+    }
+    let expected = "*Models* — switch with `!model provider/model` (add `#variant` for a variant):\n• `p/same`\n• `p/empty`\n• `p/none`"
+    assert format_model_list_value(input) == expected
+}
+
+test "slack model list filters disabled, deprecated and unavailable models" {
+    let input = ModelListInput {
+        models: [
+            ModelSummaryIn { providerID: "p", id: "off", enabled: .Some(false) },
+            ModelSummaryIn { providerID: "p", id: "old", status: .Some("deprecated") },
+            ModelSummaryIn { providerID: "p", id: "gone", status: .Some("unavailable") },
+            ModelSummaryIn { providerID: "p", id: "on", enabled: .Some(true) },
+            ModelSummaryIn { providerID: "p", id: "live", status: .Some("active") },
+            ModelSummaryIn { providerID: "p", id: "plain" },
+        ],
+    }
+    let out = format_model_list_value(input)
+    assert out.contains("`p/on`")
+    assert out.contains("`p/live`")
+    assert out.contains("`p/plain`")
+    assert !out.contains("p/off")
+    assert !out.contains("p/old")
+    assert !out.contains("p/gone")
+    assert !out.contains("No enabled models")
+}
+
+test "slack model list keeps only chat models when any type is present" {
+    let input = ModelListInput {
+        models: [
+            ModelSummaryIn { providerID: "p", id: "chat", type: .Some("chat") },
+            ModelSummaryIn { providerID: "p", id: "image", type: .Some("image") },
+            ModelSummaryIn { providerID: "p", id: "untyped" },
+            ModelSummaryIn { providerID: "p", id: "gone", type: .Some("chat"), status: .Some("unavailable") },
+        ],
+        current: .Some("p/chat#high"),
+    }
+    let expected = "*Models* — switch with `!model provider/model` (add `#variant` for a variant):\n• `p/chat`  ← current"
+    assert format_model_list_value(input) == expected
+}
+
+test "slack model list marks current with variant base and ignores unrelated variants" {
+    let variant_current = format_model_list_value(ModelListInput {
+        models: [model_summary("p", "one"), model_summary("p", "two")],
+        current: .Some("p/one#high"),
+    })
+    assert variant_current.contains("• `p/one`  ← current")
+    assert !variant_current.contains("• `p/two`  ← current")
+    let unrelated = format_model_list_value(ModelListInput {
+        models: [model_summary("p", "one"), model_summary("p", "two")],
+        current: .Some("p/other#high"),
+    })
+    assert !unrelated.contains("← current")
+    let plain = format_model_list_value(ModelListInput {
+        models: [model_summary("p", "one"), model_summary("p", "two")],
+        current: .Some("p/two"),
+    })
+    assert plain.contains("• `p/two`  ← current")
+    assert !plain.contains("• `p/one`  ← current")
+    let none = format_model_list_value(ModelListInput {
+        models: [model_summary("p", "one"), model_summary("p", "two")],
+        current: .None,
+    })
+    assert !none.contains("← current")
+}
+
+test "slack model list escapes mrkdwn in names but not refs" {
+    let out = format_model_list_value(ModelListInput {
+        models: [
+            ModelSummaryIn { providerID: "p&q", id: "m<1>", name: .Some("A & B <fast>") },
+            ModelSummaryIn { providerID: "p", id: "quote", name: .Some("Say \"hi\"") },
+        ],
+    })
+    assert out.contains("• `p&q/m<1>` — A &amp; B &lt;fast&gt;")
+    assert out.contains("• `p/quote` — Say \"hi\"")
+}
+
+test "slack model list caps output and reports omitted count" {
+    let models: Vec<ModelSummaryIn> = []
+    for i in 0..30 {
+        models.push(ModelSummaryIn { providerID: "p", id: "m${format_number(i.to_f64())}" })
+    }
+    let out = format_model_list_value(ModelListInput { models: models, limit: .Some(10.0) })
+    assert out.split("\n").len() == 12
+    assert out.contains("• `p/m0`")
+    assert out.contains("• `p/m9`")
+    assert !out.contains("p/m10")
+    assert out.contains("_…and 20 more_")
+}
+
+test "slack model list default limit is 25" {
+    let models: Vec<ModelSummaryIn> = []
+    for i in 0..26 {
+        models.push(ModelSummaryIn { providerID: "p", id: "m${format_number(i.to_f64())}" })
+    }
+    let out = format_model_list_value(ModelListInput { models: models })
+    assert out.split("\n").len() == 27
+    assert out.contains("• `p/m24`")
+    assert !out.contains("p/m25")
+    assert out.contains("_…and 1 more_")
+}
+
+test "slack model list limit zero reports overflow with no rows" {
+    let input = ModelListInput {
+        models: [model_summary("p", "a"), model_summary("p", "b")],
+        limit: .Some(0.0),
+    }
+    let expected = "*Models* — switch with `!model provider/model` (add `#variant` for a variant):\n_…and 2 more_"
+    assert format_model_list_value(input) == expected
+}
+
+test "slack model list has no overflow when limit covers all models" {
+    let input = ModelListInput {
+        models: [model_summary("p", "a"), model_summary("p", "b")],
+        limit: .Some(2.0),
+    }
+    let out = format_model_list_value(input)
+    assert out.split("\n").len() == 3
+    assert !out.contains("more_")
+}
+
+test "slack model list explains an empty list" {
+    let models: Vec<ModelSummaryIn> = []
+    let input = ModelListInput { models: models }
+    let expected = "*Models* — switch with `!model provider/model` (add `#variant` for a variant):\n_No enabled models reported by this OpenCode server._"
+    assert format_model_list_value(input) == expected
+}
+
+test "slack model list with all models filtered explains empty" {
+    let input = ModelListInput {
+        models: [
+            ModelSummaryIn { providerID: "p", id: "off", enabled: .Some(false) },
+            ModelSummaryIn { providerID: "p", id: "old", status: .Some("deprecated") },
+        ],
+    }
+    let out = format_model_list_value(input)
+    assert out.contains("_No enabled models reported by this OpenCode server._")
+    assert !out.contains("• ")
+}
+
+// --- model_suggestions_value ---
+
+test "slack suggestions score exact, prefix, substring and reverse substring" {
+    let models: Vec<ModelSummaryIn> = [
+        model_summary("p", "flash"),
+        model_summary("p", "flashy"),
+        model_summary("p", "my-flash"),
+        model_summary("p", "fl"),
+        model_summary("p", "other"),
+    ]
+    let input = SuggestionsInput { models: models, ref_text: "p/flash", limit: .Some(4.0) }
+    assert model_suggestions_value(input) == ["p/flash", "p/flashy", "p/my-flash", "p/fl"]
+}
+
+test "slack suggestions default limit is three" {
+    let models: Vec<ModelSummaryIn> = [
+        model_summary("p", "flash"),
+        model_summary("p", "flashy"),
+        model_summary("p", "my-flash"),
+        model_summary("p", "fl"),
+    ]
+    let input = SuggestionsInput { models: models, ref_text: "p/flash" }
+    assert model_suggestions_value(input) == ["p/flash", "p/flashy", "p/my-flash"]
+}
+
+test "slack suggestions preserve catalogue order on ties" {
+    let models: Vec<ModelSummaryIn> = [
+        model_summary("p", "gamma"),
+        model_summary("p", "alpha"),
+        model_summary("p", "amber"),
+        model_summary("q", "alpha"),
+    ]
+    let input = SuggestionsInput { models: models, ref_text: "p/a", limit: .Some(10.0) }
+    assert model_suggestions_value(input) == ["p/alpha", "p/amber", "q/alpha", "p/gamma"]
+}
+
+test "slack suggestions ignore case and provider prefix" {
+    let models: Vec<ModelSummaryIn> = [
+        model_summary("ProviderX", "Alpha"),
+        model_summary("ProviderX", "ALPHABET"),
+    ]
+    let input = SuggestionsInput { models: models, ref_text: "providery/alpha", limit: .Some(5.0) }
+    assert model_suggestions_value(input) == ["ProviderX/Alpha", "ProviderX/ALPHABET"]
+}
+
+test "slack suggestions handle slash forms and wrapped refs" {
+    assert model_suggestions_value(SuggestionsInput {
+        models: [model_summary("p", "alpha")],
+        ref_text: "p/alpha",
+    }) == ["p/alpha"]
+    assert model_suggestions_value(SuggestionsInput {
+        models: [model_summary("p", "alpha")],
+        ref_text: "alpha",
+    }) == ["p/alpha"]
+    assert model_suggestions_value(SuggestionsInput {
+        models: [model_summary("p", "alpha")],
+        ref_text: "`p/alpha`.",
+    }) == ["p/alpha"]
+    assert model_suggestions_value(SuggestionsInput {
+        models: [model_summary("p", "alpha")],
+        ref_text: "/alpha",
+    }) == ["p/alpha"]
+    assert model_suggestions_value(SuggestionsInput {
+        models: [model_summary("p", "sub/alpha")],
+        ref_text: "p/sub/alpha",
+    }) == ["p/sub/alpha"]
+}
+
+test "slack suggestions skip disabled models" {
+    let models: Vec<ModelSummaryIn> = [
+        ModelSummaryIn { providerID: "p", id: "flash", enabled: .Some(false) },
+        ModelSummaryIn { providerID: "p", id: "flashy", enabled: .Some(true) },
+        ModelSummaryIn { providerID: "p", id: "flashlight" },
+    ]
+    let input = SuggestionsInput { models: models, ref_text: "p/flash", limit: .Some(5.0) }
+    assert model_suggestions_value(input) == ["p/flashy", "p/flashlight"]
+}
+
+test "slack suggestions dedupe and respect limit" {
+    let limited = model_suggestions_value(SuggestionsInput {
+        models: [
+            model_summary("p", "foo"),
+            model_summary("p", "foo"),
+            model_summary("p", "foobar"),
+        ],
+        ref_text: "p/foo",
+        limit: .Some(2.0),
+    })
+    assert limited == ["p/foo", "p/foobar"]
+    let zero = model_suggestions_value(SuggestionsInput {
+        models: [model_summary("p", "foo")],
+        ref_text: "p/foo",
+        limit: .Some(0.0),
+    })
+    assert zero.len() == 0
+}
+
+test "slack suggestions return empty for blank refs or missing model part" {
+    assert model_suggestions_value(SuggestionsInput { models: [model_summary("p", "alpha")], ref_text: "" }).len() == 0
+    assert model_suggestions_value(SuggestionsInput { models: [model_summary("p", "alpha")], ref_text: "   " }).len() == 0
+    assert model_suggestions_value(SuggestionsInput { models: [model_summary("p", "alpha")], ref_text: "p/" }).len() == 0
+    assert model_suggestions_value(SuggestionsInput { models: [model_summary("p", "alpha")], ref_text: "/" }).len() == 0
+    assert model_suggestions_value(SuggestionsInput { models: [model_summary("p", "alpha")], ref_text: "p/unrelated" }).len() == 0
+}
+
+// --- parse_slack_command_value ---
+
+test "slack parse command normalizes names and help punctuation" {
+    assert parse_slack_command_value("  !HELP.  ") == ParseCommandOut { valid: true, name: "help", args: "" }
+    assert parse_slack_command_value("!HELP") == ParseCommandOut { valid: true, name: "help", args: "" }
+    assert parse_slack_command_value("!help") == ParseCommandOut { valid: true, name: "help", args: "" }
+    assert parse_slack_command_value("!help.") == ParseCommandOut { valid: true, name: "help", args: "" }
+    assert parse_slack_command_value("!help..") == ParseCommandOut { valid: true, name: "help..", args: "" }
+    assert parse_slack_command_value("!MODEL p/m#high") == ParseCommandOut { valid: true, name: "model", args: "p/m#high" }
+}
+
+test "slack parse command preserves args and internal whitespace" {
+    assert parse_slack_command_value("!model") == ParseCommandOut { valid: true, name: "model", args: "" }
+    assert parse_slack_command_value("!model   p/m   ") == ParseCommandOut { valid: true, name: "model", args: "p/m" }
+    assert parse_slack_command_value("!model   a   b") == ParseCommandOut { valid: true, name: "model", args: "a   b" }
+    assert parse_slack_command_value("!help. topic") == ParseCommandOut { valid: true, name: "help", args: "topic" }
+    assert parse_slack_command_value("!model\tp/m") == ParseCommandOut { valid: true, name: "model", args: "p/m" }
+}
+
+test "slack parse command accepts multiline arguments" {
+    let out = parse_slack_command_value("!model first\nsecond")
+    assert out.valid && out.name == "model" && out.args == "first\nsecond"
+    let indented = parse_slack_command_value("!model\n  first\n  second  ")
+    assert indented.valid && indented.name == "model" && indented.args == "first\n  second"
+    assert parse_slack_command_value("!MODEL \n") == ParseCommandOut { valid: true, name: "model", args: "" }
+}
+
+test "slack parse command allows word dot underscore hyphen names" {
+    assert parse_slack_command_value("!a.b_c-1 x") == ParseCommandOut { valid: true, name: "a.b_c-1", args: "x" }
+    assert parse_slack_command_value("!FUTURE_2.0-beta") == ParseCommandOut { valid: true, name: "future_2.0-beta", args: "" }
+    assert parse_slack_command_value("!.") == ParseCommandOut { valid: true, name: ".", args: "" }
+    assert parse_slack_command_value("!-") == ParseCommandOut { valid: true, name: "-", args: "" }
+    assert parse_slack_command_value("!_") == ParseCommandOut { valid: true, name: "_", args: "" }
+}
+
+test "slack parse command keeps unknown commands valid" {
+    assert parse_slack_command_value("!future thing") == ParseCommandOut { valid: true, name: "future", args: "thing" }
+    assert parse_slack_command_value("!Future") == ParseCommandOut { valid: true, name: "future", args: "" }
+}
+
+test "slack parse command rejects malformed commands" {
+    assert invalid_command("")
+    assert invalid_command("   ")
+    assert invalid_command("help")
+    assert invalid_command("please !help")
+    assert invalid_command("!")
+    assert invalid_command("!   ")
+    assert invalid_command("! help")
+    assert invalid_command("!!help")
+    assert invalid_command("!model/x")
+    assert invalid_command("!model,x")
+    assert invalid_command("!model!x")
+    assert invalid_command("!model#high")
+    assert invalid_command("!model: x")
+    assert invalid_command("!héllo")
+    assert invalid_command("!\nmodel")
+}
+
+// --- format_session_list_value ---
+
+test "slack session list numbers sessions and marks current" {
+    let now: f64 = 1_700_000_000_000.0
+    let input = SessionListInput {
+        sessions: [
+            SessionSummaryIn {
+                id: "ses_aaa",
+                title: .Some("Callcaster credits"),
+                time: .Some(SessionTimeIn { updated: .Some(now - 60_000.0) }),
+                model: .Some(ModelRefIn { providerID: "opencode-go", id: "deepseek" }),
+            },
+            SessionSummaryIn {
+                id: "ses_bbb",
+                title: .Some("Formatting"),
+                time: .Some(SessionTimeIn { updated: .Some(now - 10_800_000.0) }),
+            },
+        ],
+        now: .Some(now),
+        current: .Some("ses_aaa"),
+    }
+    let expected = "*Recent sessions* — switch this conversation with `!sessions <number>` (or an id):\n1. *Callcaster credits* — `ses_aaa` · 1m ago · `opencode-go/deepseek`  ← current\n2. *Formatting* — `ses_bbb` · 3h ago · `default model`"
+    assert format_session_list_value(input) == expected
+}
+
+test "slack session list explains empty state" {
+    let sessions: Vec<SessionSummaryIn> = []
+    assert format_session_list_value(SessionListInput { sessions: sessions }) == "_No sessions in this directory yet — send a message to start one._"
+}
+
+test "slack session list escapes titles and renders untitled" {
+    let sessions: Vec<SessionSummaryIn> = [
+        SessionSummaryIn { id: "s1", title: .Some("A & B <tag>") },
+        SessionSummaryIn { id: "s2", title: .Some("") },
+        SessionSummaryIn { id: "s3" },
+    ]
+    let input = SessionListInput { sessions: sessions, now: .Some(1_700_000_000_000.0) }
+    let expected = "*Recent sessions* — switch this conversation with `!sessions <number>` (or an id):\n1. *A &amp; B &lt;tag&gt;* — `s1` · `default model`\n2. *_untitled_* — `s2` · `default model`\n3. *_untitled_* — `s3` · `default model`"
+    assert format_session_list_value(input) == expected
+}
+
+test "slack session list omits unknown times and handles future or NaN timestamps" {
+    let now: f64 = 1_700_000_000_000.0
+    let sessions: Vec<SessionSummaryIn> = [
+        SessionSummaryIn { id: "none" },
+        SessionSummaryIn { id: "no_updated", time: .Some(SessionTimeIn { updated: .None }) },
+        SessionSummaryIn { id: "future", time: .Some(SessionTimeIn { updated: .Some(now + 10_000.0) }) },
+        SessionSummaryIn { id: "nan", time: .Some(SessionTimeIn { updated: .Some(std.f64.from_bits(0x7ff8000000000000)) }) },
+        SessionSummaryIn { id: "hour", time: .Some(SessionTimeIn { updated: .Some(now - 3_600_000.0) }) },
+    ]
+    let out = format_session_list_value(SessionListInput { sessions: sessions, now: .Some(now) })
+    let lines = out.split("\n")
+    assert lines.len() == 6
+    assert lines[1] == "1. *_untitled_* — `none` · `default model`"
+    assert lines[2] == "2. *_untitled_* — `no_updated` · `default model`"
+    assert lines[3] == "3. *_untitled_* — `future` · just now · `default model`"
+    assert lines[4] == "4. *_untitled_* — `nan` · `default model`"
+    assert lines[5] == "5. *_untitled_* — `hour` · 1h ago · `default model`"
+}
+
+test "slack session list defaults now to zero when missing" {
+    let input = SessionListInput {
+        sessions: [
+            SessionSummaryIn { id: "s1", time: .Some(SessionTimeIn { updated: .Some(1_700_000_000_000.0) }) },
+        ],
+    }
+    assert format_session_list_value(input).contains("`s1` · just now · `default model`")
+}
+
+test "slack session list renders model variants and default model" {
+    let sessions: Vec<SessionSummaryIn> = [
+        SessionSummaryIn { id: "s1", model: .Some(ModelRefIn { providerID: "p", id: "m", variant: .Some("high") }) },
+        SessionSummaryIn { id: "s2", model: .Some(ModelRefIn { providerID: "p", id: "m" }) },
+        SessionSummaryIn { id: "s3" },
+    ]
+    let out = format_session_list_value(SessionListInput { sessions: sessions })
+    let lines = out.split("\n")
+    assert lines[1].contains("`p/m#high`")
+    assert lines[2].contains("`p/m`")
+    assert lines[3].contains("`default model`")
+}
+
+test "slack session list caps list and reports overflow" {
+    let sessions: Vec<SessionSummaryIn> = []
+    for i in 0..3 {
+        sessions.push(SessionSummaryIn { id: "ses_${format_number(i.to_f64())}" })
+    }
+    let out = format_session_list_value(SessionListInput { sessions: sessions, limit: .Some(2.0) })
+    let lines = out.split("\n")
+    assert lines.len() == 4
+    assert lines[1].starts_with("1. *_untitled_* — `ses_0`")
+    assert lines[2].starts_with("2. *_untitled_* — `ses_1`")
+    assert !out.contains("ses_2")
+    assert lines[3] == "_…and 1 more_"
+}
+
+test "slack session list default limit is 10" {
+    let sessions: Vec<SessionSummaryIn> = []
+    for i in 0..12 {
+        sessions.push(SessionSummaryIn { id: "ses_${format_number(i.to_f64())}" })
+    }
+    let out = format_session_list_value(SessionListInput { sessions: sessions })
+    assert out.split("\n").len() == 12
+    assert out.contains("10. *_untitled_*")
+    assert !out.contains("ses_10")
+    assert !out.contains("ses_11")
+    assert out.contains("_…and 2 more_")
+}
+
+test "slack session list limit zero returns empty state" {
+    let input = SessionListInput {
+        sessions: [SessionSummaryIn { id: "s1" }, SessionSummaryIn { id: "s2" }],
+        limit: .Some(0.0),
+    }
+    assert format_session_list_value(input) == "_No sessions in this directory yet — send a message to start one._"
+}
+
+test "slack session list current marker is exact id" {
+    let prefix = format_session_list_value(SessionListInput {
+        sessions: [SessionSummaryIn { id: "ses_aaa" }, SessionSummaryIn { id: "ses_bbb" }],
+        current: .Some("ses_"),
+    })
+    assert !prefix.contains("← current")
+    let exact = format_session_list_value(SessionListInput {
+        sessions: [SessionSummaryIn { id: "ses_aaa" }, SessionSummaryIn { id: "ses_bbb" }],
+        current: .Some("ses_bbb"),
+    })
+    assert exact.contains("2. *_untitled_* — `ses_bbb` · `default model`  ← current")
+    assert !exact.contains("1. *_untitled_* — `ses_aaa` · `default model`  ← current")
+    let with_variant = format_session_list_value(SessionListInput {
+        sessions: [SessionSummaryIn { id: "ses_aaa" }],
+        current: .Some("ses_aaa#high"),
+    })
+    assert !with_variant.contains("← current")
+    let none = format_session_list_value(SessionListInput {
+        sessions: [SessionSummaryIn { id: "ses_aaa" }],
+    })
+    assert !none.contains("← current")
+}
+
+// --- resolve_session_choice_value ---
+
+test "slack resolve session numeric choices including leading zeros" {
+    let first = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "1" })
+    assert first == SessionChoiceOut { kind: "session", index: 0, message: "" }
+    let second = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "2" })
+    assert second == SessionChoiceOut { kind: "session", index: 1, message: "" }
+    let padded_first = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "01" })
+    assert padded_first == SessionChoiceOut { kind: "session", index: 0, message: "" }
+    let padded_second = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "002" })
+    assert padded_second == SessionChoiceOut { kind: "session", index: 1, message: "" }
+}
+
+test "slack resolve session rejects out-of-range and zero" {
+    let zero = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "0" })
+    assert zero.kind == "error" && zero.index == -1
+    assert zero.message == "There is no session 0 in the list — run `!sessions` again."
+    let too_big = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "9" })
+    assert too_big == SessionChoiceOut { kind: "error", index: -1, message: "There is no session 9 in the list — run `!sessions` again." }
+    let padded_out = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "03" })
+    assert padded_out.kind == "error" && padded_out.index == -1
+    assert padded_out.message == "There is no session 03 in the list — run `!sessions` again."
+}
+
+test "slack resolve session exact id and unambiguous prefix" {
+    let exact = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "ses_aaa" })
+    assert exact == SessionChoiceOut { kind: "session", index: 0, message: "" }
+    let prefix = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "ses_b" })
+    assert prefix == SessionChoiceOut { kind: "session", index: 1, message: "" }
+}
+
+test "slack resolve session exact id wins over prefix" {
+    let first = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aa", "ses_aaa"]), arg: "ses_aa" })
+    assert first == SessionChoiceOut { kind: "session", index: 0, message: "" }
+    let second = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_aa"]), arg: "ses_aa" })
+    assert second == SessionChoiceOut { kind: "session", index: 1, message: "" }
+}
+
+test "slack resolve session rejects ambiguous prefix, unknown and blank" {
+    let ambiguous = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aa1", "ses_aa2"]), arg: "ses_aa" })
+    assert ambiguous == SessionChoiceOut { kind: "error", index: -1, message: "`ses_aa` matches 2 sessions — use more of the id." }
+    let unknown = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "nope" })
+    assert unknown == SessionChoiceOut { kind: "error", index: -1, message: "No session matches `nope`." }
+    let blank = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa"]), arg: "" })
+    assert blank == SessionChoiceOut { kind: "error", index: -1, message: "Give a session number or id." }
+    let spaces = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa"]), arg: "   " })
+    assert spaces == SessionChoiceOut { kind: "error", index: -1, message: "Give a session number or id." }
+}
+
+test "slack resolve session trims argument around ids and numbers" {
+    let number = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "  2  " })
+    assert number == SessionChoiceOut { kind: "session", index: 1, message: "" }
+    let prefix = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa", "ses_bbb"]), arg: "  ses_b  " })
+    assert prefix == SessionChoiceOut { kind: "session", index: 1, message: "" }
+    let unknown = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa"]), arg: "  nope  " })
+    assert unknown == SessionChoiceOut { kind: "error", index: -1, message: "No session matches `nope`." }
+}
+
+test "slack resolve session handles duplicate ids" {
+    let exact = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_dup", "ses_dup"]), arg: "ses_dup" })
+    assert exact == SessionChoiceOut { kind: "session", index: 0, message: "" }
+    let prefix = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_dup", "ses_dup"]), arg: "ses_" })
+    assert prefix == SessionChoiceOut { kind: "error", index: -1, message: "`ses_` matches 2 sessions — use more of the id." }
+}
+
+test "slack resolve session treats non-integer numeric text as id" {
+    let decimal = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa"]), arg: "1.5" })
+    assert decimal == SessionChoiceOut { kind: "error", index: -1, message: "No session matches `1.5`." }
+    let negative = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa"]), arg: "-1" })
+    assert negative == SessionChoiceOut { kind: "error", index: -1, message: "No session matches `-1`." }
+    let plus = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa"]), arg: "+1" })
+    assert plus == SessionChoiceOut { kind: "error", index: -1, message: "No session matches `+1`." }
+    let spaced = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa"]), arg: "1 2" })
+    assert spaced == SessionChoiceOut { kind: "error", index: -1, message: "No session matches `1 2`." }
+}
+
+test "slack resolve session does not strip quoting from ids" {
+    let quoted = resolve_session_choice_value(ResolveInput { sessions: session_list(["ses_aaa"]), arg: "`ses_aaa`" })
+    assert quoted == SessionChoiceOut { kind: "error", index: -1, message: "No session matches ``ses_aaa``." }
+}
+
+test "slack resolve session without sessions" {
+    let numeric = resolve_session_choice_value(ResolveInput { sessions: session_list([]), arg: "1" })
+    assert numeric == SessionChoiceOut { kind: "error", index: -1, message: "There is no session 1 in the list — run `!sessions` again." }
+    let named = resolve_session_choice_value(ResolveInput { sessions: session_list([]), arg: "ses_a" })
+    assert named == SessionChoiceOut { kind: "error", index: -1, message: "No session matches `ses_a`." }
+}

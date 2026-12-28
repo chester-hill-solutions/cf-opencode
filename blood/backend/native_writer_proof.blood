@@ -1,0 +1,194 @@
+namespace aboiteau.backend
+
+// Pure native writer proof storage policy and reference validation from
+// src/conversation/native-writer-proof-store.ts.
+//
+// ABI export:
+//   native_writer_proof_parse_ref {"requestID": any, "value": any}
+//     -> {"ok":true,"ref":{schemaVersion,requestID,sha256,byteLength,chunkCount}}
+//     | {"ok":false,"error":"Invalid native writer proof reference"}
+
+const NP_MAX_PROOF_BYTES: f64 = 6_291_456.0
+const NP_CHUNK_BYTES: u64 = 49_152
+const NP_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv fn np_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn np_string(document: std.json.Value, key: str) -> Option<str> {
+    match np_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn np_number(document: std.json.Value, key: str) -> Option<f64> {
+    match np_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn np_safe_integer(value: f64) -> bool {
+    std.f64.is_finite(value) && std.f64.floor(value) == value && std.f64.abs(value) <= NP_MAX_SAFE_INTEGER
+}
+
+priv fn np_valid_length(length: f64) -> bool {
+    np_safe_integer(length) && length >= 1.0 && length <= NP_MAX_PROOF_BYTES
+}
+
+priv fn np_count(length: u64) -> u64 {
+    (length + NP_CHUNK_BYTES - 1) / NP_CHUNK_BYTES
+}
+
+priv fn np_ref_json(id: str, sha: str, length: u64) -> str {
+    "{\"schemaVersion\":1,\"requestID\":\"${id}\",\"sha256\":\"${sha}\",\"byteLength\":${length},\"chunkCount\":${np_count(length)}}"
+}
+
+priv fn np_is_one(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => n == 1.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn np_is_proof_ref(value: std.json.Value, request_id: str) -> bool {
+    if !value.is_object() { return false }
+    let key_count = match value {
+        .Object { keys, .. } => keys.len(),
+        _ => { return false }
+    }
+    if key_count != 5 { return false }
+    if !np_is_one(np_field(value, "schemaVersion") ?? .Null) { return false }
+    if !(np_same_string(np_string(value, "requestID"), request_id)) { return false }
+    let sha = match np_string(value, "sha256") { .Some(v) => v, .None => { return false } }
+    if !runtime_upgrade_sha256_text(sha) { return false }
+    let byte_length = match np_number(value, "byteLength") { .Some(v) => v, .None => { return false } }
+    let chunk_count = match np_number(value, "chunkCount") { .Some(v) => v, .None => { return false } }
+    np_valid_length(byte_length) && chunk_count == np_count(byte_length.to_u64()).to_f64()
+}
+
+priv fn np_same_string(left: Option<str>, right: str) -> bool {
+    match left {
+        .Some(v) => v == right,
+        .None => false,
+    }
+}
+
+pub fn native_writer_proof_parse_ref_value(document: std.json.Value) -> str {
+    let error = "{\"ok\":false,\"error\":\"Invalid native writer proof reference\"}"
+    let request_id = match np_string(document, "requestID") { .Some(v) => v, .None => { return error } }
+    if !workspace_check_uuid_text(request_id) { return error }
+    let value = np_field(document, "value") ?? .Null
+    if !np_is_proof_ref(value, request_id) { return error }
+    let sha = np_string(value, "sha256") ?? ""
+    let byte_length = np_number(value, "byteLength") ?? 0.0
+    "{\"ok\":true,\"ref\":${np_ref_json(request_id, sha, byte_length.to_u64())}}"
+}
+
+pub fn native_writer_proof_parse_ref_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(native_writer_proof_parse_ref_value(document), mut out)
+}
+
+@export("native_writer_proof_parse_ref")
+pub fn wasm_native_writer_proof_parse_ref(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_proof_parse_ref_abi(input, mut out)
+}
+
+// Only metadata and the outcomes of native byte operations cross this ABI.
+priv fn np_error(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)}}"
+}
+
+priv fn np_chunk_end(start: u64, length: u64) -> u64 {
+    std.num.min(start + NP_CHUNK_BYTES, length)
+}
+
+priv fn np_plan(document: std.json.Value, length: u64) -> str {
+    let id = np_string(document, "requestID") ?? ""
+    let sha = np_string(document, "sha256") ?? ""
+    if !workspace_check_uuid_text(id) || !runtime_upgrade_sha256_text(sha) {
+        return np_error("Invalid native writer proof reference")
+    }
+    let count = np_count(length)
+    let chunks = "["
+    for i in 0..count {
+        let start = i * NP_CHUNK_BYTES
+        if i > 0 { chunks.push(",") }
+        chunks.push("{\"key\":\"nativeWriterProof:v1:${id}:${sha}:${i}\",\"start\":${start},\"end\":${np_chunk_end(start, length)}}")
+    }
+    chunks.push("]")
+    "{\"ok\":true,\"ref\":${np_ref_json(id, sha, length)},\"chunks\":${chunks}}"
+}
+
+priv fn np_check_chunks(document: std.json.Value, length: u64) -> str {
+    let corrupt = np_error("Native writer proof is incomplete or corrupt")
+    let items = match np_field(document, "lengths") {
+        .Some(.List { items }) => items,
+        _ => { return corrupt }
+    }
+    let total: u64 = 0
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if total >= length { return corrupt }
+        let actual = match item {
+            .Number { value } => number_as_f64(value) ?? -1.0,
+            _ => { return corrupt }
+        }
+        let next = np_chunk_end(total, length)
+        if actual != (next - total).to_f64() { return corrupt }
+        total = next
+    }
+    if total != length { return np_error("Native writer proof length mismatch") }
+    "{\"ok\":true}"
+}
+
+priv fn np_store(document: std.json.Value) -> str {
+    let op = np_string(document, "op") ?? ""
+    let ok = "{\"ok\":true}"
+    if op == "request" {
+        if !turn_native_writer_request_id_valid_value(document) { return np_error("Invalid native writer proof request") }
+        return ok
+    }
+    if op == "size" || op == "plan" || op == "chunks" {
+        let .Some(length) = np_number(document, "byteLength") else { return np_error("Native writer proof is not serializable") }
+        if !np_valid_length(length) { return np_error("Native writer proof exceeds its storage limit") }
+        if op == "plan" { return np_plan(document, length.to_u64()) }
+        if op == "chunks" { return np_check_chunks(document, length.to_u64()) }
+        return ok
+    }
+    let passed = match np_field(document, "passed") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if op == "existing" {
+        if np_field(document, "passed") is .Some(.Null) { return "{\"ok\":true,\"put\":true}" }
+        if !passed { return np_error("Conflicting native writer proof chunk") }
+        return "{\"ok\":true,\"put\":false}"
+    }
+    let error = match op {
+        "stored" => "Native writer proof chunk was not durably stored",
+        "digest" => "Native writer proof digest mismatch",
+        "decode" => "Native writer proof is not valid UTF-8",
+        "parse" => "Native writer proof is not valid JSON",
+        _ => { return np_error("Invalid native writer proof request") }
+    }
+    if passed { ok } else { np_error(error) }
+}
+
+@export("native_writer_proof_store")
+pub fn wasm_native_writer_proof_store(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_proof_store_abi(input, mut out)
+}
+
+pub fn native_writer_proof_store_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(document) = read_json(input) else { return -2 }
+    write_text(np_store(document), mut out)
+}

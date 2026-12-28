@@ -1,0 +1,19 @@
+namespace aboiteau.backend
+
+/// One predicate for text that may be stored, hashed, or sent: tab and newline
+/// are allowed. Ported from src/printable.ts.
+pub fn printable_text(value: str) -> bool {
+    for i in 0..value.len() {
+        let code = value.byte(i)
+        if code == 127 || (code < 32 && code != 9 && code != 10) { return false }
+    }
+    true
+}
+
+@export("printable")
+pub fn wasm_printable(value: [u8]) -> bool {
+    match read_text(value) {
+        .Some(text) => printable_text(text),
+        .None => false,
+    }
+}

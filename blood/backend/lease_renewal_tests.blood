@@ -1,0 +1,66 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/lease_renewal.blood.
+
+priv fn lrt_out(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = conversation_lease_renewal_plan_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "lease_renewal absent intent adopts only a running native container on adoption wake" {
+    let idle = r#"{"action":"return","steps":[]}"#
+    assert lrt_out(r#"{"present":false,"reason":null}"#) == idle
+    assert lrt_out(r#"{"present":false,"reason":""}"#) == idle
+    assert lrt_out(r#"{"present":false,"reason":"lease-renew"}"#) == idle
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease"}"#) == r#"{"action":"need-native","steps":[]}"#
+    // A non-adopt wake returns before nativeEnabled is queried, even if supplied.
+    assert lrt_out(r#"{"present":false,"reason":"lease-renew","nativeEnabled":true,"containerRunning":true}"#) == idle
+    // An adoption wake queries nativeEnabled, then containerRunning, then decides.
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":true}"#) ==
+        r#"{"action":"need-running","steps":[]}"#
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":false}"#) == idle
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":false,"containerRunning":true}"#) == idle
+
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":true,"containerRunning":true}"#) ==
+        r#"{"action":"adopt","steps":["ensureHeld"]}"#
+    // Native disabled, a stopped container and an unknown/absent container state never adopt.
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":true,"containerRunning":false}"#) == idle
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":true,"containerRunning":null}"#) == idle
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":true,"containerRunning":true,"extra":1}"#) ==
+        r#"{"action":"adopt","steps":["ensureHeld"]}"#
+}
+
+test "lease_renewal present intent releases stopped bindings and otherwise renews in order" {
+    let released = r#"{"action":"release-unused","steps":["releaseUnused"]}"#
+    let maintained = r#"{"action":"maintain","steps":["beforeRenew","maintain"]}"#
+    // Presence wins over any reason, including an adoption wake.
+    assert lrt_out(r#"{"present":true,"reason":"adopt-running-lease","containerRunning":false}"#) == released
+    assert lrt_out(r#"{"present":true,"reason":null,"nativeEnabled":true,"containerRunning":false}"#) == released
+    // Only strict false stops the renewal path; true and undefined/null both maintain.
+    assert lrt_out(r#"{"present":true,"reason":"lease-renew","containerRunning":true}"#) == maintained
+    assert lrt_out(r#"{"present":true,"reason":"lease-renew","containerRunning":null}"#) == maintained
+    assert lrt_out(r#"{"present":true,"reason":"lease-renew"}"#) == maintained
+    assert lrt_out(r#"{"present":true,"containerRunning":true,"extra":"x"}"#) == maintained
+}
+
+test "lease_renewal validates wrapper shapes and ABI refusals" {
+    assert lrt_out("{") == "REFUSED:-2"
+    let invalid_utf8: [u8; 3] = [123, 255, 125]
+    let out: [u8; 65536] = [0; 65536]
+    assert conversation_lease_renewal_plan_abi(invalid_utf8, mut out) == -2
+    assert lrt_out("[]") == "REFUSED:-2"
+    assert lrt_out("null") == "REFUSED:-2"
+    assert lrt_out(r#"{}"#) == "REFUSED:-2"
+    assert lrt_out(r#"{"present":"false"}"#) == "REFUSED:-2"
+    assert lrt_out(r#"{"present":false,"reason":5}"#) == "REFUSED:-2"
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":"true"}"#) == "REFUSED:-2"
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":true,"containerRunning":"true"}"#) == "REFUSED:-2"
+    assert lrt_out(r#"{"present":true,"containerRunning":1}"#) == "REFUSED:-2"
+    // An explicit null optional boolean is treated like an absent field.
+    assert lrt_out(r#"{"present":false,"reason":"adopt-running-lease","nativeEnabled":null}"#) ==
+        r#"{"action":"need-native","steps":[]}"#
+    let small: [u8; 8] = [0; 8]
+    assert conversation_lease_renewal_plan_abi(std.bytes.of_str(r#"{"present":true}"#), mut small) == -1
+}

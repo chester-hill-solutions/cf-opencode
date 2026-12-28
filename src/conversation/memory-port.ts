@@ -1,4 +1,5 @@
-import { renderMemory, type MemoryEntry, type MemoryScope, type MemorySelection } from "../memory"
+import { memoryPortBackend as backend } from "../blood/api-memory-port"
+import type { MemoryEntry, MemoryScope, MemorySelection } from "../memory"
 import { SOUL } from "../soul"
 import type { SlackEventRequest } from "./requests"
 
@@ -6,7 +7,14 @@ import type { SlackEventRequest } from "./requests"
  * The harness side of memory: one stored copy in the Settings DO, read by every
  * conversation and written by the commands. It answers cold — no runtime, no
  * model — because knowing what the team said must never depend on a container.
+ *
+ * URL/query encoding, context projection, ordered remember request
+ * bodies, write-outcome precedence and soul/team/user prompt assembly run in
+ * blood/backend/memory_port.blood. Network fetches, response JSON parsing/catch
+ * and unavailable-error throwing stay here.
  */
+
+const MEMORY_PORT = backend.memoryPortConstants()
 
 export interface MemoryContext {
   team: MemoryEntry[]
@@ -38,35 +46,34 @@ interface Stub {
   fetch(input: string | Request, init?: RequestInit): Promise<Response>
 }
 
-const MEMORY_URL = "https://settings/memory"
-
 export function memoryServices(settings: () => Stub): MemoryServices {
   return {
     async context(user) {
-      const query = user ? `?user=${encodeURIComponent(user)}` : ""
-      const response = await settings().fetch(`${MEMORY_URL}${query}`)
-      if (!response.ok) throw new Error("memory is unavailable")
+      const response = await settings().fetch(backend.memoryPortContextUrl({ user }))
+      if (!response.ok) throw new Error(MEMORY_PORT.unavailableError)
       const body = await response.json() as { team?: MemoryEntry[]; user?: MemoryEntry[] }
-      return { team: body.team ?? [], user: body.user ?? [] }
+      // Preserve the original body.team read (a null JSON body throws TypeError).
+      void body.team
+      return backend.memoryPortContextResult<MemoryEntry[], MemoryEntry[]>({ payload: body })
     },
     remember(scope, text, user) {
-      return write(settings, { action: "remember", scope, text, ...(user ? { user, by: user } : {}) })
+      return write(settings, backend.memoryPortRememberBody({ scope, text, user }))
     },
     forget({ scope, index, expectedId }, user) {
-      return write(settings, { action: "forget", scope, index, expectedId, ...(user ? { user } : {}) })
+      return write(settings, backend.memoryPortForgetBody({ scope, index, expectedId, user }))
     },
   }
 }
 
-async function write(settings: () => Stub, body: Record<string, unknown>): Promise<MemoryWrite> {
-  const response = await settings().fetch(MEMORY_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+async function write(settings: () => Stub, body: string): Promise<MemoryWrite> {
+  const stub = settings()
+  const response = await stub.fetch(MEMORY_PORT.url, {
+    method: MEMORY_PORT.method,
+    headers: { "content-type": MEMORY_PORT.contentType },
+    body,
   })
   const payload = await response.json().catch(() => undefined) as { entry?: MemoryEntry; error?: string } | undefined
-  if (!response.ok || !payload?.entry) return { ok: false, error: payload?.error ?? "memory write failed" }
-  return { ok: true, entry: payload.entry }
+  return backend.memoryPortWriteOutcome<MemoryEntry, string>({ ok: response.ok, payload })
 }
 
 /**
@@ -74,10 +81,5 @@ async function write(settings: () => Stub, body: Record<string, unknown>): Promi
  * the only part allowed to instruct; everything below it is quoted data.
  */
 export function renderMemoryContext(memory: MemoryContext | undefined): string {
-  if (!memory) return ""
-  return [
-    `<soul>\n${SOUL}\n</soul>`,
-    renderMemory("team", memory.team),
-    renderMemory("user", memory.user),
-  ].filter((block) => block.length > 0).join("\n\n")
+  return backend.memoryPortRenderContext({ memory, soul: SOUL })
 }

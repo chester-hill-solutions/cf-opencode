@@ -1,0 +1,333 @@
+namespace aboiteau.backend
+
+pub fn delivery_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    match dc_input_object(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    write_text(delivery_constants_value(), mut out)
+}
+
+@export("delivery_constants")
+pub fn wasm_delivery_constants(input: [u8], mut out: [u8]) -> i32 {
+    delivery_constants_abi(input, mut out)
+}
+
+pub fn delivery_schedule_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_schedule_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_schedule_plan")
+pub fn wasm_delivery_schedule_plan(input: [u8], mut out: [u8]) -> i32 {
+    delivery_schedule_plan_abi(input, mut out)
+}
+
+pub fn delivery_refusal_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_refusal_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_refusal")
+pub fn wasm_delivery_refusal(input: [u8], mut out: [u8]) -> i32 {
+    delivery_refusal_abi(input, mut out)
+}
+
+pub fn delivery_steer_text_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_steer_text_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_steer_text")
+pub fn wasm_delivery_steer_text(input: [u8], mut out: [u8]) -> i32 {
+    delivery_steer_text_abi(input, mut out)
+}
+
+pub fn delivery_steer_active_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_steer_active_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_steer_active")
+pub fn wasm_delivery_steer_active(input: [u8], mut out: [u8]) -> i32 {
+    delivery_steer_active_abi(input, mut out)
+}
+
+pub fn delivery_steer_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_steer_outcome_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_steer_outcome")
+pub fn wasm_delivery_steer_outcome(input: [u8], mut out: [u8]) -> i32 {
+    delivery_steer_outcome_abi(input, mut out)
+}
+
+pub fn delivery_stop_text_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_stop_text_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_stop_text")
+pub fn wasm_delivery_stop_text(input: [u8], mut out: [u8]) -> i32 {
+    delivery_stop_text_abi(input, mut out)
+}
+
+pub fn delivery_stop_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_stop_decision_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_stop_decision")
+pub fn wasm_delivery_stop_decision(input: [u8], mut out: [u8]) -> i32 {
+    delivery_stop_decision_abi(input, mut out)
+}
+
+pub fn delivery_interrupt_target_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_interrupt_target_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_interrupt_target")
+pub fn wasm_delivery_interrupt_target(input: [u8], mut out: [u8]) -> i32 {
+    delivery_interrupt_target_abi(input, mut out)
+}
+
+pub fn delivery_interrupt_defer_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_interrupt_defer_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_interrupt_defer")
+pub fn wasm_delivery_interrupt_defer(input: [u8], mut out: [u8]) -> i32 {
+    delivery_interrupt_defer_abi(input, mut out)
+}
+
+pub fn delivery_prepare_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_prepare_gate_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_prepare_gate")
+pub fn wasm_delivery_prepare_gate(input: [u8], mut out: [u8]) -> i32 {
+    delivery_prepare_gate_abi(input, mut out)
+}
+
+pub fn delivery_prepare_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_prepare_pending_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_prepare_pending")
+pub fn wasm_delivery_prepare_pending(input: [u8], mut out: [u8]) -> i32 {
+    delivery_prepare_pending_abi(input, mut out)
+}
+
+pub fn delivery_prepare_mark_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_prepare_mark_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_prepare_mark")
+pub fn wasm_delivery_prepare_mark(input: [u8], mut out: [u8]) -> i32 {
+    delivery_prepare_mark_abi(input, mut out)
+}
+
+pub fn delivery_queue_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_queue_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_queue_plan")
+pub fn wasm_delivery_queue_plan(input: [u8], mut out: [u8]) -> i32 {
+    delivery_queue_plan_abi(input, mut out)
+}
+
+pub fn delivery_queue_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_queue_entry_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_queue_entry")
+pub fn wasm_delivery_queue_entry(input: [u8], mut out: [u8]) -> i32 {
+    delivery_queue_entry_abi(input, mut out)
+}
+
+pub fn delivery_queue_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_queue_outcome_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_queue_outcome")
+pub fn wasm_delivery_queue_outcome(input: [u8], mut out: [u8]) -> i32 {
+    delivery_queue_outcome_abi(input, mut out)
+}
+
+pub fn delivery_queue_write_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_queue_write_check_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_queue_write_check")
+pub fn wasm_delivery_queue_write_check(input: [u8], mut out: [u8]) -> i32 {
+    delivery_queue_write_check_abi(input, mut out)
+}
+
+pub fn delivery_stop_queue_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_stop_queue_result_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_stop_queue_result")
+pub fn wasm_delivery_stop_queue_result(input: [u8], mut out: [u8]) -> i32 {
+    delivery_stop_queue_result_abi(input, mut out)
+}
+
+pub fn delivery_intent_waiting_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let waiting = match delivery_intent_waiting_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(dc_bool_json(waiting), mut out)
+}
+
+@export("delivery_intent_waiting")
+pub fn wasm_delivery_intent_waiting(input: [u8], mut out: [u8]) -> i32 {
+    delivery_intent_waiting_abi(input, mut out)
+}
+
+pub fn delivery_interrupt_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_interrupt_outcome_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_interrupt_outcome")
+pub fn wasm_delivery_interrupt_outcome(input: [u8], mut out: [u8]) -> i32 {
+    delivery_interrupt_outcome_abi(input, mut out)
+}
+
+pub fn delivery_record_intent_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_record_intent_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_record_intent")
+pub fn wasm_delivery_record_intent(input: [u8], mut out: [u8]) -> i32 {
+    delivery_record_intent_abi(input, mut out)
+}
+
+pub fn delivery_interrupt_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_interrupt_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_interrupt_response")
+pub fn wasm_delivery_interrupt_response(input: [u8], mut out: [u8]) -> i32 {
+    delivery_interrupt_response_abi(input, mut out)
+}
+
+pub fn delivery_interrupt_unavailable_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_interrupt_unavailable_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_interrupt_unavailable")
+pub fn wasm_delivery_interrupt_unavailable(input: [u8], mut out: [u8]) -> i32 {
+    delivery_interrupt_unavailable_abi(input, mut out)
+}
+
+pub fn delivery_cancel_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_cancel_decision_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_cancel_decision")
+pub fn wasm_delivery_cancel_decision(input: [u8], mut out: [u8]) -> i32 {
+    delivery_cancel_decision_abi(input, mut out)
+}
+
+pub fn delivery_cancel_removed_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_cancel_removed_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_cancel_removed")
+pub fn wasm_delivery_cancel_removed(input: [u8], mut out: [u8]) -> i32 {
+    delivery_cancel_removed_abi(input, mut out)
+}
+
+pub fn delivery_cancel_removed_head_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_cancel_removed_head_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_cancel_removed_head")
+pub fn wasm_delivery_cancel_removed_head(input: [u8], mut out: [u8]) -> i32 {
+    delivery_cancel_removed_head_abi(input, mut out)
+}
+
+pub fn delivery_cancel_unavailable_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_cancel_unavailable_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_cancel_unavailable")
+pub fn wasm_delivery_cancel_unavailable(input: [u8], mut out: [u8]) -> i32 {
+    delivery_cancel_unavailable_abi(input, mut out)
+}
+
+pub fn delivery_cancel_stop_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_cancel_stop_result_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_cancel_stop_result")
+pub fn wasm_delivery_cancel_stop_result(input: [u8], mut out: [u8]) -> i32 {
+    delivery_cancel_stop_result_abi(input, mut out)
+}
+
+pub fn delivery_claim_deferred_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_claim_deferred_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_claim_deferred")
+pub fn wasm_delivery_claim_deferred(input: [u8], mut out: [u8]) -> i32 {
+    delivery_claim_deferred_abi(input, mut out)
+}
+
+pub fn delivery_stop_message_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match dc_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match delivery_stop_message_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("delivery_stop_message")
+pub fn wasm_delivery_stop_message(input: [u8], mut out: [u8]) -> i32 {
+    delivery_stop_message_abi(input, mut out)
+}

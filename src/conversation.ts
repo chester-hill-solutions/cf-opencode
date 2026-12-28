@@ -1,10 +1,12 @@
+import { errorMessage } from "./conversation/error-message"
 import { DurableObject } from "cloudflare:workers"
 import { Lifecycle } from "agents/lifecycle"
+import { countFailure, decide, hasContainer, imageBinding, pendingSync, recycleClient, releaseStopped, Step, syncBlocked } from "./blood/conversation-client"
 import { type makeClient, withPortClient, type ContainerPort } from "./opencode"
 import { ConversationStore, type BudgetReservation, type ConversationState } from "./state"
 import type { ConversationEvent } from "./events"
 import { ConversationEventStream } from "./conversation/event-stream"
-import { ConversationCheckpoints, isSourceCheckpointPath } from "./conversation/checkpoints"
+import { ConversationCheckpoints } from "./conversation/checkpoints"
 import { assertWarmInternet, workspaceStartupOptions } from "./conversation/internet"
 import { workspaceSettings } from "./workspace-egress"
 import { ConversationRuntime } from "./conversation/runtime"
@@ -30,15 +32,17 @@ import { conversationTracing } from "./telemetry"
 import { createOperatorNativeCheckGrants, connectOperatorNativeChecks, nativeCheckMaintenance,
   nativeCheckPassiveRoute, operatorNativeCheckGrants, revokeOperatorNativeCheckGrant } from "./conversation/native-check-registration"
 import { postCodeChat } from "./code-chat"
-import { handleIssueWork, isIssueWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
+import { handleAgentTool, isAgentToolPath } from "./conversation/agent-tools"
+import { isBranchConversation } from "./conversation-key"
+import { handleIssueWork, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
 import { receiveHarnessFeedback } from "./conversation/harness-feedback-intake"
 import { containerStartupEnvironment, feedbackPreflightCapability, feedbackVerificationConfig } from "./harness-feedback-config"
-import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
+import { HARNESS_FEEDBACK_INTAKE_KEY } from "./harness-feedback-contract"
 import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute, storedTurnDeadline } from "./conversation/turn-replies"
 import { continueTurn, turnObservation } from "./conversation/caller-continuation"
-import { queueCapacity, queueRetryDelay } from "./queue"
+import { queueCapacity } from "./queue"
 import { projectSlackObservation } from "./conversation/turn-deadline-observation"
 import { settingsDispatchDeadline, type DispatchDeadlinePolicy } from "./conversation/turn-deadline-clock"
 import { ConversationAdmissions } from "./conversation/admissions"
@@ -46,26 +50,26 @@ import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
 import { ConversationWorkspaceCheckDispatcher } from "./conversation/workspace-check-dispatcher"
 import { workspaceCheckDispatcherServices, workspaceGitHubCISettings } from "./conversation/workspace-check-registration"
-import { restoreWorkspaceReview, slackWorkspaceReviewCommands, workspaceReviewChecks, WORKSPACE_REVIEW_RESTORE_PATH } from "./conversation/workspace-review"
+import { restoreWorkspaceReview, slackWorkspaceReviewCommands, workspaceReviewChecks } from "./conversation/workspace-review"
 import { verifyWorkspaceRevision } from "./conversation/workspace-revision"
 export type { PermissionRequest, SlackFormRequest } from "./conversation/control-plane"
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import type { HarnessSettings } from "./settings"
-import { staleAction } from "./lifecycle"
-import { recoveryRequest } from "./recovery"
+import {
+  busy, checkWarm, repairPort, runtimeBusy, runtimeRunning, type RuntimeProbe, Wake, warmGeneration,
+} from "./blood/conversation-wakes"
+import { processRecoveryWake } from "./conversation/recovery-wake"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
 import { conversationSettings, workspaceID } from "./vault"
 import { DEFAULT_ACCOUNT_STATE_KEY } from "./tenancy"
-import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
-import { parseOperatorReconciliationProposal } from "./operator-reconciliation"
 import { objectiveTurn } from "./objective-turn"
 import { AgentProviderAccount } from "./conversation/agent-providers"
 import type { ConversationJobPayload } from "./conversation/jobs"
 import { guardClientRecovery, settleMissingSession } from "./conversation/missing-session"
 import type { SessionPoll } from "./conversation/session-observation"
-import { ConversationScheduler } from "./conversation/scheduler"
+import { ConversationScheduler, retryWork } from "./conversation/scheduler"
 import { ConversationSessions, prepareNativeSession } from "./conversation/sessions"
 import { sessionKey, embeddedHistory, repositoryImportPreparation, sessionOperations, type EmbeddedSessionHost } from "./conversation/session-host"
 import { verifySessionOwner } from "./conversation/session-owner"
@@ -77,7 +81,7 @@ import { workspaceRepositoryRoute } from "./conversation/workspace-repository-ro
 import { workspacePreflightRoute } from "./conversation/workspace-preflight-route"
 import { ConversationFinalReplies } from "./conversation/final-replies"
 import { ConversationWorkspaceAccess } from "./conversation/workspace-access"
-import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./workspace-access"
+import { slackWorkspaceEnvironment } from "./workspace-access"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
 import { readGitHubCredential, readGitHubReviewEvidenceCapability, writeCredential } from "./credential-read"
@@ -85,18 +89,19 @@ import { captureCredentialConsentSession, handleAgentCredentialConsent } from ".
 import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation, publishFromReadyRuntime, workspacePublishRoute, type ReviewedConfirmationScope, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { installPushGitEgress } from "./git-egress-startup"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
-import { createConversationAutomations, isAutomationControl, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
+import { createConversationAutomations, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
 import { slackChannelAllowlisted } from "./slack-auth"
-import { GitHubReviewAutomation, isGitHubReviewPath, isGitHubReviewRead } from "./conversation/github-review-automation"
-import { isRecord, jsonBody, type MessageRequest, type SlackEventRequest } from "./conversation/requests"
+import { GitHubReviewAutomation } from "./conversation/github-review-automation"
+import type { MessageRequest } from "./conversation/requests"
 export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
+import { boundary, checkFailure, commands, effects, entryPlans, identity, nativeLease, repairEnabled, reply, RouteStep, steerNotice } from "./blood/api-conversation-route"
+import { applyPlan, cleanupRefusal, cleanupWork, dispatch, gate, operatorRequest, ordered, previewKind, reconcile, recover, respond, slackRequest } from "./conversation/request-boundary"
+
 import { recoverConversationRepositoryResult, type RepositoryResult } from "./provider-channel/repository-result"
 import { captureRepositorySource, recoverRepositorySource, type CaptureRequest } from "./provider-channel/repository-source"
 import type { RecoveryRequest } from "./provider-channel/repository-admission"
 const CONTROL_PORT = 4001
 const POLL_MS = 2000
-/** Delay before retrying a checkpoint that failed after a turn. */
-const CHECKPOINT_RETRY_MS = 30_000
 /** Admin key exempt from the container cap so onboarding is always reachable. */
 const ONBOARDING_KEY = "onboarding"
 
@@ -150,8 +155,10 @@ export class Conversation extends DurableObject<Env> {
   private key?: string
   private eventTail: Promise<void> = Promise.resolve()
   constructor(ctx: DurableObjectState, env: Env, embedded?: EmbeddedSessionHost & { harness: import("agents/harness/opencode").OpenCodeHarness }) {
-    super(ctx, env); ctx.blockConcurrencyWhile(() => verifySessionOwner(ctx.storage, Boolean(embedded)))
-    this.key = sessionKey(ctx, embedded); this.store = new ConversationStore(ctx.storage)
+    super(ctx, env)
+    ctx.blockConcurrencyWhile(() => verifySessionOwner(ctx.storage, Boolean(embedded)))
+    this.key = sessionKey(ctx, embedded)
+    this.store = new ConversationStore(ctx.storage)
     if (embedded) this.nativeUsage = new NativeExecutionUsage(ctx.storage)
     const platform = { container: () => this.ctx.container, transportEnabled: () => Boolean(this.transport || this.env.CONTAINER_URL || embedded) }
     const workspace = () => ({ key: this.key, settings: () => this.settings(), platform })
@@ -207,7 +214,7 @@ export class Conversation extends DurableObject<Env> {
         port: this.runtime.apiPort,
         generation: this.runtime.generation,
         ready: this.runtime.ready,
-        running: Boolean(this.transport || this.env.CONTAINER_URL || this.ctx.container?.running === true),
+        running: this.runtimeRunning(),
       }),
     })
     this.providerOnboarding = new ConversationProviderOnboarding({
@@ -452,9 +459,7 @@ export class Conversation extends DurableObject<Env> {
       images: this.images,
       leases: this.leases,
       eligibleNative: () => this.nativeLeaseEnabled(),
-      locallyBusy: async () => this.admissions.active || this.turnExecution.isPumping ||
-        this.recoveryActions.active || this.providerOnboarding.activeOperations > 0 ||
-        this.scheduler.hasActiveOtherThan("container:idle", "workspace:sync") || await this.runtimeUpgrades.hasPending() || await this.providerRepair.hasPending() || await this.quota.pendingStop(),
+      locallyBusy: async () => await this.runtimeBusy(Wake.IdleBusy) || this.quota.pendingStop(),
       withAdmissionLock: (task) => this.admissions.withLock(task),
       stopStream: () => this.turnExecution.stopStream(),
       prove: (client, sessionID) => this.runtimeUpgrades.proveSession(client, sessionID),
@@ -490,22 +495,13 @@ export class Conversation extends DurableObject<Env> {
         workspace: request => this.workspaceLifecycle.fetch(request),
         check: async (argv, target, eventID, checkTarget) => {
           try { return await this.checkDispatcher.queue(argv, target, eventID, checkTarget) }
-          catch (error) {
-            if (error instanceof Error && "code" in error && error.code === "WORKSPACE_CHECK_RUNTIME_NOT_WARM") {
-              return "Check not queued: the workspace is not warm. Restore it in Work Review if a checkpoint is available, or start it from its conversation. When the workspace is idle, retry the same check command. This command did not start a runtime or model."
-            }
-            return "Check could not be queued. A bound, idle, warm workspace and the configured trusted collector are required. Inspect !repo and !checks; no check execution was authorized by this refusal."
-          }
+          catch (error) { return checkFailure(error) }
         },
         ...slackWorkspaceReviewCommands(this.store, () => this.workspaceChecks, () => this.checkDispatcher, { storage: ctx.storage, evidenceCapability: (repository) => readGitHubReviewEvidenceCapability(this.settingsDO, repository) }),
       },
       observation: (state, target, source) => projectSlackObservation(ctx.storage, state, { target, source, generation: () => this.runtime.generation }),
       controls: {
-        steer: async (text) => {
-          const result = await this.deliveryControls.steer(text)
-          if (result.error === "no_active_turn") return "No running turn to steer. Send a normal message to start or queue work."
-          return result.ok ? "Guidance accepted; the running turn may use it at its next step. No new budget hold was created." : `Steering ${result.outcome === "ambiguous" ? "outcome is unknown; do not resend automatically" : "was refused"}: ${result.error}`
-        },
+        steer: async (text) => steerNotice(await this.deliveryControls.steer(text)),
         stop: (followUp, target) => this.deliveryControls.stop(followUp, {
           replaceQueue: true, slack: target }),
       },
@@ -530,7 +526,7 @@ export class Conversation extends DurableObject<Env> {
       memory: memoryServices(() => this.settingsDO),
       usageToday: async () => {
         const response = await this.settingsDO.fetch("https://settings/usage/today")
-        if (!response.ok) throw new Error("Usage is temporarily unavailable")
+        if (!response.ok) throw new Error(commands.usage)
         return await response.json() as { date: string; costUSD: number; reservedUSD: number; input: number; output: number; historicalUsageUnreconciled?: boolean; unknownReconciliationCount?: number }
       },
       deliver: (event, options) => this.deliver(event, options),
@@ -574,11 +570,10 @@ export class Conversation extends DurableObject<Env> {
         () => this.workspaceLifecycle.hasPending(), () => this.providerRepair.hasPending()),
       admission: (task) => this.admissions.withLock(task),
       usage: (task) => this.usage.serialize(task),
-      isWarm: () => Boolean(this.runtime.ready && this.runtime.apiPort && this.runtime.generation && this.controlPlane.cachedToken &&
-        (this.transport || this.env.CONTAINER_URL || this.ctx.container?.running === true)),
+      isWarm: () => checkWarm(() => this.runtime, () => Boolean(this.controlPlane.cachedToken), () => this.runtimeRunning()),
       useWarmRuntime: (task) => this.runtimeAccess.useWarm(task),
       control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""),
-      blocked: async () => this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active || await this.runtimeUpgrades.hasPending(),
+      blocked: () => this.runtimeBusy(Wake.CheckBusy),
     })
     const nativeCheckGrants = createOperatorNativeCheckGrants({ embedded, env, generation: () => this.runtime.generation, conversationID: ctx.id.toString(), storage: ctx.storage, store: this.store, checks: this.workspaceChecks })
     this.checkDispatcher = new ConversationWorkspaceCheckDispatcher({
@@ -591,15 +586,15 @@ export class Conversation extends DurableObject<Env> {
     connectOperatorNativeChecks({ usage: this.nativeUsage, embedded, grants: nativeCheckGrants, storage: ctx.storage, store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher, env, admission: task => this.admissions.withLock(task) })
     this.providerRepair = new ConversationProviderRepair({
       id: ctx.id.toString(), storage: ctx.storage, store: this.store, bucket: env.CHECKPOINTS, checkpoints: this.checkpoints,
-      enabled: () => Boolean(env.SLACK_CANARY_CHANNEL === "C0A5YNXLP6C" && this.key && /^C0A5YNXLP6C:\d+\.\d+$/.test(this.key)),
+      enabled: () => repairEnabled(env.SLACK_CANARY_CHANNEL, () => this.key),
       admission: task => this.admissions.withLock(task), usage: task => this.usage.serialize(task), exclusive: task => this.runtimeAccess.exclusive(task),
-      warmPort: () => this.runtime.ready && this.runtime.generation && (this.transport || env.CONTAINER_URL || this.ctx.container?.running === true) ? this.runtime.apiPort : undefined,
+      warmPort: () => repairPort(() => this.runtime, () => this.runtimeRunning(() => Boolean(env.CONTAINER_URL))),
       prepareOwned: () => this.ensureReadyOwned(), stopStream: () => this.turnExecution.stopStream(),
-      blocked: async () => this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active || this.scheduler.activeCount > 0 || await this.runtimeUpgrades.hasPending(),
+      blocked: () => this.runtimeBusy(Wake.RepairBusy),
       source: async () => {
         const response = await env.CONVERSATION.getByName("onboarding").fetch("https://conversation/provider-credentials", { headers: { "x-conversation-key": "onboarding" } })
-        if (!response.ok) throw new Error("Provider source unavailable")
-        return JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(response.body, 64 * 1024)))
+        if (!response.ok) throw new Error(commands.provider)
+        return JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(response.body, commands.providerBytes)))
       },
     })
     this.workspaceLifecycle = new ConversationWorkspaceLifecycle({
@@ -648,144 +643,131 @@ export class Conversation extends DurableObject<Env> {
     })
   }
   private nativeLeaseEnabled(): boolean {
-    return Boolean(this.ctx.container && !this.transport && !this.env.CONTAINER_URL && (this.key ?? this.ctx.id.name) !== ONBOARDING_KEY)
+    return nativeLease(Boolean(this.ctx.container), () => Boolean(this.transport), () => Boolean(this.env.CONTAINER_URL),
+      () => (this.key ?? this.ctx.id.name) === ONBOARDING_KEY)
   }
   /** Old native containers may predate the durable lease intent and renewal job. */
   private async scheduleLeaseAdoptionIfNeeded(): Promise<void> {
-    if (!this.nativeLeaseEnabled() || !this.ctx.container?.running || await this.leases.status()) return
-    if (!this.scheduler.has("lease:renew")) await this.scheduler.schedule("lease:renew", Date.now(), { reason: "adopt-running-lease" })
+    let step = boundary(RouteStep.Native, this.nativeLeaseEnabled())
+    if (step === RouteStep.Running) step = boundary(step, Boolean(this.ctx.container?.running))
+    if (step === RouteStep.Intent) step = boundary(step, Boolean(await this.leases.status()))
+    if (step === RouteStep.Renewal) step = boundary(step, Boolean(this.scheduler.has("lease:renew")))
+    if (step === RouteStep.Schedule) await this.scheduler.schedule("lease:renew", Date.now(), { reason: "adopt-running-lease" })
   }
   async fetch(request: Request): Promise<Response> {
-    const identityError = this.acceptForwardedIdentity(request)
-    if (identityError) return identityError
-    const objective = objectiveTurn(request, this.ctx, this.key)
-    if (objective) return objective
-    this.providerAccount ??= AgentProviderAccount.create(this.ctx, this.env, fn => this.withClient(fn, false),
-      () => this.runtimeAccess.exclusive(async () => { if (this.ctx.container?.running && await this.runtime.stop()) await this.leases.releaseAfterStop() }))
-    if (this.providerAccount) return this.providerAccount.fetch(request)
-    const path = new URL(request.url).pathname
-    if (path === HARNESS_FEEDBACK_INTAKE_PATH && this.key === HARNESS_FEEDBACK_INTAKE_KEY) return receiveHarnessFeedback(request, this.ctx.storage, this.env)
-    if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
-    const workspace = this.passiveWorkspaceRoute(request, path)
-    if (workspace) return workspace
-    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, storage: this.ctx.storage, deadline: state => storedTurnDeadline(this.ctx.storage, state), turnCheckObservation: id => this.checkDispatcher.turnObservation(id, this.nativeUsage), ...this.controlPlane.questionHandlers(request),
-      recent: () => recentProjection(request, this.key, this.store, this.ctx.storage), cancel: (id, caller) => cancelTurn(this.deliveryControls, id, { storage: this.ctx.storage, caller }),
-      continue: (id, key) => continueTurn(this.store, this.scheduler, id, key) })
-    if (passive) return passive
-    await this.scheduler.captureLegacyAlarmMigration(false)
-    return this.lifecycle.fetch(request)
+    return dispatch(entryPlans.fetch, {
+      identity: () => this.acceptForwardedIdentity(request),
+      account: () => {
+        const objective = objectiveTurn(request, this.ctx, this.key)
+        if (objective) return objective
+        this.providerAccount ??= AgentProviderAccount.create(this.ctx, this.env, fn => this.withClient(fn, false),
+          () => this.runtimeAccess.exclusive(async () => { if (this.ctx.container?.running && await this.runtime.stop()) await this.leases.releaseAfterStop() }))
+        if (this.providerAccount) return this.providerAccount.fetch(request)
+        return undefined
+      },
+      passive: () => this.passiveWorkspaceRoute(request, new URL(request.url).pathname),
+    }, request)
   }
-  /** Passive reads and workspace-specific control routes do not start the runtime. */
-  private passiveWorkspaceRoute(request: Request, path: string): Promise<Response> | undefined {
-    if (path === WORKSPACE_ACCESS_MIGRATE_PATH) return this.workspaceAccess.route(request)
-    const nativeCheck = nativeCheckPassiveRoute({ request, path, store: this.store, checks: this.workspaceChecks,
-      dispatcher: this.checkDispatcher, revoke: () => revokeOperatorNativeCheckGrant(request, this.store, task => this.admissions.withLock(task)) })
-    if (nativeCheck) return nativeCheck
-    if (path === "/workspace/preflight") return this.workspacePreflight(request)
-    if (["/workspace/profile", "/workspace/discard"].includes(path)) return this.workspaceLifecycle.fetch(request)
-    if (path === "/workspace/repository") return this.workspaceRepository(request)
-    if (isAutomationControl(request.method, path)) return this.automations.fetch(request)
-    if (isGitHubReviewRead(request, path)) return this.githubReviews.fetch(request, path)
-    if (path === "/workspace/publish") return this.workspacePublish(request)
-    if (path === "/providers/repair") return this.providerRepair.fetch(request)
-    return undefined
+
+  private workspaceRoutes(request: Request, path: string) {
+    return {
+      preflight: () => this.workspacePreflight(request),
+      workspace: () => this.workspaceLifecycle.fetch(request),
+      repository: () => this.workspaceRepository(request),
+      automation: () => this.automations.fetch(request),
+      github: () => this.githubReviews.fetch(request, path),
+      repair: () => this.providerRepair.fetch(request),
+    }
+  }
+
+  private passiveWorkspaceRoute(request: Request, path: string) {
+    return dispatch(effects("passive", path), {
+      ...this.workspaceRoutes(request, path),
+      feedback: () => this.key === HARNESS_FEEDBACK_INTAKE_KEY ? receiveHarnessFeedback(request, this.ctx.storage, this.env) : undefined,
+      checkpoint: () => this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() =>
+        this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""))))),
+      access: () => this.workspaceAccess.route(request),
+      native: () => nativeCheckPassiveRoute({ request, path, store: this.store, checks: this.workspaceChecks,
+        dispatcher: this.checkDispatcher, revoke: () => revokeOperatorNativeCheckGrant(request, this.store, task => this.admissions.withLock(task)) }),
+      publish: () => this.workspacePublish(request),
+      read: async () => {
+        const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, storage: this.ctx.storage, deadline: state => storedTurnDeadline(this.ctx.storage, state), turnCheckObservation: id => this.checkDispatcher.turnObservation(id, this.nativeUsage), ...this.controlPlane.questionHandlers(request),
+          recent: () => recentProjection(request, this.key, this.store, this.ctx.storage), cancel: (id, caller) => cancelTurn(this.deliveryControls, id, { storage: this.ctx.storage, caller }),
+          continue: (id, key) => continueTurn(this.store, this.scheduler, id, key) })
+        if (passive) return passive
+        return ordered(entryPlans.unhandled, {
+          migrate: () => this.scheduler.captureLegacyAlarmMigration(false),
+          lifecycle: () => this.lifecycle.fetch(request),
+        })
+      },
+    }, request, path)
   }
   async onRequest(request: Request): Promise<Response> {
-    const identityError = this.acceptForwardedIdentity(request) ?? await captureCredentialConsentSession(this.env, this.key ?? this.ctx.id.name, request, this.ctx.storage)
-    if (identityError) return identityError
-    try {
-      return await (this.workspaceAccess.route(request) ?? this.routeRequest(request))
-    } catch (error) {
-      if (error instanceof WorkspaceRepositoryConflictError) {
-        return Response.json({ error: "workspace repository conflicts with the selected task; use a new conversation", code: "WORKSPACE_REPOSITORY_CONFLICT" }, { status: 409 })
-      }
-      if (error instanceof IdleClosePendingError) {
-        return Response.json({ error: "container close is pending; retry after stop recovery", retryable: true }, { status: 503 })
-      }
-      throw error
-    }
+    return dispatch(entryPlans.request, {
+      identity: () => this.acceptForwardedIdentity(request),
+      protected: async () => {
+        const consentError = await captureCredentialConsentSession(this.env, this.key ?? this.ctx.id.name, request, this.ctx.storage)
+        if (consentError) return consentError
+        try {
+          return await dispatch(entryPlans.protected, {
+            access: () => this.workspaceAccess.route(request),
+            active: () => this.routeRequest(request),
+          }, request)
+        } catch (error) {
+          if (error instanceof WorkspaceRepositoryConflictError) return respond("conflict")
+          if (error instanceof IdleClosePendingError) return respond("closing")
+          throw error
+        }
+      },
+    }, request)
   }
   private async routeRequest(request: Request): Promise<Response> {
     const url = new URL(request.url)
-    if (isIssueWorkPath(url.pathname)) return handleIssueWork(request, this.feedbackPorts())
-    if (isGitHubReviewPath(url.pathname)) return this.githubReviews.fetch(request, url.pathname)
-    if (url.pathname === "/workspace/preflight") return this.workspacePreflight(request)
-    if (url.pathname === "/workspace/profile" || url.pathname === "/workspace/discard") return this.workspaceLifecycle.fetch(request)
-    if (url.pathname === "/workspace/repository") return this.workspaceRepository(request)
-    if (url.pathname === "/workspace/sync") return this.workspaceSync.fetch(request)
-    if (url.pathname === "/workspace/automation" || url.pathname === "/workspace/automation/run") return this.automations.fetch(request)
-    if (url.pathname === "/providers/repair") return this.providerRepair.fetch(request)
-    if (url.pathname === WORKSPACE_REVIEW_RESTORE_PATH) return restoreWorkspaceReview(request, {
-      store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher,
-      admission: task => this.admissions.withLock(task), busy: () => this.workspaceSyncBlocked(), prepare: () => this.runtimeAccess.useReady(() => Promise.resolve()) })
-    if (url.pathname === "/message") return this.messagePipeline.handle((await request.json()) as MessageRequest, request)
-    if (url.pathname === "/message/replay") return this.messagePipeline.replay((await request.json()) as MessageRequest)
-    if (url.pathname === "/slack") {
-      const input = await request.json() as SlackEventRequest
-      if (await this.workspaceLifecycle.hasPending() && !/^\s*(?:<@[^>]+>\s*)?!workspace(?:\s|$)/i.test(input.event.text ?? "")) {
-        if (input.event.channel) await this.slackAdapter.postChunked(input.event.channel, "Workspace cleanup is pending. Use !workspace to inspect or resume the same discard; no message was queued.", input.replyTs).catch(() => {})
-        return Response.json({ error: "workspace maintenance pending", code: "WORKSPACE_DISCARD_PENDING" }, { status: 409 })
-      }
-      if (await this.providerRepair.hasPending()) {
-        if (input.event.channel) await this.slackAdapter.postChunked(input.event.channel, "Provider credential repair is pending. No message was queued; an operator must finish the same repair first.", input.replyTs).catch(() => {})
-        return Response.json({ error: "provider repair pending", code: "PROVIDER_REPAIR_PENDING" }, { status: 409 })
-      }
-      return this.slackAdapter.onEvent(input)
+    const path = url.pathname
+    const plan = effects("active", path)
+    // Preserve the branch restriction for tools added since the compiled route table.
+    if (plan[0] === "missing" && isAgentToolPath(path)) {
+      const ports = this.feedbackPorts()
+      if (isBranchConversation(ports.key)) return Response.json({ error: "branch_agent_tools_disabled" }, { status: 403 })
+      return handleAgentTool(request, path, ports.agent)
     }
-    if (url.pathname === "/permission") return this.controlPlane.onPermission((await request.json()) as PermissionRequest, undefined, approvalContextFromRequest(request))
-    if (url.pathname === "/form" && request.method === "POST") return this.controlPlane.onSlackForm((await request.json()) as SlackFormRequest)
-    if (url.pathname === "/events") return this.serializeEvent(() => this.eventStream.open(request))
-    if (url.pathname === "/context") return this.onContext()
-    if (url.pathname === "/accounting/cutover" && request.method === "GET") return this.accountingCutover.preview()
-    if (url.pathname === "/accounting/cutover" && request.method === "POST") {
-      const parsed = await jsonBody(request)
-      if (parsed instanceof Response) return parsed
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
-        typeof (parsed as Record<string, unknown>).expectedPlanID !== "string" ||
-        !/^[a-f0-9]{64}$/.test((parsed as Record<string, string>).expectedPlanID)) {
-        return Response.json({ error: "expectedPlanID must be a SHA-256 plan id" }, { status: 400 })
-      }
-      return this.accountingCutover.apply((parsed as { expectedPlanID: string }).expectedPlanID)
-    }
-    if (url.pathname === "/accounting/reconciliation" && request.method === "GET") {
-      const kind = url.searchParams.get("kind")
-      if (kind !== "observed_actual" && kind !== "acknowledged_unknown") return Response.json({ error: "kind must be observed_actual or acknowledged_unknown" }, { status: 400 })
-      return this.reconciliation.preview(kind)
-    }
-    if (url.pathname === "/accounting/reconciliation" && request.method === "POST") {
-      const body = await jsonBody(request)
-      if (body instanceof Response) return body
-      const parsed = parseOperatorReconciliationProposal(body)
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      return this.reconciliation.apply(parsed.value)
-    }
-    if (url.pathname === "/runtime/upgrade" && request.method === "GET") return this.runtimeUpgrades.preview()
-    if (url.pathname === "/runtime/upgrade" && request.method === "POST") {
-      const body = await jsonBody(request)
-      if (body instanceof Response) return body
-      if (!isRecord(body) || Object.keys(body).length !== 1 ||
-        typeof body.expectedPlanID !== "string" || !/^[a-f0-9]{64}$/.test(body.expectedPlanID)) {
-        return Response.json({ error: "expectedPlanID must be a SHA-256 plan id" }, { status: 400 })
-      }
-      return this.runtimeUpgrades.apply(body.expectedPlanID)
-    }
-    if (url.pathname === "/recovery" && request.method === "GET") return this.recoveryActions.inspect()
-    if (url.pathname === "/recovery" && request.method === "POST") {
-      const parsed = await jsonBody(request)
-      if (parsed instanceof Response) return parsed
-      const recovery = recoveryRequest(parsed)
-      if (!recovery) return Response.json({ error: "action and SHA-256 expectedSnapshotID are required" }, { status: 400 })
-      return this.recoveryActions.act(recovery.action, recovery.expectedSnapshotID)
-    }
-    if (url.pathname === "/state") return Response.json({ ...withoutCreators(await this.store.get()), turnObservation: await turnObservation(this.store, this.ctx.storage), stop: await readStopObservation(this.ctx.storage, this.store) })
-    if (url.pathname === "/health") return Response.json({ ok: true })
-    if (url.pathname === "/provider-credentials") return this.providerOnboarding.providerCredentials(request)
-    if (url.pathname === "/provider-status") return this.providerOnboarding.providerStatus(request)
-    if (url.pathname.startsWith("/onboarding")) return this.providerOnboarding.onboarding(url.pathname, request)
-    if (url.pathname === "/reset" && request.method === "POST") return this.onReset()
-    if (url.pathname === "/recycle" && request.method === "POST") return this.onRecycle(url.searchParams.get("restart") === "1")
-    if (url.pathname === "/debug" && request.method === "GET") {
-      return Response.json({
+    return dispatch(plan, {
+      ...this.workspaceRoutes(request, path),
+      ...this.debugRoutes(),
+      issue: () => handleIssueWork(request, this.feedbackPorts()),
+      sync: () => this.workspaceSync.fetch(request),
+      restore: () => restoreWorkspaceReview(request, {
+        store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher,
+        admission: task => this.admissions.withLock(task), busy: () => this.workspaceSyncBlocked(), prepare: () => this.runtimeAccess.useReady(() => Promise.resolve()) }),
+      message: async () => this.messagePipeline.handle((await request.json()) as MessageRequest, request),
+      replay: async () => this.messagePipeline.replay((await request.json()) as MessageRequest),
+      slack: () => slackRequest(request, { workspacePending: () => this.workspaceLifecycle.hasPending(),
+        repairPending: () => this.providerRepair.hasPending(), adapter: () => this.slackAdapter }),
+      permission: async () => this.controlPlane.onPermission((await request.json()) as PermissionRequest, undefined, approvalContextFromRequest(request)),
+      form: async () => this.controlPlane.onSlackForm((await request.json()) as SlackFormRequest),
+      events: () => this.serializeEvent(() => this.eventStream.open(request)),
+      context: () => this.onContext(),
+      cutoverPreview: () => this.accountingCutover.preview(),
+      cutover: () => operatorRequest(request, body => applyPlan("cutover", body, plan => this.accountingCutover.apply(plan.expectedPlanID))),
+      kind: () => previewKind(url, kind => this.reconciliation.preview(kind)),
+      reconcile: () => operatorRequest(request, body => reconcile(body, value => this.reconciliation.apply(value))),
+      upgradePreview: () => this.runtimeUpgrades.preview(),
+      upgrade: () => operatorRequest(request, body => applyPlan("upgrade", body, plan => this.runtimeUpgrades.apply(plan.expectedPlanID))),
+      inspect: () => this.recoveryActions.inspect(),
+      recover: () => operatorRequest(request, body => recover(body, (action, id) => this.recoveryActions.act(action, id))),
+      credentials: () => this.providerOnboarding.providerCredentials(request),
+      providerStatus: () => this.providerOnboarding.providerStatus(request),
+      onboarding: () => this.providerOnboarding.onboarding(path, request),
+      reset: () => this.onReset(),
+      restart: () => this.onRecycle(gate("restart", url.searchParams.get("restart") === "1") === "restartNow"),
+      delete: () => this.onDelete(),
+    }, request, path)
+  }
+
+  private debugRoutes() {
+    return {
+      state: async () => Response.json({ ...withoutCreators(await this.store.get()), turnObservation: await turnObservation(this.store, this.ctx.storage), stop: await readStopObservation(this.ctx.storage, this.store) }),
+      debug: async () => Response.json({
         turnObservation: await turnObservation(this.store, this.ctx.storage),
         stop: await readStopObservation(this.ctx.storage, this.store),
         streamState: this.turnExecution.currentStreamState,
@@ -797,43 +779,36 @@ export class Conversation extends DurableObject<Env> {
         snapshot: Boolean(await this.images.snapshotHandle()),
         events: Object.fromEntries(this.turnExecution.observedEvents),
         memoryShadow: await this.memoryShadow.list(),
-      })
+      }),
+      session: async () => {
+        const state = await this.store.get()
+        const action = gate("session", Boolean(state.sessionID))
+        if (action !== "messages") return respond(action)
+        const messages = await this.host.use(client => client.session.context({ sessionID: state.sessionID as string }))
+          .catch(error => ({ error: errorMessage(error) }))
+        return Response.json({ messages })
+      },
+      debugProviders: () => this.providerOnboarding.debugProviders(),
+      snapshot: async () => {
+        const existing = await this.ctx.storage.get<ContainerSnapshot>("snapshot")
+        return ordered(effects("snapshot", undefined, undefined, Boolean(existing)), {
+          invalidate: () => this.ctx.storage.put("snapshot", { id: "invalid-snapshot", size: 0 }),
+        })
+      },
     }
-    if (url.pathname === "/debug/messages" && request.method === "GET") {
-      const state = await this.store.get()
-      if (!state.sessionID) return Response.json({ messages: [] })
-      const messages = await this.host.use((client) =>
-        client.session.context({ sessionID: state.sessionID as string }),
-      ).catch((error) => ({ error: errorMessage(error) }))
-      return Response.json({ messages })
-    }
-    if (url.pathname === "/debug/providers" && request.method === "GET") return this.providerOnboarding.debugProviders()
-    if (url.pathname === "/debug/snapshot/invalidate" && request.method === "POST") {
-      // Ops/test seam: poison the handle so the next start falls back to image + R2.
-      const existing = await this.ctx.storage.get<ContainerSnapshot>("snapshot")
-      if (!existing) return Response.json({ ok: false, error: "no snapshot" }, { status: 404 })
-      await this.ctx.storage.put("snapshot", { id: "invalid-snapshot", size: 0 })
-      return Response.json({ ok: true })
-    }
-    if (url.pathname === "/delete" && request.method === "DELETE") return this.onDelete()
-    return new Response("not found", { status: 404 })
   }
   private acceptForwardedIdentity(request: Request): Response | undefined {
     const forwardedKey = request.headers.get("x-conversation-key") ?? undefined
-    const canonicalKey = this.ctx.id.name
-    if ((canonicalKey && forwardedKey && forwardedKey !== canonicalKey) ||
-      (this.key && forwardedKey && forwardedKey !== this.key)) {
-      return Response.json({ error: "conversation identity mismatch" }, { status: 400 })
-    }
-    if (!this.key && forwardedKey) this.key = forwardedKey
+    const step = identity(forwardedKey, this.ctx.id.name, () => this.key)
+    if (step === RouteStep.Mismatch) return respond("identityMismatch")
+    if (step === RouteStep.Bind) this.key = forwardedKey
     return undefined
   }
   private workspaceRepository(request: Request): Promise<Response> {
     return workspaceRepositoryRoute(request, {
       store: this.store, storage: this.ctx.storage, settings: () => this.settings(), rollout: { env: this.env, key: this.key },
       withLock: (task) => this.admissions.withLock(task), exclusive: (task) => this.runtimeAccess.exclusive(task),
-      runtimeBusy: async () => Boolean(this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active ||
-        this.runtime.ready || this.runtime.generation || this.ctx.container?.running || await this.runtimeUpgrades.hasPending()),
+      runtimeBusy: () => this.runtimeBusy(Wake.RepositoryBusy),
     })
   }
   /** Push the bound branch and open a draft pull request; never during a turn. */
@@ -862,9 +837,18 @@ export class Conversation extends DurableObject<Env> {
       adoptLeaseIfNeeded: () => this.scheduleLeaseAdoptionIfNeeded(),
       work: {
         turnObserve: async payload => await this.quota.pendingStop() ? { rescheduleAt: Date.now() + 30_000 } : this.turnObserver.run(payload),
-        admissionRetry: (payload) => this.processAdmissionRetry(payload),
-        checkpointRetry: (payload) => this.processCheckpointRetry(payload),
-        recoveryWake: (payload) => this.processRecoveryWake(payload),
+        ...retryWork({
+          store: this.store,
+          current: payload => this.scheduler.isCurrent(payload),
+          upgrade: () => this.runtimeUpgrades.hasPending(),
+          busy: step => this.wakeBusy(step),
+          drain: () => this.admissions.drainQueue(),
+          retry: () => this.recoveryActions.runAction(() => this.checkpoints.retry()),
+        }),
+        recoveryWake: (payload) => processRecoveryWake({
+          store: this.store, scheduler: this.scheduler, runtimeUpgrades: this.runtimeUpgrades,
+          storage: this.ctx.storage, busy: () => this.wakeBusy(Wake.WakeRecovery), pollMs: POLL_MS,
+        }, payload),
         leaseRenew: (payload) => this.processLeaseRenew(payload),
         idleClose: (payload) => this.idleClose.run(payload),
         checkNotify: () => this.checkDispatcher.notify(),
@@ -890,15 +874,14 @@ export class Conversation extends DurableObject<Env> {
   }
   private async workspaceSyncBlocked(): Promise<boolean> {
     const state = await this.store.get()
-    if ((state.phase ?? "idle") !== "idle" || state.queue?.length || state.budgetReservation || state.settlementError) return true
-    if (this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active) return true
-    return (await Promise.all([this.runtimeUpgrades.hasPending(), this.providerRepair.hasPending(),
-      this.workspaceLifecycle.hasPending()])).some(Boolean)
+    if (syncBlocked(state, () => this.wakeBusy(Wake.RetryAdmission))) return true
+    return pendingSync(await Promise.all([this.runtimeUpgrades.hasPending(), this.providerRepair.hasPending(),
+      this.workspaceLifecycle.hasPending()]))
   }
   private workspacePreflight(request: Request): Promise<Response> {
     return workspacePreflightRoute(request, {
-      warm: () => Boolean(this.runtime.ready && this.runtime.generation),
-      running: () => Boolean(this.transport || this.env.CONTAINER_URL || this.ctx.container?.running === true),
+      warm: () => warmGeneration(() => this.runtime),
+      running: () => this.runtimeRunning(),
       controlToken: () => this.controlPlane.cachedToken,
       control: token => this.runtime.warmControlPort(token),
       useWarm: task => this.runtimeAccess.useWarm(task), feedback: () => feedbackPreflightCapability(this.env, this.key ?? this.ctx.id.name),
@@ -971,52 +954,50 @@ export class Conversation extends DurableObject<Env> {
   /** Caller holds admission. Publication runs after safety/accounting preflight,
    * before any stop/archive deletion. A frozen retry needs no runtime startup. */
   private async cleanupWorkspaceOwned(operation: "reset" | "delete", beforeCleanup: () => Promise<void>, resume: boolean): Promise<Response> {
-    if (await this.runtimeUpgrades.hasPending()) return Response.json({ error: "runtime upgrade is pending" }, { status: 409 })
-    if (await this.githubReviews.hasUnresolved()) return Response.json({ error: "GitHub review accounting is unresolved", code: "GITHUB_REVIEW_ACCOUNTING_UNRESOLVED" }, { status: 409 })
+    const upgrade = cleanupRefusal("cleanupUpgrade", Boolean(await this.runtimeUpgrades.hasPending()))
+    if (upgrade) return upgrade
+    const review = cleanupRefusal("cleanupReview", Boolean(await this.githubReviews.hasUnresolved()))
+    if (review) return review
     const blocked = await this.blockLifecycleDuringActiveTurn()
     if (blocked) return blocked
-    if (!await this.turnExecution.stopStream()) return Response.json({ ok: false, error: "runtime stream did not drain; state was kept" }, { status: 503 })
+    const drain = cleanupRefusal("cleanupDrain", Boolean(await this.turnExecution.stopStream()))
+    if (drain) return drain
     return this.withUsageLifecycle(async () => {
       const blocked = await this.blockLifecycleDuringActiveTurn()
       if (blocked) return blocked
       await beforeCleanup()
       await this.githubReviews.retireIfIdle()
-      if (!(await this.runtime.stop())) return Response.json({ ok: false, error: "container stop was not confirmed; state was kept" }, { status: 503 })
-      if (!(await this.leases.releaseAfterStop())) return Response.json({ ok: false, error: "container lease release is pending; state was kept" }, { status: 503 })
-      await this.checkpoints.deleteAll()
-      await this.workspaceChecks.clear()
-      await this.checkDispatcher.clear()
-      await this.providerRepair.clear()
-      await Promise.all([this.finalReplies.clear(), this.workspaceAccess.clear()])
-      await this.workspaceSync.clear()
-      await this.automations.clear()
-      await this.scheduler.reset()
-      this.controlPlane.clearCache()
-      this.readiness.resetProviderSync()
-      if (operation === "delete") logEvent("conversation.deleted")
-      return Response.json({ ok: true })
+      const stop = cleanupRefusal("cleanupStop", Boolean(await this.runtime.stop()))
+      if (stop) return stop
+      const release = cleanupRefusal("cleanupRelease", Boolean(await this.leases.releaseAfterStop()))
+      if (release) return release
+      return ordered(entryPlans.cleanupRemove, {
+        archives: () => this.checkpoints.deleteAll(),
+        checks: () => this.workspaceChecks.clear(),
+        dispatcher: () => this.checkDispatcher.clear(),
+        repair: () => this.providerRepair.clear(),
+        repliesAndAccess: async () => { await Promise.all([this.finalReplies.clear(), this.workspaceAccess.clear()]) },
+        sync: async () => { await this.workspaceSync.clear() },
+        automation: () => this.automations.clear(),
+        scheduler: () => this.scheduler.reset(),
+        finish: async () => {
+          this.controlPlane.clearCache()
+          this.readiness.resetProviderSync()
+          if (operation === "delete") logEvent("conversation.deleted")
+          return respond("ok")
+        },
+      })
     }, resume)
   }
 
   /** Do not destroy state or archives while a turn or owned hold is unresolved. */
   private async blockLifecycleDuringActiveTurn(): Promise<Response | undefined> {
-    if (!this.workspaceLifecycle.cleanupActive && await this.workspaceLifecycle.hasPending()) return Response.json({ error: "workspace cleanup pending", code: "WORKSPACE_DISCARD_PENDING" }, { status: 409 })
-    if (await this.finalReplies.hasPending()) return Response.json({ error: "final reply delivery is pending", code: "FINAL_REPLY_PENDING" }, { status: 409 })
-    if (await this.providerRepair.hasPending()) return Response.json({ error: "provider repair pending", code: "PROVIDER_REPAIR_PENDING" }, { status: 409 })
-    if (await this.checkDispatcher.hasUnresolved()) return Response.json({ error: "workspace check execution or delivery is unresolved; reconcile the collector before reset/delete", code: "CHECK_EXECUTION_UNRESOLVED" }, { status: 409 })
-    if (await this.ctx.storage.get<boolean>("lifecycleJobsSealed")) {
-      return Response.json({ ok: false, error: "lifecycle jobs are sealed; inspect recovery and retry before cleanup" }, { status: 409 })
-    }
-    const state = await this.store.get()
-    const phase = state.phase ?? "idle"
-    const active = phase === "admitting" || phase === "running" || phase === "settling" || phase === "queued" || Boolean(state.queue?.length)
-    if (Object.keys(state.pending).length || state.budgetReservation || active || this.recoveryActions.active || this.scheduler.activeCount > 0 || state.checkpointPending) {
-      return Response.json(
-        { ok: false, error: "conversation has unresolved work; wait for it to settle before reset or delete" },
-        { status: 409 },
-      )
-    }
-    return undefined
+    return cleanupRefusal("cleanupWorkspace", !this.workspaceLifecycle.cleanupActive && await this.workspaceLifecycle.hasPending())
+      ?? cleanupRefusal("cleanupReply", await this.finalReplies.hasPending())
+      ?? cleanupRefusal("cleanupRepair", await this.providerRepair.hasPending())
+      ?? cleanupRefusal("cleanupCheck", await this.checkDispatcher.hasUnresolved())
+      ?? cleanupRefusal("cleanupSealed", Boolean(await this.ctx.storage.get<boolean>("lifecycleJobsSealed")))
+      ?? cleanupWork(await this.store.get(), () => this.recoveryActions.active, () => this.scheduler.activeCount)
   }
 
   /** Keep the usage queue locked through cleanup so a late replay cannot resurrect state. */
@@ -1065,12 +1046,10 @@ export class Conversation extends DurableObject<Env> {
   /** Start the container, preferring a snapshot when one is available. */
   private async startContainer(): Promise<boolean> {
     const container = this.ctx.container
-    if (!container) throw new Error("no container bound")
-    const imageBinding = await this.ctx.storage.get<unknown>("containerImageVariant")
-    if (imageBinding !== undefined && imageBinding !== "evented") {
-      throw new Error("unknown container image binding; refusing to fall back")
-    }
-    if (imageBinding === "evented") this.runtime.bindImage("evented")
+    if (!hasContainer(container)) throw new Error("no container bound")
+    const binding = imageBinding(await this.ctx.storage.get<unknown>("containerImageVariant"))
+    if (binding === Step.Refuse) throw new Error("unknown container image binding; refusing to fall back")
+    if (binding === Step.Bind) this.runtime.bindImage("evented")
     // Resolve and durably bind the selected image before token creation or
     // lease acquisition. A canary capacity retry then reuses this binding.
     await this.images.prepareContainerImageVariant(container)
@@ -1080,7 +1059,7 @@ export class Conversation extends DurableObject<Env> {
     try {
       return await this.startBoundContainer(container)
     } catch (error) {
-      if (await this.runtime.stop()) await this.leases.releaseAfterStop()
+      if (releaseStopped(await this.runtime.stop())) await this.leases.releaseAfterStop()
       throw error
     }
   }
@@ -1093,14 +1072,14 @@ export class Conversation extends DurableObject<Env> {
   /** Diagnostics: the raw OpenCode message context for this conversation. */
   private async onContext(): Promise<Response> {
     const state = await this.store.get()
-    if (!state.sessionID) return Response.json({ error: "no session" }, { status: 404 })
+    if (boundary(RouteStep.Session, Boolean(state.sessionID)) === RouteStep.NoSession) return respond("noSession")
     try {
       const messages = await this.host.use((client) =>
         client.session.context({ sessionID: state.sessionID as string }),
       )
       return Response.json({ sessionID: state.sessionID, messages })
     } catch (err) {
-      return Response.json({ error: errorMessage(err) }, { status: 502 })
+      return Response.json({ error: errorMessage(err) }, { status: reply("contextFailed").status })
     }
   }
 
@@ -1112,14 +1091,14 @@ export class Conversation extends DurableObject<Env> {
   }
   /** Emit to SSE and, when the conversation has a Slack target, post there too. */
   private async deliver(event: ConversationEvent, options: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean } = {}): Promise<void> {
-    const turnID = options.slackOwner ? event.turnID : event.turnID ?? (await this.store.get()).turnID
-    const stamped = turnID ? { ...event, turnID } : event
+    let turnID = event.turnID
+    if (!options.slackOwner && boundary(RouteStep.MissingTurn, turnID === undefined || turnID === null) === RouteStep.ReadTurn) turnID = (await this.store.get()).turnID
+    const stamped = boundary(RouteStep.Turn, Boolean(turnID)) === RouteStep.Stamp ? { ...event, turnID } : event
     await this.serializeEvent(async () => {
       const seq = await this.store.appendEvent(stamped)
       await this.eventStream.publish(stamped, seq)
     })
-    if (options.slack === false) return
-    await this.slackAdapter.deliverToSlack(stamped, options.slackOwner)
+    if (boundary(RouteStep.SlackDisabled, options.slack === false) === RouteStep.Slack) await this.slackAdapter.deliverToSlack(stamped, options.slackOwner)
   }
 
   /** Keep storage errors and authorization failures private to the host.
@@ -1182,69 +1161,26 @@ export class Conversation extends DurableObject<Env> {
     }, error, observed, epoch))
   }
 
-  private async processAdmissionRetry(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
-    if (!(await this.scheduler.isCurrent(payload)) || await this.runtimeUpgrades.hasPending()) return undefined
-    const state = await this.store.get()
-    if (payload.queueID) {
-      if (!state.queue?.[0] || state.queue?.[0].id !== payload.queueID) return undefined
-      const due = state.queue?.[0].nextAttemptAt ?? 0
-      if (Date.now() < due) return { rescheduleAt: due }
-      if (this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active) return { rescheduleAt: Date.now() + POLL_MS }
-      await this.admissions.drainQueue()
-      const after = await this.store.get()
-      if (!after.queue?.[0] || after.queue?.[0].id !== payload.queueID) return undefined
-      return { rescheduleAt: Math.max(after.queue[0].nextAttemptAt ?? 0, Date.now() + queueRetryDelay(after, POLL_MS)) }
-    }
-    return undefined
+  private runtimeRunning(url: () => boolean = () => Boolean(this.env.CONTAINER_URL)) {
+    return runtimeRunning(() => Boolean(this.transport), url, () => this.ctx.container?.running)
   }
 
-  private async processCheckpointRetry(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
-    if (!(await this.scheduler.isCurrent(payload)) || await this.runtimeUpgrades.hasPending()) return undefined
-    const state = await this.store.get()
-    if (!state.checkpointPending) return undefined
-    const due = state.checkpointRetryAt ?? Date.now() + CHECKPOINT_RETRY_MS
-    if (!state.checkpointRetryAt) await this.store.patch({ checkpointRetryAt: due })
-    if (Date.now() < due) return { rescheduleAt: due }
-    if ((state.phase ?? "idle") !== "idle" || this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active) {
-      return { rescheduleAt: Date.now() + POLL_MS }
-    }
-    await this.recoveryActions.runAction(() => this.checkpoints.retry())
-    return undefined
+  private runtimeBusy(probe: RuntimeProbe) {
+    return runtimeBusy(probe, {
+      activity: () => this.wakeBusy(Wake.RetryAdmission),
+      onboarding: () => this.providerOnboarding.activeOperations > 0,
+      idleJobs: () => this.scheduler.hasActiveOtherThan("container:idle", "workspace:sync"),
+      jobs: () => this.scheduler.activeCount > 0,
+      ready: () => Boolean(this.runtime.ready),
+      generation: () => Boolean(this.runtime.generation),
+      running: () => Boolean(this.ctx.container?.running),
+      upgrade: () => this.runtimeUpgrades.hasPending(),
+      repair: () => this.providerRepair.hasPending(),
+    })
   }
 
-  private async processRecoveryWake(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
-    if (!(await this.scheduler.isCurrent(payload)) || await this.runtimeUpgrades.hasPending()) return undefined
-    const state = await this.store.get()
-    if (payload.reason === "stale-admission-recovery") {
-      if ((state.phase ?? "idle") !== "admitting" || state.budgetReservation?.dispatched ||
-        (payload.admissionID && state.admissionID !== payload.admissionID)) return undefined
-      if (this.recoveryActions.active || this.admissions.active || this.turnExecution.isPumping) return { rescheduleAt: Date.now() + POLL_MS }
-      if (staleAction(state, Date.now(), false) !== "admission") return undefined
-      const queueID = state.queue?.[0]?.id
-      const retryAt = state.queue?.[0] ? Math.max(state.queue?.[0].nextAttemptAt ?? 0, Date.now()) : undefined
-      await this.ctx.storage.transaction(async () => {
-        const current = await this.store.get()
-        if ((current.phase ?? "idle") !== "admitting" || current.budgetReservation?.dispatched ||
-          (payload.admissionID && current.admissionID !== payload.admissionID)) return
-        await this.store.patch({
-          admissionID: undefined,
-          admissionStartedAt: undefined,
-          phase: current.queue?.[0] ? "queued" : "idle",
-        })
-        if (current.queue?.[0] && queueID && retryAt !== undefined) await this.scheduler.schedule("admission:retry", retryAt, {
-          queueID,
-          reason: "queued-after-stale-admission",
-        })
-      })
-      logEvent("admission.stale")
-      return undefined
-    }
-    const reservation = state.budgetReservation
-    if (!reservation?.dispatched || reservation.reservationID !== payload.reservationID ||
-      reservation.date !== payload.reservationDate) return undefined
-    if (this.recoveryActions.active || this.admissions.active || this.turnExecution.isPumping) return { rescheduleAt: Date.now() + POLL_MS }
-    await this.scheduler.restoreDispatchedObservation(payload)
-    return undefined
+  private wakeBusy(step: Wake) {
+    return busy(step, () => this.admissions.active, () => this.turnExecution.isPumping, () => this.recoveryActions.active)
   }
 
   private async processLeaseRenew(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
@@ -1272,24 +1208,24 @@ export class Conversation extends DurableObject<Env> {
       this.consecutiveFailures = 0
       return result
     } catch (error) {
-      if ([AccountingPolicyError, IdleClosePendingError, WorkspaceRepositoryConflictError, ProviderRepairError, WorkspaceMaintenanceError, QuotaStopPendingError].some(type => error instanceof type)) throw error
-      guardClientRecovery(error, used, poll, recoverOnRejection)
-      // A cold start that outlasts the wait is slow, not wedged; never recycle it.
-      if (error instanceof Error && error.message.includes("did not become ready")) throw error
+      if (error instanceof QuotaStopPendingError) throw error
+      if (poll) guardClientRecovery(error, used, poll, recoverOnRejection)
+      if (!countFailure(error, recoverOnRejection)) throw error
       this.consecutiveFailures++
-      // Two consecutive failures: assume the container is wedged and recycle it.
-      const recycle = this.consecutiveFailures >= 2
+      const recycle = recycleClient(this.consecutiveFailures)
       if (recycle) {
         this.consecutiveFailures = 0
         void this.count("container.recycled")
         logEvent("container.recycled")
       }
-      if (used) {
+      if (decide(Step.Borrowed, Boolean(used)) === Step.Port) {
         await this.runtimeAccess.exclusive(async () => {
-          // Never recycle a replacement prepared after this borrow ended.
-          if (this.runtime.apiPort !== used!.port || this.runtime.generation !== used!.generation) return
+          // A newer prepare may have replaced this generation after the read
+          // borrow ended. Never invalidate or destroy that newer runtime.
+          const step = decide(Step.Port, this.runtime.apiPort === used!.port)
+          if (step !== Step.Generation || decide(step, this.runtime.generation === used!.generation) !== Step.Invalidate) return
           this.runtime.invalidate()
-          if (recycle && await this.runtime.stop()) await this.leases.releaseAfterStop()
+          if (decide(Step.Recycle, recycle) === Step.Stop && releaseStopped(await this.runtime.stop())) await this.leases.releaseAfterStop()
         })
       }
       throw error
@@ -1298,12 +1234,13 @@ export class Conversation extends DurableObject<Env> {
 
   /** Prepare the runtime without acquiring a second RuntimeAccess borrow. */
   private async ensureReadyOwned(): Promise<ContainerPort> {
-    if (!this.key) throw new Error("conversation identity unavailable; runtime preparation is blocked")
-    if (await this.workspaceLifecycle.hasPending()) throw new WorkspaceMaintenanceError()
-    if (!this.providerRepair.active && await this.providerRepair.hasPending()) throw new ProviderRepairError("PROVIDER_REPAIR_PENDING")
+    if (decide(Step.Identity, Boolean(this.key)) === Step.Refuse) throw new Error("conversation identity unavailable; runtime preparation is blocked")
+    if (decide(Step.PendingMaintenance, Boolean(await this.workspaceLifecycle.hasPending())) === Step.Maintenance) throw new WorkspaceMaintenanceError()
+    const step = decide(Step.Active, Boolean(this.providerRepair.active))
+    if (step === Step.PendingRepair && decide(step, Boolean(await this.providerRepair.hasPending())) === Step.Repair) throw new ProviderRepairError("PROVIDER_REPAIR_PENDING")
     await this.idleClose.beforePrepareOwned()
     const port = await this.runtime.ensureReady(() => this.readiness.prepare())
-    if (!this.providerRepair.active) await this.providerRepair.verifyPrepared(port)
+    if (decide(Step.PreparedActive, Boolean(this.providerRepair.active)) === Step.Verify) await this.providerRepair.verifyPrepared(port)
     await this.workspaceSync.arm().catch(() => {})
     return port
   }
@@ -1311,14 +1248,5 @@ export class Conversation extends DurableObject<Env> {
   /** Start the container, restore the checkpoint on first boot, start OpenCode. */
   private ensureReady(): Promise<ContainerPort> {
     return this.runtimeAccess.prepare()
-  }
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message
-  try {
-    return JSON.stringify(err)
-  } catch {
-    return String(err)
   }
 }

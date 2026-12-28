@@ -1,0 +1,530 @@
+namespace aboiteau.backend
+
+// Pure workspace-preflight validation and projection from
+// src/workspace-preflight.ts.
+//
+// The read-only/unverified report envelope, repository/tool/project/finding/
+// suggestion/feedback validation, exact error-message precedence, field order
+// and nested value projection live here. TypeScript retains the public
+// interfaces, the Error wrapper and orchestration only.
+//
+// ABI export (UTF-8 JSON in/out; malformed UTF-8 or JSON returns -2, a
+// too-small output buffer returns -1):
+//   workspace_preflight_parse(input, out) -> JSON envelope
+//     success: {"ok":true,"error":"","value":<WorkspacePreflight>}
+//     failure: {"ok":false,"error":"<exact TypeScript message>","value":null}
+
+pub const WPF_FEEDBACK_REPORT_PATH: str = "/api/harness-feedback/report"
+pub const WPF_FEEDBACK_REPORT_VARIABLE: str = "HARNESS_FEEDBACK_REPORTERS"
+pub const WPF_FEEDBACK_RECEIPT_CREATED: str = "issue.url"
+pub const WPF_FEEDBACK_RECEIPT_UNCONFIRMED: str = "reference"
+
+pub const WPF_ERROR_RECORD: str = "invalid workspace preflight"
+pub const WPF_ERROR_STRING: str = "invalid workspace preflight string"
+pub const WPF_ERROR_CHOICE: str = "invalid workspace preflight choice"
+pub const WPF_ERROR_LIST: str = "invalid workspace preflight list"
+pub const WPF_ERROR_NAME: str = "invalid workspace preflight name"
+pub const WPF_ERROR_FEEDBACK_FALLBACK: str = "invalid workspace feedback fallback"
+pub const WPF_ERROR_FEEDBACK_OPTIN: str = "invalid workspace feedback opt-in"
+pub const WPF_ERROR_FEEDBACK_OPTIN_VARIABLE: str = "invalid workspace feedback opt-in variable"
+pub const WPF_ERROR_FEEDBACK_INCONSISTENT: str = "inconsistent workspace feedback"
+pub const WPF_ERROR_FEEDBACK_INCONSISTENT_FALLBACK: str = "inconsistent workspace feedback fallback"
+pub const WPF_ERROR_FEEDBACK_MISSING: str = "missing workspace feedback fallback"
+pub const WPF_ERROR_SUGGESTION: str = "unsafe workspace suggestion"
+pub const WPF_ERROR_UNVERIFIED: str = "workspace preflight must remain unverified and read only"
+pub const WPF_ERROR_REPOSITORY: str = "invalid workspace repository metadata"
+pub const WPF_ERROR_CODE: str = "invalid preflight code"
+pub const WPF_ERROR_STATUS: str = "inconsistent workspace preflight status"
+pub const WPF_ERROR_TOOL: str = "invalid workspace tool"
+
+// ---------------------------------------------------------------------------
+// Internal projections
+
+struct WpfFinding {
+    code: str
+    severity: str
+    message: str
+}
+
+struct WpfTool {
+    name: str
+    available: bool
+}
+
+struct WpfSuggestion {
+    purpose: str
+    argv: Vec<str>
+}
+
+struct WpfRepository {
+    kind: str
+    head: Option<str>
+    branch: Option<str>
+    dirty: Option<bool>
+}
+
+struct WpfProject {
+    packageManager: Option<str>
+    scripts: Vec<str>
+    manifests: Vec<str>
+    guidance: Vec<str>
+    dependencies: str
+}
+
+struct WpfSupervisor {
+    path: str
+    created: str
+    unconfirmed: str
+}
+
+struct WpfOptIn {
+    variable: str
+    conversationKey: str
+    missing: Vec<str>
+}
+
+struct WpfFeedback {
+    reporting: str
+    reason: str
+    supervisor: Option<WpfSupervisor>
+    optIn: Option<WpfOptIn>
+}
+
+struct WpfReport {
+    status: str
+    repository: WpfRepository
+    tools: Vec<WpfTool>
+    project: WpfProject
+    suggestions: Vec<WpfSuggestion>
+    findings: Vec<WpfFinding>
+    feedback: Option<WpfFeedback>
+}
+
+// ---------------------------------------------------------------------------
+// JSON and primitive helpers
+
+priv fn wpf_json_str(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn wpf_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn wpf_opt_str_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => wpf_json_str(text),
+        .None => "null",
+    }
+}
+
+priv fn wpf_opt_bool_json(value: Option<bool>) -> str {
+    match value {
+        .Some(flag) => wpf_bool_text(flag),
+        .None => "null",
+    }
+}
+
+priv fn wpf_str_list_json(values: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..values.len() {
+        if i > 0 { out.push(",") }
+        out.push(wpf_json_str(values[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn wpf_in_list(value: str, choices: [str]) -> bool {
+    for entry in choices {
+        if value == entry { return true }
+    }
+    false
+}
+
+priv fn wpf_has_control(text: str) -> bool {
+    for c in text.chars() {
+        if c <= 0x1F || c == 0x7F { return true }
+    }
+    false
+}
+
+priv fn wpf_record(value: Option<std.json.Value>) -> Result<std.json.Value, str> {
+    let item = match value {
+        .Some(v) => v.clone(),
+        .None => { return .Err(WPF_ERROR_RECORD.clone()) }
+    }
+    if !item.is_object() { return .Err(WPF_ERROR_RECORD.clone()) }
+    .Ok(item)
+}
+
+priv fn wpf_text(value: Option<std.json.Value>, max: u64) -> Result<str, str> {
+    match value {
+        .Some(.Str { value: text }) => {
+            if text.len() == 0 || utf16_length(text) > max || wpf_has_control(text) {
+                return .Err(WPF_ERROR_STRING.clone())
+            }
+            .Ok(text.clone())
+        },
+        _ => .Err(WPF_ERROR_STRING.clone()),
+    }
+}
+
+priv fn wpf_nullable_text(value: Option<std.json.Value>, max: u64) -> Result<Option<str>, str> {
+    match value {
+        .Some(.Null) => .Ok(.None),
+        other => match wpf_text(other, max) {
+            .Ok(text) => .Ok(.Some(text)),
+            .Err(error) => .Err(error),
+        },
+    }
+}
+
+priv fn wpf_choice(value: Option<std.json.Value>, choices: [str]) -> Result<str, str> {
+    match value {
+        .Some(.Str { value: text }) => {
+            if wpf_in_list(text, choices) { .Ok(text.clone()) } else { .Err(WPF_ERROR_CHOICE.clone()) }
+        },
+        _ => .Err(WPF_ERROR_CHOICE.clone()),
+    }
+}
+
+priv fn wpf_nullable_choice(value: Option<std.json.Value>, choices: [str]) -> Result<Option<str>, str> {
+    match value {
+        .Some(.Null) => .Ok(.None),
+        other => match wpf_choice(other, choices) {
+            .Ok(text) => .Ok(.Some(text)),
+            .Err(error) => .Err(error),
+        },
+    }
+}
+
+priv fn wpf_list(value: Option<std.json.Value>, max: u64) -> Result<Vec<std.json.Value>, str> {
+    match value {
+        .Some(.List { items }) => {
+            if items.len() > max { return .Err(WPF_ERROR_LIST.clone()) }
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Ok(out)
+        },
+        _ => .Err(WPF_ERROR_LIST.clone()),
+    }
+}
+
+priv fn wpf_string_equals(value: Option<std.json.Value>, expected: str) -> bool {
+    match value {
+        .Some(.Str { value: text }) => text == expected,
+        _ => false,
+    }
+}
+
+priv fn wpf_schema_one(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed == 1.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pattern checks matching the TypeScript RegExp sources
+
+priv fn wpf_ascii_alpha(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn wpf_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn wpf_ascii_alnum(c: u8) -> bool {
+    wpf_ascii_alpha(c) || wpf_ascii_digit(c)
+}
+
+/// /^[A-Za-z][A-Za-z0-9:_-]{0,63}$/
+priv fn wpf_script_name_text(text: str) -> bool {
+    if text.len() == 0 || text.len() > 64u64 { return false }
+    if !wpf_ascii_alpha(text.byte(0)) { return false }
+    for i in 1..text.len() {
+        let c: u8 = text.byte(i)
+        if !wpf_ascii_alnum(c) && c != ':' && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+/// /^HARNESS_FEEDBACK_[A-Z_]+$/
+priv fn wpf_feedback_variable_text(text: str) -> bool {
+    let prefix: str = "HARNESS_FEEDBACK_"
+    if !text.starts_with(prefix) { return false }
+    if text.len() <= prefix.len() { return false }
+    for i in prefix.len()..text.len() {
+        let c: u8 = text.byte(i)
+        if !(c >= 'A' && c <= 'Z') && c != '_' { return false }
+    }
+    true
+}
+
+/// /^[A-Za-z][A-Za-z0-9._-]*$/
+priv fn wpf_manifest_name_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    if !wpf_ascii_alpha(text.byte(0)) { return false }
+    for i in 1..text.len() {
+        let c: u8 = text.byte(i)
+        if !wpf_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+/// /^[A-Za-z0-9][A-Za-z0-9._/-]*$/
+priv fn wpf_branch_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    if !wpf_ascii_alnum(text.byte(0)) { return false }
+    for i in 1..text.len() {
+        let c: u8 = text.byte(i)
+        if !wpf_ascii_alnum(c) && c != '.' && c != '_' && c != '/' && c != '-' { return false }
+    }
+    true
+}
+
+/// /^[a-z][a-z0-9_]*$/
+priv fn wpf_code_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let first: u8 = text.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 1..text.len() {
+        let c: u8 = text.byte(i)
+        if !(c >= 'a' && c <= 'z') && !wpf_ascii_digit(c) && c != '_' { return false }
+    }
+    true
+}
+
+/// /^[a-z][a-z0-9-]*$/
+priv fn wpf_tool_name_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let first: u8 = text.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 1..text.len() {
+        let c: u8 = text.byte(i)
+        if !(c >= 'a' && c <= 'z') && !wpf_ascii_digit(c) && c != '-' { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Names lists (project scripts/manifests/guidance and feedback opt-in)
+
+priv fn wpf_names(value: Option<std.json.Value>, kind: i64) -> Result<Vec<str>, str> {
+    let items = match wpf_list(value, 64) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let name = match wpf_text(.Some(items[i].clone()), 80) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        let valid: bool = if kind == 0 {
+            wpf_script_name_text(name)
+        } else if kind == 1 {
+            wpf_feedback_variable_text(name)
+        } else {
+            wpf_manifest_name_text(name)
+        }
+        if !valid { return .Err(WPF_ERROR_NAME.clone()) }
+        out.push(name)
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Feedback capability validation
+
+priv fn wpf_feedback_supervisor(value: Option<std.json.Value>) -> Result<Option<WpfSupervisor>, str> {
+    match value {
+        .None => return .Ok(.None),
+        .Some(.Null) => return .Ok(.None),
+        _ => {},
+    }
+    let entry = match wpf_record(value) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let receipts = match wpf_record(json_get(entry, "receipts")) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    if !wpf_string_equals(json_get(entry, "path"), WPF_FEEDBACK_REPORT_PATH) ||
+        !wpf_string_equals(json_get(receipts, "created"), WPF_FEEDBACK_RECEIPT_CREATED) ||
+        !wpf_string_equals(json_get(receipts, "unconfirmed"), WPF_FEEDBACK_RECEIPT_UNCONFIRMED) {
+        return .Err(WPF_ERROR_FEEDBACK_FALLBACK.clone())
+    }
+    .Ok(.Some(WpfSupervisor {
+        path: WPF_FEEDBACK_REPORT_PATH.clone(),
+        created: WPF_FEEDBACK_RECEIPT_CREATED.clone(),
+        unconfirmed: WPF_FEEDBACK_RECEIPT_UNCONFIRMED.clone(),
+    }))
+}
+
+priv fn wpf_feedback_optin(value: Option<std.json.Value>) -> Result<Option<WpfOptIn>, str> {
+    match value {
+        .None => return .Ok(.None),
+        .Some(.Null) => return .Ok(.None),
+        _ => {},
+    }
+    let entry = match wpf_record(value) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    if !wpf_string_equals(json_get(entry, "variable"), WPF_FEEDBACK_REPORT_VARIABLE) {
+        return .Err(WPF_ERROR_FEEDBACK_OPTIN.clone())
+    }
+    let conversation_key = match wpf_text(json_get(entry, "conversationKey"), 256) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let missing_items = match wpf_list(json_get(entry, "missing"), 8) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let missing: Vec<str> = []
+    for i in 0..missing_items.len() {
+        let name = match wpf_text(.Some(missing_items[i].clone()), 80) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        if !wpf_feedback_variable_text(name) {
+            return .Err(WPF_ERROR_FEEDBACK_OPTIN_VARIABLE.clone())
+        }
+        missing.push(name)
+    }
+    .Ok(.Some(WpfOptIn {
+        variable: WPF_FEEDBACK_REPORT_VARIABLE.clone(),
+        conversationKey: conversation_key,
+        missing,
+    }))
+}
+
+priv fn wpf_feedback(value: Option<std.json.Value>) -> Result<Option<WpfFeedback>, str> {
+    match value {
+        .None => return .Ok(.None),
+        .Some(.Null) => return .Ok(.None),
+        _ => {},
+    }
+    let entry = match wpf_record(value) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let reporting = match wpf_choice(json_get(entry, "reporting"), ["available", "unavailable"]) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let reason = match wpf_choice(json_get(entry, "reason"), ["enabled", "not_opted_in", "configuration_incomplete"]) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    if (reporting == "available") != (reason == "enabled") {
+        return .Err(WPF_ERROR_FEEDBACK_INCONSISTENT.clone())
+    }
+    let supervisor = match wpf_feedback_supervisor(json_get(entry, "supervisor")) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let opt_in = match wpf_feedback_optin(json_get(entry, "optIn")) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let has_supervisor = match supervisor { .Some(_) => true, .None => false }
+    let has_opt_in = match opt_in { .Some(_) => true, .None => false }
+    if reporting == "available" && (has_supervisor || has_opt_in) {
+        return .Err(WPF_ERROR_FEEDBACK_INCONSISTENT_FALLBACK.clone())
+    }
+    if reporting == "unavailable" && !has_supervisor && !has_opt_in {
+        return .Err(WPF_ERROR_FEEDBACK_MISSING.clone())
+    }
+    .Ok(.Some(WpfFeedback {
+        reporting,
+        reason,
+        supervisor,
+        optIn: opt_in,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Suggestions
+
+priv fn wpf_check_suggestion(argv: Vec<str>, scripts: Vec<str>) -> bool {
+    if argv.len() != 3 { return false }
+    if argv[1] != "run" { return false }
+    let script = argv[2].clone()
+    if script.len() == 0 || !wpf_script_name_text(script) { return false }
+    scripts.contains(script)
+}
+
+priv fn wpf_setup_allowed(joined: str) -> bool {
+    joined == "bun install --frozen-lockfile" ||
+        joined == "npm ci" ||
+        joined == "pnpm install --frozen-lockfile" ||
+        joined == "yarn install --immutable" ||
+        joined == "yarn install --frozen-lockfile"
+}
+
+priv fn wpf_suggestion(
+    item: std.json.Value,
+    package_manager: Option<str>,
+    scripts: Vec<str>,
+) -> Result<WpfSuggestion, str> {
+    let entry = match wpf_record(.Some(item.clone())) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let purpose = match wpf_choice(json_get(entry, "purpose"), ["setup", "check"]) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let argv_items = match wpf_list(json_get(entry, "argv"), 6) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let argv: Vec<str> = []
+    for i in 0..argv_items.len() {
+        let arg = match wpf_text(.Some(argv_items[i].clone()), 80) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        argv.push(arg)
+    }
+    let approved = match json_get(entry, "requiresApproval") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => false,
+    }
+    if !approved { return .Err(WPF_ERROR_SUGGESTION.clone()) }
+    let manager = match package_manager {
+        .Some(v) => v,
+        .None => { return .Err(WPF_ERROR_SUGGESTION.clone()) }
+    }
+    if argv.len() == 0 || argv[0] != manager {
+        return .Err(WPF_ERROR_SUGGESTION.clone())
+    }
+    if purpose == "setup" {
+        let joined: str = ""
+        for i in 0..argv.len() {
+            if i > 0 { joined.push(" ") }
+            joined.push(argv[i].clone())
+        }
+        if !wpf_setup_allowed(joined) {
+            return .Err(WPF_ERROR_SUGGESTION.clone())
+        }
+    }
+    if purpose == "check" {
+        if !wpf_check_suggestion(argv, scripts) {
+            return .Err(WPF_ERROR_SUGGESTION.clone())
+        }
+    }
+    .Ok(WpfSuggestion { purpose, argv })
+}
+
+// ---------------------------------------------------------------------------
+// Top-level parsing

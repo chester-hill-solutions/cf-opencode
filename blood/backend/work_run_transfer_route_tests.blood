@@ -1,0 +1,385 @@
+namespace aboiteau.backend
+
+// Blood regression tests for work_run_transfer_route.blood.
+
+priv fn wrtr_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "route" { wrtr_route_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "auth" { wrtr_auth_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "recipientPlan" { wrtr_recipient_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimGate" { wrtr_claim_request_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requestGate" { wrtr_request_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sourceStatus" { wrtr_source_status_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sourceVerify" { wrtr_source_verify_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "snapshotVerify" { wrtr_snapshot_verify_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "unavailable" { wrtr_unavailable_reply_abi(mut out) }
+    else if kind == "disabled" { wrtr_disabled_reply_abi(mut out) }
+    else if kind == "previewReply" { wrtr_preview_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "createSourceGate" { wrtr_create_source_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offerReceipt" { wrtr_offer_receipt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sameOffer" { wrtr_same_offer_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offerReplay" { wrtr_offer_replay_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offerInsert" { wrtr_offer_insert_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offerReply" { wrtr_offer_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "owned" { wrtr_owned_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resultGate" { wrtr_result_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resultReply" { wrtr_result_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "listReply" { wrtr_list_reply_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wrtr_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wrtr_other_id() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wrtr_turn_id() -> str { "turn_11111111-1111-4111-8111-111111111111" }
+priv fn wrtr_digest_a() -> str { "a".repeat(64) }
+priv fn wrtr_digest_b() -> str { "b".repeat(64) }
+priv fn wrtr_recipient_hash() -> str { "f".repeat(64) }
+priv fn wrtr_secret() -> str { "0123456789abcdef0123456789abcdef" }
+
+priv fn wrtr_reply_json(status: f64, body: str) -> str {
+    "{\"status\":${std.json.encode<f64>(status)},\"cacheControl\":\"private, no-store\",\"body\":${std.json.encode<str>(body)},\"allow\":\"\"}"
+}
+
+priv fn wrtr_action_reply_json(action: str, status: f64, body: str) -> str {
+    "{\"action\":${std.json.encode<str>(action)},\"status\":${std.json.encode<f64>(status)},\"cacheControl\":\"private, no-store\",\"body\":${std.json.encode<str>(body)},\"allow\":\"\"}"
+}
+
+priv fn wrtr_proceed_json() -> str {
+    wrtr_action_reply_json("proceed", 0.0, "")
+}
+
+priv fn wrtr_route_plan_json(
+    action: str,
+    route: str,
+    id: str,
+    recipient: bool,
+    required: str,
+    status: f64,
+    cache: str,
+    body: str,
+    allow: str,
+) -> str {
+    "{\"action\":${std.json.encode<str>(action)},\"route\":${std.json.encode<str>(route)},\"id\":${std.json.encode<str>(id)},\"recipient\":${if recipient { "true" } else { "false" }},\"requiredMethod\":${std.json.encode<str>(required)},\"status\":${std.json.encode<f64>(status)},\"cacheControl\":${std.json.encode<str>(cache)},\"body\":${std.json.encode<str>(body)},\"allow\":${std.json.encode<str>(allow)}}"
+}
+
+priv fn wrtr_route_input(pathname: str, has_query: bool, method: str, tenancy: bool, secret: str) -> str {
+    "{\"pathname\":${std.json.encode<str>(pathname)},\"hasQuery\":${if has_query { "true" } else { "false" }},\"method\":${std.json.encode<str>(method)},\"tenancy\":${if tenancy { "true" } else { "false" }},\"secret\":${std.json.encode<str>(secret)}}"
+}
+
+priv fn wrtr_source_json() -> str {
+    "{\"turnID\":\"${wrtr_turn_id()}\",\"finishedAt\":1700000000123,\"replySHA256\":\"${wrtr_digest_a()}\"}"
+}
+
+priv fn wrtr_record_json(id: str, source_conversation: str, recipient_hash: str, expires_at: f64, claimed_at: str) -> str {
+    "{\"id\":${std.json.encode<str>(id)},\"requestID\":\"${wrtr_other_id()}\",\"sourceConversation\":${std.json.encode<str>(source_conversation)},\"recipientSHA256\":${std.json.encode<str>(recipient_hash)},\"expiresAt\":${std.json.encode<f64>(expires_at)},\"source\":${wrtr_source_json()},\"reply\":\"answer\",\"claimedAt\":${claimed_at},\"claimedTenantID\":null,\"claimedUserID\":null}"
+}
+
+priv fn wrtr_input_json(source_conversation: str, source_turn: str, expected_reply: str) -> str {
+    "{\"sourceConversation\":${std.json.encode<str>(source_conversation)},\"sourceTurnID\":${std.json.encode<str>(source_turn)},\"recipientEmail\":\"person@example.test\",\"requestID\":\"${wrtr_other_id()}\",\"expectedReplySHA256\":${std.json.encode<str>(expected_reply)}}"
+}
+
+priv fn wrtr_owned_input(claimed_at_null: bool, tenant: str, user: str, recipient_tenant: str, recipient_user: str) -> str {
+    "{\"claimedAtNull\":${if claimed_at_null { "true" } else { "false" }},\"claimedTenantID\":${tenant},\"claimedUserID\":${user},\"recipientTenantID\":${std.json.encode<str>(recipient_tenant)},\"recipientUserID\":${std.json.encode<str>(recipient_user)}}"
+}
+
+priv fn wrtr_source_verify_input(turn: bool, hash: bool, expected: str, actual: str) -> str {
+    "{\"turnIDMatches\":${if turn { "true" } else { "false" }},\"hashPresent\":${if hash { "true" } else { "false" }},\"expectedHash\":${std.json.encode<str>(expected)},\"actualHash\":${std.json.encode<str>(actual)}}"
+}
+
+priv fn wrtr_snapshot_verify_input(valid: bool, hash: bool, expected: str, actual: str) -> str {
+    "{\"valid\":${if valid { "true" } else { "false" }},\"hashPresent\":${if hash { "true" } else { "false" }},\"expectedHash\":${std.json.encode<str>(expected)},\"actualHash\":${std.json.encode<str>(actual)}}"
+}
+
+priv fn wrtr_create_source_input(present: bool, snapshot_hash: str, expected: str) -> str {
+    "{\"snapshotPresent\":${if present { "true" } else { "false" }},\"snapshotReplySHA256\":${std.json.encode<str>(snapshot_hash)},\"expectedReplySHA256\":${std.json.encode<str>(expected)}}"
+}
+
+test "work run transfer route plan validates path, query, method and configuration precedence" {
+    let pass = wrtr_route_plan_json("pass", "", "", false, "", 0.0, "", "", "")
+    for path in ["/", "/health", "/api/work-run-transfer", "/api/work-run-transfersX", "/API/work-run-transfers/preview"] {
+        assert wrtr_out("route", wrtr_route_input(path, false, "GET", true, wrtr_secret())) == pass
+    }
+    let unavailable = wrtr_error_body("work_result_unavailable")
+    let invalid_paths = [
+        "/api/work-run-transfers",
+        "/api/work-run-transfers/",
+        "/api/work-run-transfers/preview/",
+        "/api/work-run-transfers/offers/",
+        "/api/work-run-transfers/offersx/${wrtr_id()}",
+        "/api/work-run-transfers/unknown/${wrtr_id()}",
+        "/api/work-run-transfers/offers/not-a-uuid",
+        "/api/work-run-transfers/offers/${wrtr_id()}/extra",
+        "/api/work-run-transfers/offers/${wrtr_id()}/claim/",
+        "/api/work-run-transfers/results/${wrtr_id()}/claim",
+        "/api/work-run-transfers/preview/${wrtr_id()}",
+        "/api/work-run-transfers/offers/11111111-1111-1111-8111-111111111111",
+        "/api/work-run-transfers/offers/11111111-1111-4111-7111-111111111111",
+        "/api/work-run-transfers/offers/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+    ]
+    for path in invalid_paths {
+        assert wrtr_out("route", wrtr_route_input(path, false, "POST", true, wrtr_secret())) ==
+            wrtr_route_plan_json("reply", "", "", false, "", 404.0, "private, no-store", unavailable, "")
+    }
+    // Query strings short-circuit before method and configuration checks.
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/preview", true, "GET", false, "")) ==
+        wrtr_route_plan_json("reply", "", "", false, "", 404.0, "private, no-store", unavailable, "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/offers/${wrtr_id()}", true, "GET", true, wrtr_secret())) ==
+        wrtr_route_plan_json("reply", "", "", false, "", 404.0, "private, no-store", unavailable, "")
+
+    // Static routes resolve kinds and required methods.
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/preview", false, "POST", true, wrtr_secret())) ==
+        wrtr_route_plan_json("authenticate", "preview", "", false, "POST", 0.0, "private, no-store", "", "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/preview", false, "GET", true, wrtr_secret())) ==
+        wrtr_route_plan_json("method_not_allowed", "preview", "", false, "POST", 405.0, "private, no-store", "", "POST")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/offers", false, "POST", true, wrtr_secret())) ==
+        wrtr_route_plan_json("authenticate", "create", "", false, "POST", 0.0, "private, no-store", "", "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/offers", false, "GET", true, wrtr_secret())) ==
+        wrtr_route_plan_json("method_not_allowed", "create", "", false, "POST", 405.0, "private, no-store", "", "POST")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/results", false, "GET", true, wrtr_secret())) ==
+        wrtr_route_plan_json("authenticate", "list", "", true, "GET", 0.0, "private, no-store", "", "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/results", false, "POST", true, wrtr_secret())) ==
+        wrtr_route_plan_json("method_not_allowed", "list", "", true, "GET", 405.0, "private, no-store", "", "GET")
+
+    // Dynamic offer/result/claim routes preserve the UUID and required method.
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/offers/${wrtr_id()}", false, "GET", true, wrtr_secret())) ==
+        wrtr_route_plan_json("authenticate", "offer", wrtr_id(), true, "GET", 0.0, "private, no-store", "", "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/offers/${wrtr_id()}", false, "POST", true, wrtr_secret())) ==
+        wrtr_route_plan_json("method_not_allowed", "offer", wrtr_id(), true, "GET", 405.0, "private, no-store", "", "GET")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/results/${wrtr_id()}", false, "GET", true, wrtr_secret())) ==
+        wrtr_route_plan_json("authenticate", "result", wrtr_id(), true, "GET", 0.0, "private, no-store", "", "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/offers/${wrtr_id()}/claim", false, "POST", true, wrtr_secret())) ==
+        wrtr_route_plan_json("authenticate", "claim", wrtr_id(), true, "POST", 0.0, "private, no-store", "", "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/offers/${wrtr_id()}/claim", false, "GET", true, wrtr_secret())) ==
+        wrtr_route_plan_json("method_not_allowed", "claim", wrtr_id(), true, "POST", 405.0, "private, no-store", "", "POST")
+
+    // Method rejection precedes configuration; configuration needs tenancy and 32 UTF-16 code units.
+    let disabled = wrtr_error_body("work_transfer_unavailable")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/preview", false, "GET", false, "")) ==
+        wrtr_route_plan_json("method_not_allowed", "preview", "", false, "POST", 405.0, "private, no-store", "", "POST")
+    for tenancy in [false, true] {
+        for secret in ["", "short", "a".repeat(31)] {
+            assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/results", false, "GET", tenancy, secret)) ==
+                wrtr_route_plan_json("reply", "list", "", true, "GET", 503.0, "private, no-store", disabled, "")
+        }
+    }
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/results", false, "GET", false, wrtr_secret())) ==
+        wrtr_route_plan_json("reply", "list", "", true, "GET", 503.0, "private, no-store", disabled, "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/results", false, "GET", true, "😀".repeat(16))) ==
+        wrtr_route_plan_json("authenticate", "list", "", true, "GET", 0.0, "private, no-store", "", "")
+    assert wrtr_out("route", wrtr_route_input("/api/work-run-transfers/results", false, "GET", true, "😀".repeat(15))) ==
+        wrtr_route_plan_json("reply", "list", "", true, "GET", 503.0, "private, no-store", disabled, "")
+    assert wrtr_out("route", "{") == "REFUSED:-2"
+    assert wrtr_out("route", "[]") == "REFUSED:-2"
+    let tiny: [u8; 4] = [0; 4]
+    assert wrtr_route_plan_abi(std.bytes.of_str(wrtr_route_input("/", false, "GET", false, "")), mut tiny) == -1
+}
+
+test "work run transfer auth, request, recipient and claim gates" {
+    let unavailable = wrtr_error_body("work_result_unavailable")
+    assert wrtr_out("auth", r#"{"recipient":true,"kind":"session","token":""}"#) ==
+        wrtr_action_reply_json("recipient", 0.0, "")
+    assert wrtr_out("auth", r#"{"recipient":true,"kind":"bogus","token":"api"}"#) ==
+        wrtr_action_reply_json("recipient", 0.0, "")
+    assert wrtr_out("auth", r#"{"recipient":false,"kind":"bearer","token":"api"}"#) ==
+        wrtr_action_reply_json("operator", 0.0, "")
+    for input in [
+        r#"{"recipient":false,"kind":"bearer","token":"mcp"}"#,
+        r#"{"recipient":false,"kind":"bearer","token":""}"#,
+        r#"{"recipient":false,"kind":"session","token":"api"}"#,
+        r#"{"recipient":false,"kind":"","token":"api"}"#,
+    ] {
+        assert wrtr_out("auth", input) == wrtr_action_reply_json("reply", 404.0, unavailable)
+    }
+
+    assert wrtr_out("requestGate", r#"{"routeKind":"preview","valid":true}"#) == wrtr_proceed_json()
+    assert wrtr_out("requestGate", r#"{"routeKind":"preview","valid":false}"#) ==
+        wrtr_action_reply_json("reply", 400.0, wrtr_error_body("invalid_transfer_source"))
+    assert wrtr_out("requestGate", r#"{"routeKind":"create","valid":true}"#) == wrtr_proceed_json()
+    assert wrtr_out("requestGate", r#"{"routeKind":"create","valid":false}"#) ==
+        wrtr_action_reply_json("reply", 400.0, wrtr_error_body("invalid_transfer_offer"))
+
+    assert wrtr_out("recipientPlan", r#"{"routeKind":"list"}"#) == r#"{"branch":"list","hashRequired":false}"#
+    assert wrtr_out("recipientPlan", r#"{"routeKind":"result"}"#) == r#"{"branch":"result","hashRequired":false}"#
+    assert wrtr_out("recipientPlan", r#"{"routeKind":"offer"}"#) == r#"{"branch":"offer","hashRequired":true}"#
+    assert wrtr_out("recipientPlan", r#"{"routeKind":"claim"}"#) == r#"{"branch":"claim","hashRequired":true}"#
+
+    let invalid_claim = wrtr_error_body("invalid_transfer_claim")
+    for input in [
+        r#"{"routeKind":"claim","hasBody":true,"hashPresent":true}"#,
+        r#"{"routeKind":"claim","hasBody":false,"hashPresent":false}"#,
+        r#"{"routeKind":"claim","hasBody":true,"hashPresent":false}"#,
+    ] {
+        assert wrtr_out("claimGate", input) == wrtr_action_reply_json("reply", 400.0, invalid_claim)
+    }
+    assert wrtr_out("claimGate", r#"{"routeKind":"claim","hasBody":false,"hashPresent":true}"#) == wrtr_proceed_json()
+    assert wrtr_out("claimGate", r#"{"routeKind":"offer","hasBody":true,"hashPresent":false}"#) == wrtr_proceed_json()
+    assert wrtr_out("claimGate", r#"{"routeKind":"result","hasBody":true,"hashPresent":false}"#) == wrtr_proceed_json()
+
+    assert wrtr_out("unavailable", "") == wrtr_reply_json(404.0, unavailable)
+    assert wrtr_out("disabled", "") == wrtr_reply_json(503.0, wrtr_error_body("work_transfer_unavailable"))
+    let tiny: [u8; 4] = [0; 4]
+    assert wrtr_unavailable_reply_abi(mut tiny) == -1
+    assert wrtr_out("auth", "{") == "REFUSED:-2"
+    assert wrtr_out("auth", "[]") == "REFUSED:-2"
+}
+
+test "work run transfer source status, source verification and snapshot verification" {
+    assert wrtr_out("sourceStatus", r#"{"status":404,"ok":false}"#) == r#"{"action":"unavailable","error":""}"#
+    assert wrtr_out("sourceStatus", r#"{"status":409,"ok":true}"#) == r#"{"action":"unavailable","error":""}"#
+    assert wrtr_out("sourceStatus", r#"{"status":404,"ok":true}"#) == r#"{"action":"unavailable","error":""}"#
+    assert wrtr_out("sourceStatus", r#"{"status":409,"ok":false}"#) == r#"{"action":"unavailable","error":""}"#
+    assert wrtr_out("sourceStatus", r#"{"status":200,"ok":true}"#) == r#"{"action":"parse","error":""}"#
+    assert wrtr_out("sourceStatus", r#"{"status":204,"ok":true}"#) == r#"{"action":"parse","error":""}"#
+    let source_unavailable = r#"{"action":"throw","error":"Retained Work result is unavailable"}"#
+    assert wrtr_out("sourceStatus", r#"{"status":500,"ok":false}"#) == source_unavailable
+    assert wrtr_out("sourceStatus", r#"{"status":302,"ok":false}"#) == source_unavailable
+    assert wrtr_out("sourceStatus", r#"{"status":200,"ok":false}"#) == source_unavailable
+
+    let unverified = r#"{"action":"unverified","error":"Retained Work result could not be verified"}"#
+    assert wrtr_out("sourceVerify", wrtr_source_verify_input(false, false, "", "")) == unverified
+    assert wrtr_out("sourceVerify", wrtr_source_verify_input(false, true, wrtr_digest_a(), wrtr_digest_a())) == unverified
+    assert wrtr_out("sourceVerify", wrtr_source_verify_input(true, false, "", "")) ==
+        r#"{"action":"hash","error":""}"#
+    assert wrtr_out("sourceVerify", wrtr_source_verify_input(true, true, wrtr_digest_a(), wrtr_digest_a())) ==
+        r#"{"action":"verified","error":""}"#
+    assert wrtr_out("sourceVerify", wrtr_source_verify_input(true, true, wrtr_digest_a(), wrtr_digest_b())) == unverified
+    assert wrtr_out("sourceVerify", wrtr_source_verify_input(true, true, "", "")) ==
+        r#"{"action":"verified","error":""}"#
+
+    assert wrtr_out("snapshotVerify", wrtr_snapshot_verify_input(false, false, "", "")) ==
+        r#"{"action":"invalid","error":""}"#
+    assert wrtr_out("snapshotVerify", wrtr_snapshot_verify_input(false, true, "a", "a")) ==
+        r#"{"action":"invalid","error":""}"#
+    assert wrtr_out("snapshotVerify", wrtr_snapshot_verify_input(true, false, "", "")) ==
+        r#"{"action":"hash","error":""}"#
+    assert wrtr_out("snapshotVerify", wrtr_snapshot_verify_input(true, true, "a", "a")) ==
+        r#"{"action":"verified","error":""}"#
+    assert wrtr_out("snapshotVerify", wrtr_snapshot_verify_input(true, true, "a", "b")) ==
+        r#"{"action":"mismatch","error":""}"#
+
+    assert wrtr_out("previewReply", r#"{"snapshotPresent":false,"snapshot":null}"#) ==
+        wrtr_reply_json(409.0, wrtr_error_body("transfer_source_unavailable"))
+    let snapshot = "{\"source\":${wrtr_source_json()},\"reply\":\"answer\"}"
+    assert wrtr_out("previewReply", "{\"snapshotPresent\":true,\"snapshot\":${snapshot}}") ==
+        wrtr_reply_json(200.0, snapshot)
+
+    let changed = wrtr_error_body("transfer_source_changed")
+    assert wrtr_out("createSourceGate", wrtr_create_source_input(false, "", wrtr_digest_a())) ==
+        wrtr_action_reply_json("reply", 409.0, changed)
+    assert wrtr_out("createSourceGate", wrtr_create_source_input(true, wrtr_digest_b(), wrtr_digest_a())) ==
+        wrtr_action_reply_json("reply", 409.0, changed)
+    assert wrtr_out("createSourceGate", wrtr_create_source_input(true, wrtr_digest_a(), wrtr_digest_a())) ==
+        wrtr_proceed_json()
+    assert wrtr_out("sourceStatus", "{") == "REFUSED:-2"
+}
+
+test "work run transfer offer match, replay, insert and receipt projections" {
+    let record = wrtr_record_json(wrtr_id(), "tenant:agent", wrtr_recipient_hash(), 1700000009999.0, "null")
+    let input = wrtr_input_json("tenant:agent", wrtr_turn_id(), wrtr_digest_a())
+    let receipt_body = "{\"offer\":{\"id\":\"${wrtr_id()}\",\"expiresAt\":1700000009999,\"source\":${wrtr_source_json()},\"claimedAt\":null},\"claimPath\":\"/workspace/#claim=${wrtr_id()}\"}"
+    assert wrtr_out("offerReceipt", "{\"record\":${record},\"status\":201}") ==
+        wrtr_reply_json(201.0, receipt_body)
+    assert wrtr_out("offerReceipt", "{\"record\":${record},\"status\":200}") ==
+        wrtr_reply_json(200.0, receipt_body)
+    let claimed_record = wrtr_record_json(wrtr_other_id(), "tenant:agent", wrtr_recipient_hash(), 123.0, "456")
+    let claimed_body = "{\"offer\":{\"id\":\"${wrtr_other_id()}\",\"expiresAt\":123,\"source\":${wrtr_source_json()},\"claimedAt\":456},\"claimPath\":\"/workspace/#claim=${wrtr_other_id()}\"}"
+    assert wrtr_out("offerReceipt", "{\"record\":${claimed_record},\"status\":201}") ==
+        wrtr_reply_json(201.0, claimed_body)
+
+    let match_input = "{\"record\":${record},\"input\":${input},\"recipientSHA256\":\"${wrtr_recipient_hash()}\"}"
+    assert wrtr_out("sameOffer", match_input) == r#"{"same":true}"#
+    let mismatches = [
+        "{\"record\":${record},\"input\":${wrtr_input_json("other:key", wrtr_turn_id(), wrtr_digest_a())},\"recipientSHA256\":\"${wrtr_recipient_hash()}\"}",
+        "{\"record\":${record},\"input\":${wrtr_input_json("tenant:agent", wrtr_turn_id().replace("1111", "2222"), wrtr_digest_a())},\"recipientSHA256\":\"${wrtr_recipient_hash()}\"}",
+        "{\"record\":${record},\"input\":${wrtr_input_json("tenant:agent", wrtr_turn_id(), wrtr_digest_b())},\"recipientSHA256\":\"${wrtr_recipient_hash()}\"}",
+        "{\"record\":${record},\"input\":${input},\"recipientSHA256\":\"${wrtr_digest_b()}\"}",
+        "{\"record\":{\"sourceConversation\":\"tenant:agent\"},\"input\":${input},\"recipientSHA256\":\"${wrtr_recipient_hash()}\"}",
+        "{\"record\":${record},\"input\":{},\"recipientSHA256\":\"${wrtr_recipient_hash()}\"}",
+    ]
+    for mismatch in mismatches {
+        assert wrtr_out("sameOffer", mismatch) == r#"{"same":false}"#
+    }
+    assert wrtr_out("offerReplay", match_input) == wrtr_reply_json(200.0, receipt_body)
+    let conflict = wrtr_error_body("transfer_request_conflict")
+    assert wrtr_out("offerReplay", "{\"record\":${record},\"input\":${wrtr_input_json("other:key", wrtr_turn_id(), wrtr_digest_a())},\"recipientSHA256\":\"${wrtr_recipient_hash()}\"}") ==
+        wrtr_reply_json(409.0, conflict)
+    assert wrtr_out("offerInsert", "{\"record\":${record},\"input\":${input},\"recipientSHA256\":\"${wrtr_recipient_hash()}\",\"requestedID\":\"${wrtr_id()}\"}") ==
+        wrtr_reply_json(201.0, receipt_body)
+    assert wrtr_out("offerInsert", "{\"record\":${record},\"input\":${input},\"recipientSHA256\":\"${wrtr_recipient_hash()}\",\"requestedID\":\"${wrtr_other_id()}\"}") ==
+        wrtr_reply_json(200.0, receipt_body)
+    assert wrtr_out("offerInsert", "{\"record\":${record},\"input\":${wrtr_input_json("other:key", wrtr_turn_id(), wrtr_digest_a())},\"recipientSHA256\":\"${wrtr_recipient_hash()}\",\"requestedID\":\"${wrtr_other_id()}\"}") ==
+        wrtr_reply_json(409.0, conflict)
+    assert wrtr_out("offerReceipt", "{") == "REFUSED:-2"
+}
+
+test "work run transfer offer and result replies enforce ownership and field order" {
+    let unavailable = wrtr_reply_json(404.0, wrtr_error_body("work_result_unavailable"))
+    assert wrtr_out("offerReply", r#"{"present":false,"verified":true}"#) == unavailable
+    assert wrtr_out("offerReply", r#"{"present":true,"verified":false,"id":"11111111-1111-4111-8111-111111111111","expiresAt":123,"claimedAt":null,"source":{},"reply":"x"}"#) == unavailable
+    let offer_body = "{\"offer\":{\"id\":\"${wrtr_id()}\",\"expiresAt\":1700000000123,\"claimedAt\":456,\"source\":${wrtr_source_json()},\"reply\":\"answer\"}}"
+    let offer_input = "{\"present\":true,\"verified\":true,\"id\":\"${wrtr_id()}\",\"expiresAt\":1700000000123,\"claimedAt\":456,\"source\":${wrtr_source_json()},\"reply\":\"answer\"}"
+    assert wrtr_out("offerReply", offer_input) == wrtr_reply_json(200.0, offer_body)
+    let offer_null = offer_input.replace("\"claimedAt\":456", "\"claimedAt\":null")
+    let offer_null_body = offer_body.replace("\"claimedAt\":456", "\"claimedAt\":null")
+    assert wrtr_out("offerReply", offer_null) == wrtr_reply_json(200.0, offer_null_body)
+
+    assert wrtr_out("owned", wrtr_owned_input(true, "\"t1\"", "\"u1\"", "t1", "u1")) == r#"{"owned":false}"#
+    assert wrtr_out("owned", wrtr_owned_input(false, "null", "\"u1\"", "t1", "u1")) == r#"{"owned":false}"#
+    assert wrtr_out("owned", wrtr_owned_input(false, "\"t1\"", "null", "t1", "u1")) == r#"{"owned":false}"#
+    assert wrtr_out("owned", wrtr_owned_input(false, "\"t2\"", "\"u1\"", "t1", "u1")) == r#"{"owned":false}"#
+    assert wrtr_out("owned", wrtr_owned_input(false, "\"t1\"", "\"u2\"", "t1", "u1")) == r#"{"owned":false}"#
+    assert wrtr_out("owned", wrtr_owned_input(false, "\"t1\"", "\"u1\"", "t1", "u1")) == r#"{"owned":true}"#
+    assert wrtr_out("owned", wrtr_owned_input(false, "\"\"", "\"\"", "", "")) == r#"{"owned":true}"#
+
+    let invalid_result = wrtr_action_reply_json("reply", 404.0, wrtr_error_body("work_result_unavailable"))
+    assert wrtr_out("resultGate", r#"{"present":false,"claimedAtNull":false,"claimedTenantID":"t1","claimedUserID":"u1","recipientTenantID":"t1","recipientUserID":"u1"}"#) == invalid_result
+    assert wrtr_out("resultGate", "{\"present\":true,\"claimedAtNull\":true,\"claimedTenantID\":\"t1\",\"claimedUserID\":\"u1\",\"recipientTenantID\":\"t1\",\"recipientUserID\":\"u1\"}") == invalid_result
+    assert wrtr_out("resultGate", "{\"present\":true,\"claimedAtNull\":false,\"claimedTenantID\":null,\"claimedUserID\":\"u1\",\"recipientTenantID\":\"t1\",\"recipientUserID\":\"u1\"}") == invalid_result
+    assert wrtr_out("resultGate", "{\"present\":true,\"claimedAtNull\":false,\"claimedTenantID\":\"t2\",\"claimedUserID\":\"u1\",\"recipientTenantID\":\"t1\",\"recipientUserID\":\"u1\"}") == invalid_result
+    assert wrtr_out("resultGate", "{\"present\":true,\"claimedAtNull\":false,\"claimedTenantID\":\"t1\",\"claimedUserID\":\"u2\",\"recipientTenantID\":\"t1\",\"recipientUserID\":\"u1\"}") == invalid_result
+    let valid_gate = "{\"present\":true,\"claimedAtNull\":false,\"claimedTenantID\":\"t1\",\"claimedUserID\":\"u1\",\"recipientTenantID\":\"t1\",\"recipientUserID\":\"u1\"}"
+    assert wrtr_out("resultGate", valid_gate) == wrtr_proceed_json()
+
+    let result_fields = "\"present\":true,\"claimedAtNull\":false,\"claimedTenantID\":\"t1\",\"claimedUserID\":\"u1\",\"recipientTenantID\":\"t1\",\"recipientUserID\":\"u1\""
+    let result_body = "{\"result\":{\"id\":\"${wrtr_id()}\",\"claimedAt\":456,\"source\":${wrtr_source_json()},\"reply\":\"answer\"}}"
+    let result_input = "{${result_fields},\"verified\":true,\"id\":\"${wrtr_id()}\",\"claimedAt\":456,\"source\":${wrtr_source_json()},\"reply\":\"answer\"}"
+    assert wrtr_out("resultReply", result_input) == wrtr_reply_json(200.0, result_body)
+    assert wrtr_out("resultReply", result_input.replace("\"verified\":true", "\"verified\":false")) == unavailable
+    assert wrtr_out("resultReply", result_input.replace("\"claimedAtNull\":false", "\"claimedAtNull\":true")) == unavailable
+    assert wrtr_out("resultReply", result_input.replace("\"claimedTenantID\":\"t1\"", "\"claimedTenantID\":\"t2\"")) == unavailable
+    assert wrtr_out("resultReply", result_input.replace("\"claimedTenantID\":\"t1\"", "\"claimedTenantID\":null")) == unavailable
+    assert wrtr_out("resultReply", result_input.replace("\"present\":true", "\"present\":false")) == unavailable
+    assert wrtr_out("resultReply", "{") == "REFUSED:-2"
+}
+
+test "work run transfer list reply preserves selection order and payload shape" {
+    assert wrtr_out("listReply", r#"{"results":[]}"#) == wrtr_reply_json(200.0, r#"{"results":[]}"#)
+    let results = "[{\"id\":\"${wrtr_other_id()}\",\"finishedAt\":1700000000002,\"claimedAt\":30},{\"id\":\"${wrtr_id()}\",\"finishedAt\":1700000000001,\"claimedAt\":40}]"
+    let expected = "{\"results\":${results}}"
+    assert wrtr_out("listReply", "{\"results\":${results}}") == wrtr_reply_json(200.0, expected)
+    assert wrtr_out("listReply", "[]") == "REFUSED:-2"
+}
+
+test "work transfers enforce exact preview and offer shapes before hashing" {
+    let body = WrtrBody {
+        offer: false, fields: 2, conversation: "chan:1", turn: wrtr_turn_id(),
+        email: false, emailUnits: 0, request: wrtr_id(), digest: wrtr_digest_a(),
+    }
+    assert wrtr_body_valid(body)
+    body.fields = 5
+    assert !wrtr_body_valid(body)
+    body.offer = true
+    body.email = true
+    body.emailUnits = 254
+    assert wrtr_body_valid(body)
+    body.emailUnits = 255
+    assert !wrtr_body_valid(body)
+    body.emailUnits = 12
+    body.digest = "F".repeat(64)
+    assert !wrtr_body_valid(body)
+    body.digest = wrtr_digest_b()
+    body.turn = wrtr_id()
+    assert !wrtr_body_valid(body)
+}

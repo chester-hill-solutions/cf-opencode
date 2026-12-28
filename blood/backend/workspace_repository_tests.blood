@@ -1,0 +1,697 @@
+namespace aboiteau.backend
+
+priv fn wsr_test_failure_json() -> str {
+    r#"{"ok":false,"code":"INVALID_WORKSPACE_REPOSITORY","message":"Workspace repository metadata is invalid or unsupported.","value":null}"#
+}
+
+priv fn wsr_test_success_json(value: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"message\":\"\",\"value\":${value}}"
+}
+
+priv fn wsr_test_selection_input(repository: str, base_branch: str, working_branch: str) -> str {
+    let text: str = "{\"repository\":"
+    text.push(std.json.encode<str>(repository))
+    text.push(",\"baseBranch\":")
+    text.push(std.json.encode<str>(base_branch))
+    text.push(",\"workingBranch\":")
+    text.push(std.json.encode<str>(working_branch))
+    text.push("}")
+    text
+}
+
+priv fn wsr_test_binding_input(
+    repository: str,
+    base_branch: str,
+    working_branch: str,
+    binding_id: str,
+    status: str,
+    base_commit_json: str,
+    expected_json: Option<str>,
+) -> str {
+    let text: str = "{\"repository\":"
+    text.push(std.json.encode<str>(repository))
+    text.push(",\"baseBranch\":")
+    text.push(std.json.encode<str>(base_branch))
+    text.push(",\"workingBranch\":")
+    text.push(std.json.encode<str>(working_branch))
+    match expected_json {
+        .Some(value) => {
+            text.push(",\"expectedBaseCommit\":")
+            text.push(value)
+        },
+        .None => {}
+    }
+    text.push(",\"schemaVersion\":1,\"bindingID\":")
+    text.push(std.json.encode<str>(binding_id))
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"baseCommit\":")
+    text.push(base_commit_json)
+    text.push("}")
+    text
+}
+
+priv fn wsr_test_import_input(
+    binding_id: str,
+    revision_id: str,
+    commit: str,
+    tree: str,
+    snapshot: str,
+) -> str {
+    let text: str = "{\"schemaVersion\":1,\"bindingID\":"
+    text.push(std.json.encode<str>(binding_id))
+    text.push(",\"revisionID\":")
+    text.push(std.json.encode<str>(revision_id))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(tree))
+    text.push(",\"snapshotSHA256\":")
+    text.push(std.json.encode<str>(snapshot))
+    text.push("}")
+    text
+}
+
+priv fn wsr_test_out_selection(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_repository_parse_selection_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wsr_test_out_binding(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_repository_parse_binding_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wsr_test_out_receipt(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_repository_parse_receipt_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wsr_test_out_import(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_repository_parse_import_identity_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wsr_test_out_branch_reference(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_repository_branch_reference_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wsr_test_out_url(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_repository_parse_url_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wsr_test_out_branch(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = workspace_repository_parse_branch_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wsr_test_same_json(left: str, right: str) -> i32 {
+    workspace_repository_same_selection_abi(std.bytes.of_str("{\"left\":${left},\"right\":${right}}"))
+}
+
+test "workspace repository error constants match the TypeScript error" {
+    assert WORKSPACE_REPOSITORY_CODE == "INVALID_WORKSPACE_REPOSITORY"
+    assert WORKSPACE_REPOSITORY_MESSAGE == "Workspace repository metadata is invalid or unsupported."
+}
+
+test "workspace repository selection canonicalizes GitHub identity and preserves branch case" {
+    let input = wsr_test_selection_input("HTTPS://GITHUB.COM/Owner/Repo.GIT/", "Release/V1", "aboiteau/Task_123")
+    assert wsr_test_out_selection(input) ==
+        r#"{"ok":true,"code":"","message":"","value":{"repository":"https://github.com/owner/repo","baseBranch":"Release/V1","workingBranch":"aboiteau/Task_123"}}"#
+    let dotted = wsr_test_selection_input("https://github.com/a/.github.git", "main", "aboiteau/task-123")
+    assert wsr_test_out_selection(dotted) ==
+        r#"{"ok":true,"code":"","message":"","value":{"repository":"https://github.com/a/.github","baseBranch":"main","workingBranch":"aboiteau/task-123"}}"#
+
+    assert workspace_repository_parse_url("HTTPS://GITHUB.COM/Owner/Repo.GIT/") ==
+        .Some("https://github.com/owner/repo")
+    assert workspace_repository_parse_url("https://github.com/a/.github.git") ==
+        .Some("https://github.com/a/.github")
+
+    let commit40 = "a".repeat(40)
+    let commit64 = "b".repeat(64)
+    let pinned40 = input.replace("}", ",\"expectedBaseCommit\":\"${commit40}\"}")
+    assert wsr_test_out_selection(pinned40) ==
+        "{\"ok\":true,\"code\":\"\",\"message\":\"\",\"value\":{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"Release/V1\",\"workingBranch\":\"aboiteau/Task_123\",\"expectedBaseCommit\":\"${commit40}\"}}"
+    let pinned64 = input.replace("}", ",\"expectedBaseCommit\":\"${commit64}\"}")
+    assert wsr_test_out_selection(pinned64) ==
+        "{\"ok\":true,\"code\":\"\",\"message\":\"\",\"value\":{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"Release/V1\",\"workingBranch\":\"aboiteau/Task_123\",\"expectedBaseCommit\":\"${commit64}\"}}"
+}
+
+test "accepted repository canonicalization is idempotent and repeated git suffixes are rejected" {
+    let repositories: Vec<str> = [
+        "https://github.com/owner/repo",
+        "HTTPS://GITHUB.COM/Owner/Repo.GIT/",
+        "https://github.com/a/.github.git",
+        "https://github.com/o/project.git-tools.git",
+        "https://github.com/o/project-git",
+    ]
+    let expected: Vec<str> = [
+        "https://github.com/owner/repo",
+        "https://github.com/owner/repo",
+        "https://github.com/a/.github",
+        "https://github.com/o/project.git-tools",
+        "https://github.com/o/project-git",
+    ]
+    let first_id = "11111111-1111-4111-8111-111111111111"
+    for i in 0..repositories.len() {
+        let canonical = match workspace_repository_parse_url(repositories[i].clone()) {
+            .Some(v) => v,
+            .None => ""
+        }
+        assert canonical == expected[i]
+        assert workspace_repository_parse_url(canonical) == .Some(canonical.clone())
+        let selection = wsr_test_out_selection(wsr_test_selection_input(repositories[i].clone(), "main", "aboiteau/task-123"))
+        assert selection == wsr_test_success_json("{\"repository\":\"${canonical}\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\"}")
+        let pending = wsr_test_binding_input(canonical, "main", "aboiteau/task-123", first_id, "pending", "null", .None)
+        assert wsr_test_out_binding(pending) == wsr_test_success_json("{\"repository\":\"${canonical}\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"schemaVersion\":1,\"bindingID\":\"${first_id}\",\"status\":\"pending\",\"baseCommit\":null}")
+    }
+
+    let invalid: Vec<str> = [
+        "https://github.com/o/foo.git.git",
+        "https://github.com/o/foo.git.git.git",
+        "https://github.com/o/foo.GIT.git/",
+        "https://github.com/o/.git.git",
+    ]
+    for repository in invalid {
+        assert workspace_repository_parse_url(repository) == .None
+        assert wsr_test_out_selection(wsr_test_selection_input(repository, "main", "aboiteau/task-123")) == wsr_test_failure_json()
+    }
+}
+
+test "selection rejects alternate transports, credentials, URL ambiguity and unknown fields" {
+    let repositories: Vec<str> = [
+        "http://github.com/owner/repo",
+        "ssh://git@github.com/owner/repo",
+        "git@github.com:owner/repo",
+        "/tmp/repo",
+        "-upload-pack=evil",
+        "https://user:secret@github.com/owner/repo",
+        "https://github.com:443/owner/repo",
+        "https://github.com.evil/owner/repo",
+        "https://github.com/owner/repo?token=secret",
+        "https://github.com/owner/repo#main",
+        "https://github.com/owner/repo/extra",
+        "https://github.com/owner/%72epo",
+        "https://github.com/owner/..",
+        "https://github.com/owner/.",
+        "https://github.com/-owner/repo",
+        "https://github.com/owner-/repo",
+        "https://github.com/own--er/repo",
+        " https://github.com/owner/repo",
+        "https://github.com/owner/repo\n",
+    ]
+    for repository in repositories {
+        assert workspace_repository_parse_url(repository) == .None
+        assert wsr_test_out_selection(wsr_test_selection_input(repository, "main", "aboiteau/task-123")) == wsr_test_failure_json()
+    }
+
+    let valid = wsr_test_selection_input("https://github.com/owner/repo", "main", "aboiteau/task-123")
+    let invalid: Vec<str> = [
+        "null",
+        "[]",
+        "true",
+        "1",
+        r#""text""#,
+        valid.replace("}", r#","token":"secret"}"#),
+        r#"{"repository":"https://github.com/owner/repo"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main"}"#,
+        r#"{"baseBranch":"main","workingBranch":"aboiteau/task-123"}"#,
+        wsr_test_selection_input("https://github.com/owner/repo", "main", "main"),
+        wsr_test_selection_input("https://github.com/owner/repo", "MAIN", "main"),
+    ]
+    for value in invalid {
+        assert wsr_test_out_selection(value) == wsr_test_failure_json()
+    }
+}
+
+test "branch validation rejects options, ref expressions, traversal and lockfile names" {
+    let invalid: Vec<str> = [
+        "-main", "HEAD", "head", "HeAd", "refs/heads/main", "REFS/heads/main", "Refs/x",
+        "main~1", "main^", "main@{1}", "a:b", "a?b", "a*b", "a[b", "a\\b", "a b", "a\nb",
+        ".main", ".github", "a/.hidden", "a/.github", "a..b", "a//b", "a/", "a.",
+        "a.lock", "a.LOCK/next", "a.lock/x", "x".repeat(201), "",
+    ]
+    for branch in invalid {
+        assert !workspace_repository_valid_branch_text(branch.clone())
+        assert wsr_test_out_branch(std.json.encode<str>(branch.clone())) == wsr_test_failure_json()
+        assert wsr_test_out_selection(wsr_test_selection_input("https://github.com/owner/repo", branch.clone(), "aboiteau/task-123")) == wsr_test_failure_json()
+        assert wsr_test_out_selection(wsr_test_selection_input("https://github.com/owner/repo", "main", branch.clone())) == wsr_test_failure_json()
+    }
+    assert wsr_test_out_selection(wsr_test_selection_input("https://github.com/owner/repo", "main", "MAIN")) == wsr_test_failure_json()
+
+    let valid: Vec<str> = [
+        "main",
+        "Release/V1",
+        "aboiteau/Task_123",
+        "a",
+        "x".repeat(200),
+        "feature/foo.bar",
+        "release/v1.2.3",
+        "a.b.c",
+        "refs",
+        "head/x",
+        "a/b.lock.txt",
+        "a_b-c.d/e",
+    ]
+    for branch in valid {
+        assert workspace_repository_valid_branch_text(branch)
+        let encoded = std.json.encode<str>(branch.clone())
+        assert wsr_test_out_branch(encoded) == wsr_test_success_json(encoded)
+        assert wsr_test_out_selection(wsr_test_selection_input("https://github.com/owner/repo", branch, "aboiteau/task-123")) ==
+            wsr_test_success_json("{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":${encoded},\"workingBranch\":\"aboiteau/task-123\"}")
+    }
+
+    let non_strings: Vec<str> = ["null", "123", "true", "[]", "{}"]
+    for value in non_strings {
+        assert wsr_test_out_branch(value) == wsr_test_failure_json()
+    }
+}
+
+test "repository validation enforces owner and repository length limits" {
+    let owner39 = "a".repeat(39)
+    let owner40 = "a".repeat(40)
+    let repo100 = "a".repeat(100)
+    let repo101 = "a".repeat(101)
+    let repo104 = "a".repeat(104)
+    let repo105 = "a".repeat(105)
+    let valid: Vec<str> = [
+        "https://github.com/a/b",
+        "https://github.com/abc-def/repo",
+        "https://github.com/${owner39}/repo",
+        "https://github.com/owner/a",
+        "https://github.com/owner/${repo100}",
+        "https://github.com/owner/${repo100}.git",
+        "https://github.com/owner/a_b.c-d",
+        "https://github.com/owner/repo/",
+        "https://github.com/Owner/Repo",
+    ]
+    for repository in valid {
+        let canonical = workspace_repository_parse_url(repository)
+        assert canonical is .Some
+        match canonical {
+            .Some(value) => {
+                assert workspace_repository_parse_url(value) == .Some(value.clone())
+                assert wsr_test_out_selection(wsr_test_selection_input(repository, "main", "aboiteau/task-123")) ==
+                    wsr_test_success_json("{\"repository\":\"${value}\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\"}")
+            },
+            .None => {}
+        }
+    }
+    assert workspace_repository_parse_url("https://github.com/owner/${repo100}.git") ==
+        .Some("https://github.com/owner/${repo100}".clone())
+
+    let invalid: Vec<str> = [
+        "https://github.com/${owner40}/repo",
+        "https://github.com/-owner/repo",
+        "https://github.com/owner-/repo",
+        "https://github.com/own--er/repo",
+        "https://github.com//repo",
+        "https://github.com/owner/",
+        "https://github.com/owner",
+        "https://github.com/owner/${repo101}",
+        "https://github.com/owner/${repo104}",
+        "https://github.com/owner/${repo105}",
+        "https://github.com/owner/.",
+        "https://github.com/owner/..",
+        "https://github.com/owner/a.",
+        "https://github.com/owner/.git",
+        "https://github.com/owner/repo//",
+        "https://github.com/owner/repo/extra",
+        "https://github.com/owner/repo%20name",
+        "HTTPS://GITHUB.COM/Owner/Repo.GIT//",
+    ]
+    for repository in invalid {
+        assert workspace_repository_parse_url(repository) == .None
+        assert wsr_test_out_selection(wsr_test_selection_input(repository, "main", "aboiteau/task-123")) == wsr_test_failure_json()
+    }
+}
+
+test "workspace repository field closure rejects missing, extra and explicit null fields" {
+    let failure = wsr_test_failure_json()
+    let first_id = "11111111-1111-4111-8111-111111111111"
+    let selection_failures: Vec<str> = [
+        r#"{"baseBranch":"main","workingBranch":"aboiteau/task-123"}"#,
+        r#"{"repository":"https://github.com/owner/repo","workingBranch":"aboiteau/task-123"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","token":"secret"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","expectedBaseCommit":null}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","expectedBaseCommit":""}"#,
+        r#"{"repository":null,"baseBranch":"main","workingBranch":"aboiteau/task-123"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":null,"workingBranch":"aboiteau/task-123"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":123}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","expectedBaseCommit":"HEAD"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","expectedBaseCommit":"0000000000000000000000000000000000000000"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","expectedBaseCommit":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+        r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","expectedBaseCommit":123}"#,
+    ]
+    for input in selection_failures {
+        assert wsr_test_out_selection(input) == failure
+    }
+
+    let pending = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "pending", "null", .None)
+    let binding_failures: Vec<str> = [
+        pending.replace(",\"schemaVersion\":1", ""),
+        pending.replace(",\"bindingID\":\"11111111-1111-4111-8111-111111111111\"", ""),
+        pending.replace(",\"status\":\"pending\"", ""),
+        pending.replace(",\"baseCommit\":null", ""),
+        pending.replace("}", ",\"extra\":true}"),
+        pending.replace("}", ",\"expectedBaseCommit\":null}"),
+        pending.replace("}", ",\"expectedBaseCommit\":\"\"}"),
+    ]
+    for input in binding_failures {
+        assert wsr_test_out_binding(input) == failure
+        assert wsr_test_out_receipt(input) == failure
+    }
+}
+
+test "validBaseCommit accepts nonzero 40 and 64 lowercase hex only" {
+    let zero39 = "0".repeat(39)
+    let zero63 = "0".repeat(63)
+    let valid: Vec<str> = [
+        "a".repeat(40),
+        "f".repeat(40),
+        "0123456789abcdef0123456789abcdef01234567",
+        "f".repeat(64),
+        "${zero39}a",
+        "${zero63}1",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ]
+    for commit in valid {
+        assert workspace_repository_valid_base_commit_text(commit)
+        assert workspace_repository_valid_base_commit_abi(std.bytes.of_str(std.json.encode<str>(commit.clone()))) == 1
+    }
+
+    let invalid: Vec<str> = [
+        "0".repeat(40),
+        "0".repeat(64),
+        "",
+        "HEAD",
+        "a".repeat(39),
+        "a".repeat(41),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(40),
+        "g".repeat(40),
+        "a".repeat(40).replace("a", " "),
+        "a".repeat(40).replace("a", "-"),
+        "${zero39} ",
+    ]
+    for commit in invalid {
+        assert !workspace_repository_valid_base_commit_text(commit)
+        assert workspace_repository_valid_base_commit_abi(std.bytes.of_str(std.json.encode<str>(commit.clone()))) == 0
+    }
+
+    let non_strings: Vec<str> = ["null", "123", "true", "[]", "{}"]
+    for value in non_strings {
+        assert workspace_repository_valid_base_commit_abi(std.bytes.of_str(value)) == 0
+    }
+    assert workspace_repository_valid_base_commit_abi(std.bytes.of_str("{")) == -2
+    assert workspace_repository_valid_base_commit_abi(std.bytes.of_str("")) == -2
+}
+
+test "binding and receipt parsers enforce canonical versioned identity and exact resolution states" {
+    let first_id = "11111111-1111-4111-8111-111111111111"
+    let second_id = "22222222-2222-4222-8222-222222222222"
+    let commit40 = "a".repeat(40)
+    let commit64 = "b".repeat(64)
+    let zeros40 = "0".repeat(40)
+    let zeros64 = "0".repeat(64)
+
+    let pending = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "pending", "null", .None)
+    assert wsr_test_out_binding(pending) ==
+        wsr_test_success_json("{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"schemaVersion\":1,\"bindingID\":\"${first_id}\",\"status\":\"pending\",\"baseCommit\":null}")
+    assert wsr_test_out_receipt(pending) == wsr_test_failure_json()
+
+    let receipt = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>(commit40.clone()), .None)
+    let receipt_value = "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"schemaVersion\":1,\"bindingID\":\"${first_id}\",\"status\":\"bound\",\"baseCommit\":\"${commit40}\"}"
+    assert wsr_test_out_binding(receipt) == wsr_test_success_json(receipt_value)
+    assert wsr_test_out_receipt(receipt) == wsr_test_success_json(receipt_value)
+
+    let receipt64 = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>(commit64.clone()), .None)
+    assert wsr_test_out_receipt(receipt64) ==
+        wsr_test_success_json("{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"schemaVersion\":1,\"bindingID\":\"${first_id}\",\"status\":\"bound\",\"baseCommit\":\"${commit64}\"}")
+
+    // validResolution applies the commit pattern directly: all-zero commits are accepted.
+    let zero40_receipt = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>(zeros40.clone()), .None)
+    assert wsr_test_out_receipt(zero40_receipt) ==
+        wsr_test_success_json("{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"schemaVersion\":1,\"bindingID\":\"${first_id}\",\"status\":\"bound\",\"baseCommit\":\"${zeros40}\"}")
+    let zero64_receipt = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>(zeros64.clone()), .None)
+    assert wsr_test_out_receipt(zero64_receipt) ==
+        wsr_test_success_json("{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"schemaVersion\":1,\"bindingID\":\"${first_id}\",\"status\":\"bound\",\"baseCommit\":\"${zeros64}\"}")
+
+    let expected40_json = std.json.encode<str>(commit40.clone())
+    let pinned_pending = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "pending", "null", .Some(expected40_json.clone()))
+    assert wsr_test_out_binding(pinned_pending) ==
+        wsr_test_success_json("{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"expectedBaseCommit\":\"${commit40}\",\"schemaVersion\":1,\"bindingID\":\"${first_id}\",\"status\":\"pending\",\"baseCommit\":null}")
+    let pinned_receipt = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>(commit40.clone()), .Some(expected40_json.clone()))
+    assert wsr_test_out_receipt(pinned_receipt) ==
+        wsr_test_success_json("{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"expectedBaseCommit\":\"${commit40}\",\"schemaVersion\":1,\"bindingID\":\"${first_id}\",\"status\":\"bound\",\"baseCommit\":\"${commit40}\"}")
+    let pinned_mismatch = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>(commit64.clone()), .Some(expected40_json.clone()))
+    assert wsr_test_out_receipt(pinned_mismatch) == wsr_test_failure_json()
+
+    let failure = wsr_test_failure_json()
+    let invalid: Vec<str> = [
+        pending.replace("\"schemaVersion\":1", "\"schemaVersion\":2"),
+        pending.replace("\"schemaVersion\":1", "\"schemaVersion\":\"1\""),
+        pending.replace("\"schemaVersion\":1", "\"schemaVersion\":1.5"),
+        pending.replace("\"schemaVersion\":1", "\"schemaVersion\":null"),
+        wsr_test_binding_input("https://github.com/OWNER/REPO.git", "main", "aboiteau/task-123", first_id, "pending", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo/", "main", "aboiteau/task-123", first_id, "pending", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo.git", "main", "aboiteau/task-123", first_id, "pending", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", "not-a-uuid", "pending", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", "AAAA1111-1111-4111-8111-111111111111", "pending", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", "11111111-1111-9111-8111-111111111111", "pending", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", "11111111-1111-4111-c111-111111111111", "pending", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "selected", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "selected", std.json.encode<str>(commit40.clone()), .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "pending", std.json.encode<str>(commit40.clone()), .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", "null", .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>("A".repeat(40)), .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>("a".repeat(39)), .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>("a".repeat(41)), .None),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>("g".repeat(40)), .None),
+        receipt.replace("}", ",\"extra\":true}"),
+        receipt.replace("}", ",\"expectedBaseCommit\":null}"),
+        wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", first_id, "bound", std.json.encode<str>(commit40.clone()), .Some(std.json.encode<str>("0".repeat(40)))),
+        wsr_test_binding_input("https://github.com/owner/repo", "Release/V1", "release/v1", first_id, "pending", "null", .None),
+        "null",
+        "[]",
+        "{}",
+    ]
+    for input in invalid {
+        assert wsr_test_out_binding(input.clone()) == failure
+        assert wsr_test_out_receipt(input) == failure
+    }
+
+    // The binding ID is not compared against a second ID; any valid UUID parses.
+    let second_binding = wsr_test_binding_input("https://github.com/owner/repo", "main", "aboiteau/task-123", second_id, "pending", "null", .None)
+    assert wsr_test_out_binding(second_binding) != failure
+}
+
+test "branch reference returns only bindingID and workingBranch" {
+    let first_id = "11111111-1111-4111-8111-111111111111"
+    let branch = "aboiteau/task-123"
+    let input = "{\"bindingID\":\"${first_id}\",\"workingBranch\":\"${branch}\",\"baseBranch\":123,\"extra\":true}"
+    assert wsr_test_out_branch_reference(input) ==
+        wsr_test_success_json("{\"bindingID\":\"${first_id}\",\"workingBranch\":\"${branch}\"}")
+
+    let minimal = "{\"bindingID\":\"${first_id}\",\"workingBranch\":\"main\"}"
+    assert wsr_test_out_branch_reference(minimal) ==
+        wsr_test_success_json("{\"bindingID\":\"${first_id}\",\"workingBranch\":\"main\"}")
+
+    let failure = wsr_test_failure_json()
+    let invalid: Vec<str> = [
+        r#"{"workingBranch":"main"}"#,
+        r#"{"bindingID":null,"workingBranch":"main"}"#,
+        r#"{"bindingID":123,"workingBranch":"main"}"#,
+        r#"{"bindingID":"not-a-uuid","workingBranch":"main"}"#,
+        r#"{"bindingID":"AAAA1111-1111-4111-8111-111111111111","workingBranch":"main"}"#,
+        r#"{"bindingID":"11111111-1111-9111-8111-111111111111","workingBranch":"main"}"#,
+        r#"{"bindingID":"11111111-1111-4111-c111-111111111111","workingBranch":"main"}"#,
+        r#"{"bindingID":"11111111-1111-4111-8111-111111111111"}"#,
+        r#"{"bindingID":"11111111-1111-4111-8111-111111111111","workingBranch":null}"#,
+        r#"{"bindingID":"11111111-1111-4111-8111-111111111111","workingBranch":123}"#,
+        r#"{"bindingID":"11111111-1111-4111-8111-111111111111","workingBranch":"HEAD"}"#,
+        r#"{"bindingID":"11111111-1111-4111-8111-111111111111","workingBranch":"a..b"}"#,
+        r#"{"bindingID":"11111111-1111-4111-8111-111111111111","workingBranch":"a/.hidden"}"#,
+        r#"{"bindingID":"11111111-1111-4111-8111-111111111111","workingBranch":"a.lock"}"#,
+        "null",
+        "[]",
+        "true",
+        "1",
+        r#""text""#,
+    ]
+    for value in invalid {
+        assert wsr_test_out_branch_reference(value) == failure
+    }
+}
+
+test "import identity validates exact fields and digests" {
+    let binding_id = "11111111-1111-4111-8111-111111111111"
+    let revision_id = "22222222-2222-4222-8222-222222222222"
+    let commit40 = "a".repeat(40)
+    let tree64 = "b".repeat(64)
+    let snapshot = "c".repeat(64)
+    let valid = wsr_test_import_input(binding_id, revision_id, commit40, tree64, snapshot)
+    assert wsr_test_out_import(valid) ==
+        wsr_test_success_json("{\"schemaVersion\":1,\"bindingID\":\"${binding_id}\",\"revisionID\":\"${revision_id}\",\"commit\":\"${commit40}\",\"tree\":\"${tree64}\",\"snapshotSHA256\":\"${snapshot}\"}")
+
+    let zeros40 = "0".repeat(40)
+    let zeros64 = "0".repeat(64)
+    let zero_input = wsr_test_import_input(binding_id, revision_id, zeros40, zeros40, zeros64)
+    assert wsr_test_out_import(zero_input) ==
+        wsr_test_success_json("{\"schemaVersion\":1,\"bindingID\":\"${binding_id}\",\"revisionID\":\"${revision_id}\",\"commit\":\"${zeros40}\",\"tree\":\"${zeros40}\",\"snapshotSHA256\":\"${zeros64}\"}")
+
+    let failure = wsr_test_failure_json()
+    let invalid: Vec<str> = [
+        valid.replace("\"schemaVersion\":1", "\"schemaVersion\":2"),
+        valid.replace("\"schemaVersion\":1", "\"schemaVersion\":\"1\""),
+        valid.replace("\"schemaVersion\":1", "\"schemaVersion\":null"),
+        valid.replace(binding_id, "not-a-uuid"),
+        valid.replace(binding_id, ""),
+        valid.replace(revision_id, "not-a-uuid"),
+        valid.replace(commit40, "A".repeat(40)),
+        valid.replace(commit40, "a".repeat(39)),
+        valid.replace(commit40, "a".repeat(41)),
+        valid.replace(commit40, "g".repeat(40)),
+        valid.replace(commit40, "null"),
+        valid.replace(tree64, "b".repeat(39)),
+        valid.replace(tree64, "b".repeat(63)),
+        valid.replace(tree64, "B".repeat(64)),
+        valid.replace(tree64, "g".repeat(64)),
+        valid.replace(snapshot, "c".repeat(40)),
+        valid.replace(snapshot, "c".repeat(63)),
+        valid.replace(snapshot, "c".repeat(65)),
+        valid.replace(snapshot, "C".repeat(64)),
+        valid.replace(snapshot, "g".repeat(64)),
+        valid.replace(snapshot, "null"),
+        valid.replace("\"schemaVersion\":1,", ""),
+        valid.replace(",\"bindingID\":\"${binding_id}\"", ""),
+        valid.replace(",\"revisionID\":\"${revision_id}\"", ""),
+        valid.replace(",\"commit\":\"${commit40}\"", ""),
+        valid.replace(",\"tree\":\"${tree64}\"", ""),
+        valid.replace(",\"snapshotSHA256\":\"${snapshot}\"", ""),
+        valid.replace("}", ",\"extra\":true}"),
+        "null",
+        "[]",
+        "true",
+        "1",
+        r#""text""#,
+    ]
+    for input in invalid {
+        assert wsr_test_out_import(input) == failure
+    }
+}
+
+test "same workspace repository selection compares strict presence and values" {
+    let commit40 = "a".repeat(40)
+    let other40 = "b".repeat(40)
+    let plain = r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123"}"#
+    let pinned = "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"expectedBaseCommit\":\"${commit40}\"}"
+    let other_pinned = "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"expectedBaseCommit\":\"${other40}\"}"
+    let null_pinned = r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","expectedBaseCommit":null}"#
+    let empty_pinned = r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","expectedBaseCommit":""}"#
+
+    assert wsr_test_same_json(plain, plain) == 1
+    assert wsr_test_same_json(plain, r#"{"repository":"https://github.com/owner/repo","baseBranch":"next","workingBranch":"aboiteau/task-123"}"#) == 0
+    assert wsr_test_same_json(plain, r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-124"}"#) == 0
+    assert wsr_test_same_json(plain, r#"{"repository":"https://github.com/owner/other","baseBranch":"main","workingBranch":"aboiteau/task-123"}"#) == 0
+    assert wsr_test_same_json(plain, r#"{"repository":"https://github.com/owner/repo","baseBranch":"Main","workingBranch":"aboiteau/task-123"}"#) == 0
+    assert wsr_test_same_json(plain, pinned) == 0
+    assert wsr_test_same_json(pinned, plain) == 0
+    assert wsr_test_same_json(pinned, pinned) == 1
+    assert wsr_test_same_json(pinned, other_pinned) == 0
+    assert wsr_test_same_json(plain, null_pinned) == 0
+    assert wsr_test_same_json(null_pinned, null_pinned) == 1
+    assert wsr_test_same_json(plain, empty_pinned) == 0
+    assert wsr_test_same_json(null_pinned, empty_pinned) == 0
+    // Only the four selection fields are compared; other object keys are ignored.
+    let with_extra = r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","schemaVersion":1,"bindingID":"x","extra":true}"#
+    assert wsr_test_same_json(plain, with_extra) == 1
+
+    let malformed: Vec<str> = [
+        "{",
+        "",
+        "{}",
+        "{\"left\":null,\"right\":{}}",
+        "{\"left\":[],\"right\":{}}",
+        "{\"left\":\"text\",\"right\":{}}",
+        "{\"left\":{}}",
+        "{\"right\":{}}",
+    ]
+    for value in malformed {
+        assert workspace_repository_same_selection_abi(std.bytes.of_str(value)) == -2
+    }
+}
+
+test "workspace repository ABI refuses malformed JSON, invalid UTF-8 and small buffers" {
+    let malformed: Vec<str> = ["{", "", "[1,", r#""unterminated"#]
+    for text in malformed {
+        assert workspace_repository_valid_base_commit_abi(std.bytes.of_str(text)) == -2
+        assert workspace_repository_same_selection_abi(std.bytes.of_str(text)) == -2
+        let out: [u8; 1024] = [0; 1024]
+        assert workspace_repository_parse_url_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_repository_parse_branch_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_repository_parse_selection_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_repository_parse_binding_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_repository_parse_receipt_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_repository_parse_import_identity_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_repository_branch_reference_abi(std.bytes.of_str(text), mut out) == -2
+    }
+
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    assert workspace_repository_valid_base_commit_abi(bad_utf8.clone()) == -2
+    assert workspace_repository_same_selection_abi(bad_utf8.clone()) == -2
+    let out: [u8; 1024] = [0; 1024]
+    assert workspace_repository_parse_url_abi(bad_utf8.clone(), mut out) == -2
+    assert workspace_repository_parse_branch_abi(bad_utf8.clone(), mut out) == -2
+    assert workspace_repository_parse_selection_abi(bad_utf8.clone(), mut out) == -2
+    assert workspace_repository_parse_binding_abi(bad_utf8.clone(), mut out) == -2
+    assert workspace_repository_parse_receipt_abi(bad_utf8.clone(), mut out) == -2
+    assert workspace_repository_parse_import_identity_abi(bad_utf8.clone(), mut out) == -2
+    assert workspace_repository_branch_reference_abi(bad_utf8.clone(), mut out) == -2
+
+    let valid_selection = wsr_test_selection_input("https://github.com/owner/repo", "main", "aboiteau/task-123")
+    let tiny: [u8; 4] = [0; 4]
+    assert workspace_repository_parse_selection_abi(std.bytes.of_str(valid_selection), mut tiny) == -1
+
+    let failure = wsr_test_failure_json()
+    assert wsr_test_out_url(r#""HTTPS://GITHUB.COM/Owner/Repo.GIT/""#) ==
+        r#"{"ok":true,"code":"","message":"","value":"https://github.com/owner/repo"}"#
+    assert wsr_test_out_url(r#""http://github.com/owner/repo""#) == failure
+    assert wsr_test_out_url("null") == failure
+    assert wsr_test_out_url("123") == failure
+    assert wsr_test_out_url(r#""https://github.com/o/foo.git.git""#) == failure
+
+    assert wsr_test_out_branch(r#""Release/V1""#) ==
+        r#"{"ok":true,"code":"","message":"","value":"Release/V1"}"#
+    assert wsr_test_out_branch(r#""HEAD""#) == failure
+    assert wsr_test_out_branch(r#""refs/heads/main""#) == failure
+    assert wsr_test_out_branch("null") == failure
+    assert wsr_test_out_branch("123") == failure
+
+    let non_objects: Vec<str> = ["null", "[]", "true", "1", r#""text""#]
+    for value in non_objects {
+        assert wsr_test_out_selection(value) == failure
+        assert wsr_test_out_binding(value) == failure
+        assert wsr_test_out_receipt(value) == failure
+        assert wsr_test_out_import(value) == failure
+        assert wsr_test_out_branch_reference(value) == failure
+    }
+}

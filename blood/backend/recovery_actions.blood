@@ -1,0 +1,354 @@
+namespace aboiteau.backend
+
+// Pure recovery projection and missing-session settlement decisions from
+// src/conversation/recovery-actions.ts and src/conversation/missing-session.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   recovery_orphan_free_state {"state": ConversationState}
+//     -> {"pending":object,"permissionNotifications":object}
+//   recovery_missing_session_constants {} -> {"failed":str,"retained":str}
+//   recovery_missing_session_plan {"state": ConversationState, "now": number}
+//     -> {"reservationRetained":bool,
+//         "transition":null|{"turnID":str,"patch":{"state":"failed","finishedAt":number}},
+//         "ops":[{"key":str,"value":any,"clear":bool}]}
+//   recovery_missing_session_report {"stopped":bool,"released":bool}
+//     -> {"counter":str,"message":str}
+
+const RCA_MISSING_FAILED: str = "the runtime no longer knows this session, so the turn cannot be observed"
+const RCA_MISSING_RETAINED: str = "runtime no longer knows this session; reservation retained for operator reconciliation"
+const RCA_MISSING_COUNTER: str = "turn.session_missing"
+const RCA_MISSING_COUNTER_RETAINED: str = "turn.session_missing.runtime_retained"
+const RCA_MISSING_MESSAGE: str = "This turn's session no longer exists in the runtime, so it was closed. Send a follow-up to continue in a new session."
+const RCA_MISSING_MESSAGE_RETAINED: str = "This turn's session no longer exists in the runtime, and its container could not be stopped yet."
+
+struct RcaOrphan {
+    pending: std.json.Value
+    permissions: std.json.Value
+}
+
+priv fn rca_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn rca_string(document: std.json.Value, key: str) -> Option<str> {
+    match rca_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn rca_number(document: std.json.Value, key: str) -> Option<f64> {
+    match rca_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn rca_orphan(state: std.json.Value) -> RcaOrphan {
+    let session_id: Option<str> = match rca_field(state, "sessionID") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    let pending_builder = std.json.object()
+    let pending_keys: Vec<str> = []
+    match rca_field(state, "pending") {
+        .Some(.Object { keys, values }) => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let keep = match session_id {
+                    .Some(session) => match values[i] {
+                        .Str { value } => value != session,
+                        _ => true,
+                    },
+                    .None => true,
+                }
+                if keep {
+                    pending_keys.push(keys[i].clone())
+                    pending_builder.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    let permission_builder = std.json.object()
+    match rca_field(state, "permissionNotifications") {
+        .Some(.Object { keys, values }) => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys[i].clone()
+                if pending_keys.contains(key.clone()) {
+                    permission_builder.push(key, values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    RcaOrphan { pending: pending_builder.finish(), permissions: permission_builder.finish() }
+}
+
+priv fn rca_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn rca_op(key: str, value_json: str, clear: bool) -> str {
+    let rendered = if clear { "null" } else { value_json }
+    "{\"key\":${std.json.encode<str>(key)},\"value\":${rendered},\"clear\":${rca_bool_text(clear)}}"
+}
+
+pub fn recovery_orphan_free_state_value(document: std.json.Value) -> Option<str> {
+    let state = match rca_field(document, "state") { .Some(v) => v, .None => { return .None } }
+    if !state.is_object() { return .None }
+    let orphan = rca_orphan(state)
+    .Some("{\"pending\":${std.json.encode<std.json.Value>(orphan.pending)},\"permissionNotifications\":${std.json.encode<std.json.Value>(orphan.permissions)}}")
+}
+
+pub fn recovery_missing_session_constants_value() -> str {
+    "{\"failed\":${std.json.encode<str>(RCA_MISSING_FAILED)},\"retained\":${std.json.encode<str>(RCA_MISSING_RETAINED)}}"
+}
+
+pub fn recovery_missing_session_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match rca_field(document, "state") { .Some(v) => v, .None => { return .None } }
+    if !state.is_object() { return .None }
+    let now = match rca_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let orphan = rca_orphan(state)
+    let retained = match rca_field(state, "budgetReservation") {
+        .Some(budget) => match rca_field(budget, "dispatched") {
+            .Some(.Bool { value: true }) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    let turn_id: Option<str> = match rca_field(state, "turnID") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    let session_id: Option<str> = match rca_field(state, "sessionID") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    let transition = match turn_id {
+        .Some(id) => "{\"turnID\":${std.json.encode<str>(id)},\"patch\":{\"state\":\"failed\",\"finishedAt\":${js_number_to_string(now)}}}",
+        .None => "null",
+    }
+    let closed_turn = if retained {
+        let suffix = match session_id {
+            .Some(id) => ",\"sessionID\":${std.json.encode<str>(id)}",
+            .None => "",
+        }
+        "{\"at\":${js_number_to_string(now)},\"reason\":\"session_missing\"${suffix}}"
+    } else { "null" }
+    let settlement_value = if retained { std.json.encode<str>(RCA_MISSING_RETAINED) } else { "null" }
+    let pending_json = std.json.encode<std.json.Value>(orphan.pending)
+    let permissions_json = std.json.encode<std.json.Value>(orphan.permissions)
+    let ops = "[${rca_op("phase", std.json.encode<str>("idle"), false)},${rca_op("runStartedAt", "null", true)},${rca_op("settlementError", settlement_value, !retained)},${rca_op("turnRetry", "null", true)},${rca_op("closedTurn", closed_turn, !retained)},${rca_op("turnID", "null", true)},${rca_op("lastTurnError", std.json.encode<str>(RCA_MISSING_FAILED), false)},${rca_op("reportedError", std.json.encode<str>("session_missing"), false)},${rca_op("pending", pending_json, false)},${rca_op("permissionNotifications", permissions_json, false)}]"
+    .Some("{\"reservationRetained\":${rca_bool_text(retained)},\"transition\":${transition},\"ops\":${ops}}")
+}
+
+pub fn recovery_missing_session_report_value(document: std.json.Value) -> str {
+    let released = match rca_field(document, "released") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let counter = if released { RCA_MISSING_COUNTER } else { RCA_MISSING_COUNTER_RETAINED }
+    let message = if released { RCA_MISSING_MESSAGE } else { RCA_MISSING_MESSAGE_RETAINED }
+    "{\"counter\":${std.json.encode<str>(counter)},\"message\":${std.json.encode<str>(message)}}"
+}
+
+pub fn recovery_orphan_free_state_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match recovery_orphan_free_state_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn recovery_missing_session_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(recovery_missing_session_constants_value(), mut out)
+}
+
+pub fn recovery_missing_session_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match recovery_missing_session_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn recovery_missing_session_report_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(recovery_missing_session_report_value(document), mut out)
+}
+
+@export("recovery_orphan_free_state")
+pub fn wasm_recovery_orphan_free_state(input: [u8], mut out: [u8]) -> i32 {
+    recovery_orphan_free_state_abi(input, mut out)
+}
+
+@export("recovery_missing_session_constants")
+pub fn wasm_recovery_missing_session_constants(input: [u8], mut out: [u8]) -> i32 {
+    recovery_missing_session_constants_abi(input, mut out)
+}
+
+@export("recovery_missing_session_plan")
+pub fn wasm_recovery_missing_session_plan(input: [u8], mut out: [u8]) -> i32 {
+    recovery_missing_session_plan_abi(input, mut out)
+}
+
+@export("recovery_missing_session_report")
+pub fn wasm_recovery_missing_session_report(input: [u8], mut out: [u8]) -> i32 {
+    recovery_missing_session_report_abi(input, mut out)
+}
+
+
+// The host samples getters lazily. Keep opaque snapshots, receipts and JS
+// identity comparisons outside the wire; null means the effect may proceed.
+priv fn rca_refuse(status: i32, error: str, retryable: bool) -> str {
+    let extra = if retryable { ",\"retryable\":true" } else { "" }
+    "{\"status\":${status},\"body\":{\"error\":${std.json.encode<str>(error)}${extra}}}"
+}
+
+@export("recovery_action_gate")
+pub fn recovery_action_gate(input: [u8], mut out: [u8]) -> i32 {
+    recovery_action_gate_impl(input, mut out)
+}
+
+pub fn recovery_action_gate_impl(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = read_json(input) else { return -2 }
+    let .Some(stage) = rca_string(doc, "stage") else { return -2 }
+    let result = if stage == "scheduled" {
+        r#"{"status":202,"body":{"ok":true,"scheduled":true}}"#
+    } else if stage == "abandoned" {
+        r#"{"status":200,"body":{"ok":true,"abandoned":true}}"#
+    } else if stage == "failure" {
+        r#"{"status":503,"body":{"retryable":true}}"#
+    } else if stage == "authority" {
+        let .Some(digest) = rca_string(doc, "digest") else { return -2 }
+        if valid_sha256_text(digest).is_some() { "null" }
+        else { rca_refuse(503, "Settings authority snapshot is unavailable", false) }
+    } else if stage == "sealed_failure" {
+        rca_refuse(503, "sealed recovery evidence changed or jobs could not be restored", true)
+    } else {
+        let .Some(.Bool { value: fact }) = rca_field(doc, "fact") else { return -2 }
+        if stage == "busy" {
+            if fact { rca_refuse(409, "conversation has a live local operation", false) } else { "null" }
+        } else if stage == "stop" {
+            if fact { r#"{"status":200,"body":{"ok":true,"stopped":true,"released":true}}"# }
+            else { rca_refuse(503, "container stop or lease release was not confirmed", true) }
+        } else if stage == "release" {
+            if fact { "null" } else { rca_refuse(503, "reservation could not be released", true) }
+        } else if stage == "reservation" {
+            if fact { "null" } else { rca_refuse(409, "local reservation is unavailable", false) }
+        } else if stage == "dispatch" {
+            if fact { "null" } else { rca_refuse(409, "retry requires a dispatched reservation", false) }
+        } else if stage == "proposal" {
+            if fact { "null" } else { rca_refuse(409, "cancellation requires a strictly undispatched proposal", false) }
+        } else if stage == "receipt" {
+            if fact { "null" } else { rca_refuse(502, "Settings returned an invalid cancellation receipt", false) }
+        } else if stage == "clear" {
+            if fact { "null" } else { rca_refuse(409, "local proposal changed after cancellation was recorded", false) }
+        } else { return -2 }
+    }
+    write_text(result, mut out)
+}
+
+@export("recovery_action_fence")
+pub fn recovery_action_fence(input: [u8], mut out: [u8]) -> i32 {
+    recovery_action_fence_impl(input, mut out)
+}
+
+pub fn recovery_action_fence_impl(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = read_json(input) else { return -2 }
+    let .Some(stage) = rca_string(doc, "stage") else { return -2 }
+    let .Some(.Bool { value: snapshot }) = rca_field(doc, "snapshot") else { return -2 }
+    let .Some(.Bool { value: allowed }) = rca_field(doc, "allowed") else { return -2 }
+    let changed = "recovery snapshot changed"
+    let error = if stage == "retry" {
+        let .Some(.Bool { value: owner }) = rca_field(doc, "owner") else { return -2 }
+        if snapshot && allowed && owner { "" } else { "recovery snapshot changed or retry owner is no longer current" }
+    } else if stage == "cancel" {
+        if snapshot && allowed { "" } else { "recovery snapshot changed or action is blocked" }
+    } else if stage == "entry" || stage == "force" || stage == "sealed" {
+        if !snapshot { changed }
+        else if allowed { "" }
+        else if stage == "entry" { "recovery action is blocked" }
+        else { changed }
+    } else { return -2 }
+    if error.is_empty() { return write_text("null", mut out) }
+    write_text(rca_refuse(409, error, false), mut out)
+}
+
+// Separate calls: epoch refusal must precede even reading the live state.
+@export("recovery_transaction_refusal")
+priv fn recovery_transaction_refusal(epoch: bool, current: bool, mut out: [u8]) -> i32 {
+    recovery_transaction_refusal_impl(epoch, current, mut out)
+}
+
+priv fn recovery_transaction_refusal_impl(epoch: bool, current: bool, mut out: [u8]) -> i32 {
+    if current { return 0 }
+    write_text(if epoch { "recovery epoch changed" } else { "recovery owner changed" }, mut out)
+}
+
+// Zero asks the host to sample the status getter again for the next probe.
+@export("recovery_response_status")
+pub fn recovery_response_status(probe: i32, status: f64) -> i32 {
+    recovery_response_status_impl(probe, status)
+}
+
+pub fn recovery_response_status_impl(probe: i32, status: f64) -> i32 {
+    if probe == 0 { if status == 409.0 { 1 } else { 0 } }
+    else if probe == 1 { if status == 202.0 { 2 } else { 0 } }
+    else if probe == 2 { if status < 400.0 { 3 } else { 4 } }
+    else if probe == 3 { if status == 200.0 { 1 } else { 0 } }
+    else { -2 }
+}
+
+
+// The receipt contract checks syntax only, unlike valid_date_text, which
+// rejects impossible calendar days. Never parse or normalise the captured day.
+priv fn rca_day(text: [u8]) -> bool {
+    if text.len() != 10 { return false }
+    for i in 0..10 {
+        if i == 4 || i == 7 {
+            if text[i] != '-' { return false }
+        } else if text[i] < '0' || text[i] > '9' { return false }
+    }
+    true
+}
+
+// Ask for one observation at a time: a repeated JS getter may change or
+// throw. Cached retirement needs only ownership and reason, no receipt fields.
+priv fn rca_retirement_next(probe: str, receipt: bool, fact: bool, text: [u8]) -> str {
+    let matched = if receipt { "numericTime" } else { "accept" }
+    if probe == "record" { if fact { "ok" } else { "reject" } }
+    else if probe == "ok" { if fact { "releasedFlag" } else { "reject" } }
+    else if probe == "releasedFlag" { if fact { "retirementRecord" } else { "reject" } }
+    else if probe == "retirementRecord" { if fact { "conversation" } else { "reject" } }
+    else if probe == "conversation" { if fact { "reservation" } else { "reject" } }
+    else if probe == "reservation" { if fact { "cancelReason" } else { "reject" } }
+    else if probe == "cancelReason" {
+        if bytes_equal_text(text, "cancelled_before_dispatch") { matched } else { "releaseReason" }
+    } else if probe == "releaseReason" {
+        if bytes_equal_text(text, "released") { matched } else { "reject" }
+    } else if probe == "numericTime" { if fact { "finiteTime" } else { "reject" } }
+    else if probe == "finiteTime" { if fact { "hasDate" } else { "reject" } }
+    else if probe == "hasDate" { if fact { "stringDate" } else { "capturedDate" } }
+    else if probe == "stringDate" { if fact { "day" } else { "reject" } }
+    else if probe == "day" { if rca_day(text) { "capturedDate" } else { "reject" } }
+    else if probe == "capturedDate" { if fact { "comparable" } else { "accept" } }
+    else if probe == "comparable" { if fact { "sameDate" } else { "accept" } }
+    else if probe == "sameDate" { if fact { "accept" } else { "reject" } }
+    else { "" }
+}
+
+@export("recovery_retirement_next")
+priv fn recovery_retirement_next(key: [u8], text: [u8], receipt: bool, fact: bool, mut out: [u8]) -> i32 {
+    recovery_retirement_next_impl(key, text, receipt, fact, mut out)
+}
+
+priv fn recovery_retirement_next_impl(key: [u8], text: [u8], receipt: bool, fact: bool, mut out: [u8]) -> i32 {
+    let .Some(probe) = read_text(key) else { return -2 }
+    let next = rca_retirement_next(probe, receipt, fact, text)
+    if next.is_empty() { return -2 }
+    write_text(next, mut out)
+}

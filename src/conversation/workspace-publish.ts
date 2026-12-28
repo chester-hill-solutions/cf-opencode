@@ -1,4 +1,5 @@
-import { DRAFT_REJECTION_RESOLVED, isDraftRejectionStatus, publicationBlockReason, type DraftRejectionStatus, type PublicationBlock } from "../workspace-publication-contract"
+import { workspacePublishBackend as backend } from "../blood/api-workspace-publish"
+import { DRAFT_REJECTION_RESOLVED, isDraftRejectionStatus, type DraftRejectionStatus } from "../workspace-publication-contract"
 import type { ConversationState } from "../state"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import type { WorkspaceRevisionSelection } from "../workspace-revision"
@@ -63,6 +64,24 @@ export interface WorkspacePublishDeps {
 export interface ReviewedConfirmationScope { actor: string; team: string; channel: string; thread: string }
 interface ReviewedConfirmation { requestID: string; scope: ReviewedConfirmationScope; input: ReviewedRequest; expiresAt: number }
 
+type ReplyPlan = { status: number; cacheControl: string; body: string }
+
+function replyPlan(plan: ReplyPlan): Response {
+  const body: unknown = JSON.parse(plan.body)
+  return Response.json(body, { status: plan.status, headers: { "cache-control": plan.cacheControl } })
+}
+
+function errorReply(
+  kind: string,
+  fields: { requestID?: string; effect?: string | null; blocked?: string | null; restoreUnavailable?: boolean } = {},
+): Response {
+  return replyPlan(backend.workspacePublishErrorPlan({ kind, ...fields }))
+}
+
+function replyPublication(receipt: PublicationReceipt, evidence?: ReviewEvidenceSummary | null): Response {
+  return replyPlan(backend.workspacePublishPublicationReply({ receipt, evidence: evidence ?? null }))
+}
+
 /** A discarded workspace can bind again while publication history stays scoped to its old binding. */
 export function isRetainedPublicationMetadata(key: string, value: unknown): boolean {
   try {
@@ -93,7 +112,7 @@ export async function publishFromReadyRuntime(access: Pick<ConversationRuntimeAc
     })
   } catch (error) {
     if (dispatched) throw error
-    return reply({ code: "WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE" }, 503)
+    return errorReply("restore_unavailable")
   }
 }
 
@@ -101,9 +120,10 @@ const reply = (body: unknown, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } })
 
 export async function workspacePublishRoute(request: Request, deps: WorkspacePublishDeps): Promise<Response> {
-  if (request.method === "GET") return readStatus(deps)
-  if (request.method !== "POST") {
-    return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } })
+  const route = backend.workspacePublishRequestPlan({ method: request.method })
+  if (route.action === "status") return readStatus(deps)
+  if (route.action === "method_not_allowed") {
+    return new Response(route.message, { status: route.status, headers: { allow: route.allow } })
   }
   let input: PublicationRequest
   try { input = parsePublicationRequest(await request.json()) }
@@ -140,6 +160,11 @@ function sameReviewedRevision(selection: WorkspaceRevisionSelection, expected: C
 
 function confirmationResult({ requestID, input, expiresAt }: ReviewedConfirmation): Response {
   return reply({ confirmationID: requestID, revision: input.revision, expiresAt })
+}
+
+/** @deprecated A request ID alone cannot prove which preview the actor approved. */
+export async function workspacePublishReviewedSelection(_deps: WorkspacePublishDeps, _requestID: string): Promise<Response> {
+  return invalidConfirmation()
 }
 
 function invalidConfirmation(): Response {
@@ -196,20 +221,18 @@ export function confirmWorkspacePublish(deps: WorkspacePublishDeps, requestID: s
 
 async function currentBinding(deps: WorkspacePublishDeps): Promise<WorkspaceRepositoryReceipt | null> {
   const stored = (await deps.state()).workspaceRepository
-  if (stored?.status !== "bound") return null
-  try { return parseWorkspaceRepositoryReceipt(stored) } catch { return null }
+  const plan = backend.workspacePublishBinding({
+    present: stored !== undefined, value: stored === undefined ? null : stored,
+  })
+  return plan.kind === "binding" ? plan.binding as WorkspaceRepositoryReceipt : null
 }
 
 function sameBinding(entry: PublicationIntent, binding: WorkspaceRepositoryReceipt): boolean {
-  return JSON.stringify(entry.binding) === JSON.stringify(binding)
+  return backend.workspacePublishBindingEqual({ left: entry.binding, right: binding })
 }
 
 function running(entry: Entry): entry is PendingIntent {
   return entry.stage === "prepared" || entry.stage === "attempting" || entry.stage === "pushed"
-}
-
-function lookupActive(history: Entry[], binding: WorkspaceRepositoryReceipt) {
-  return history.find(entry => running(entry) && sameBinding(entry, binding))
 }
 
 async function legacyReceipt(storage: Pick<PublicationStorage, "get">): Promise<PublicationReceipt | null> {
@@ -223,18 +246,28 @@ function legacyMatches(legacy: PublicationReceipt, binding: WorkspaceRepositoryR
 
 async function readStatus(deps: WorkspacePublishDeps): Promise<Response> {
   const binding = await currentBinding(deps)
-  if (!binding) return reply({ selection: null, pending: null, publication: null })
+  if (!binding) {
+    return replyPlan(backend.workspacePublishStatusReply({
+      selection: null, pending: null, publication: null, blocked: null, evidence: null,
+    }))
+  }
   const [{ pending, publication, evidence }, token] = await Promise.all([
     readWorkspacePublicationReview(deps.storage, binding, await evidenceCapabilityState(deps, binding.repository)),
     deps.token(binding.repository),
   ])
   // Public Git refs can be observed even when this agent cannot push.
   const [selection, idle] = await Promise.all([pending ? null : readSelection(deps, binding, token), deps.idle()])
-  const { blocked } = publicationAccess(idle, token)
-  if (JSON.stringify(await currentBinding(deps)) !== JSON.stringify(binding)) {
-    return reply({ code: "WORKSPACE_REVIEW_BINDING_CHANGED", error: "The repository binding changed. Refresh Review before publishing." }, 409)
+  const access = backend.workspacePublishPublicationAccess({ idle, token: token ?? null })
+  if (!backend.workspacePublishBindingEqual({ left: await currentBinding(deps), right: binding })) {
+    return errorReply("binding_changed")
   }
-  return reply({ selection, pending, publication, blocked, ...(evidence ? { evidence } : {}) })
+  return replyPlan(backend.workspacePublishStatusReply({
+    selection: selection ?? null,
+    pending: pending ?? null,
+    publication: publication ?? null,
+    blocked: access.blocked,
+    evidence: evidence ?? null,
+  }))
 }
 
 type CompletedEntry = Extract<Entry, { stage: "completed" }>
@@ -282,21 +315,26 @@ function pendingReview(entry: Entry): NonNullable<WorkspacePublicationReview["pe
   return { requestID, revision, pushStatus, draftStatus, ...(draftRejection ? { draftRejection } : {}) }
 }
 
-async function readSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt, token?: string): Promise<WorkspaceRevisionSelection | null> {
+async function readSelection(
+  deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt, token?: string,
+): Promise<WorkspaceRevisionSelection | null> {
   const head = await deps.reviewHead?.(binding)
-  if (!head || head.commit === binding.baseCommit) return null
+  const gate = backend.workspacePublishSelectionPlan({
+    binding, head: head ?? null, remoteKnown: false, remote: null,
+  })
+  if (gate.kind === "none") return null
   const remoteHead = await observeRemote(binding, token)
   if (remoteHead === undefined) return null
-  return { bindingID: binding.bindingID, base: binding.baseCommit, commit: head.commit, tree: head.tree, remoteHead }
+  const plan = backend.workspacePublishSelectionPlan({
+    binding, head: head ?? null, remoteKnown: true, remote: remoteHead,
+  })
+  return plan.kind === "selection" && plan.selection ? plan.selection : null
 }
 
 function pending(requestID: string, restoreUnavailable = false): Response {
-  return reply({
-    error: restoreUnavailable ? "The workspace could not be restored for publication. Retry this request after recovery." :
-      "Publication is pending. Retry this request to verify the working branch and pull request.",
-    code: "WORKSPACE_PUBLICATION_PENDING", requestID,
-  }, 503)
+  return errorReply("pending", { requestID, restoreUnavailable })
 }
+
 function rejectionResolved(requestID: string): Response {
   return reply({ requestID, draftRejectionResolved: true, message: DRAFT_REJECTION_RESOLVED })
 }
@@ -309,24 +347,17 @@ function unresolvedDraftRejection(requestID: string, status: DraftRejectionStatu
 }
 
 function stale(requestID: string, effect?: StaleEffect): Response {
-  const error = effect === "pull_request_verified" ? "The pull request was verified, then the branch changed. Inspect the pull request on GitHub before publishing again." :
-    effect === "branch_verified" ? "The reviewed remote head was verified but the branch has since changed. Inspect GitHub before starting a new publication." :
-    effect === "possible" ? "The remote branch changed while publication was unresolved. Inspect GitHub for partial effects before starting a new publication." :
-      "The bound checkout or remote head no longer matches the reviewed revision. Refresh Review before publishing."
-  return reply({
-    error, code: "WORKSPACE_PUBLICATION_STALE", requestID, ...(effect ? { effect } : {}),
-  }, 409)
-}
-function conflict(requestID: string): Response {
-  return reply({ error: "This request ID belongs to another publication.", code: "WORKSPACE_PUBLICATION_CONFLICT", requestID }, 409)
-}
-function reviewRequired(): Response {
-  return reply({ error: "New publication requires the reviewed binding, base, commit, tree and expected remote head.", code: "WORKSPACE_PUBLICATION_REVIEW_REQUIRED" }, 409)
+  return errorReply("stale", { requestID, effect })
 }
 
-function matchesRequest(saved: ReviewedRequest, input: PublicationRequest): boolean {
-  return resumeOnly(input) || JSON.stringify(saved) === JSON.stringify(input)
+function conflict(requestID: string): Response {
+  return errorReply("conflict", { requestID })
 }
+
+function reviewRequired(): Response {
+  return errorReply("review_required")
+}
+
 function resumeOnly(input: PublicationRequest) {
   return input.revision === undefined && input.title === undefined && input.body === undefined
 }
@@ -369,20 +400,15 @@ async function publishUnrecorded(deps: WorkspacePublishDeps, history: Entry[], b
 }
 
 function replayLegacy(legacy: PublicationReceipt, binding: WorkspaceRepositoryReceipt, input: PublicationRequest) {
-  return !input.revision && legacyMatches(legacy, binding) ? reply({ publication: legacy }) : conflict(input.requestID)
-}
-
-function publicationAccess(idle: boolean, token?: string): { blocked: PublicationBlock } | { blocked?: never; token: string } {
-  if (!idle) return { blocked: "WORKSPACE_BUSY" }
-  if (!token?.trim()) return { blocked: "GITHUB_CREDENTIAL_UNAVAILABLE" }
-  return { token }
+  return !input.revision && legacyMatches(legacy, binding) ? replyPublication(legacy) : conflict(input.requestID)
 }
 
 async function readyToken(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt): Promise<string | Response> {
   const idle = await deps.idle()
-  const access = publicationAccess(idle, idle ? await deps.token(binding.repository) : undefined)
-  if (access.blocked) return reply({ code: access.blocked, error: publicationBlockReason(access.blocked) }, 409)
-  return access.token
+  const token = idle ? await deps.token(binding.repository) : undefined
+  const access = backend.workspacePublishPublicationAccess({ idle, token: token ?? null })
+  if (access.blocked !== null) return errorReply("blocked", { blocked: access.blocked })
+  return access.token ?? token ?? ""
 }
 
 async function observeRemote(binding: WorkspaceRepositoryReceipt, token?: string): Promise<string | null | undefined> {
@@ -424,29 +450,28 @@ async function archivedResult(storage: PublicationStorage, entry: TerminalEntry)
 async function start(
   deps: WorkspacePublishDeps, history: Entry[], binding: WorkspaceRepositoryReceipt, input: PublicationRequest,
 ): Promise<Response> {
-  const active = lookupActive(history, binding)
-  if (active) return pending(active.input.requestID)
-  const revision = input.revision
-  if (!revision) return reviewRequired()
-  if (revision.bindingID !== binding.bindingID || revision.base !== binding.baseCommit) return stale(input.requestID)
-  if (revision.commit === revision.base) {
-    return reply({ error: "The reviewed commit equals the repository base.", code: "WORKSPACE_NOTHING_TO_PUBLISH" }, 409)
-  }
+  const plan = backend.workspacePublishStartPlan({ history, binding, input })
+  if (plan.action === "pending") return errorReply("pending", { requestID: plan.requestID })
+  if (plan.action === "review_required") return errorReply("review_required")
+  if (plan.action === "stale") return errorReply("stale", { requestID: plan.requestID })
+  if (plan.action === "nothing_to_publish") return errorReply("nothing_to_publish")
   const token = await readyToken(deps, binding)
   if (token instanceof Response) return token
   const remote = await observeRemote(binding, token)
-  if (remote === undefined) return reply({ error: "The remote working branch could not be verified. Retry the same request.", code: "GITHUB_UNAVAILABLE" }, 502)
-  if (remote !== revision.remoteHead) return stale(input.requestID)
-
+  const remotePlan = backend.workspacePublishStartRemotePlan({
+    intent: plan.intent, remoteKnown: remote !== undefined, remote: remote ?? null,
+  })
+  if (remotePlan.action === "github_unavailable") return errorReply("github_unavailable")
+  if (remotePlan.action === "stale") return errorReply("stale", { requestID: remotePlan.requestID })
   const reserved = await reserveSlot(deps.storage, history)
   if (reserved instanceof Response) return reserved
-  return pushAndFinish(deps, reserved, { input: { ...input, revision }, binding, stage: "prepared" }, token)
+  return pushAndFinish(deps, reserved, plan.intent as PendingIntent, token)
 }
 
 async function resume(
   deps: WorkspacePublishDeps, history: Entry[], prior: Entry, input: PublicationRequest,
 ): Promise<Response> {
-  if (!matchesRequest(prior.input, input)) return conflict(input.requestID)
+  if (!backend.workspacePublishMatchesRequest({ saved: prior.input, input })) return conflict(input.requestID)
   if (prior.stage === "completed") return completedPublication(deps, prior.binding, prior.input.revision, prior.receipt)
   if (prior.stage === "stale") return stale(input.requestID, prior.effect)
   if (prior.stage === "rejection-resolved") return rejectionResolved(input.requestID)
@@ -538,11 +563,12 @@ async function controlPush(deps: WorkspacePublishDeps, revision: WorkspaceRevisi
 }
 
 async function classifyControlPush(response: Response, commit: string) {
-  if ([404, 405].includes(response.status)) return "unsupported"
-  const { code, commit: reportedCommit, pushed } = (await response.json().catch(() => null) ?? {}) as { code?: unknown; commit?: unknown; pushed?: unknown }
-  if (response.ok) return reportedCommit === commit && typeof pushed === "boolean" ? "verified" : "unknown"
-  if (response.status === 409 && code === "WORKSPACE_PUBLICATION_STALE") return "stale"
-  return code === "WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE" ? "restore-unavailable" : "unknown"
+  const body: unknown = response.status === 404 || response.status === 405
+    ? null
+    : await response.json().catch(() => null) ?? {}
+  return backend.workspacePublishControlPush({
+    status: response.status, ok: response.ok, commit, body,
+  }).kind
 }
 
 class MissingDraft extends Error {}
@@ -564,6 +590,7 @@ async function draftFailure(deps: WorkspacePublishDeps, history: Entry[], intent
 async function resolveDraft(deps: WorkspacePublishDeps, history: Entry[], intent: Extract<PendingIntent, { stage: "pushed" }>, token: string) {
   const { input, binding, draft } = intent
   const { revision } = input
+  const request = backend.workspacePublishPullRequest({ binding, input, revision })
   let mayCreate = draft === "ready"
   const pullRequest = await ensureDraftPullRequest({
     permitCreate: async () => {
@@ -572,9 +599,8 @@ async function resolveDraft(deps: WorkspacePublishDeps, history: Entry[], intent
       mayCreate = false
       return true
     },
-    repository: binding.repository, branch: binding.workingBranch, baseBranch: binding.baseBranch, commit: revision.commit, token,
-    title: input.title ?? `Aboiteau: ${binding.workingBranch}`,
-    body: input.body ?? `Opened by Aboiteau from a reviewed workspace.\n\nBase: ${revision.base}\nHead: ${revision.commit}`,
+    repository: request.repository, branch: request.branch, baseBranch: request.baseBranch,
+    commit: request.commit, token, title: request.title, body: request.body,
   })
   // An existing matching pull also consumes this operation's create permission.
   // Losing the final branch read must not turn a later closure into a new draft.
@@ -582,42 +608,58 @@ async function resolveDraft(deps: WorkspacePublishDeps, history: Entry[], intent
   return pullRequest
 }
 
+async function confirmRemoteGate(input: {
+  deps: WorkspacePublishDeps
+  history: Entry[]
+  intent: PublicationIntent
+  token: string
+  effect: "branch_verified" | "pull_request_verified"
+}): Promise<Response | "proceed"> {
+  const { deps, history, intent, token, effect } = input
+  const { revision, requestID } = intent.input
+  const remote = await observeRemote(intent.binding, token)
+  const gate = backend.workspacePublishConfirmGate({
+    commit: revision.commit, remoteKnown: remote !== undefined, remote: remote ?? null, effect,
+  })
+  if (gate.action === "pending") return errorReply("pending", { requestID })
+  if (gate.action === "stale") return finishStale(deps.storage, history, intent, effect)
+  return "proceed"
+}
+
 async function confirmAndFinish(deps: WorkspacePublishDeps, history: Entry[], intent: PendingIntent, token: string) {
   const { input, binding } = intent
-  const { revision, requestID } = input
+  const { revision } = input
   // Older pushed rows do not prove whether a create reached GitHub. They can
   // still reconcile an exact open pull, but absence cannot authorize a POST.
   const pushed = intent.stage === "pushed" ? intent : { input, binding, stage: "pushed", draft: "ready" } as const
   await record(deps.storage, history, pushed)
-  const remote = await observeRemote(binding, token)
-  if (remote === undefined) return pending(requestID)
-  if (remote !== revision.commit) return finishStale(deps.storage, history, intent, "branch_verified")
+  const firstGate = await confirmRemoteGate({ deps, history, intent, token, effect: "branch_verified" })
+  if (firstGate !== "proceed") return firstGate
   const pullRequest = await resolveDraft(deps, history, pushed, token).catch((error: unknown) => draftFailure(deps, history, pushed, error))
   if (pullRequest instanceof Response) return pullRequest
-  const confirmed = await observeRemote(binding, token)
-  if (confirmed === undefined) return pending(requestID)
-  if (confirmed !== revision.commit) return finishStale(deps.storage, history, intent, "pull_request_verified")
-  const receipt: PublicationReceipt = {
-    schemaVersion: 1, requestID, repository: binding.repository, branch: binding.workingBranch,
-    baseBranch: binding.baseBranch, commit: revision.commit, pullRequest, publishedAt: deps.now(),
-  }
+  const secondGate = await confirmRemoteGate({ deps, history, intent, token, effect: "pull_request_verified" })
+  if (secondGate !== "proceed") return secondGate
+  const receipt = backend.workspacePublishReceipt({
+    binding, input, revision, pullRequest, now: deps.now(),
+  }) as PublicationReceipt
   await record(deps.storage, history, { input, binding, stage: "completed", receipt })
-  if (!deps.reviewChecks) return reply({ publication: receipt })
+  if (!deps.reviewChecks) return replyPublication(receipt)
   const evidence = await startEvidenceDelivery({ deps, binding, revision, receipt, token })
-  return reply({ publication: receipt, evidence })
+  return replyPublication(receipt, evidence)
 }
 
 async function completedPublication(
   deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt,
   revision: WorkspaceRevisionSelection, receipt: PublicationReceipt,
 ): Promise<Response> {
-  if (!deps.reviewChecks) return reply({ publication: receipt })
+  if (!deps.reviewChecks) return replyPublication(receipt)
   const evidence: ReviewEvidenceSummary = await resumeEvidenceDelivery({ deps, binding, revision, receipt })
-  return reply({ publication: receipt, evidence })
+  return replyPublication(receipt, evidence)
 }
 /** Reads the latest receipt, including the retained receipt from older deployments. */
 export async function readPublication(storage: PublicationStorage): Promise<PublicationReceipt | null> {
   const history = await storage.get<Entry[]>(JOURNAL) ?? []
-  const latest = history.find(entry => entry.stage === "completed")
-  return latest?.stage === "completed" ? latest.receipt : legacyReceipt(storage)
+  const plan = backend.workspacePublishJournalReceipt({ saved: history })
+  if (plan.found) return plan.receipt as PublicationReceipt
+  return legacyReceipt(storage)
 }

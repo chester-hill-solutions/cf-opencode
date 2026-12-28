@@ -1,0 +1,632 @@
+namespace aboiteau.backend
+
+// Pure policy for the agent's own publish tools (src/conversation/agent-tools.ts).
+//
+// Route/method/auth precedence, triage request validation, GitHub tree and
+// comment response interpretation, two-pass section verification planning,
+// Priority field/outcome decisions, publish flow gates, reply body projection,
+// triage notice rendering, triage request sanitisation, and commit /
+// credential-use / code-chat request gates live here. TypeScript keeps store/DO
+// and container/workspace I/O, OpenCode/runtime network I/O, token hashing,
+// bounded response reading, clocks, logging and Response construction.
+//
+// ABI exports use UTF-8 JSON input/output; malformed JSON or wrong top-level
+// shape returns -2, a too-small output buffer returns -1.
+
+pub const AT_TRIAGE_PATH: str = "/agent/triage"
+pub const AT_PUBLISH_PATH: str = "/agent/publish"
+pub const AT_CODE_CHAT_PATH: str = "/agent/code-chat"
+pub const AT_COMMIT_PATH: str = "/agent/commit"
+pub const AT_CREDENTIAL_USE_PATH: str = "/agent/credential-use"
+pub const AT_PUBLISH_HEADER: str = "x-aboiteau-agent-publish"
+pub const AT_PUBLISH_HEADER_VALUE: str = "1"
+pub const AT_CACHE_CONTROL: str = "no-store"
+pub const AT_GITHUB_API: str = "https://api.github.com"
+pub const AT_COMMIT_URL: str = "http://container/workspace/commit"
+pub const AT_COMMIT_MAX_BYTES: i64 = 32768
+pub const AT_CREDENTIAL_MAX_BYTES: i64 = 307200
+pub const AT_COMMENT_MAX_CHARS: u64 = 3500
+pub const AT_JSON_LIMIT: i64 = 65536
+pub const AT_READ_TIMEOUT_MS: i64 = 5000
+pub const AT_GITHUB_TIMEOUT_MS: i64 = 10000
+pub const AT_COMMIT_TIMEOUT_MS: i64 = 30000
+pub const AT_PRIORITY_IDS_QUERY: str = r#"query ($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { id } } organization(login: $owner) { issueFields(first: 100) { nodes { ... on IssueFieldSingleSelect { id name options { id name } } } } } }"#
+pub const AT_STORED_PRIORITY_QUERY: str = r#"query ($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { issueFieldValues(first: 20) { nodes { ... on IssueFieldSingleSelectValue { name field { ... on IssueFieldSingleSelect { name } } } } } } } }"#
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+priv fn at_bool(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn at_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn at_int(value: i64) -> std.json.Value {
+    .Number { value: std.json.Number { text: std.json.encode<i64>(value) } }
+}
+
+priv fn at_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn at_str_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(at_str(items[i].clone())) }
+    .List { items: out }
+}
+
+priv fn at_error_body(message: str) -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "error", at_str(message))
+}
+
+priv fn at_reply(status: i64, body: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", at_str("respond"))
+    let out = ca_set(out, "status", at_int(status))
+    let out = ca_set(out, "body", body)
+    ca_set(out, "cacheControl", at_str(AT_CACHE_CONTROL))
+}
+
+priv fn at_error_reply(status: i64, message: str) -> std.json.Value {
+    at_reply(status, at_error_body(message))
+}
+
+priv fn at_continue() -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "action", at_str("continue"))
+}
+
+/// Last property with this key, matching JSON.parse duplicate-key last-wins.
+priv fn at_prop(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = n
+            while i > 0 {
+                i -= 1
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
+priv fn at_prop_of(value: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match value {
+        .Some(v) => at_prop(v, key),
+        .None => .None
+    }
+}
+
+priv fn at_string_field(value: std.json.Value, key: str) -> Option<str> {
+    match at_prop(value, key) {
+        .Some(.Str { value: text }) => .Some(text),
+        _ => .None
+    }
+}
+
+priv fn at_string_array_field(value: std.json.Value, key: str) -> Option<Vec<str>> {
+    let found = match at_prop(value, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match found {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Str { value: text } => out.push(text.clone()),
+                    _ => { return .None }
+                }
+            }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+priv fn at_contains(items: Vec<str>, target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target { return true }
+    }
+    false
+}
+
+/// Last segment path from an absolute http(s) URL, like new URL(url).pathname.slice(1).
+pub fn at_repo_path(repository: str) -> str {
+    let scheme_end: i64 = -1
+    let i: u64 = 0
+    while i + 2 < repository.len() {
+        if repository.byte(i) == ':' && repository.byte(i + 1) == '/' && repository.byte(i + 2) == '/' {
+            scheme_end = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if scheme_end < 0 { return "" }
+    let cursor = scheme_end.to_u64() + 3
+    let path_start: i64 = -1
+    let j: u64 = cursor
+    while j < repository.len() {
+        let c = repository.byte(j)
+        if c == '/' {
+            path_start = j.to_i64()
+            break
+        }
+        if c == '?' || c == '#' { break }
+        j += 1
+    }
+    if path_start < 0 { return "" }
+    let start = path_start.to_u64() + 1
+    let end: u64 = repository.len()
+    let k: u64 = start
+    while k < repository.len() {
+        let c = repository.byte(k)
+        if c == '?' || c == '#' {
+            end = k
+            break
+        }
+        k += 1
+    }
+    if start >= end { return "" }
+    repository[start..end].clone()
+}
+
+priv fn at_full_commit_sha(text: str) -> bool {
+    if text.len() != 40 { return false }
+    for i in 0..text.len() {
+        if hex_value_any_case(text.byte(i)) < 0 { return false }
+    }
+    true
+}
+
+priv fn at_request_key(key: str) -> bool {
+    key == "repository" || key == "issue" || key == "triage" || key == "ref"
+}
+
+// ---------------------------------------------------------------------------
+// Constants and path routing
+
+pub fn agent_tools_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "triagePath", at_str(AT_TRIAGE_PATH))
+    let out = ca_set(out, "publishPath", at_str(AT_PUBLISH_PATH))
+    let out = ca_set(out, "codeChatPath", at_str(AT_CODE_CHAT_PATH))
+    let out = ca_set(out, "commitPath", at_str(AT_COMMIT_PATH))
+    let out = ca_set(out, "credentialUsePath", at_str(AT_CREDENTIAL_USE_PATH))
+    let out = ca_set(out, "publishHeader", at_str(AT_PUBLISH_HEADER))
+    let out = ca_set(out, "publishHeaderValue", at_str(AT_PUBLISH_HEADER_VALUE))
+    let out = ca_set(out, "cacheControl", at_str(AT_CACHE_CONTROL))
+    let out = ca_set(out, "commitMaxBytes", at_int(AT_COMMIT_MAX_BYTES))
+    let out = ca_set(out, "credentialMaxBytes", at_int(AT_CREDENTIAL_MAX_BYTES))
+    let out = ca_set(out, "commentMaxChars", at_int(AT_COMMENT_MAX_CHARS.to_i64()))
+    let out = ca_set(out, "jsonLimit", at_int(AT_JSON_LIMIT))
+    let out = ca_set(out, "readTimeoutMs", at_int(AT_READ_TIMEOUT_MS))
+    let out = ca_set(out, "githubTimeoutMs", at_int(AT_GITHUB_TIMEOUT_MS))
+    let out = ca_set(out, "commitTimeoutMs", at_int(AT_COMMIT_TIMEOUT_MS))
+    let out = ca_set(out, "githubApi", at_str(AT_GITHUB_API))
+    ca_set(out, "commitUrl", at_str(AT_COMMIT_URL))
+}
+
+pub fn agent_tools_paths() -> Vec<str> {
+    [AT_TRIAGE_PATH, AT_PUBLISH_PATH, AT_CODE_CHAT_PATH, AT_COMMIT_PATH, AT_CREDENTIAL_USE_PATH]
+}
+
+pub fn agent_tools_path_value(path: str) -> bool {
+    agent_tools_paths().contains(path)
+}
+
+pub fn agent_tools_dispatch_value(method: str, path: str, authorized: bool) -> std.json.Value {
+    if method != "POST" {
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", at_str("respond"))
+        let out = ca_set(out, "status", at_int(405))
+        let out = ca_set(out, "body", std.json.Value.Null)
+        ca_set(out, "allow", at_str("POST"))
+    } else if !authorized {
+        at_error_reply(401, "unauthorized")
+    } else {
+        let route: str = if path == AT_PUBLISH_PATH { "publish" }
+            else if path == AT_CODE_CHAT_PATH { "code-chat" }
+            else if path == AT_COMMIT_PATH { "commit" }
+            else if path == AT_CREDENTIAL_USE_PATH { "credential-use" }
+            else { "triage" }
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", at_str("dispatch"))
+        ca_set(out, "route", at_str(route))
+    }
+}
+
+pub fn agent_tools_publish_plan_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", at_str("forward"))
+    let out = ca_set(out, "headerName", at_str(AT_PUBLISH_HEADER))
+    ca_set(out, "headerValue", at_str(AT_PUBLISH_HEADER_VALUE))
+}
+
+// ---------------------------------------------------------------------------
+// Commit / credential / code-chat request gates
+
+pub fn agent_tools_commit_plan_value(body_bytes: i64) -> std.json.Value {
+    if body_bytes > AT_COMMIT_MAX_BYTES {
+        return at_error_reply(413, "commit request is too large")
+    }
+    let request = ca_empty_object()
+    let request = ca_set(request, "url", at_str(AT_COMMIT_URL))
+    let request = ca_set(request, "method", at_str("POST"))
+    let request = ca_set(request, "contentType", at_str("application/json"))
+    let request = ca_set(request, "timeoutMs", at_int(AT_COMMIT_TIMEOUT_MS))
+    let not_warm = ca_empty_object()
+    let not_warm = ca_set(not_warm, "status", at_int(503))
+    let not_warm = ca_set(not_warm, "body", at_error_body("the workspace is not warm"))
+    let not_warm = ca_set(not_warm, "cacheControl", at_str(AT_CACHE_CONTROL))
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", at_str("commit"))
+    let out = ca_set(out, "request", request)
+    let out = ca_set(out, "jsonLimit", at_int(AT_JSON_LIMIT))
+    let out = ca_set(out, "readTimeoutMs", at_int(AT_READ_TIMEOUT_MS))
+    let out = ca_set(out, "missingError", at_str("the commit did not answer"))
+    ca_set(out, "notWarm", not_warm)
+}
+
+pub fn agent_tools_credential_plan_value(available: bool, body_bytes: i64) -> std.json.Value {
+    if !available { return at_error_reply(503, "credential use is unavailable") }
+    if body_bytes > AT_CREDENTIAL_MAX_BYTES { return at_error_reply(413, "request is too large") }
+    let out = ca_empty_object()
+    ca_set(out, "action", at_str("forward"))
+}
+
+pub fn agent_tools_code_chat_plan_value(input: std.json.Value) -> std.json.Value {
+    let raw_text: Option<str> = at_string_field(input, "text")
+    let text: str = match raw_text {
+        .Some(value) => trim_js(value),
+        .None => ""
+    }
+    let valid = text.len() > 0 && utf16_length(text) <= AT_COMMENT_MAX_CHARS && printable_text(text)
+    if !valid {
+        return at_error_reply(400, "text must be 1-3500 printable characters")
+    }
+    let delivered_body = ca_empty_object()
+    let delivered_body = ca_set(delivered_body, "posted", at_bool(true))
+    let delivered = at_reply(200, delivered_body)
+    let failed = at_error_reply(502, "code chat delivery failed")
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", at_str("notify"))
+    let out = ca_set(out, "text", at_str(text))
+    let out = ca_set(out, "delivered", delivered)
+    ca_set(out, "failed", failed)
+}
+
+// ---------------------------------------------------------------------------
+// GitHub request descriptors and response interpretation
+
+pub fn agent_tools_github_request_value(method: str, url: str, token: str, has_body: bool, body: std.json.Value) -> std.json.Value {
+    let headers = ca_empty_object()
+    let headers = ca_set(headers, "accept", at_str("application/vnd.github+json"))
+    let headers = ca_set(headers, "authorization", at_str("Bearer ${token}"))
+    let headers = ca_set(headers, "user-agent", at_str("Aboiteau-Ticket-Intake"))
+    let headers = ca_set(headers, "x-github-api-version", at_str("2022-11-28"))
+    let headers = if has_body { ca_set(headers, "content-type", at_str("application/json")) } else { headers }
+    let out = ca_empty_object()
+    let out = ca_set(out, "url", at_str(url))
+    let out = ca_set(out, "method", at_str(method))
+    let out = ca_set(out, "headers", headers)
+    let out = ca_set(out, "hasBody", at_bool(has_body))
+    if has_body { out = ca_set(out, "body", at_str(std.json.encode<std.json.Value>(body))) }
+    let out = ca_set(out, "timeoutMs", at_int(AT_GITHUB_TIMEOUT_MS))
+    let out = ca_set(out, "jsonLimit", at_int(AT_JSON_LIMIT))
+    ca_set(out, "readTimeoutMs", at_int(AT_READ_TIMEOUT_MS))
+}
+
+pub fn agent_tools_tree_plan_value(repository: str, ref: str) -> std.json.Value {
+    let path = at_repo_path(repository)
+    let out = ca_empty_object()
+    ca_set(out, "url", at_str("${AT_GITHUB_API}/repos/${path}/git/trees/${ref}?recursive=1"))
+}
+
+pub fn agent_tools_tree_result_value(ok: bool, value: std.json.Value) -> std.json.Value {
+    let available = false
+    let paths: Vec<str> = []
+    let truncated = false
+    if ok {
+        if value.is_object() {
+                match at_prop(value, "tree") {
+                    .Some(.List { items }) => {
+                        available = true
+                        for i in 0..items.len() {
+                            match at_string_field(items[i].clone(), "path") {
+                                .Some(path) => {
+                                    let known = false
+                                    for j in 0..paths.len() {
+                                        if paths[j] == path { known = true }
+                                    }
+                                    if !known { paths.push(path.clone()) }
+                                },
+                                .None => {}
+                            }
+                        }
+                        match at_prop(value, "truncated") {
+                            .Some(.Bool { value: flag }) => truncated = flag,
+                            _ => {}
+                        }
+                    },
+                    _ => {}
+                }
+        }
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "available", at_bool(available))
+    let out = ca_set(out, "paths", at_str_list(paths))
+    ca_set(out, "truncated", at_bool(truncated))
+}
+
+pub fn agent_tools_line_count_plan_value(repository: str, ref: str, path: str) -> std.json.Value {
+    let repo = at_repo_path(repository)
+    let out = ca_empty_object()
+    ca_set(out, "url", at_str("${AT_GITHUB_API}/repos/${repo}/contents/${path}?ref=${ref}"))
+}
+
+priv fn at_base64_decode(text: str) -> Option<Vec<u8>> {
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)?
+    } catch { std.Malformed { .. } => { return .None } }
+    .Some(decoded)
+}
+
+pub fn agent_tools_line_count_result_value(ok: bool, value: std.json.Value) -> std.json.Value {
+    let available = false
+    let lines: i64 = 0
+    if ok {
+        let encoding = at_string_field(value, "encoding")
+        let content = at_string_field(value, "content")
+        match encoding {
+            .Some(kind) => if kind == "base64" {
+                match content {
+                    .Some(text) => {
+                        let cleaned: str = ""
+                        for c in text.chars() {
+                            if !is_js_whitespace(c) { cleaned.push_scalar(c) }
+                        }
+                        match at_base64_decode(cleaned) {
+                            .Some(decoded) => {
+                                let count: i64 = 1
+                                for i in 0..decoded.len() {
+                                    if decoded[i] == 10 { count += 1 }
+                                }
+                                available = true
+                                lines = count
+                            },
+                            .None => {}
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "available", at_bool(available))
+    ca_set(out, "lines", at_int(lines))
+}
+
+pub fn agent_tools_viewer_login_value(value: std.json.Value) -> std.json.Value {
+    let found = false
+    let login = ""
+    match at_string_field(value, "login") {
+        .Some(text) => { found = true; login = text },
+        .None => {}
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "found", at_bool(found))
+    ca_set(out, "login", at_str(login))
+}
+
+priv fn at_comment_matches(comment: std.json.Value, login: str) -> bool {
+    if !comment.is_object() { return false }
+    let user = match at_prop(comment, "user") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    match at_string_field(user, "login") {
+        .Some(value) => if value != login { return false },
+        .None => { return false }
+    }
+    let body = match at_string_field(comment, "body") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    body.contains(TRIAGE_MARKER)
+}
+
+pub fn agent_tools_comment_plan_value(repository: str, issue: f64, login: str, listed: std.json.Value) -> std.json.Value {
+    let path = at_repo_path(repository)
+    let issue_text = js_number_to_string(issue)
+    let action = "post"
+    let url = "${AT_GITHUB_API}/repos/${path}/issues/${issue_text}/comments"
+    let prior_found = false
+    let prior_id: Option<f64> = .None
+    let has_prior_number = false
+    match listed {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() && !prior_found {
+                let comment = items[i].clone()
+                if at_comment_matches(comment, login) {
+                    prior_found = true
+                    match at_prop(comment, "id") {
+                        .Some(.Number { value: number }) => match number_as_f64(number) {
+                            .Some(id) => { prior_id = .Some(id); has_prior_number = true },
+                            .None => {}
+                        },
+                        _ => {}
+                    }
+                }
+                i += 1
+            }
+        },
+        _ => {}
+    }
+    if prior_found && has_prior_number {
+        match prior_id {
+            .Some(id) => {
+                action = "patch"
+                url = "${AT_GITHUB_API}/repos/${path}/issues/comments/${js_number_to_string(id)}"
+            },
+            .None => {}
+        }
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", at_str(action))
+    ca_set(out, "url", at_str(url))
+}
+
+pub fn agent_tools_comment_result_value(value: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    match at_string_field(value, "html_url") {
+        .Some(url) => ca_set(out, "url", at_str(url)),
+        _ => ca_set(out, "url", std.json.Value.Null)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Triage request validation and projection
+
+priv fn at_section_value(section: TriageSectionOut) -> std.json.Value {
+    let base = ca_set(ca_empty_object(), "path", at_str(section.path))
+    let with_lines = match section.lines {
+        .Some(lines) => ca_set(base, "lines", at_str(lines)),
+        .None => base
+    }
+    ca_set(with_lines, "why", at_str(section.why))
+}
+
+priv fn at_section_list_value(sections: Vec<TriageSectionOut>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..sections.len() { items.push(at_section_value(sections[i])) }
+    .List { items }
+}
+
+pub fn at_project_triage_value(triage: TriageOut) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "summary", at_str(triage.summary))
+    let priority_value = match triage.priority {
+        .Some(priority) => at_str(priority),
+        .None => std.json.Value.Null
+    }
+    let out = ca_set(out, "priority", priority_value)
+    let out = ca_set(out, "priorityConfidence", at_str(triage.priorityConfidence))
+    let out = ca_set(out, "priorityReason", at_str(triage.priorityReason))
+    let out = ca_set(out, "missingInfo", at_str_list(triage.missingInfo))
+    let out = ca_set(out, "questions", at_str_list(triage.questions))
+    let out = ca_set(out, "codeSections", at_section_list_value(triage.codeSections))
+    ca_set(out, "nextStep", at_str(triage.nextStep))
+}
+
+priv fn at_invalid_request_error(message: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", at_bool(false))
+    ca_set(out, "error", at_str(message))
+}
+
+pub fn agent_tools_triage_request_value(value: std.json.Value) -> std.json.Value {
+    let repository: Option<str> = .None
+    let issue: Option<f64> = .None
+    let ref_invalid = false
+    let ref_value: Option<str> = .None
+    match value.clone() {
+        .Object { keys, values } => {
+            let _ = values
+            for i in 0..keys.len() {
+                if !at_request_key(keys[i].clone()) {
+                    return at_invalid_request_error("invalid request")
+                }
+            }
+            match at_prop(value, "repository") {
+                .Some(.Str { value: text }) => repository = .Some(std.text.ascii_lower_str(text)),
+                _ => {}
+            }
+            match at_prop(value, "issue") {
+                .Some(.Number { value: number }) => match number_as_f64(number) {
+                    .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n &&
+                        std.f64.abs(n) <= 9_007_199_254_740_991.0 && n > 0.0 {
+                        issue = .Some(n)
+                    },
+                    .None => {}
+                },
+                _ => {}
+            }
+            match at_prop(value, "ref") {
+                .Some(candidate) => match candidate {
+                    .Str { value: text } => if at_full_commit_sha(text) {
+                        ref_value = .Some(text)
+                    } else {
+                        ref_invalid = true
+                    },
+                    _ => { ref_invalid = true }
+                },
+                .None => {}
+            }
+        },
+        _ => { return at_invalid_request_error("invalid request") }
+    }
+    let repository_ok = match repository {
+        .Some(text) => text.len() > 0,
+        .None => false
+    }
+    if !repository_ok || issue is .None { return at_invalid_request_error("repository and issue are required") }
+    if ref_invalid { return at_invalid_request_error("ref must be a full commit SHA") }
+    let repository_text = match repository { .Some(text) => text, .None => "" }
+    let issue_value = match issue { .Some(n) => n, .None => 0.0 }
+    let raw_triage: [u8] = match at_prop(value, "triage") {
+        .Some(candidate) => match candidate {
+            .Str { value: text } => std.bytes.of_str(text),
+            other => std.bytes.of_str(std.json.encode<std.json.Value>(other))
+        },
+        .None => std.bytes.of_str("")
+    }
+    let parsed = parse_triage_text(raw_triage)
+    if !parsed.ok { return at_invalid_request_error(parsed.error) }
+    let request = ca_empty_object()
+    let request = ca_set(request, "repository", at_str(repository_text))
+    let request = ca_set(request, "issue", at_int(issue_value.to_i64()))
+    let request = ca_set(request, "triage", at_project_triage_value(parsed.triage))
+    let request = match ref_value {
+        .Some(text) => ca_set(request, "ref", at_str(text)),
+        .None => request
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", at_bool(true))
+    let out = ca_set(out, "error", at_str(""))
+    ca_set(out, "request", request)
+}
+
+// ---------------------------------------------------------------------------
+// Two-pass section verification plans
+
+@derive(std.Json)
+pub struct AtVerifyFirstIn {
+    triage: TriageOut
+    treePaths: Vec<str>
+    truncated: bool
+}
+
+@derive(std.Json)
+pub struct AtMeasuredLineCount {
+    path: str
+    lineCount: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct AtVerifySecondIn {
+    triage: TriageOut
+    treePaths: Vec<str>
+    firstDropped: Vec<TriageSectionOut>
+    measured: Vec<AtMeasuredLineCount>
+    truncated: bool
+}

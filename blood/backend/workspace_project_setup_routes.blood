@@ -1,0 +1,505 @@
+namespace aboiteau.backend
+
+// Pure route decisions from src/conversation/workspace-project-setup-routes.ts.
+//
+// POST-only method gating, configuration/approval gates, typed intent body
+// validation and request projection, report presence/approval gates, stored
+// intent match and time-window fences, approval-change comparisons and exact
+// refusal error plans live here. Storage/DO reads and writes, Request/Response
+// construction, body streaming/decoding and JSON parsing, environment config
+// reading, clocks (Date.now passed in), error classes/instanceof mapping and
+// orchestration stay in TypeScript. Existing Blood modules
+// (workspace_check, workspace_project_setup_report, workspace_repository, abi)
+// are reused for validation and canonical rendering instead of duplicating
+// their rules.
+//
+// ABI exports receive one UTF-8 JSON document and write one JSON result into
+// the output buffer (malformed JSON or an invalid wrapper shape returns -2, a
+// too-small output buffer returns -1). The approval comparison export returns
+// 1/0 (-2 for malformed input).
+
+pub const WPSR_NO_STORE: str = "no-store"
+pub const WPSR_REFUSAL_ERROR: str = "Project setup request could not be verified."
+pub const WPSR_METHOD_MESSAGE: str = "method not allowed"
+
+pub const WPSR_DISABLED_CODE: str = "PROJECT_SETUP_DISABLED"
+pub const WPSR_INVALID_INTENT_CODE: str = "INVALID_PROJECT_SETUP_INTENT"
+pub const WPSR_INTENT_MISMATCH_CODE: str = "PROJECT_SETUP_INTENT_MISMATCH"
+pub const WPSR_INTENT_NOT_FOUND_CODE: str = "PROJECT_SETUP_INTENT_NOT_FOUND"
+pub const WPSR_APPROVAL_MISMATCH_CODE: str = "PROJECT_SETUP_APPROVAL_MISMATCH"
+pub const WPSR_INVALID_REPORT_CODE: str = "INVALID_PROJECT_SETUP_REPORT"
+pub const WPSR_INTENT_UNAVAILABLE_CODE: str = "PROJECT_SETUP_INTENT_UNAVAILABLE"
+pub const WPSR_REPORT_UNAVAILABLE_CODE: str = "PROJECT_SETUP_REPORT_UNAVAILABLE"
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct WpsrMethodIn {
+    method: str = ""
+}
+
+@derive(std.Json)
+pub struct WpsrMethodOut {
+    kind: str
+    status: f64
+    message: str
+    allow: str
+    cacheControl: str
+}
+
+@derive(Copy, std.Json)
+pub struct WpsrConfigGateIn {
+    configPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WpsrGateOut {
+    kind: str
+    status: f64
+    code: str
+    error: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WpsrStillApprovedIn {
+    current: std.json.Value = .Null
+    approvalSHA256: str = ""
+    collectorID: str = ""
+}
+
+@derive(std.Json)
+pub struct WpsrIntentInputIn {
+    input: std.json.Value = .Null
+    approvalSHA256: str = ""
+    commitOID: str = ""
+    imageID: str = ""
+}
+
+@derive(std.Json)
+pub struct WpsrIntentInputOut {
+    ok: bool
+    status: f64
+    code: str
+    request: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct WpsrReportGateIn {
+    report: std.json.Value = .Null
+    collectorID: str = ""
+    approvalSHA256: str = ""
+}
+
+@derive(std.Json)
+pub struct WpsrIntentGateIn {
+    report: std.json.Value = .Null
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpsrIntentGateOut {
+    kind: str
+    status: f64
+    code: str
+    error: str
+    cacheControl: str
+    startedAt: f64
+    finishedAt: f64
+    createdAt: f64
+    timeoutMs: f64
+}
+
+@derive(Copy, std.Json)
+pub struct WpsrTimeGateIn {
+    startedAt: f64 = 0.0
+    finishedAt: f64 = 0.0
+    createdAt: f64 = 0.0
+    timeoutMs: f64 = 0.0
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WpsrCreateErrorIn {
+    isCheckError: bool = false
+    status: f64 = 0.0
+    code: str = ""
+}
+
+@derive(std.Json)
+pub struct WpsrRetainErrorIn {
+    isIntakeError: bool = false
+    status: f64 = 0.0
+    code: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+priv fn wpsr_proceed() -> WpsrGateOut {
+    WpsrGateOut { kind: "proceed", status: 0.0, code: "", error: "", cacheControl: "" }
+}
+
+priv fn wpsr_refused(status: f64, code: str) -> WpsrGateOut {
+    WpsrGateOut {
+        kind: "refused",
+        status,
+        code: code.clone(),
+        error: WPSR_REFUSAL_ERROR.clone(),
+        cacheControl: WPSR_NO_STORE.clone(),
+    }
+}
+
+priv fn wpsr_text(value: std.json.Value, key: str) -> Option<str> {
+    match json_property(value, key) {
+        .Some(field) => match field {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wpsr_text_equals(actual: Option<str>, expected: str) -> bool {
+    match actual {
+        .Some(value) => value == expected,
+        .None => false,
+    }
+}
+
+priv fn wpsr_key_count(value: std.json.Value) -> u64 {
+    if !value.is_object() { return 0u64 }
+    let encoded = std.json.encode<std.json.Value>(value)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let iter: std.json.Cursor = root
+    let seen: Vec<str> = []
+    loop {
+        let field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let key_option: Option<str> = try { .Some(field.key_str()?) } catch { std.json.Bad { .. } => .None }
+        match key_option {
+            .Some(key) => if !seen.contains(key) { seen.push(key) },
+            .None => {}
+        }
+    }
+    seen.len()
+}
+
+priv fn wpsr_parse_report(report_doc: std.json.Value) -> Option<WprReport> {
+    if !report_doc.is_object() { return .None }
+    let encoded = std.json.encode<std.json.Value>(report_doc)
+    let result = workspace_project_setup_parse_report_cursor(std.json.Cursor.new(std.bytes.of_str(encoded)), .None)
+    if !result.ok { return .None }
+    result.value
+}
+
+priv fn wpsr_parse_intent(intent_doc: std.json.Value) -> Option<CheckIntentOut> {
+    if !intent_doc.is_object() { return .None }
+    let encoded = std.json.encode<std.json.Value>(intent_doc)
+    parse_workspace_check_intent_cursor(std.json.Cursor.new(std.bytes.of_str(encoded)))
+}
+
+// ---------------------------------------------------------------------------
+// Route method and configuration gates
+
+pub fn wpsr_method_plan_value(method: str) -> WpsrMethodOut {
+    if method == "POST" {
+        return WpsrMethodOut { kind: "proceed", status: 0.0, message: "", allow: "", cacheControl: "" }
+    }
+    WpsrMethodOut {
+        kind: "method_not_allowed",
+        status: 405.0,
+        message: WPSR_METHOD_MESSAGE.clone(),
+        allow: "POST",
+        cacheControl: WPSR_NO_STORE.clone(),
+    }
+}
+
+pub fn wpsr_config_gate_value(present: bool) -> WpsrGateOut {
+    if present { return wpsr_proceed() }
+    wpsr_refused(503.0, WPSR_DISABLED_CODE.clone())
+}
+
+pub fn wpsr_still_approved_value(current: std.json.Value, approval_sha: str, collector_id: str) -> bool {
+    if !current.is_object() { return false }
+    if !wpsr_text_equals(wpsr_text(current, "approvalSHA256"), approval_sha) { return false }
+    wpsr_text_equals(wpsr_text(current, "collectorID"), collector_id)
+}
+
+// ---------------------------------------------------------------------------
+// Typed intent body validation and projected check request
+
+pub fn wpsr_intent_input_value(input: std.json.Value, approval_sha: str, commit_oid: str, image_id: str) -> WpsrIntentInputOut {
+    let invalid = WpsrIntentInputOut {
+        ok: false,
+        status: 400.0,
+        code: WPSR_INVALID_INTENT_CODE.clone(),
+        request: .None,
+    }
+    if input is .Null { return invalid }
+    if !input.is_object() {
+        return WpsrIntentInputOut {
+            ok: false,
+            status: 409.0,
+            code: WPSR_APPROVAL_MISMATCH_CODE.clone(),
+            request: .None,
+        }
+    }
+    if wpsr_key_count(input) != 3u64 || !wpsr_text_equals(wpsr_text(input, "approvalSHA256"), approval_sha) {
+        return WpsrIntentInputOut {
+            ok: false,
+            status: 409.0,
+            code: WPSR_APPROVAL_MISMATCH_CODE.clone(),
+            request: .None,
+        }
+    }
+    let request_id = match wpsr_text(input, "requestID") {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    let expected_binding_id = match wpsr_text(input, "expectedBindingID") {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    if !workspace_check_digest_text(approval_sha) { return invalid }
+    let argv: Vec<str> = [WORKSPACE_PROJECT_SETUP_SOURCE_MARKER.clone(), approval_sha.clone()]
+    let candidate = CheckRequestOut {
+        requestID: request_id,
+        expectedBindingID: expected_binding_id,
+        commitOID: commit_oid.clone(),
+        argv,
+        imageID: image_id.clone(),
+        timeoutMs: WORKSPACE_PROJECT_SETUP_TIMEOUT_MS,
+        target: .None,
+    }
+    let rendered = workspace_check_request_json(candidate)
+    let parsed = match parse_workspace_check_request_cursor(std.json.Cursor.new(std.bytes.of_str(rendered))) {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    let canonical = workspace_check_request_json(parsed)
+    let value: std.json.Value = match read_json(std.bytes.of_str(canonical)) {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    WpsrIntentInputOut { ok: true, status: 0.0, code: "", request: .Some(value) }
+}
+
+// ---------------------------------------------------------------------------
+// Report approval gate and stored-intent matching/time fences
+
+pub fn wpsr_report_gate_value(report: std.json.Value, collector_id: str, approval_sha: str) -> WpsrGateOut {
+    if !report.is_object() {
+        return wpsr_refused(400.0, WPSR_INVALID_REPORT_CODE.clone())
+    }
+    if !wpsr_text_equals(wpsr_text(report, "collectorID"), collector_id) {
+        return wpsr_refused(403.0, WPSR_APPROVAL_MISMATCH_CODE.clone())
+    }
+    let receipt = match json_property(report, "receipt") {
+        .Some(v) => v,
+        .None => { return wpsr_refused(403.0, WPSR_APPROVAL_MISMATCH_CODE.clone()) }
+    }
+    if !receipt.is_object() || !wpsr_text_equals(wpsr_text(receipt, "approvalSHA256"), approval_sha) {
+        return wpsr_refused(403.0, WPSR_APPROVAL_MISMATCH_CODE.clone())
+    }
+    wpsr_proceed()
+}
+
+priv fn wpsr_matches_intent(report: WprReport, intent: CheckIntentOut) -> bool {
+    if intent.status != "exported" { return false }
+    if intent.request.target is .Some(_) { return false }
+    let source = match intent.source {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let argv: Vec<str> = [WORKSPACE_PROJECT_SETUP_SOURCE_MARKER.clone(), report.receipt.approvalSHA256.clone()]
+    let request = CheckRequestOut {
+        requestID: report.receipt.requestID.clone(),
+        expectedBindingID: report.receipt.binding.bindingID.clone(),
+        commitOID: report.receipt.commitOID.clone(),
+        argv,
+        imageID: report.approval.profile.checker.imageID.clone(),
+        timeoutMs: WORKSPACE_PROJECT_SETUP_TIMEOUT_MS,
+        target: .None,
+    }
+    if !workspace_check_same_requests(intent.request, request) { return false }
+    if workspace_repository_binding_json(intent.binding) != workspace_repository_binding_json(report.receipt.binding) {
+        return false
+    }
+    if source.treeOID != report.receipt.treeOID { return false }
+    source.sourceSHA256 == report.receipt.sourceSHA256
+}
+
+priv fn wpsr_intent_gate_refused(status: f64, code: str) -> WpsrIntentGateOut {
+    WpsrIntentGateOut {
+        kind: "refused",
+        status,
+        code: code.clone(),
+        error: WPSR_REFUSAL_ERROR.clone(),
+        cacheControl: WPSR_NO_STORE.clone(),
+        startedAt: 0.0,
+        finishedAt: 0.0,
+        createdAt: 0.0,
+        timeoutMs: 0.0,
+    }
+}
+
+pub fn wpsr_intent_gate_value(report_doc: std.json.Value, intent_doc: std.json.Value) -> WpsrIntentGateOut {
+    if !intent_doc.is_object() {
+        return wpsr_intent_gate_refused(404.0, WPSR_INTENT_NOT_FOUND_CODE.clone())
+    }
+    let report = match wpsr_parse_report(report_doc) {
+        .Some(v) => v,
+        .None => { return wpsr_intent_gate_refused(409.0, WPSR_INTENT_MISMATCH_CODE.clone()) }
+    }
+    let intent = match wpsr_parse_intent(intent_doc) {
+        .Some(v) => v,
+        .None => { return wpsr_intent_gate_refused(409.0, WPSR_INTENT_MISMATCH_CODE.clone()) }
+    }
+    if !wpsr_matches_intent(report, intent) {
+        return wpsr_intent_gate_refused(409.0, WPSR_INTENT_MISMATCH_CODE.clone())
+    }
+    WpsrIntentGateOut {
+        kind: "proceed",
+        status: 0.0,
+        code: "",
+        error: "",
+        cacheControl: "",
+        startedAt: report.receipt.startedAt,
+        finishedAt: report.receipt.finishedAt,
+        createdAt: intent.createdAt,
+        timeoutMs: intent.request.timeoutMs,
+    }
+}
+
+pub fn wpsr_time_gate_value(started_at: f64, finished_at: f64, created_at: f64, timeout_ms: f64, now: f64) -> WpsrGateOut {
+    let ok = started_at >= created_at - 60_000.0 &&
+        finished_at <= now + 60_000.0 &&
+        finished_at - started_at <= timeout_ms + 180_000.0
+    if !ok { return wpsr_refused(409.0, WPSR_INTENT_MISMATCH_CODE.clone()) }
+    wpsr_proceed()
+}
+
+// ---------------------------------------------------------------------------
+// Catch/error response plans
+
+pub fn wpsr_create_error_plan_value(is_check_error: bool, status: f64, code: str) -> WpsrGateOut {
+    if is_check_error { return wpsr_refused(status, code) }
+    wpsr_refused(503.0, WPSR_INTENT_UNAVAILABLE_CODE.clone())
+}
+
+pub fn wpsr_retain_error_plan_value(is_intake_error: bool, status: f64, code: str) -> WpsrGateOut {
+    if is_intake_error { return wpsr_refused(status, code) }
+    wpsr_refused(503.0, WPSR_REPORT_UNAVAILABLE_CODE.clone())
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn workspace_project_setup_routes_method_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrMethodIn = try { std.json.decode_bytes<WpsrMethodIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpsrMethodOut>(wpsr_method_plan_value(parsed.method)), mut out)
+}
+
+pub fn workspace_project_setup_routes_config_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrConfigGateIn = try { std.json.decode_bytes<WpsrConfigGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpsrGateOut>(wpsr_config_gate_value(parsed.configPresent)), mut out)
+}
+
+pub fn workspace_project_setup_routes_still_approved_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrStillApprovedIn = try { std.json.decode_bytes<WpsrStillApprovedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wpsr_still_approved_value(parsed.current, parsed.approvalSHA256, parsed.collectorID) { 1 } else { 0 }
+}
+
+pub fn workspace_project_setup_routes_intent_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrIntentInputIn = try { std.json.decode_bytes<WpsrIntentInputIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wpsr_intent_input_value(parsed.input, parsed.approvalSHA256, parsed.commitOID, parsed.imageID)
+    write_text(std.json.encode<WpsrIntentInputOut>(result), mut out)
+}
+
+pub fn workspace_project_setup_routes_report_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrReportGateIn = try { std.json.decode_bytes<WpsrReportGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wpsr_report_gate_value(parsed.report, parsed.collectorID, parsed.approvalSHA256)
+    write_text(std.json.encode<WpsrGateOut>(result), mut out)
+}
+
+pub fn workspace_project_setup_routes_intent_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrIntentGateIn = try { std.json.decode_bytes<WpsrIntentGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wpsr_intent_gate_value(parsed.report, parsed.intent)
+    write_text(std.json.encode<WpsrIntentGateOut>(result), mut out)
+}
+
+pub fn workspace_project_setup_routes_time_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrTimeGateIn = try { std.json.decode_bytes<WpsrTimeGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wpsr_time_gate_value(parsed.startedAt, parsed.finishedAt, parsed.createdAt, parsed.timeoutMs, parsed.now)
+    write_text(std.json.encode<WpsrGateOut>(result), mut out)
+}
+
+pub fn workspace_project_setup_routes_create_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrCreateErrorIn = try { std.json.decode_bytes<WpsrCreateErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wpsr_create_error_plan_value(parsed.isCheckError, parsed.status, parsed.code)
+    write_text(std.json.encode<WpsrGateOut>(result), mut out)
+}
+
+pub fn workspace_project_setup_routes_retain_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpsrRetainErrorIn = try { std.json.decode_bytes<WpsrRetainErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wpsr_retain_error_plan_value(parsed.isIntakeError, parsed.status, parsed.code)
+    write_text(std.json.encode<WpsrGateOut>(result), mut out)
+}
+
+@export("workspace_project_setup_routes_method")
+pub fn wasm_workspace_project_setup_routes_method(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_routes_method_abi(input, mut out)
+}
+
+@export("workspace_project_setup_routes_config_gate")
+pub fn wasm_workspace_project_setup_routes_config_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_routes_config_gate_abi(input, mut out)
+}
+
+@export("workspace_project_setup_routes_still_approved")
+pub fn wasm_workspace_project_setup_routes_still_approved(input: [u8]) -> i32 {
+    workspace_project_setup_routes_still_approved_abi(input)
+}
+
+@export("workspace_project_setup_routes_intent_input")
+pub fn wasm_workspace_project_setup_routes_intent_input(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_routes_intent_input_abi(input, mut out)
+}
+
+@export("workspace_project_setup_routes_report_gate")
+pub fn wasm_workspace_project_setup_routes_report_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_routes_report_gate_abi(input, mut out)
+}
+
+@export("workspace_project_setup_routes_intent_gate")
+pub fn wasm_workspace_project_setup_routes_intent_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_routes_intent_gate_abi(input, mut out)
+}
+
+@export("workspace_project_setup_routes_time_gate")
+pub fn wasm_workspace_project_setup_routes_time_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_routes_time_gate_abi(input, mut out)
+}
+
+@export("workspace_project_setup_routes_create_error_plan")
+pub fn wasm_workspace_project_setup_routes_create_error_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_routes_create_error_plan_abi(input, mut out)
+}
+
+@export("workspace_project_setup_routes_retain_error_plan")
+pub fn wasm_workspace_project_setup_routes_retain_error_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_routes_retain_error_plan_abi(input, mut out)
+}

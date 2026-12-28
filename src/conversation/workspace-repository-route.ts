@@ -1,15 +1,8 @@
-import {
-  ConversationStore,
-  isBenignSlackControlTombstones,
-} from "../state"
+import { workspaceRepositoryRouteBackend as backend } from "../blood/api-workspace-repository-route"
+import { isBenignSlackControlTombstones, type ConversationStore, type WorkspaceRepositorySelectionResult } from "../state"
 import { pinnedStartRefusal, type FeatureRollout } from "../workspace-features"
 import type { HarnessSettings } from "../settings"
-import {
-  parseWorkspaceRepositoryBinding,
-  parseWorkspaceRepositorySelection,
-  type WorkspaceRepositoryBinding,
-  type WorkspaceRepositorySelection,
-} from "../workspace-repository"
+import type { WorkspaceRepositorySelection } from "../workspace-repository"
 import { LEGACY_ALARM_MIGRATION_KEY, isFreshLifecycleMetadata, isFreshLegacyAlarmMigration } from "./job-state"
 import {
   parseWorkspaceDiscardRecord,
@@ -20,8 +13,8 @@ import {
   WORKSPACE_PENDING_DISCARD_KEY,
   WORKSPACE_PROFILE_KEY,
 } from "../workspace-profile"
-import { isRetainedPublicationMetadata } from "./workspace-publish"
 import { isEmbeddedSessionOwnerMetadata } from "./session-owner"
+import { isRetainedPublicationMetadata } from "./workspace-publish"
 
 type RepositoryDefaults = Pick<HarnessSettings, "workspaceRepo" | "workspaceBranch">
 type RepositoryStore = Pick<ConversationStore, "get" | "selectWorkspaceRepository">
@@ -37,54 +30,22 @@ export interface WorkspaceRepositoryRouteOptions {
   runtimeBusy(): Promise<boolean>
 }
 
-type UnknownRecord = Record<string, unknown>
+interface ReplyPlan {
+  status: number
+  cacheControl: string
+  body: string
+  allow?: string
+}
 
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
+function replyPlan(plan: ReplyPlan): Response {
+  const headers: Record<string, string> = plan.allow
+    ? { allow: plan.allow, "cache-control": plan.cacheControl }
+    : { "cache-control": plan.cacheControl }
+  return Response.json(JSON.parse(plan.body), { status: plan.status, headers })
 }
 
 function reply(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } })
-}
-
-function conflict(): Response {
-  return reply({ error: "workspace is already bound or has accepted work; use a new conversation", code: "WORKSPACE_REPOSITORY_CONFLICT" }, 409)
-}
-
-function hasValidSelectionBody(value: unknown): value is UnknownRecord & { workingBranch: string; repository?: string; baseBranch?: string } {
-  if (!isRecord(value)) return false
-  if (Object.keys(value).some((key) => !["repository", "baseBranch", "workingBranch", "expectedBaseCommit"].includes(key))) return false
-  return typeof value.workingBranch === "string" &&
-    (value.repository === undefined || typeof value.repository === "string") &&
-    (value.baseBranch === undefined || typeof value.baseBranch === "string")
-}
-
-function selectionInput(
-  body: UnknownRecord & { workingBranch: string; repository?: string; baseBranch?: string },
-  defaults: WorkspaceRepositoryBinding | RepositoryDefaults | undefined,
-): WorkspaceRepositorySelection {
-  return parseWorkspaceRepositorySelection({
-    repository: body.repository ?? defaultRepository(defaults),
-    baseBranch: body.baseBranch ?? defaultBranch(defaults),
-    workingBranch: body.workingBranch,
-    ...(Object.hasOwn(body, "expectedBaseCommit") ? { expectedBaseCommit: body.expectedBaseCommit } : {}),
-  })
-}
-
-function defaultRepository(defaults: WorkspaceRepositoryBinding | RepositoryDefaults | undefined): string | undefined {
-  if (!defaults) return undefined
-  return "repository" in defaults ? defaults.repository : defaults.workspaceRepo
-}
-
-function defaultBranch(defaults: WorkspaceRepositoryBinding | RepositoryDefaults | undefined): string | undefined {
-  if (!defaults) return undefined
-  return "baseBranch" in defaults ? defaults.baseBranch : defaults.workspaceBranch
-}
-
-async function selectionDefaults(options: WorkspaceRepositoryRouteOptions, body: UnknownRecord): Promise<WorkspaceRepositoryBinding | RepositoryDefaults | undefined> {
-  const value = (await options.store.get()).workspaceRepository
-  if (value) return parseWorkspaceRepositoryBinding(value)
-  return body.repository === undefined || body.baseBranch === undefined ? options.settings() : undefined
 }
 
 function hasPendingDiscard(stored: ReadonlyMap<string, unknown>): boolean {
@@ -112,13 +73,22 @@ async function hasUnrelatedStorage(options: WorkspaceRepositoryRouteOptions, sto
 }
 
 function isTombstoneKey(key: string): boolean {
-  return /^tombstones:\d{4}-\d{2}-\d{2}$/.test(key)
+  return backend.workspaceRepositoryTombstoneKey({ key })
 }
 
 function isAllowedStorageMetadata(key: string, value: unknown): boolean {
   return key === "state" || isFreshLifecycleMetadata(key, value) || isEmbeddedSessionOwnerMetadata(key, value) || isRetainedPublicationMetadata(key, value) ||
     (key === "conversationJobEpoch" && Number.isSafeInteger(value) && (value as number) > 0) ||
     (key === LEGACY_ALARM_MIGRATION_KEY && isFreshLegacyAlarmMigration(value))
+}
+
+function resultReply(result: WorkspaceRepositorySelectionResult, fresh: boolean): Response {
+  return replyPlan(backend.workspaceRepositoryResultReply({
+    resultKind: result.kind,
+    binding: result.binding ?? null,
+    bindingPresent: result.binding !== undefined,
+    fresh,
+  }))
 }
 
 async function selectFreshRepository(
@@ -135,50 +105,73 @@ async function selectFreshRepository(
         error: "Workspace discard is pending. Check its status and resume the original discard request before retrying repository selection in this conversation.",
       }, 409)
     }
-    if (busy || await hasUnrelatedStorage(options, stored)) return conflict()
+    const unrelated = !busy && await hasUnrelatedStorage(options, stored)
+    const gate = backend.workspaceRepositoryFreshGate({ busy, unrelated })
+    if (gate.action !== "proceed") return replyPlan(gate)
     const result = await options.store.selectWorkspaceRepository(selection, crypto.randomUUID())
-    if (result.kind === "selected") return reply({ workspaceRepository: result.binding }, 201)
-    if (result.kind === "existing") return reply({ workspaceRepository: result.binding })
-    return conflict()
+    return resultReply(result, true)
   })
 }
 
 async function putWorkspaceRepository(request: Request, options: WorkspaceRepositoryRouteOptions): Promise<Response> {
   let input: unknown
-  try { input = await request.json() } catch { return reply({ error: "valid JSON is required" }, 400) }
-  if (!hasValidSelectionBody(input)) {
-    return reply({ error: "repository selection requires a workingBranch and optional repository/baseBranch" }, 400)
+  try { input = await request.json() } catch {
+    return replyPlan(backend.workspaceRepositoryPutPreflight({
+      jsonOk: false,
+      body: null,
+      pinnedStarts: false,
+    }))
   }
-
-  const refusal = pinnedStartRefusal(input, options.rollout)
+  const body = input === undefined ? null : input
+  // Validate the body first. The tenant rollout below owns pinned-start admission.
+  const preflight = backend.workspaceRepositoryPutPreflight({
+    jsonOk: true,
+    body,
+    pinnedStarts: true,
+  })
+  if (preflight.action !== "proceed") return replyPlan(preflight)
+  const refusal = pinnedStartRefusal(body as object, options.rollout)
   if (refusal) return refusal
+
   return options.withLock(async () => {
+    let defaults: unknown = null
     let selection: WorkspaceRepositorySelection
     try {
-      selection = selectionInput(input, await selectionDefaults(options, input))
+      const stored = (await options.store.get()).workspaceRepository
+      const storedValue = stored === undefined ? null : stored
+      const defaultsPlan = backend.workspaceRepositoryDefaultsPlan({ body, stored: storedValue })
+      if (defaultsPlan.action === "reply") return replyPlan(defaultsPlan)
+      if (defaultsPlan.action === "use_stored") defaults = storedValue
+      else if (defaultsPlan.action === "need_settings") defaults = await options.settings()
+      const selectionPlan = backend.workspaceRepositorySelectionPlan({ body, defaults })
+      if (!selectionPlan.ok) return replyPlan(selectionPlan)
+      selection = JSON.parse(selectionPlan.selectionJson) as WorkspaceRepositorySelection
     } catch {
-      return reply({ error: "invalid repository selection" }, 400)
+      return replyPlan(backend.workspaceRepositoryInvalidSelectionReply())
     }
+
     const current = (await options.store.get()).workspaceRepository
     if (current) {
       const result = await options.store.selectWorkspaceRepository(selection, crypto.randomUUID())
-      return result.kind === "existing" ? reply({ workspaceRepository: result.binding }) : conflict()
+      return resultReply(result, false)
     }
     return selectFreshRepository(options, selection)
   })
 }
 
 export async function workspaceRepositoryRoute(request: Request, options: WorkspaceRepositoryRouteOptions): Promise<Response> {
-  if (request.method === "GET") {
+  const route = backend.workspaceRepositoryRoute({ method: request.method })
+  if (route.action === "get") {
     try {
       const value = (await options.store.get()).workspaceRepository
-      return reply({ workspaceRepository: value === undefined ? null : parseWorkspaceRepositoryBinding(value) })
+      return replyPlan(backend.workspaceRepositoryGetReply({
+        present: value !== undefined,
+        value: value === undefined ? null : value,
+      }))
     } catch {
-      return reply({ error: "workspace repository state is unavailable", code: "WORKSPACE_REPOSITORY_UNAVAILABLE" }, 503)
+      return replyPlan(backend.workspaceRepositoryUnavailableReply())
     }
   }
-  if (request.method !== "PUT") {
-    return Response.json({ error: "method not allowed" }, { status: 405, headers: { allow: "GET, PUT", "cache-control": "no-store" } })
-  }
+  if (route.action === "method_not_allowed") return replyPlan(route)
   return putWorkspaceRepository(request, options)
 }

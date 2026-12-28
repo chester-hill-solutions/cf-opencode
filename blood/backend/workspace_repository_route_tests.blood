@@ -1,0 +1,367 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_repository_route.blood.
+
+priv fn wrr_json(text: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(text) ?? .Null
+}
+
+priv fn wrr_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "route" { wrr_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "get" { wrr_get_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "unavailable" { wrr_unavailable_reply_abi(mut out) }
+    else if kind == "invalidSelection" { wrr_invalid_selection_reply_abi(mut out) }
+    else if kind == "preflight" { wrr_preflight_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "defaults" { wrr_defaults_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "selection" { wrr_selection_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "freshGate" { wrr_fresh_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "needsSnapshot" { wrr_storage_needs_snapshot_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "unrelated" { wrr_has_unrelated_storage_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resultReply" { wrr_result_reply_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wrr_flag(kind: str, input: str) -> i32 {
+    if kind == "metadata" { wrr_storage_metadata_allowed_abi(std.bytes.of_str(input)) }
+    else if kind == "tombstoneKey" { wrr_tombstone_key_abi(std.bytes.of_str(input)) }
+    else { -3 }
+}
+
+priv fn wrr_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wrr_commit() -> str { "a".repeat(40) }
+priv fn wrr_expected_commit() -> str { "b".repeat(40) }
+priv fn wrr_repo() -> str { "https://github.com/owner/repo" }
+
+priv fn wrr_selection_body_json(repository: str, base: str, working: str) -> str {
+    "{\"repository\":${std.json.encode<str>(repository)},\"baseBranch\":${std.json.encode<str>(base)},\"workingBranch\":${std.json.encode<str>(working)}}"
+}
+
+priv fn wrr_default_selection_json() -> str {
+    wrr_selection_body_json(wrr_repo(), "main", "aboiteau/task-123")
+}
+
+priv fn wrr_pending_json() -> str {
+    "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"schemaVersion\":1,\"bindingID\":\"${wrr_id()}\",\"status\":\"pending\",\"baseCommit\":null}"
+}
+
+priv fn wrr_bound_json() -> str {
+    "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"schemaVersion\":1,\"bindingID\":\"${wrr_id()}\",\"status\":\"bound\",\"baseCommit\":\"${wrr_commit()}\"}"
+}
+
+priv fn wrr_reply_json(status: f64, body: str) -> str {
+    "{\"status\":${std.json.encode<f64>(status)},\"cacheControl\":\"no-store\",\"body\":${std.json.encode<str>(body)},\"allow\":\"\"}"
+}
+
+priv fn wrr_decision_reply_json(status: f64, body: str) -> str {
+    "{\"action\":\"reply\",\"status\":${std.json.encode<f64>(status)},\"cacheControl\":\"no-store\",\"body\":${std.json.encode<str>(body)},\"allow\":\"\"}"
+}
+
+priv fn wrr_proceed_json() -> str {
+    "{\"action\":\"proceed\",\"status\":0.0,\"cacheControl\":\"no-store\",\"body\":\"\",\"allow\":\"\"}"
+}
+
+priv fn wrr_selection_success_json(selection_json: str) -> str {
+    "{\"ok\":true,\"status\":0.0,\"cacheControl\":\"no-store\",\"body\":\"\",\"allow\":\"\",\"selectionJson\":${std.json.encode<str>(selection_json)}}"
+}
+
+priv fn wrr_selection_failure_out() -> str {
+    "{\"ok\":false,\"status\":400.0,\"cacheControl\":\"no-store\",\"body\":\"{\\\"error\\\":\\\"invalid repository selection\\\"}\",\"allow\":\"\",\"selectionJson\":\"\"}"
+}
+
+priv fn wrr_benign_history_state() -> str {
+    "{\"seen\":[\"e1\"],\"slackControlHistory\":{\"schemaVersion\":1,\"kind\":\"benign_only\",\"events\":[{\"id\":\"e1\",\"command\":\"help\"}]}}"
+}
+
+priv fn wrr_benign_tombstone_row() -> str {
+    "{\"schemaVersion\":1,\"kind\":\"benign_slack_control\",\"at\":1,\"command\":\"help\"}"
+}
+
+priv fn wrr_entries(entries_json: str) -> str {
+    "{\"entries\":${entries_json}}"
+}
+
+priv fn wrr_storage_doc(entries_json: str, snapshot_json: str) -> str {
+    "{\"entries\":${entries_json},\"snapshotPresent\":${if snapshot_json.len() > 0 { "true" } else { "false" }},\"snapshot\":${if snapshot_json.len() > 0 { snapshot_json } else { "null" }}}"
+}
+
+priv fn wrr_metadata_allowed(key: str, value_json: str) -> bool {
+    let input = "{\"key\":${std.json.encode<str>(key)},\"value\":${value_json}}"
+    wrr_flag("metadata", input) == 1
+}
+
+priv fn wrr_meta_entry(key: str, value_json: str) -> str {
+    "{\"key\":${std.json.encode<str>(key)},\"value\":${value_json}}"
+}
+
+test "workspace repository route classifies GET, PUT and every other method" {
+    assert wrr_out("route", "{\"method\":\"GET\"}") ==
+        r#"{"action":"get","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+    assert wrr_out("route", "{\"method\":\"PUT\"}") ==
+        r#"{"action":"put","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+    assert wrr_out("route", "{\"method\":\"POST\"}") ==
+        r#"{"action":"method_not_allowed","status":405.0,"cacheControl":"no-store","body":"{\"error\":\"method not allowed\"}","allow":"GET, PUT"}"#
+    assert wrr_out("route", "{\"method\":\"get\"}") ==
+        r#"{"action":"method_not_allowed","status":405.0,"cacheControl":"no-store","body":"{\"error\":\"method not allowed\"}","allow":"GET, PUT"}"#
+    assert wrr_out("route", "{\"method\":\"\"}") ==
+        r#"{"action":"method_not_allowed","status":405.0,"cacheControl":"no-store","body":"{\"error\":\"method not allowed\"}","allow":"GET, PUT"}"#
+    assert wrr_out("route", "{") == "REFUSED:-2"
+    assert wrr_out("route", "{}") == "REFUSED:-2"
+}
+
+test "workspace repository put preflight orders JSON, selection-body and pinned-start refusals" {
+    assert wrr_out("preflight", "{\"jsonOk\":false}") ==
+        wrr_decision_reply_json(400.0, "{\"error\":\"valid JSON is required\"}")
+    for body in ["null", "[]", "true", "1", "\"text\"", "{}", "{\"workingBranch\":123}",
+        "{\"workingBranch\":\"task/x\",\"repository\":null}", "{\"workingBranch\":\"task/x\",\"baseBranch\":null}",
+        "{\"workingBranch\":\"task/x\",\"extra\":true}", "{\"workingBranch\":null,\"expectedBaseCommit\":\"${wrr_expected_commit()}\"}"] {
+        let input = "{\"jsonOk\":true,\"body\":${body},\"pinnedStarts\":false}"
+        assert wrr_out("preflight", input) ==
+            wrr_decision_reply_json(400.0, "{\"error\":\"repository selection requires a workingBranch and optional repository/baseBranch\"}")
+    }
+    let valid = wrr_default_selection_json()
+    assert wrr_out("preflight", "{\"jsonOk\":true,\"body\":${valid},\"pinnedStarts\":false}") == wrr_proceed_json()
+    assert wrr_out("preflight", "{\"jsonOk\":true,\"body\":${valid},\"pinnedStarts\":true}") == wrr_proceed_json()
+    let pinned = wrr_selection_body_json(wrr_repo(), "main", "aboiteau/task-123").replace("}", ",\"expectedBaseCommit\":\"${wrr_expected_commit()}\"}")
+    assert wrr_out("preflight", "{\"jsonOk\":true,\"body\":${pinned},\"pinnedStarts\":false}") ==
+        wrr_decision_reply_json(422.0, "{\"error\":\"Exact starting commits are unavailable on this runtime.\",\"code\":\"PINNED_STARTS_UNAVAILABLE\"}")
+    assert wrr_out("preflight", "{\"jsonOk\":true,\"body\":${pinned},\"pinnedStarts\":true}") == wrr_proceed_json()
+    let invalid_pin = wrr_selection_body_json(wrr_repo(), "main", "aboiteau/task-123").replace("}", ",\"expectedBaseCommit\":null}")
+    assert wrr_out("preflight", "{\"jsonOk\":true,\"body\":${invalid_pin},\"pinnedStarts\":false}") ==
+        wrr_decision_reply_json(422.0, "{\"error\":\"Exact starting commits are unavailable on this runtime.\",\"code\":\"PINNED_STARTS_UNAVAILABLE\"}")
+    assert wrr_out("preflight", "{\"jsonOk\":true,\"body\":${invalid_pin},\"pinnedStarts\":true}") == wrr_proceed_json()
+}
+
+test "workspace repository defaults preserve stored-binding, settings and no-default ordering" {
+    let body = wrr_default_selection_json()
+    assert wrr_out("defaults", "{\"body\":${body},\"stored\":${wrr_pending_json()}}") ==
+        r#"{"action":"use_stored","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+    assert wrr_out("defaults", "{\"body\":${body},\"stored\":${wrr_bound_json()}}") ==
+        r#"{"action":"use_stored","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+    for stored in ["null", "\"\"", "0", "false"] {
+        assert wrr_out("defaults", "{\"body\":${body},\"stored\":${stored}}") ==
+            r#"{"action":"none","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+    }
+    let defaults_failure = wrr_decision_reply_json(400.0, "{\"error\":\"invalid repository selection\"}")
+    for stored in ["{}", "[]", "\"value\"", "1", "true", "{\"repository\":\"https://github.com/OWNER/REPO.git\",\"baseBranch\":\"main\",\"workingBranch\":\"x\",\"schemaVersion\":1,\"bindingID\":\"${wrr_id()}\",\"status\":\"pending\",\"baseCommit\":null}"] {
+        assert wrr_out("defaults", "{\"body\":${body},\"stored\":${stored}}") == defaults_failure
+    }
+    assert wrr_out("defaults", "{\"body\":{\"workingBranch\":\"task/x\"},\"stored\":null}") ==
+        r#"{"action":"need_settings","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+    assert wrr_out("defaults", "{\"body\":{\"workingBranch\":\"task/x\",\"repository\":\"https://github.com/owner/repo\"},\"stored\":null}") ==
+        r#"{"action":"need_settings","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+    assert wrr_out("defaults", "{\"body\":{\"workingBranch\":\"task/x\",\"baseBranch\":\"main\"},\"stored\":null}") ==
+        r#"{"action":"need_settings","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+    assert wrr_out("defaults", "{\"body\":{\"workingBranch\":\"task/x\",\"repository\":null,\"baseBranch\":\"main\"},\"stored\":null}") ==
+        r#"{"action":"none","status":0.0,"cacheControl":"no-store","body":"","allow":""}"#
+}
+
+test "workspace repository selection canonicalises, merges defaults and rejects invalid shapes" {
+    let body = wrr_selection_body_json("HTTPS://GITHUB.COM/Owner/Repo.GIT/", "Release/V1", "aboiteau/Task_123")
+    assert wrr_out("selection", "{\"body\":${body},\"defaults\":null}") ==
+        wrr_selection_success_json(wrr_selection_body_json("https://github.com/owner/repo", "Release/V1", "aboiteau/Task_123"))
+    let pinned = wrr_default_selection_json().replace("}", ",\"expectedBaseCommit\":\"${wrr_expected_commit()}\"}")
+    let pinned_expected = wrr_selection_body_json(wrr_repo(), "main", "aboiteau/task-123").replace("}", ",\"expectedBaseCommit\":\"${wrr_expected_commit()}\"}")
+    assert wrr_out("selection", "{\"body\":${pinned},\"defaults\":null}") == wrr_selection_success_json(pinned_expected)
+
+    let settings = "{\"workspaceRepo\":\"https://github.com/default/repo\",\"workspaceBranch\":\"default-base\"}"
+    let only_working = "{\"workingBranch\":\"task/defaults\"}"
+    assert wrr_out("selection", "{\"body\":${only_working},\"defaults\":${settings}}") ==
+        wrr_selection_success_json(wrr_selection_body_json("https://github.com/default/repo", "default-base", "task/defaults"))
+    let binding_defaults = "{\"repository\":\"https://github.com/stored/repo\",\"baseBranch\":\"stored-base\",\"workingBranch\":\"old\",\"schemaVersion\":1,\"bindingID\":\"${wrr_id()}\",\"status\":\"pending\",\"baseCommit\":null}"
+    assert wrr_out("selection", "{\"body\":${only_working},\"defaults\":${binding_defaults}}") ==
+        wrr_selection_success_json(wrr_selection_body_json("https://github.com/stored/repo", "stored-base", "task/defaults"))
+    let partial = "{\"workingBranch\":\"task/x\",\"baseBranch\":\"next\"}"
+    assert wrr_out("selection", "{\"body\":${partial},\"defaults\":${settings}}") ==
+        wrr_selection_success_json(wrr_selection_body_json("https://github.com/default/repo", "next", "task/x"))
+    let override = wrr_selection_body_json("https://github.com/body/repo", "body-base", "task/body")
+    assert wrr_out("selection", "{\"body\":${override},\"defaults\":${settings}}") ==
+        wrr_selection_success_json(override)
+
+    let failures: Vec<str> = [
+        "null", "[]", "{}",
+        "{\"workingBranch\":123}",
+        "{\"workingBranch\":\"task/x\"}",
+        "{\"workingBranch\":\"task/x\"}",
+        wrr_selection_body_json(wrr_repo(), "main", ""),
+        wrr_selection_body_json(wrr_repo(), "main", "main"),
+        wrr_selection_body_json(wrr_repo(), "MAIN", "main"),
+        wrr_selection_body_json("http://github.com/owner/repo", "main", "task/x"),
+        wrr_selection_body_json(wrr_repo(), "refs/heads/main", "task/x"),
+        wrr_selection_body_json(wrr_repo(), "main", "a.lock"),
+        wrr_selection_body_json(wrr_repo(), "main", "x".repeat(201)),
+        wrr_selection_body_json(wrr_repo(), "main", "task/x").replace("}", ",\"expectedBaseCommit\":null}"),
+        wrr_selection_body_json(wrr_repo(), "main", "task/x").replace("}", ",\"expectedBaseCommit\":\"0000000000000000000000000000000000000000\"}"),
+        wrr_selection_body_json(wrr_repo(), "main", "task/x").replace("}", ",\"expectedBaseCommit\":\"${"A".repeat(40)}\"}"),
+    ]
+    for value in failures {
+        assert wrr_out("selection", "{\"body\":${value},\"defaults\":null}") == wrr_selection_failure_out()
+    }
+    assert wrr_out("selection", "{\"body\":${only_working},\"defaults\":{\"workspaceRepo\":null,\"workspaceBranch\":\"main\"}}") == wrr_selection_failure_out()
+    let missing_branch_defaults = "{\"body\":${only_working},\"defaults\":{\"workspaceRepo\":\"https://github.com/default/repo\",\"workspaceBranch\":null}}"
+    assert wrr_out("selection", missing_branch_defaults) == wrr_selection_failure_out()
+    assert wrr_out("selection", "{\"body\":${wrr_default_selection_json()},\"defaults\":${settings}}") ==
+        wrr_selection_success_json(wrr_default_selection_json())
+    assert wrr_out("selection", "{\"body\":{\"workingBranch\":\"task/x\",\"repository\":null,\"baseBranch\":\"main\"},\"defaults\":${settings}}") ==
+        wrr_selection_success_json(wrr_selection_body_json("https://github.com/default/repo", "main", "task/x"))
+    assert wrr_out("selection", "{\"body\":{\"workingBranch\":\"task/x\",\"repository\":5,\"baseBranch\":\"main\"},\"defaults\":${settings}}") == wrr_selection_failure_out()
+}
+
+test "workspace repository GET and unavailable replies preserve exact bodies and statuses" {
+    assert wrr_out("get", "{\"present\":false}") == wrr_reply_json(200.0, "{\"workspaceRepository\":null}")
+    assert wrr_out("get", "{\"present\":true,\"value\":${wrr_pending_json()}}") ==
+        wrr_reply_json(200.0, "{\"workspaceRepository\":${wrr_pending_json()}}")
+    assert wrr_out("get", "{\"present\":true,\"value\":${wrr_bound_json()}}") ==
+        wrr_reply_json(200.0, "{\"workspaceRepository\":${wrr_bound_json()}}")
+    let pinned = wrr_pending_json().replace("\"baseCommit\"", "\"expectedBaseCommit\":\"${wrr_expected_commit()}\",\"baseCommit\"")
+    let pinned_out = "{\"repository\":\"https://github.com/owner/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/task-123\",\"expectedBaseCommit\":\"${wrr_expected_commit()}\",\"schemaVersion\":1,\"bindingID\":\"${wrr_id()}\",\"status\":\"pending\",\"baseCommit\":null}"
+    assert wrr_out("get", "{\"present\":true,\"value\":${pinned}}") == wrr_reply_json(200.0, "{\"workspaceRepository\":${pinned_out}}")
+    let unavailable = "{\"error\":\"workspace repository state is unavailable\",\"code\":\"WORKSPACE_REPOSITORY_UNAVAILABLE\"}"
+    for invalid in ["null", "[]", "{}", "{\"repository\":\"https://github.com/OWNER/REPO.git\"}"] {
+        assert wrr_out("get", "{\"present\":true,\"value\":${invalid}}") == wrr_reply_json(503.0, unavailable)
+    }
+    assert wrr_out("unavailable", "") == wrr_reply_json(503.0, unavailable)
+    assert wrr_out("invalidSelection", "") == wrr_reply_json(400.0, "{\"error\":\"invalid repository selection\"}")
+    assert wrr_out("get", "{") == "REFUSED:-2"
+}
+
+test "workspace repository fresh gate and selection-result replies preserve conflict and creation status" {
+    assert wrr_out("freshGate", "{\"busy\":false,\"unrelated\":false}") == wrr_proceed_json()
+    let conflict = wrr_reply_json(409.0, "{\"error\":\"workspace is already bound or has accepted work; use a new conversation\",\"code\":\"WORKSPACE_REPOSITORY_CONFLICT\"}")
+    let conflict_decision = wrr_decision_reply_json(409.0, "{\"error\":\"workspace is already bound or has accepted work; use a new conversation\",\"code\":\"WORKSPACE_REPOSITORY_CONFLICT\"}")
+    assert wrr_out("freshGate", "{\"busy\":true,\"unrelated\":false}") == conflict_decision
+    assert wrr_out("freshGate", "{\"busy\":false,\"unrelated\":true}") == conflict_decision
+    assert wrr_out("freshGate", "{\"busy\":true,\"unrelated\":true}") == conflict_decision
+
+    let selected = wrr_out("resultReply", "{\"resultKind\":\"selected\",\"binding\":${wrr_pending_json()},\"bindingPresent\":true,\"fresh\":true}")
+    assert selected == wrr_reply_json(201.0, "{\"workspaceRepository\":${wrr_pending_json()}}")
+    let existing_fresh = wrr_out("resultReply", "{\"resultKind\":\"existing\",\"binding\":${wrr_pending_json()},\"bindingPresent\":true,\"fresh\":true}")
+    assert existing_fresh == wrr_reply_json(200.0, "{\"workspaceRepository\":${wrr_pending_json()}}")
+    let existing_current = wrr_out("resultReply", "{\"resultKind\":\"existing\",\"binding\":${wrr_bound_json()},\"bindingPresent\":true,\"fresh\":false}")
+    assert existing_current == wrr_reply_json(200.0, "{\"workspaceRepository\":${wrr_bound_json()}}")
+    assert wrr_out("resultReply", "{\"resultKind\":\"selected\",\"binding\":${wrr_pending_json()},\"bindingPresent\":true,\"fresh\":false}") == conflict
+    assert wrr_out("resultReply", "{\"resultKind\":\"conflict\",\"binding\":null,\"bindingPresent\":true,\"fresh\":true}") == conflict
+    assert wrr_out("resultReply", "{\"resultKind\":\"busy\",\"binding\":null,\"bindingPresent\":true,\"fresh\":false}") == conflict
+    assert wrr_out("resultReply", "{\"resultKind\":\"existing\",\"binding\":null,\"bindingPresent\":false,\"fresh\":true}") == wrr_reply_json(200.0, "{}")
+    assert wrr_out("resultReply", "{\"resultKind\":\"existing\",\"binding\":null,\"bindingPresent\":true,\"fresh\":true}") == wrr_reply_json(200.0, "{\"workspaceRepository\":null}")
+    assert wrr_out("resultReply", "{") == "REFUSED:-2"
+}
+
+test "workspace repository tombstone key uses the route digit pattern rather than calendar validation" {
+    assert wrr_flag("tombstoneKey", "{\"key\":\"tombstones:2026-12-25\"}") == 1
+    assert wrr_flag("tombstoneKey", "{\"key\":\"tombstones:2026-02-30\"}") == 1
+    assert wrr_flag("tombstoneKey", "{\"key\":\"tombstones:0000-00-00\"}") == 1
+    for key in ["tombstones:2026-2-25", "tombstones:2026/12/25", "tombstones:2026-12-25 ", "xtombstones:2026-12-25", "tombstones:abcd-ef-gh", "tombstones:", ""] {
+        assert wrr_flag("tombstoneKey", "{\"key\":${std.json.encode<str>(key)}}") == 0
+    }
+    assert wrr_flag("tombstoneKey", "{\"key\":null}") == -2
+    assert wrr_flag("tombstoneKey", "{") == -2
+}
+
+test "workspace repository storage metadata allowlist reuses existing metadata validators" {
+    let profile = "{\"schemaVersion\":1,\"profileID\":\"33333333-3333-4333-8333-333333333333\",\"revision\":1,\"retention\":\"persistent\",\"name\":null,\"status\":\"active\"}"
+    let legacy_publication = "{\"schemaVersion\":1,\"requestID\":\"33333333-3333-4333-8333-333333333333\",\"repository\":\"https://github.com/owner/repo\",\"branch\":\"aboiteau/task\",\"baseBranch\":\"main\",\"commit\":\"${wrr_expected_commit()}\",\"pullRequest\":{\"number\":5,\"url\":\"https://github.com/owner/repo/pull/5\",\"draft\":true},\"publishedAt\":1}"
+    let alarm = "{\"version\":1,\"dueAt\":null,\"scheduled\":false,\"consumed\":true}"
+
+    assert wrr_metadata_allowed("state", "null")
+    assert wrr_metadata_allowed("state", "{\"anything\":true}")
+    assert wrr_metadata_allowed("conversation:session-owner", "{\"schemaVersion\":1,\"owner\":\"embedded\"}")
+    assert !wrr_metadata_allowed("conversation:session-owner", "{\"schemaVersion\":2,\"owner\":\"embedded\"}")
+    assert !wrr_metadata_allowed("conversation:session-owner", "{\"schemaVersion\":1,\"owner\":\"embedded\",\"extra\":true}")
+    assert !wrr_metadata_allowed("other", "{\"schemaVersion\":1,\"owner\":\"embedded\"}")
+    assert wrr_metadata_allowed("workspaceLifecycle:profile", profile)
+    let pending_profile = profile.replace("\"status\":\"active\"", "\"status\":\"discarding\"")
+    assert !wrr_metadata_allowed("workspaceLifecycle:profile", pending_profile)
+    assert !wrr_metadata_allowed("workspaceLifecycle:profile", "{}")
+    assert wrr_metadata_allowed("workspacePublication", legacy_publication)
+    assert !wrr_metadata_allowed("workspacePublication", "{\"schemaVersion\":1}")
+    assert !wrr_metadata_allowed("workspacePublicationJournal", "null")
+    for epoch in ["1", "2", "9007199254740991"] {
+        assert wrr_metadata_allowed("conversationJobEpoch", epoch)
+    }
+    for epoch in ["0", "-1", "1.5", "9007199254740992", "\"1\"", "true", "null"] {
+        assert !wrr_metadata_allowed("conversationJobEpoch", epoch)
+    }
+    assert wrr_metadata_allowed("lifecycleLegacyAlarmMigration", alarm)
+    assert !wrr_metadata_allowed("lifecycleLegacyAlarmMigration", "{\"version\":1,\"dueAt\":null,\"scheduled\":false,\"consumed\":false}")
+    assert !wrr_metadata_allowed("lifecycleLegacyAlarmMigration", "{\"version\":1,\"dueAt\":1,\"scheduled\":false,\"consumed\":true}")
+    assert !wrr_metadata_allowed("snapshot", "\"prior\"")
+    assert !wrr_metadata_allowed("controlToken", "null")
+    assert wrr_flag("metadata", "{}") == -2
+    assert wrr_flag("metadata", "{") == -2
+}
+
+test "workspace repository benign tombstone validation enforces provenance and row shape" {
+    let snapshot = wrr_benign_history_state()
+    let row = wrr_benign_tombstone_row()
+    assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("tombstones:2026-12-25", "{\"e1\":${row}}")}]", snapshot)) ==
+        r#"{"unrelated":false}"#
+    assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("tombstones:2026-12-25", "{}")}]", snapshot)) ==
+        r#"{"unrelated":false}"#
+    let bad_rows: Vec<str> = [
+        "null", "[]", "\"x\"", "1",
+        "{\"e1\":1}", "{\"e1\":null}", "{\"e1\":{}}",
+        "{\"e1\":{\"schemaVersion\":1,\"kind\":\"benign_slack_control\",\"at\":1,\"command\":\"help\",\"extra\":true}}",
+        "{\"e1\":{\"schemaVersion\":2,\"kind\":\"benign_slack_control\",\"at\":1,\"command\":\"help\"}}",
+        "{\"e1\":{\"schemaVersion\":1,\"kind\":\"other\",\"at\":1,\"command\":\"help\"}}",
+        "{\"e1\":{\"schemaVersion\":1,\"kind\":\"benign_slack_control\",\"at\":-1,\"command\":\"help\"}}",
+        "{\"e1\":{\"schemaVersion\":1,\"kind\":\"benign_slack_control\",\"at\":1.5,\"command\":\"help\"}}",
+        "{\"e1\":{\"schemaVersion\":1,\"kind\":\"benign_slack_control\",\"at\":9007199254740992,\"command\":\"help\"}}",
+        "{\"e1\":{\"schemaVersion\":1,\"kind\":\"benign_slack_control\",\"at\":1,\"command\":\"new\"}}",
+        "{\"e1\":{\"schemaVersion\":1,\"kind\":\"benign_slack_control\",\"command\":\"help\"}}",
+        "{\"\":${row}}",
+        "{\"bad id\":${row}}",
+        "{\"bad\\u0000id\":${row}}",
+        "{\"${"x".repeat(257)}\":${row}}",
+        "{\"e1\":${row},\"legacy\":1}",
+    ]
+    for value in bad_rows {
+        assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("tombstones:2026-12-25", value)}]", snapshot)) ==
+            r#"{"unrelated":true}"#
+    }
+    let boundary_id = "x".repeat(256)
+    assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("tombstones:2026-12-25", "{\"${boundary_id}\":${row}}")}]", snapshot)) ==
+        r#"{"unrelated":false}"#
+    let emoji_id = "\u{1F600}".repeat(129)
+    assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("tombstones:2026-12-25", "{\"${emoji_id}\":${row}}")}]", snapshot)) ==
+        r#"{"unrelated":true}"#
+
+    let bad_snapshots: Vec<str> = [
+        "null", "{}", "[]",
+        "{\"seen\":[],\"slackControlHistory\":{\"schemaVersion\":1,\"kind\":\"benign_only\",\"events\":[]}}",
+        "{\"seen\":[\"e1\"],\"slackControlHistory\":{\"schemaVersion\":2,\"kind\":\"benign_only\",\"events\":[{\"id\":\"e1\",\"command\":\"help\"}]}}",
+        "{\"seen\":[\"e1\"],\"slackControlHistory\":{\"schemaVersion\":1,\"kind\":\"other\",\"events\":[{\"id\":\"e1\",\"command\":\"help\"}]}}",
+        "{\"seen\":[\"e2\"],\"slackControlHistory\":{\"schemaVersion\":1,\"kind\":\"benign_only\",\"events\":[{\"id\":\"e1\",\"command\":\"help\"}]}}",
+        "{\"seen\":[\"e1\"],\"slackControlHistory\":{\"schemaVersion\":1,\"kind\":\"benign_only\",\"events\":[{\"id\":\"e1\",\"command\":\"new\"}]}}",
+        "{\"seen\":[\"e1\"],\"slackControlHistory\":{\"schemaVersion\":1,\"kind\":\"benign_only\",\"events\":[{\"id\":\"e1\",\"command\":\"help\",\"extra\":1}]}}",
+        "{\"seen\":[\"e1\"],\"slackControlHistory\":{\"schemaVersion\":1,\"kind\":\"benign_only\",\"events\":[{\"id\":\"e1\",\"command\":\"help\"}],\"extra\":1}}",
+    ]
+    for bad_snapshot in bad_snapshots {
+        assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("tombstones:2026-12-25", "{\"e1\":${row}}")}]", bad_snapshot)) ==
+            r#"{"unrelated":true}"#
+    }
+}
+
+test "workspace repository storage snapshot planning and unrelated-storage fences preserve order and gates" {
+    assert wrr_out("needsSnapshot", wrr_entries("[]")) == r#"{"needed":false}"#
+    assert wrr_out("needsSnapshot", wrr_entries("[${wrr_meta_entry("state", "null")},${wrr_meta_entry("conversationJobEpoch", "1")}]")) == r#"{"needed":false}"#
+    assert wrr_out("needsSnapshot", wrr_entries("[${wrr_meta_entry("state", "null")},${wrr_meta_entry("tombstones:2026-02-30", "null")}]")) == r#"{"needed":true}"#
+    assert wrr_out("needsSnapshot", wrr_entries("[${wrr_meta_entry("tombstones:not-a-date", "null")}]")) == r#"{"needed":false}"#
+    assert wrr_out("needsSnapshot", "{}") == r#"{"needed":false}"#
+    assert wrr_out("needsSnapshot", "{") == "REFUSED:-2"
+
+    assert wrr_out("unrelated", wrr_storage_doc("[]", "")) == r#"{"unrelated":false}"#
+    let allowed_entries = "[${wrr_meta_entry("state", "null")},${wrr_meta_entry("conversation:session-owner", "{\"schemaVersion\":1,\"owner\":\"embedded\"}")},${wrr_meta_entry("conversationJobEpoch", "1")},${wrr_meta_entry("lifecycleLegacyAlarmMigration", "{\"version\":1,\"dueAt\":null,\"scheduled\":false,\"consumed\":true}")}]"
+    assert wrr_out("unrelated", wrr_storage_doc(allowed_entries, "")) == r#"{"unrelated":false}"#
+    assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("snapshot", "\"x\"")}]", "")) == r#"{"unrelated":true}"#
+    assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("state", "null")},${wrr_meta_entry("controlToken", "null")},${wrr_meta_entry("tombstones:2026-12-25", "{}")}]", wrr_benign_history_state())) == r#"{"unrelated":true}"#
+    let tombstone_entry = wrr_meta_entry("tombstones:2026-12-25", "{\"e1\":${wrr_benign_tombstone_row()}}")
+    assert wrr_out("unrelated", wrr_storage_doc("[${tombstone_entry}]", "")) == r#"{"unrelated":true}"#
+    assert wrr_out("unrelated", "{\"entries\":[${tombstone_entry}],\"snapshotPresent\":true,\"snapshot\":null}") == r#"{"unrelated":true}"#
+    assert wrr_out("unrelated", wrr_storage_doc("[${tombstone_entry}]", wrr_benign_history_state())) == r#"{"unrelated":false}"#
+    assert wrr_out("unrelated", wrr_storage_doc("[${wrr_meta_entry("tombstones:2026-12-25", "{\"legacy\":1}")}]", wrr_benign_history_state())) == r#"{"unrelated":true}"#
+    assert wrr_out("unrelated", "{\"entries\":[],\"snapshotPresent\":\"yes\",\"snapshot\":null}") == "REFUSED:-2"
+    assert wrr_out("unrelated", "{") == "REFUSED:-2"
+}

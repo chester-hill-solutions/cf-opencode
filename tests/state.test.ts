@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { canTransition, ConversationStore, hasBenignSlackControlHistory, type KeyValueStorage, type QueuedMessage } from "../src/state"
+import { benignSlackControlCommand, isBenignSlackControlTombstones, canTransition, ConversationStore, hasBenignSlackControlHistory, type KeyValueStorage, type QueuedMessage } from "../src/state"
 import { DEFAULT_QUEUE_CAPACITY, MAX_QUEUE_CAPACITY, queueCapacity } from "../src/queue"
 
 function fakeStorage(): KeyValueStorage & { map: Map<string, unknown> } {
@@ -20,6 +20,49 @@ describe("ConversationStore", () => {
   test("starts empty", async () => {
     const store = new ConversationStore(fakeStorage())
     expect(await store.get()).toEqual({ queue: [], seen: [], pending: {}, permissionNotifications: {} })
+  })
+
+  test("control history uses UTF-16 identity, sparse every and exact enumerable fields", async () => {
+    const store = new ConversationStore(fakeStorage())
+    const id = "😀".repeat(127) + "x\ud800"
+    await store.claimEvent(id, "checks")
+    const state = await store.get()
+    expect(hasBenignSlackControlHistory(state)).toBe(true)
+    expect(benignSlackControlCommand("checks\ud800")).toBeUndefined()
+    const row = { schemaVersion: 1, kind: "benign_slack_control", command: "help", at: 0 }
+    expect(isBenignSlackControlTombstones({ [id]: row }, state)).toBe(true)
+    expect(isBenignSlackControlTombstones({ [id + "x"]: row }, state)).toBe(false)
+    expect(isBenignSlackControlTombstones({ [id]: { ...row, extra: undefined } }, state)).toBe(false)
+    state.seen[0] = id.slice(0, -1) + "\ufffd"
+    expect(hasBenignSlackControlHistory(state)).toBe(false)
+    const events = state.slackControlHistory?.events
+    if (!events) throw new Error("missing history")
+    delete events[0]
+    expect(hasBenignSlackControlHistory(state)).toBe(true)
+    events[0] = { id: "wrong", get command(): "help" { throw new Error("late getter") } }
+    expect(hasBenignSlackControlHistory(state)).toBe(false)
+  })
+
+  test("expiry is exclusive and benign marks retain unproven rows", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const now = Date.UTC(2026, 1, 1)
+    const key = "tombstones:2026-02-01"
+    const original = Date.now
+    try {
+      Date.now = () => now
+      const cutoff = now - 86_400_000
+      storage.map.set(key, { old: cutoff, live: cutoff + 1, future: now + 1 })
+      expect(await store.claimEvent("live")).toBe(false)
+      expect(await store.claimEvent("future")).toBe(true)
+      expect(await store.claimEvent("old")).toBe(true)
+      await store.markTombstone("old", "help")
+      expect(storage.map.get(key)).toMatchObject({ old: cutoff })
+      await store.markTombstone("other")
+      expect(storage.map.get(key)).toEqual({ live: cutoff + 1, future: now + 1, other: now })
+    } finally {
+      Date.now = original
+    }
   })
 
   test("typed harmless control tombstones retain dedupe beyond the bounded seen window", async () => {
@@ -81,6 +124,52 @@ describe("ConversationStore", () => {
     expect(canTransition("settling", "admitting")).toBe(false)
   })
 
+  test("permission snapshots reject holes before publication and preserve duplicate row identity", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const saved = { sessionID: "s", attempts: 3, delivered: true, nextAttemptAt: 8 }
+    const original = { sessionID: "s", pending: { a: "s", b: "s" }, permissionNotifications: { a: saved, b: saved } }
+    storage.map.set("state", original)
+    await store.syncPermissions("s", ["a", "a"])
+    await expect(store.syncPermissions("s", new Array<string>(2))).rejects.toThrow(TypeError)
+    expect(storage.map.get("state")).toBe(original)
+    await expect(store.syncPermissions("s", new Array<string>(1))).rejects.toThrow(TypeError)
+    expect(storage.map.get("state")).toBe(original)
+    await store.syncPermissions("s", ["a", "a", "__proto__"])
+    const state = await store.get()
+    expect(state.permissionNotifications?.a).toBe(saved)
+    expect(Object.keys(state.pending)).toEqual(["a", "__proto__"])
+    expect(state.permissionNotifications?.["__proto__"]).toEqual({ sessionID: "s", attempts: 0, delivered: false, nextAttemptAt: 0 })
+    await expect(store.rememberPermissions(new Array<string>(1), "s")).rejects.toThrow(TypeError)
+    expect(await store.peekPermission("undefined")).toBeUndefined()
+  })
+
+  test("permission completion captures the notice before owner checks and skips stale patches", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const reads: string[] = []
+    const saved = { get sessionID() { reads.push("owner"); return "s" }, attempts: 1, delivered: false, nextAttemptAt: 0 }
+    const original = {
+      sessionID: "s",
+      pending: { get a() { reads.push("pending"); return "s" } },
+      permissionNotifications: { get a() { reads.push("notice"); return saved } },
+    }
+    storage.map.set("state", original)
+    const patch = { get delivered() { reads.push("patch"); return true } }
+    expect(await store.updatePermissionNotification("a", "old", patch)).toBe(false)
+    await store.clearPermission("a", "old")
+    expect(reads).toEqual(["notice", "pending"])
+    expect(storage.map.get("state")).toBe(original)
+    reads.length = 0
+    expect(await store.updatePermissionNotification("a", "s", patch)).toBe(true)
+    expect(reads).toEqual(["notice", "pending", "owner", "notice", "owner", "patch"])
+    expect((await store.get()).permissionNotifications?.a).not.toBe(saved)
+    reads.length = 0
+    await store.clearPermission("a", "s")
+    expect(reads).toEqual(["pending", "pending", "pending"])
+    expect((await store.get()).permissionNotifications).toEqual({})
+  })
+
   test("records a batch of pending permissions with one write", async () => {
     const storage = fakeStorage()
     const store = new ConversationStore(storage)
@@ -140,7 +229,7 @@ describe("ConversationStore", () => {
     for (let i = 0; i < 250; i++) await store.appendEvent({ type: "settled" })
     const all = await store.eventsAfter(0)
     expect(all.length).toBe(200)
-    expect(all[all.length - 1]!.seq).toBe(250)
+    expect(all.at(-1)?.seq).toBe(250)
   })
 
   test("caps the dedupe list", async () => {
@@ -357,5 +446,133 @@ describe("ConversationStore", () => {
     // A claim must not throw on the missing `seen` field.
     expect(await store.claimEvent("evt_1")).toBe(true)
     expect((await store.get()).seen).toEqual(["evt_1"])
+  })
+})
+
+describe("budget hold transactions", () => {
+  test("concurrent retries share the persisted proposal and repeated dates skip writes", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const [first, retry] = await Promise.all([store.ensureBudgetReservation("r\ud800"), store.ensureBudgetReservation("other")])
+    expect(retry).toBe(first)
+    expect(Object.hasOwn(first, "date")).toBe(false)
+    expect(await store.setBudgetReservationDate("r\ufffd", "day")).toBe(false)
+    expect(await store.setBudgetReservationDate(first.reservationID, "day")).toBe(true)
+    const saved = storage.map.get("state")
+    expect(await store.setBudgetReservationDate(first.reservationID, "day")).toBe(true)
+    expect(storage.map.get("state")).toBe(saved)
+    expect(await store.clearUndispatchedBudgetProposal(first)).toBe(false)
+  })
+
+  test("strict dispatch flags and failed ownership checks leave later getters untouched", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const late = new Error("late read")
+    const hold = { reservationID: "r", dispatched: 0, get date(): string { throw late } }
+    const before = { budgetReservation: hold }
+    storage.map.set("state", before)
+    expect(await store.setBudgetReservationDate("r", "day")).toBe(false)
+    expect(await store.clearDeniedBudgetProposal("r")).toBe(false)
+    expect(await store.markBudgetReservationDispatched("other", "day", undefined, {
+      get queueID(): string { throw late },
+    })).toBe(false)
+    await expect(store.clearBudgetReservation("r", "day")).rejects.toBe(late)
+    expect(storage.map.get("state")).toBe(before)
+    expect(Object.is(await store.ensureBudgetReservation("retry"), hold)).toBe(true)
+  })
+
+  test("clears preserve absent phase and exact reconciliation marker", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const proposal = await store.ensureBudgetReservation("r")
+    expect(await store.clearUndispatchedBudgetProposal(proposal)).toBe(true)
+    expect(Object.hasOwn(await store.get(), "phase")).toBe(false)
+    expect(Object.hasOwn(await store.get(), "budgetReservation")).toBe(true)
+    const marker = { receiptID: "ack", reservationID: "r", kind: "observed_actual" as const,
+      createdAt: Number.MAX_SAFE_INTEGER, usageDate: "day", actualCostUSD: Number.MIN_VALUE }
+    const input = { reservationID: "r", date: "day", sessionID: "s", marker }
+    for (const dispatched of [1, true]) {
+      storage.map.set("state", { sessionID: "s", budgetReservation: { reservationID: "r", date: "day", dispatched } })
+      expect(await store.clearOperatorReconciledReservation(input)).toBe(dispatched === true)
+    }
+    const state = await store.get()
+    expect(state.operatorReconciliation).toBe(marker)
+    expect(Object.hasOwn(state, "settlementError")).toBe(true)
+  })
+})
+
+test("legacy state normalization keeps native identities and patch refusal order", async () => {
+  const storage = fakeStorage()
+  const store = new ConversationStore(storage)
+  const pending: string[] = []
+  const queue: QueuedMessage[] = []
+  const seen: string[] = []
+  storage.map.set("state", { queued: { text: "old", attempts: 0 }, queue, seen, pending, permissionNotifications: false })
+  const result = await store.get()
+  expect(result.queue).toBe(queue)
+  expect(result.seen).toBe(seen)
+  expect(Object.is(result.pending, pending)).toBe(true)
+  expect(result.permissionNotifications).toEqual({})
+  expect(result).toHaveProperty("queued", { text: "old", attempts: 0 })
+  await expect(store.patch({ workspaceRepository: undefined, slackControlHistory: undefined }))
+    .rejects.toThrow("Slack control provenance requires a claimed control event")
+  await expect(store.patch({ workspaceRepositoryImport: undefined }))
+    .rejects.toThrow("Workspace repository binding conflicts with existing workspace state.")
+})
+
+describe("state history decisions", () => {
+  test("rollover retains only the last reply per surviving turn without inspecting skipped fields", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const id = "a"
+    const text = "\ud800\0private"
+    storage.map.set("state", { turns: [{ id }] })
+    storage.map.set("events", [
+      { event: { type: "reset", get turnID() { throw new Error("wrong kind") } } },
+      { event: { type: "assistant", turnID: "", get text() { throw new Error("missing turn") } } },
+      { event: { type: "assistant", turnID: "gone", text: "expired" } },
+      { event: { type: "assistant", turnID: id, text: "old" } },
+      { event: { type: "assistant", turnID: id, text } },
+      ...Array.from({ length: 199 }, (_, i) => ({ seq: i + 1, event: { type: "reset" } })),
+    ])
+    storage.map.set("seq", 199)
+    await store.appendEvent({ type: "settled" })
+    expect(storage.map.has("turnReply:gone")).toBe(false)
+    expect(await store.readTurnOutput(id)).toMatchObject({ cursor: 200, reply: text, output: { available: true, replay: "retained" } })
+    await store.appendEvent({ type: "assistant", turnID: id, text: "" })
+    await store.appendEvent({ type: "settled", turnID: id })
+    expect(await store.readTurnOutput(id)).toMatchObject({ cursor: 202, reply: "", output: { available: false, replay: "none" } })
+  })
+
+  test("reads live identity before kind and rechecks kind before touching text", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    storage.map.set("state", { turns: [{ id: "a" }, { id: "b" }] })
+    let kinds = 0
+    storage.map.set("events", [
+      { seq: 1, event: { turnID: "a", get type() { return ++kinds === 1 ? "assistant" : "reset" },
+        get text() { throw new Error("changed kind") } } },
+      { seq: 2, event: { turnID: "other", get type() { throw new Error("wrong turn") } } },
+    ])
+    expect(await store.readTurnOutput("a")).toMatchObject({ output: { available: false, replay: "none" }, reply: undefined })
+    expect(kinds).toBe(2)
+    expect(await store.readTurnOutput("b")).toMatchObject({ output: { available: false, replay: "none" } })
+  })
+
+  test("equal phases and workspace retries leave storage intact; mismatches fail closed", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const state = { phase: "settling" }
+    storage.map.set("state", state)
+    expect(await store.advance("settling")).toBe(true)
+    expect(storage.map.get("state")).toBe(state)
+    expect(await store.claimEvent("E1", "workspace")).toBe(true)
+    const key = [...storage.map.keys()].find(name => name !== "state")
+    if (!key) throw new Error("missing workspace record")
+    const prior = storage.map.get(key)
+    expect(await store.claimEvent("E1", "workspace")).toBe(false)
+    expect(storage.map.get(key)).toBe(prior)
+    storage.map.set(key, { schemaVersion: 1, eventID: "E2", at: Date.now() })
+    await expect(store.claimEvent("E1", "workspace")).rejects.toThrow("Invalid workspace event identity")
   })
 })

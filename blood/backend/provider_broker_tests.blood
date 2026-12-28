@@ -1,0 +1,55 @@
+namespace aboiteau.backend
+
+test "broker checks local eligibility before policy, identity before time" {
+    let p = provider_broker_plan()
+    assert p.issue == ["revision", "eligible"]
+    assert p.matchJob == ["active", "name"]
+    assert p.outcomes == [["deny"], ["reply"], ["increment", "reply"]]
+    assert p.eligible == ["enabled", "local", "model", "emptyRepo", "unrestricted"]
+    assert p.active == ["agent", "model", "submitted", "running", "progress", "conversation", "execution", "scopeModel", "live"]
+    assert p.grant == ["sameGrant", "agent"]
+    assert p.settings == ["eligible", "sameRevision"]
+    assert p.access == ["binding", "enabled", "local"]
+    assert p.proof == ["conversation", "unexpired"]
+    assert provider_broker_expiry(123.5) == 423500.0
+}
+
+test "broker rechecks cancellation and activity even for probes" {
+    let modes: Vec<i32> = [1, 0]
+    for consume in modes {
+        assert provider_broker_admission(0, 0, 0.0, consume) == 0
+        assert provider_broker_admission(1, 1, 0.0, consume) == 0
+        assert provider_broker_admission(1, 0, 8.0, consume) == 0
+    }
+    assert provider_broker_admission(1, 0, 7.0, 0) == 1
+    assert provider_broker_admission(1, 0, 7.0, 1) == 2
+}
+
+test "broker probes before consuming and reserves before inference" {
+    let p = provider_broker_plan()
+    assert p.denied == 403
+    assert p.egress.request == ["probe", "authorize", "normalize", "requireUpstream", "consume", "uuid", "reserve", "infer"]
+    assert provider_broker_refusal(429.0) == 429
+    assert provider_broker_refusal(429.5) == 503
+    assert provider_broker_refusal(403.0) == 503
+}
+
+test "broker retains uncertain holds and settles before replying" {
+    let p = provider_broker_plan().egress
+    assert p.failure == 502
+    assert p.unknown == ["fail"]
+    assert p.rejected == ["release", "fail"]
+    assert p.reported == ["charge", "serialize"]
+    assert p.kind == "chat" && p.mode == "model" && p.prefix == "chatcmpl-"
+    assert p.status == "completed" && !p.store && !p.background && p.includeUsage
+}
+
+test "broker rechecks a consumed slot without creating another" {
+    assert provider_broker_admission(1, 0, 0.0, 2) == 0
+    assert provider_broker_admission(1, 0, 8.0, 2) == 1
+    assert provider_broker_admission(1, 0, 9.0, 2) == 0
+    assert provider_broker_admission(1, 1, 8.0, 2) == 0
+    assert provider_broker_admission(1, 0, 1.5, 1) == 0
+    assert provider_broker_admission(1, 0, -1.0, 0) == 0
+    assert provider_broker_admission(1, 0, 1.0, -1) == 0
+}

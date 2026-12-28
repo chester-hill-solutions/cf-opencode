@@ -1,0 +1,48 @@
+namespace chs.encoding
+
+/// Number of UTF-16 code units, matching JavaScript String.prototype.length.
+pub fn utf16_len(value: str) -> u64 {
+    let total: u64 = 0
+    for c in value.chars() {
+        total += if c > 0xFFFFu32 { 2u64 } else { 1u64 }
+    }
+    total
+}
+
+/// Longest prefix within a UTF-16 budget, stopping before a split scalar.
+/// This may split a grapheme cluster. No ellipsis or replacement character is added.
+pub fn utf16_prefix(value: str, max_utf16_units: u64) -> str {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let decoded = std.text.decode_char(value, i)
+        let scalar_units: u64 = if decoded.c > 0xFFFFu32 { 2 } else { 1 }
+        if units + scalar_units > max_utf16_units {
+            return value[0..i].clone()
+        }
+        units += scalar_units
+        i += decoded.len
+    }
+    value.clone()
+}
+
+// Surrogate pairs preserve scalar order and sort between U+D7FF and U+E000.
+// Move the upper BMP range above all supplementary scalars.
+priv fn utf16_sort_key(c: u32) -> u32 {
+    if c >= 0xE000 && c <= 0xFFFF { c + 0x110000 } else { c }
+}
+
+/// Lexicographic UTF-16 code unit order, matching JavaScript string comparison.
+pub fn utf16_compare(left: str, right: str) -> Ordering {
+    // Equal scalars occupy the same number of UTF-8 bytes on both sides.
+    let i: u64 = 0
+    while i < left.len() && i < right.len() {
+        let a = std.text.decode_char(left, i)
+        let b = std.text.decode_char(right, i)
+        if a.c != b.c {
+            return utf16_sort_key(a.c).cmp(utf16_sort_key(b.c))
+        }
+        i += a.len
+    }
+    left.len().cmp(right.len())
+}

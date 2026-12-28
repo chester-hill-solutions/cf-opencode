@@ -1,0 +1,433 @@
+namespace aboiteau.backend
+
+// Tests for blood/backend/workspace_check_snapshot.blood
+// (src/workspace-check-snapshot.ts).
+
+priv struct SnapFileIn {
+    name: str
+    content: str
+    mode: str
+}
+
+priv struct SnapTreeEntryIn {
+    mode: str
+    name: str
+    oid: str
+}
+
+priv struct SnapBuilt {
+    commit: str
+    tree: str
+    objects: Vec<WorkspaceCheckGitObjectOut>
+}
+
+priv fn snap_failure() -> str {
+    r#"{"ok":false,"code":"INVALID_WORKSPACE_CHECK_SNAPSHOT","error":"Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."}"#
+}
+
+priv fn snap_success(value: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"error\":\"\",\"value\":${value}}"
+}
+
+priv fn snap_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+
+priv fn snap_digest_text(type_text: str, content: [u8], algorithm: str) -> str {
+    workspace_check_object_digest(type_text, content, algorithm) ?? ""
+}
+
+priv fn snap_store(
+    mut objects: Vec<WorkspaceCheckGitObjectOut>,
+    type_text: str,
+    content: [u8],
+    algorithm: str,
+) -> str {
+    let oid = snap_digest_text(type_text, content, algorithm)
+    for i in 0..objects.len() {
+        if objects[i].oid == oid { return oid }
+    }
+    let encoded = std.enc.base64_str(content, std.enc.Base64.Standard)
+    objects.push(WorkspaceCheckGitObjectOut {
+        oid: oid.clone(),
+        type: type_text.clone(),
+        contentBase64: encoded,
+    })
+    oid
+}
+
+priv fn snap_tree_content(entries: Vec<SnapTreeEntryIn>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for entry in entries {
+        data.push_str(entry.mode)
+        data.push_str(" ")
+        data.push_str(entry.name)
+        data.push_byte(0u8)
+        let raw: Vec<u8> = try {
+            std.enc.hex_decode_vec(entry.oid)?
+        } catch { std.Malformed { .. } => [] }
+        data.push_bytes(raw.view_of())
+    }
+    data
+}
+
+priv fn snap_commit_content(tree: str) -> str {
+    "tree ${tree}\nauthor Fixture <fixture@example.invalid> 0 +0000\ncommitter Fixture <fixture@example.invalid> 0 +0000\n\nfixture\n"
+}
+
+priv fn snap_binding(base: str) -> str {
+    let text: str = "{\"repository\":\"https://github.com/example/snapshot\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":"
+    text.push(std.json.encode<str>(snap_binding_id()))
+    text.push(",\"status\":\"bound\",\"baseCommit\":")
+    text.push(std.json.encode<str>(base))
+    text.push("}")
+    text
+}
+
+priv fn snap_header_json(commit: str, tree: str) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"workspaceRepository\":"
+    text.push(snap_binding(commit))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(tree))
+    text.push("}")
+    text
+}
+
+priv fn snap_snapshot_json(
+    commit: str,
+    tree: str,
+    objects: Vec<WorkspaceCheckGitObjectOut>,
+) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"workspaceRepository\":"
+    text.push(snap_binding(commit))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(tree))
+    text.push(",\"objects\":[")
+    for i in 0..objects.len() {
+        if i > 0u64 { text.push(",") }
+        text.push("{\"oid\":")
+        text.push(std.json.encode<str>(objects[i].oid.clone()))
+        text.push(",\"type\":")
+        text.push(std.json.encode<str>(objects[i].type.clone()))
+        text.push(",\"contentBase64\":")
+        text.push(std.json.encode<str>(objects[i].contentBase64.clone()))
+        text.push("}")
+    }
+    text.push("]}")
+    text
+}
+
+priv fn snap_file(name: str, content: str) -> SnapFileIn {
+    SnapFileIn { name: name.clone(),
+        content: content.clone(),
+        mode: "100644" }
+}
+
+priv fn snap_file_mode(name: str, content: str, mode: str) -> SnapFileIn {
+    SnapFileIn { name: name.clone(),
+        content: content.clone(),
+        mode: mode.clone() }
+}
+
+priv fn snap_link(name: str, target: str) -> SnapFileIn {
+    SnapFileIn { name: name.clone(),
+        content: target.clone(),
+        mode: "120000" }
+}
+
+priv fn snap_build_files(files: Vec<SnapFileIn>, algorithm: str) -> SnapBuilt {
+    let objects: Vec<WorkspaceCheckGitObjectOut> = []
+    let entries: Vec<SnapTreeEntryIn> = []
+    for file in files {
+        let raw = std.bytes.of_str(file.content)
+        let blob = snap_store(mut objects, "blob", raw.view_of(), algorithm)
+        entries.push(SnapTreeEntryIn {
+            mode: file.mode.clone(),
+            name: file.name.clone(),
+            oid: blob,
+        })
+    }
+    let tree_data = snap_tree_content(entries)
+    let tree = snap_store(mut objects, "tree", tree_data.view_of(), algorithm)
+    let commit_data = std.bytes.of_str(snap_commit_content(tree))
+    let commit = snap_store(mut objects, "commit", commit_data.view_of(), algorithm)
+    SnapBuilt {
+        commit,
+        tree,
+        objects,
+    }
+}
+
+priv fn snap_files_snapshot(files: Vec<SnapFileIn>, algorithm: str) -> str {
+    let built = snap_build_files(files, algorithm)
+    snap_snapshot_json(built.commit, built.tree, built.objects)
+}
+
+priv fn snap_one_file(name: str, content: str, algorithm: str) -> str {
+    let files: Vec<SnapFileIn> = [snap_file(name, content)]
+    snap_files_snapshot(files, algorithm)
+}
+
+priv fn snap_empty_snapshot(algorithm: str) -> str {
+    let files: Vec<SnapFileIn> = []
+    snap_files_snapshot(files, algorithm)
+}
+
+priv fn snap_raw_tree_snapshot(tree_data: Vec<u8>, algorithm: str) -> str {
+    let objects: Vec<WorkspaceCheckGitObjectOut> = []
+    let tree = snap_store(mut objects, "tree", tree_data.view_of(), algorithm)
+    let commit_data = std.bytes.of_str(snap_commit_content(tree))
+    let commit = snap_store(mut objects, "commit", commit_data.view_of(), algorithm)
+    snap_snapshot_json(commit, tree, objects)
+}
+
+priv fn snap_nested_link_snapshot(algorithm: str) -> str {
+    let objects: Vec<WorkspaceCheckGitObjectOut> = []
+    let target_bytes = std.bytes.of_str("tracked")
+    let target = snap_store(mut objects, "blob", target_bytes.view_of(), algorithm)
+    let link_bytes = std.bytes.of_str("../target")
+    let link = snap_store(mut objects, "blob", link_bytes.view_of(), algorithm)
+    let nested_entries: Vec<SnapTreeEntryIn> = [SnapTreeEntryIn {
+        mode: "120000",
+        name: "link",
+        oid: link,
+    }]
+    let nested_data = snap_tree_content(nested_entries)
+    let nested = snap_store(mut objects, "tree", nested_data.view_of(), algorithm)
+    let root_entries: Vec<SnapTreeEntryIn> = [
+        SnapTreeEntryIn { mode: "100644", name: "target", oid: target },
+        SnapTreeEntryIn { mode: "40000", name: "nested", oid: nested },
+    ]
+    let root_data = snap_tree_content(root_entries)
+    let root = snap_store(mut objects, "tree", root_data.view_of(), algorithm)
+    let commit_data = std.bytes.of_str(snap_commit_content(root))
+    let commit = snap_store(mut objects, "commit", commit_data.view_of(), algorithm)
+    snap_snapshot_json(commit, root, objects)
+}
+
+priv fn snap_depth_snapshot(depth: u64, algorithm: str) -> str {
+    let objects: Vec<WorkspaceCheckGitObjectOut> = []
+    let blob_bytes = std.bytes.of_str("x")
+    let blob = snap_store(mut objects, "blob", blob_bytes.view_of(), algorithm)
+    let leaf_entries: Vec<SnapTreeEntryIn> = [SnapTreeEntryIn {
+        mode: "100644",
+        name: "f",
+        oid: blob,
+    }]
+    let current_data = snap_tree_content(leaf_entries)
+    let current = snap_store(mut objects, "tree", current_data.view_of(), algorithm)
+    for _i in 0..depth {
+        let child_entries: Vec<SnapTreeEntryIn> = [SnapTreeEntryIn {
+            mode: "40000",
+            name: "d",
+            oid: current,
+        }]
+        let data = snap_tree_content(child_entries)
+        current = snap_store(mut objects, "tree", data.view_of(), algorithm)
+    }
+    let commit_data = std.bytes.of_str(snap_commit_content(current))
+    let commit = snap_store(mut objects, "commit", commit_data.view_of(), algorithm)
+    snap_snapshot_json(commit, current, objects)
+}
+
+priv fn snap_out_tree(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_check_tree_entries_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn snap_out_header(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_check_parse_header_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn snap_out_verify(input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let n = workspace_check_verify_snapshot_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn snap_verify_core(input: str, regular_files_only: bool) -> Option<WorkspaceCheckVerifiedSnapshotOut> {
+    let root = std.json.Cursor.new(std.bytes.of_str(input))
+    workspace_check_verify_snapshot_cursor(root, regular_files_only)
+}
+
+priv fn snap_oid_bytes(text: str) -> Vec<u8> {
+    try { std.enc.hex_decode_vec(text)? } catch { std.Malformed { .. } => [] }
+}
+
+test "workspace_check_snapshot constants, paths, modes and names" {
+    assert WORKSPACE_BASE_CHECK_HEAD_PATH == "/workspace/checks/base/head"
+    assert WORKSPACE_BASE_CHECK_SNAPSHOT_PATH == "/workspace/checks/base/snapshot"
+    assert WORKSPACE_CHECK_SNAPSHOT_ERROR_CODE == "INVALID_WORKSPACE_CHECK_SNAPSHOT"
+    assert WORKSPACE_CHECK_SNAPSHOT_ERROR_MESSAGE == "Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."
+    assert WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS == 4096
+    assert WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES == 2048
+    assert WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES == 4194304
+    assert WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES == 33554432
+    assert WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES == 50331648
+    assert WORKSPACE_CHECK_SNAPSHOT_LIMIT_DEPTH == 32
+    assert WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES == 240
+    assert WORKSPACE_CHECK_SNAPSHOT_MAX_BASE64_LENGTH == 4u64 * ((4194304u64 + 2u64) / 3u64)
+
+    assert workspace_check_tree_mode_valid("40000")
+    assert workspace_check_tree_mode_valid("100644")
+    assert workspace_check_tree_mode_valid("100755")
+    assert workspace_check_tree_mode_valid("120000")
+    assert !workspace_check_tree_mode_valid("040000")
+    assert !workspace_check_tree_mode_valid("100664")
+    assert !workspace_check_tree_mode_valid("160000")
+    assert !workspace_check_tree_mode_valid("")
+    assert !workspace_check_tree_mode_valid("100644 ")
+
+    assert workspace_check_tree_name_valid("file.txt")
+    assert workspace_check_tree_name_valid(".gitignore")
+    assert workspace_check_tree_name_valid(".stow")
+    assert !workspace_check_tree_name_valid("nested/file")
+    assert workspace_check_tree_name_valid("é.txt")
+    assert !workspace_check_tree_name_valid("")
+    assert !workspace_check_tree_name_valid(".")
+    assert !workspace_check_tree_name_valid("..")
+    assert !workspace_check_tree_name_valid(".git")
+    assert !workspace_check_tree_name_valid(".GIT")
+    assert !workspace_check_tree_name_valid(".Git")
+    assert !workspace_check_tree_name_valid("bad/name")
+    assert !workspace_check_tree_name_valid("bad\\name")
+    assert !workspace_check_tree_name_valid("bad:name")
+    assert !workspace_check_tree_name_valid("bad\nname")
+    assert !workspace_check_tree_name_valid("bad\u{0}name")
+    assert !workspace_check_tree_name_valid("bad\u{7f}name")
+
+    assert workspace_check_snapshot_oid_text("a".repeat(40), 40)
+    assert workspace_check_snapshot_oid_text("a".repeat(64), 64)
+    assert workspace_check_snapshot_oid_text("a".repeat(64), 0)
+    assert !workspace_check_snapshot_oid_text("a".repeat(64), 40)
+    assert !workspace_check_snapshot_oid_text("A".repeat(40), 40)
+    assert !workspace_check_snapshot_oid_text("a".repeat(39), 0)
+}
+
+test "workspace_check_snapshot tree entries parse framing, modes, names and limits" {
+    let oid40 = "a".repeat(40)
+    let oid64 = "b".repeat(64)
+    let entries: Vec<SnapTreeEntryIn> = [
+        SnapTreeEntryIn { mode: "100644", name: "file.txt", oid: oid40.clone() },
+        SnapTreeEntryIn { mode: "100755", name: "run.sh", oid: oid40.clone() },
+    ]
+    let data = snap_tree_content(entries)
+    let parsed = workspace_check_tree_entries(data.view_of(), 40) ?? []
+    assert parsed.len() == 2
+    assert parsed[0].mode == "100644" && parsed[0].name == "file.txt" && parsed[0].oid == oid40
+    assert parsed[1].mode == "100755" && parsed[1].name == "run.sh" && parsed[1].oid == oid40
+
+    let entries64: Vec<SnapTreeEntryIn> = [
+        SnapTreeEntryIn { mode: "40000", name: "dir", oid: oid64.clone() },
+    ]
+    let data64 = snap_tree_content(entries64)
+    let parsed64 = workspace_check_tree_entries(data64.view_of(), 64) ?? []
+    assert parsed64.len() == 1 && parsed64[0].oid == oid64
+
+    let empty: Vec<u8> = []
+    let parsed_empty = workspace_check_tree_entries(empty, 40) ?? []
+    assert parsed_empty.len() == 0
+    assert workspace_check_tree_entries(empty, 39).is_none()
+    assert workspace_check_tree_entries(empty, 41).is_none()
+    assert workspace_check_tree_entries(empty, 0).is_none()
+
+    // Truncated framing and invalid UTF-8.
+    let bad_oid: Vec<u8> = snap_oid_bytes("a".repeat(40))
+    let no_space: Vec<u8> = [100u8, 48u8, 48u8]
+    assert workspace_check_tree_entries(no_space, 40).is_none()
+    let no_nul: Vec<u8> = []
+    no_nul.push_str("100644 file")
+    assert workspace_check_tree_entries(no_nul, 40).is_none()
+    let truncated_oid: Vec<u8> = []
+    truncated_oid.push_str("100644 file")
+    truncated_oid.push_byte(0u8)
+    truncated_oid.push_bytes(bad_oid[0..19])
+    assert workspace_check_tree_entries(truncated_oid, 40).is_none()
+    let bad_utf8_name: Vec<u8> = []
+    bad_utf8_name.push_str("100644 ")
+    let invalid_byte: [u8; 1] = [0xff]
+    bad_utf8_name.push_bytes(invalid_byte)
+    bad_utf8_name.push_byte(0u8)
+    bad_utf8_name.push_bytes(bad_oid)
+    assert workspace_check_tree_entries(bad_utf8_name, 40).is_none()
+
+    // Invalid mode/name.
+    let invalid_modes: Vec<str> = ["040000", "100664", "160000", "10064"]
+    for mode in invalid_modes {
+        let bad: Vec<SnapTreeEntryIn> = [SnapTreeEntryIn { mode: mode.clone(), name: "a", oid: oid40.clone() }]
+        let bytes = snap_tree_content(bad)
+        assert workspace_check_tree_entries(bytes.view_of(), 40).is_none()
+    }
+    let invalid_names: Vec<str> = ["", ".", "..", ".git", ".GIT", "bad/name", "bad\\name", "bad:name", "bad\nname"]
+    for name in invalid_names {
+        let bad: Vec<SnapTreeEntryIn> = [SnapTreeEntryIn { mode: "100644", name: name.clone(), oid: oid40.clone() }]
+        let bytes = snap_tree_content(bad)
+        assert workspace_check_tree_entries(bytes.view_of(), 40).is_none()
+    }
+
+    // Tree entry count cap: 4096 objects + 2048 files = 6144 entries.
+    let repeated_oid = snap_oid_bytes(oid40)
+    let max_data: Vec<u8> = []
+    for _i in 0..6144u64 {
+        max_data.push_str("100644 a")
+        max_data.push_byte(0u8)
+        max_data.push_bytes(repeated_oid.view_of())
+    }
+    let max_entries = workspace_check_tree_entries(max_data.view_of(), 40) ?? []
+    assert max_entries.len() == 6144
+    let over_data: Vec<u8> = []
+    for _i in 0..6145u64 {
+        over_data.push_str("100644 a")
+        over_data.push_byte(0u8)
+        over_data.push_bytes(repeated_oid.view_of())
+    }
+    assert workspace_check_tree_entries(over_data.view_of(), 40).is_none()
+
+    // ABI wrapper.
+    let input: str = "{\"dataBase64\":${std.json.encode<str>(std.enc.base64_str(data.view_of(), std.enc.Base64.Standard))},\"oidLength\":40}"
+    let expected: str = "[{\"mode\":\"100644\",\"name\":\"file.txt\",\"oid\":\"${oid40}\"},{\"mode\":\"100755\",\"name\":\"run.sh\",\"oid\":\"${oid40}\"}]"
+    assert snap_out_tree(input) == snap_success(expected)
+    assert snap_out_tree(r#"{"dataBase64":"","oidLength":41}"#) == snap_failure()
+    assert snap_out_tree(r#"{"dataBase64":"!!!","oidLength":40}"#) == snap_failure()
+    assert snap_out_tree(r#"{"dataBase64":"","oidLength":40,"extra":1}"#) == snap_failure()
+    assert snap_out_tree(r#"{"dataBase64":1,"oidLength":40}"#) == snap_failure()
+}
+
+test "workspace_check_snapshot header parsing validates fields and identity lengths" {
+    let oid40 = "a".repeat(40)
+    let tree40 = "b".repeat(40)
+    let header_input = snap_header_json(oid40, tree40)
+    let expected: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"workspaceRepository\":${snap_binding(oid40)},\"commit\":\"${oid40}\",\"tree\":\"${tree40}\"}"
+    assert snap_out_header(header_input) == snap_success(expected)
+
+    let oid64 = "c".repeat(64)
+    let tree64 = "d".repeat(64)
+    assert snap_out_header(snap_header_json(oid64, tree64)).starts_with("{\"ok\":true")
+
+    let failure = snap_failure()
+    let invalid: Vec<str> = [
+        "null", "[]", "true", "1", "\"text\"", "{}",
+        header_input.replace("\"schemaVersion\":1", "\"schemaVersion\":2"),
+        header_input.replace("\"schemaVersion\":1", "\"schemaVersion\":\"1\""),
+        header_input.replace("\"mode\":\"committed_only\"", "\"mode\":\"other\""),
+        header_input.replace("\"worktreeChanges\":\"unverified\"", "\"worktreeChanges\":\"verified\""),
+        header_input.replace("\"commit\":\"${oid40}\"", "\"commit\":\"${"A".repeat(40)}\""),
+        header_input.replace("\"tree\":\"${tree40}\"", "\"tree\":\"${"b".repeat(64)}\""),
+        header_input.replace("\"tree\":\"${tree40}\"", "\"tree\":123"),
+        header_input.replace("\"tree\":\"${tree40}\"", "\"tree\":\"${tree40}\",\"extra\":1"),
+        header_input.replace("\"commit\":\"${oid40}\",", ""),
+        header_input.replace(snap_binding(oid40), "{}"),
+        header_input.replace(snap_binding(oid40), snap_binding(oid64)),
+    ]
+    for candidate in invalid {
+        assert snap_out_header(candidate) == failure
+    }
+}

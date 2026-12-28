@@ -1,0 +1,43 @@
+namespace aboiteau.backend
+
+test "repository broker requires an isolated pinned boot before reading private labels" {
+    let p = provider_broker_plan().repository
+    assert p.prepare == ["stopped", "pinned", "inspect", "intercept"]
+    assert p.pin == "@sha256:[a-f0-9]{64}$"
+    assert !p.internet && p.label == "repository-broker"
+    assert p.lifetimeMs == 300000.0
+    assert p.boot == ["running", "image", "label"]
+}
+
+test "repository broker verifies authority before expiry and binding before selection" {
+    let p = provider_broker_plan().repository
+    assert p.responses == ["configured", "started"]
+    assert p.proof == ["configured", "version", "started", "accounting"]
+    assert p.version == "v1"
+    assert p.session == ["fingerprint", "conversation", "live", "revision", "generation", "sameGeneration"]
+    assert p.receipt == ["generation", "binding", "selection"]
+}
+
+test "repository authority checks binding, settings and credentials in order" {
+    let p = provider_broker_plan().repository
+    assert p.eligible == ["enabled", "local", "pinned", "dispatch", "audience"]
+    assert p.operation == "dispatch" && p.label == "repository-broker"
+    assert p.target == ["key", "slot"]
+    assert p.checkout == ["selection", "commit"]
+    assert p.responsesOK == ["config", "today"]
+    assert p.usage == ["reconciled", "current", "budget", "model", "isolated"]
+    assert p.credential == ["owner", "revision"]
+    assert p.turnPattern == "^turn_[a-zA-Z0-9_-]{1,120}$"
+    assert p.decision == ["allow", "fingerprint"]
+    assert p.unavailable == "Repository broker unavailable"
+}
+
+test "repository envelope includes all siblings and preserves objective tolerance" {
+    assert repository_broker_plan().callLimit == 3
+    assert repository_requested_usd() == 0.798
+    assert !repository_budget_exceeded(0.1, 0.2, 2.0, 1.896)
+    assert !repository_budget_exceeded(0.1, 0.2, 2.0, 1.8959999999999997)
+    assert repository_budget_exceeded(0.1, 0.2, 2.0, 1.89599999999999)
+    assert repository_budget_exceeded(0.0, 0.0, 2.0, 0.798)
+    assert repository_budget_exceeded(std.f64.NAN, 0.0, 1.0, 1.0)
+}

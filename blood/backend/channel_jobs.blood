@@ -1,0 +1,214 @@
+namespace aboiteau.backend
+
+// Only predicates, local lifecycle tags and elapsed times cross the portal.
+@derive(std.Json)
+pub struct ChannelJobFacts {
+    stage: str
+    action: str = ""
+    saved: bool = false
+    initial: bool = false
+    owner: bool = false
+    expired: bool = false
+    conflict: bool = false
+    store: bool = false
+    background: bool = false
+    status: str = ""
+    agent: bool = false
+    submitted: bool = false
+    broker: bool = false
+    enabled: bool = false
+    ok: bool = false
+    model: bool = false
+    prompt: bool = false
+    turn: bool = false
+    retry: bool = false
+    limited: bool = false
+    stop: str = ""
+    cancelled: bool = false
+    age: f64 = 0.0
+    hold: bool = false
+    settlement: bool = false
+    upstream: bool = false
+    outcome: str = ""
+    result: bool = false
+    finish: str = ""
+}
+
+@derive(std.Json)
+pub struct ChannelJobPlan {
+    effects: Vec<str>
+    delay: u64 = 0
+    code: str = ""
+    message: str = ""
+    status: u64 = 0
+}
+
+pub fn channel_pending(status: str) -> bool {
+    status == "queued" || status == "in_progress"
+}
+
+priv fn cj_missing() -> ChannelJobPlan {
+    ChannelJobPlan { effects: ["error"], status: 404, code: "response_not_found", message: "Response not found." }
+}
+
+priv fn cj_command(f: ChannelJobFacts) -> ChannelJobPlan {
+    if !f.saved {
+        if f.action != "submit" || !f.initial { return cj_missing() }
+        return ChannelJobPlan { effects: ["create"], delay: 86_400_000 }
+    }
+    if !f.owner || f.expired { return cj_missing() }
+    if f.conflict {
+        return ChannelJobPlan { effects: ["error"], status: 409, code: "idempotency_conflict", message: "The idempotency key was already used with different input." }
+    }
+    if (f.action == "get" || f.action == "cancel") && !f.store { return cj_missing() }
+    if f.action == "cancel" {
+        if !f.background {
+            return ChannelJobPlan { effects: ["error"], status: 400, code: "not_background", message: "Only background responses support cancellation." }
+        }
+        if channel_pending(f.status) { return ChannelJobPlan { effects: ["markCancel", "wake", "reply"] } }
+    }
+    ChannelJobPlan { effects: ["reply"] }
+}
+
+priv fn cj_failure(code: str) -> ChannelJobPlan {
+    let message = match code {
+        "requires_action" => "The agent needs interactive approval or input. No response was supplied.",
+        "budget_exceeded" => "The agent's daily admission budget has been reached.",
+        "timeout" => "The request exceeded its time limit.",
+        "model_rejected" => "The connected model rejected the request. Check the connection and input.",
+        "usage_unknown" => "Provider usage is unconfirmed. The reservation is retained for reconciliation.",
+        _ => "Execution could not be confirmed.",
+    }
+    ChannelJobPlan { effects: ["failed"], code: code.clone(), message }
+}
+
+priv fn cj_complete(f: ChannelJobFacts) -> ChannelJobPlan {
+    let status = if f.finish == "length" || f.finish == "content_filter" { "incomplete" } else { "completed" }
+    ChannelJobPlan { effects: [status, "result"] }
+}
+
+priv fn cj_cancel(stop: str) -> ChannelJobPlan {
+    if !stop.is_empty() && stop != "cancel" { return cj_failure(stop) }
+    ChannelJobPlan { effects: ["cancelled"] }
+}
+
+priv fn cj_model(f: ChannelJobFacts) -> ChannelJobPlan {
+    if f.hold && f.settlement { return ChannelJobPlan { effects: ["settle"] } }
+    // Never replay a dispatched request without a retained report.
+    if f.submitted || !f.upstream { return cj_failure("usage_unknown") }
+    ChannelJobPlan { effects: ["reserve"] }
+}
+
+priv fn cj_run(f: ChannelJobFacts) -> ChannelJobPlan {
+    if !f.submitted && !f.stop.is_empty() { return cj_cancel(f.stop) }
+    if !f.agent { return ChannelJobPlan { effects: ["in_progress", "model"] } }
+    if f.turn {
+        if !f.stop.is_empty() { return ChannelJobPlan { effects: ["in_progress", "cancelAgent", "observe"] } }
+        return ChannelJobPlan { effects: ["in_progress", "observe"] }
+    }
+    if !f.prompt || !f.model { return cj_failure("missing_input") }
+    let action = if f.submitted { "replay" } else { "start" }
+    ChannelJobPlan { effects: ["in_progress", "submitted", "save", action], delay: 100_000 }
+}
+
+priv fn cj_alarm(f: ChannelJobFacts) -> ChannelJobPlan {
+    if !f.saved { return ChannelJobPlan { effects: ["absent"] } }
+    if f.expired { return ChannelJobPlan { effects: ["purge"] } }
+    if channel_pending(f.status) { return ChannelJobPlan { effects: ["wake", "advance"], delay: 30_000 } }
+    if f.agent && f.submitted { return ChannelJobPlan { effects: ["expiry", "bounded", "clean"], delay: 1_800_000 } }
+    ChannelJobPlan { effects: ["expiry"] }
+}
+
+priv fn cj_poll(f: ChannelJobFacts, delay: u64) -> u64 {
+    if f.age > 360_000.0 { 1_800_000 } else { delay }
+}
+
+// Both the durable job and the inline broker retain uncertain holds.
+priv fn model_settlement(outcome: str) -> str {
+    match outcome {
+        "reported" => "report",
+        "rejected" => "reject",
+        _ => "retain",
+    }
+}
+
+pub fn channel_job_plan(f: ChannelJobFacts) -> ChannelJobPlan {
+    let done = ChannelJobPlan { effects: [] }
+    match f.stage {
+        "command" => cj_command(f),
+        "grant" => {
+            if !f.ok { return ChannelJobPlan { effects: ["denied"] } }
+            if f.agent { return ChannelJobPlan { effects: ["settings"] } }
+            ChannelJobPlan { effects: ["save", "reply"] }
+        },
+        "settings" => {
+            if !f.ok { return ChannelJobPlan { effects: ["throw"], message: "Agent unavailable" } }
+            if !f.model { return ChannelJobPlan { effects: ["error"], status: 409, code: "model_unavailable", message: "Configure an agent model first." } }
+            if f.enabled { return ChannelJobPlan { effects: ["select", "broker"] } }
+            ChannelJobPlan { effects: ["select", "save", "reply"] }
+        },
+        "broker" => {
+            if !f.ok { return ChannelJobPlan { effects: ["error"], status: 409, code: "isolation_unavailable", message: "The configured model or workspace does not support isolated execution." } }
+            ChannelJobPlan { effects: ["isolate", "save", "reply"] }
+        },
+        "alarm" => cj_alarm(f),
+        "clean" => if f.ok { ChannelJobPlan { effects: ["expiry"] } } else { done },
+        "advance" => {
+            if f.hold { return cj_model(f) }
+            if f.agent && f.enabled != f.broker { return ChannelJobPlan { effects: ["stop", "checkCancel"], code: "access_revoked" } }
+            ChannelJobPlan { effects: ["checkCancel"] }
+        },
+        "stop" => {
+            if !f.stop.is_empty() { return ChannelJobPlan { effects: ["run"] } }
+            if f.cancelled { return ChannelJobPlan { effects: ["stop", "run"], code: "cancel" } }
+            if f.age >= 300_000.0 { return ChannelJobPlan { effects: ["stop", "run"], code: "timeout" } }
+            ChannelJobPlan { effects: ["authorize"] }
+        },
+        "authority" => if f.ok { ChannelJobPlan { effects: ["run"] } } else { ChannelJobPlan { effects: ["stop", "run"], code: "access_revoked" } },
+        "run" => cj_run(f),
+        "started" => {
+            if f.retry { return done }
+            if f.turn { return ChannelJobPlan { effects: ["turn", "dropInput"] } }
+            cj_failure(if f.limited { "budget_exceeded" } else { "admission_failed" })
+        },
+        "observed" => match f.outcome {
+            "completed" => cj_complete(f),
+            "failed" => cj_failure("turn_failed"),
+            "cancelled" => cj_cancel(f.stop),
+            "interactive" if f.stop.is_empty() => ChannelJobPlan { effects: ["stop", "cancelAgent"], code: "requires_action" },
+            _ => done,
+        },
+        "model" => cj_model(f),
+        "reserved" => {
+            if !f.ok { return cj_failure(if f.limited { "budget_exceeded" } else { "budget_unavailable" }) }
+            ChannelJobPlan { effects: ["hold", "submitted", "dropInput", "save", "dispatch"], delay: 90_000 }
+        },
+        "dispatch" => if f.cancelled { ChannelJobPlan { effects: ["reject", "save", "settle"], delay: 2000 } } else { ChannelJobPlan { effects: ["recheck"] } },
+        "recheck" => if f.ok { ChannelJobPlan { effects: ["infer"] } } else { ChannelJobPlan { effects: ["reject", "save", "settle"], delay: 2000 } },
+        "inferred" => {
+            let effect = model_settlement(f.outcome)
+            if effect == "retain" { return cj_failure("usage_unknown") }
+            ChannelJobPlan { effects: [effect, "save", "settle"], delay: 2000 }
+        },
+        "settled" => {
+            let plan = if f.cancelled { cj_cancel("") } else if f.result { cj_complete(f) } else { cj_failure("model_rejected") }
+            plan.effects.push("release")
+            plan
+        },
+        "finish" => {
+            if channel_pending(f.status) { return ChannelJobPlan { effects: ["save"], delay: cj_poll(f, 2000) } }
+            ChannelJobPlan { effects: ["dropInput", "save"], delay: cj_poll(f, 2000) }
+        },
+        "schedule" => if channel_pending(f.status) || (f.agent && f.submitted) { ChannelJobPlan { effects: ["wake"] } } else { ChannelJobPlan { effects: ["expiry"] } },
+        "recover" => ChannelJobPlan { effects: ["bounded"], delay: cj_poll(f, 5000) },
+        _ => ChannelJobPlan { effects: ["invalid"] },
+    }
+}
+
+@export("channel_job_plan")
+pub fn wasm_channel_job_plan(input: [u8], mut out: [u8]) -> i32 {
+    let facts = std.json.decode_bytes<ChannelJobFacts>(input) catch { std.json.Bad { .. } => { return -2 } }
+    let plan = channel_job_plan(facts)
+    if plan.effects.contains("invalid") { return -2 }
+    write_text(std.json.encode(plan), mut out)
+}

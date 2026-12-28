@@ -1,0 +1,73 @@
+namespace aboiteau.backend
+
+// Validate each public field separately. The host reads the next property only
+// after success; neither a readiness object nor its credentials enter Wasm.
+@export("stow_workspace_id")
+pub fn stow_workspace_id(input: [u8]) -> bool {
+    let .Some(text) = read_text(input) else { return false }
+    workspace_reference(text)
+}
+
+pub fn workspace_reference(input: str) -> bool {
+    if input.len() == 0 || input.len() > 128 || input.byte(0) == '_' { return false }
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if !is_ascii_word_char(c) && (i == 0 || (c != '.' && c != '-')) { return false }
+    }
+    true
+}
+
+// Match the literal authority. URL parsing loses explicit default ports.
+@export("stow_workspace_endpoint")
+pub fn stow_workspace_endpoint(input: [u8]) -> bool {
+    let .Some(text) = read_text(input) else { return false }
+    let ipv4 = "http://127.0.0.1:"
+    let ipv6 = "http://[::1]:"
+    let start = if text.starts_with(ipv4) { ipv4.len() }
+        else if text.starts_with(ipv6) { ipv6.len() }
+        else { return false }
+    let end = if text.ends_with("/") { text.len() - 1 } else { text.len() }
+    if end <= start || end > start + 5 { return false }
+    let port: u64 = 0
+    for i in start..end {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    port >= 1 && port <= 65535
+}
+
+// Only observations cross the boundary. File data, paths and revision IDs stay
+// with the host. Positive results select effects; negative results are errors.
+@export("stow_history_step")
+pub fn stow_history_step(stage: i32, yes: bool, size: f64) -> i32 {
+    match stage {
+        0 => if yes && size < 64.0 { 0 } else { -1 },
+        1 => if yes { 0 } else { -2 },
+        2 => {
+            if size > WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES.to_f64() { return -3 }
+            if yes { 1 } else { 0 }
+        },
+        3 => if yes { 0 } else { -4 },
+        4 => if yes { 0 } else { -5 },
+        5 => if yes { 0 } else { -6 },
+        6 => if yes { 0 } else { 2 },
+        7 => if yes { 0 } else { -7 },
+        _ => -8
+    }
+}
+
+@export("stow_history_error")
+pub fn stow_history_error(code: i32, mut out: [u8]) -> i32 {
+    let message = match code {
+        -1 => "Workspace check history does not reach its imported Git base within the limit",
+        -2 => "Stow returned a different revision",
+        -3 => "Workspace check history exceeds its byte limit",
+        -4 => "Workspace import does not match the bound Git commit",
+        -5 => "Invalid workspace import",
+        -6 => "Original Stow revision differs from the bound Git tree",
+        -7 => "Native check publication changed repository content",
+        _ => "Invalid Stow history operation"
+    }
+    write_text(message, mut out)
+}

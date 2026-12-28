@@ -1,0 +1,607 @@
+namespace aboiteau.backend
+
+// Pure container image selection, freshness guards and snapshot gates from
+// src/conversation/images.ts.
+//
+// TypeScript keeps Durable Object storage reads/writes, runtime image binding,
+// container start/snapshot calls, telemetry/clock emission, error throwing and
+// orchestration. This module owns the pure decisions: instance profiles,
+// environment projection, canary/fresh-routing rules, start image selection,
+// fresh-state and canary-state validation, snapshot/resume gates, image binding
+// plans and storage entry classification. It reuses turns.blood
+// is_fresh_turn_state, workspace_profile.blood is_lifecycle_metadata,
+// workspace_repository.blood binding validation, job_state.blood legacy alarm
+// validation, tenancy.blood conversation-key parsing, operator_reconciliation
+// date validation and abi.blood JSON/cursor/trim helpers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   images_container_instance (out only)
+//   images_instance_profile {profilePresent, profile?}
+//   images_settings <env object>
+//   images_canary {imageVariant?, canaryKey?, key?}
+//   images_start_gate {images?, imageVariant?, canaryKey?, key?}
+//   images_start_plan {image, profilePresent, profile?, hasStartupEnv}
+//   images_snapshot_gate {binding?, imageVariant?, canaryKey?, key?}
+//   images_snapshot_resume {snapshot?, key?}
+//   images_broker_turn {key?}
+//   images_prepare_stored {storedPresent, stored?}
+//   images_prepare_select {canaryKey?, key?, freshConversations?}
+//   images_prepare_fresh_result {fresh}
+//   images_fresh_container {running?}
+//   images_fresh_entry {key, value?}
+//   images_fresh_fetched {kind, value?}
+//   images_fresh_state {statePresent, state?}
+//   images_canary_entry {key, value?}
+//   images_canary_fetched {kind, value?}
+//   images_canary_state {state?}
+//   images_load_variant {storedPresent, stored?, canaryKey?, key?, containerRunning?, containerEventedImage?}
+//   images_snapshot_clear {existing?}
+//   images_snapshot_capture {snapshot?}
+
+pub const IMG_BROKER_PREFIX: str = "/broker-turn-"
+const IMG_LEGACY_ALARM_KEY: str = "lifecycleLegacyAlarmMigration"
+const IMG_UNKNOWN_BINDING: str = "unknown container image binding; refusing to fall back"
+const IMG_EVENTED_IMAGE_MISSING: str = "evented canary image is not configured"
+const IMG_BASE_IMAGE_MISSING: str = "base container image is not configured"
+const IMG_UNSUPPORTED_PROFILE: str = "unsupported container instance profile"
+const IMG_CANARY_TRUST_ERROR: str = "evented canary requires trusted benign control history"
+const IMG_CANARY_REPOSITORY_ERROR: str = "evented canary requires a fresh pending repository binding"
+const IMG_CANARY_FRESH_ERROR: str = "evented canary requires a fresh conversation with no history or holds"
+const IMG_SNAPSHOT_BROKER_ERROR: str = "Isolated jobs cannot resume container snapshots"
+
+const IMG_FRESH_FIELDS: [str; 18] = [
+    "phase", "seen", "pending", "slackEngaged", "modelOverride",
+    "transport", "slack", "announcedForms", "admissionID", "admissionStartedAt",
+    "queue", "permissionNotifications", "workspaceRepository", "slackControlHistory",
+    "turnID", "turns", "turnKeys", "stateVersion",
+]
+
+const IMG_BENIGN_COMMANDS: [str; 10] = [
+    "help", "status", "usage", "setup", "connect", "repo", "check", "checks", "review", "workspace",
+]
+
+// ---------------------------------------------------------------------------
+// JSON and value helpers
+
+priv fn img_input(input: [u8]) -> Option<std.json.Value> {
+    let document = match read_json(input) { .Some(v) => v, .None => { return .None } }
+    if !document.is_object() { return .None }
+    .Some(document)
+}
+
+priv fn img_bool_json(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn img_str_json(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn img_raw(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn img_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn img_field_present(document: std.json.Value, key: str) -> bool {
+    match img_field(document, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn img_field_raw(document: std.json.Value, key: str) -> str {
+    match img_field(document, key) {
+        .Some(value) => img_raw(value),
+        .None => "null",
+    }
+}
+
+priv fn img_option_raw(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(found) => img_raw(found),
+        .None => "null",
+    }
+}
+
+priv fn img_string_field(document: std.json.Value, key: str) -> Option<str> {
+    match img_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        .None => .None,
+        _ => .None,
+    }
+}
+
+priv fn img_required_bool(document: std.json.Value, key: str) -> Option<bool> {
+    match img_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        .None => .None,
+        _ => .None,
+    }
+}
+
+priv fn img_required_string(document: std.json.Value, key: str) -> Option<str> {
+    match img_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        .None => .None,
+        _ => .None,
+    }
+}
+
+priv fn img_safe_integer(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    std.f64.abs(parsed) <= 9_007_199_254_740_991.0 {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn img_safe_integer_option(value: Option<std.json.Value>) -> Option<f64> {
+    match value {
+        .Some(found) => img_safe_integer(found),
+        .None => .None,
+    }
+}
+
+priv fn img_field_count(document: std.json.Value) -> u64 {
+    match document {
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()),
+        _ => 0u64,
+    }
+}
+
+priv fn img_only_fields(document: std.json.Value, allowed: [str]) -> bool {
+    match document {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys[i].clone()
+                let known: bool = for name in allowed {
+                    if key == name { break true }
+                } else { false }
+                if !known { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn img_plain_empty_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => keys.len() == 0u64 && values.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn img_empty_list(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => items.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn img_all_strings(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Str { .. } => {}
+                    _ => { return false }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn img_benign_command(name: str) -> bool {
+    for command in IMG_BENIGN_COMMANDS {
+        if command == name { return true }
+    }
+    false
+}
+
+priv fn img_valid_tombstone_key(key: str) -> bool {
+    if !key.starts_with("tombstones:") { return false }
+    if key.len() != 21u64 { return false }
+    let date = key[11..21].clone()
+    match valid_date_text(date) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared validation helpers
+
+priv fn img_lifecycle_metadata(key: str, value: Option<std.json.Value>) -> bool {
+    let encoded = match value {
+        .Some(found) => img_raw(found),
+        .None => "null",
+    }
+    is_lifecycle_metadata(key, std.bytes.of_str(encoded))
+}
+
+priv fn img_legacy_fresh(value: Option<std.json.Value>) -> bool {
+    let document = match value {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    let encoded = img_raw(document)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    is_fresh_legacy_alarm_migration_cursor(root)
+}
+
+priv fn img_binding_pending(value: std.json.Value) -> bool {
+    let encoded = img_raw(value)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    match workspace_repository_parse_binding_cursor(root) {
+        .Some(binding) => binding.status == "pending",
+        .None => false,
+    }
+}
+
+pub fn img_has_benign_slack_control_history(state: std.json.Value) -> bool {
+    let history = match img_field(state, "slackControlHistory") {
+        .Some(found) => found,
+        .None => { return false }
+    }
+    let allowed: [str; 3] = ["events", "kind", "schemaVersion"]
+    if !img_only_fields(history, allowed) || img_field_count(history) != 3u64 {
+        return false
+    }
+    match img_field(history, "schemaVersion") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(version) => if version != 1.0 { return false },
+            .None => { return false }
+        },
+        _ => { return false }
+    }
+    match img_field(history, "kind") {
+        .Some(.Str { value }) => if !state_kind_matches(false, value) { return false },
+        _ => { return false }
+    }
+    let events = match img_field(history, "events") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    if events.len() < 1u64 || events.len() > STATE_WINDOW { return false }
+    let seen = match img_field(state, "seen") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    if events.len() != seen.len() { return false }
+    let ids: buf<str> = std.buf.new<str>()
+    for index in 0..events.len() {
+        let event = events[index].clone()
+        let event_allowed: [str; 2] = ["command", "id"]
+        if !img_only_fields(event, event_allowed) || img_field_count(event) != 2u64 {
+            return false
+        }
+        let id = match img_field(event, "id") {
+            .Some(.Str { value }) => value,
+            _ => { return false }
+        }
+        if !state_valid_id(id) { return false }
+        let seen_id = match seen[index].clone() {
+            .Str { value } => value,
+            _ => { return false }
+        }
+        if id != seen_id { return false }
+        for j in 0..ids.len() {
+            if ids[j] == id { return false }
+        }
+        ids.push(id.clone())
+        let command = match img_field(event, "command") {
+            .Some(.Str { value }) => value,
+            _ => { return false }
+        }
+        if !img_benign_command(command) { return false }
+    }
+    true
+}
+
+priv fn img_is_fresh_conversation_state(state: std.json.Value) -> bool {
+    if !img_only_fields(state, IMG_FRESH_FIELDS) { return false }
+    is_fresh_turn_state(state)
+}
+
+priv fn img_phase_ok(state: std.json.Value, admitting_only: bool) -> bool {
+    match img_field(state, "phase") {
+        .Some(.Str { value }) => {
+            if admitting_only { value == "admitting" }
+            else { value == "idle" || value == "admitting" }
+        },
+        .None => !admitting_only,
+        _ => false,
+    }
+}
+
+priv fn img_seen_ok(state: std.json.Value, max_one: bool) -> bool {
+    match img_field(state, "seen") {
+        .None => true,
+        .Some(value) => match value {
+            .List { items } => {
+                if max_one && items.len() > 1u64 { return false }
+                for i in 0..items.len() {
+                    match items[i].clone() {
+                        .Str { .. } => {}
+                        _ => { return false }
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn img_optional_empty_object_ok(state: std.json.Value, key: str) -> bool {
+    match img_field(state, key) {
+        .None => true,
+        .Some(value) => img_plain_empty_object(value),
+    }
+}
+
+priv fn img_optional_empty_list_ok(state: std.json.Value, key: str) -> bool {
+    match img_field(state, key) {
+        .None => true,
+        .Some(value) => img_empty_list(value),
+    }
+}
+
+priv fn img_slack_engaged_ok(state: std.json.Value, true_only: bool) -> bool {
+    match img_field(state, "slackEngaged") {
+        .None => true,
+        .Some(.Bool { value }) => if true_only { value } else { true },
+        _ => false,
+    }
+}
+
+priv fn img_admission_ok(state: std.json.Value) -> bool {
+    let has_id = img_field_present(state, "admissionID")
+    let has_started = img_field_present(state, "admissionStartedAt")
+    let id_value = img_field(state, "admissionID")
+    let started_value = img_field(state, "admissionStartedAt")
+    if has_id {
+        match id_value.clone() {
+            .Some(.Str { value }) => if value.len() == 0 { return false },
+            _ => { return false }
+        }
+        let started_ok = match img_safe_integer_option(started_value) {
+            .Some(number) => number > 0.0,
+            .None => false,
+        }
+        if !started_ok { return false }
+    }
+    if has_started {
+        let started_ok = match img_safe_integer_option(started_value) {
+            .Some(number) => number > 0.0,
+            .None => false,
+        }
+        if !started_ok { return false }
+        let id_truthy = match id_value.clone() {
+            .Some(value) => json_truthy(value),
+            .None => false,
+        }
+        if !id_truthy { return false }
+    }
+    true
+}
+
+priv fn img_model_override_ok(state: std.json.Value) -> bool {
+    match img_field(state, "modelOverride") {
+        .None => true,
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn img_transport_ok(state: std.json.Value) -> bool {
+    match img_field(state, "transport") {
+        .None => true,
+        .Some(.Str { value }) => value == "http" || value == "slack",
+        _ => false,
+    }
+}
+
+priv fn img_slack_target_ok(state: std.json.Value) -> bool {
+    match img_field(state, "slack") {
+        .None => true,
+        .Some(target) => {
+            match target.clone() {
+                .Object { keys, values } => {
+                    let n = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        let key = keys[i].clone()
+                        if key != "channel" && key != "replyTs" { return false }
+                    }
+                },
+                _ => { return false }
+            }
+            match img_field(target, "channel") {
+                .Some(.Str { value }) => if value.len() == 0 { return false },
+                _ => { return false }
+            }
+            if img_field_present(target, "replyTs") {
+                match img_field(target, "replyTs") {
+                    .Some(.Str { .. }) => {}
+                    _ => { return false }
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn img_announced_forms_ok(state: std.json.Value) -> bool {
+    match img_field(state, "announcedForms") {
+        .None => true,
+        .Some(value) => img_empty_list(value),
+    }
+}
+
+priv fn img_fresh_state_value(state: std.json.Value) -> bool {
+    if !img_is_fresh_conversation_state(state) { return false }
+    if img_field_present(state, "slackControlHistory") &&
+        !img_has_benign_slack_control_history(state) { return false }
+    if img_field_present(state, "workspaceRepository") {
+        let repository = match img_field(state, "workspaceRepository") {
+            .Some(found) => found,
+            .None => std.json.Value.Null,
+        }
+        if !img_binding_pending(repository) { return false }
+    }
+    if !img_phase_ok(state, false) { return false }
+    if !img_seen_ok(state, false) { return false }
+    if !img_optional_empty_object_ok(state, "pending") { return false }
+    if !img_optional_empty_list_ok(state, "queue") { return false }
+    if !img_optional_empty_object_ok(state, "permissionNotifications") { return false }
+    if !img_slack_engaged_ok(state, false) { return false }
+    if !img_admission_ok(state) { return false }
+    if !img_model_override_ok(state) { return false }
+    if !img_transport_ok(state) { return false }
+    if !img_slack_target_ok(state) { return false }
+    if !img_announced_forms_ok(state) { return false }
+    true
+}
+
+priv fn img_canary_generic_fails(state: std.json.Value) -> bool {
+    if !img_is_fresh_conversation_state(state) { return true }
+    if !img_phase_ok(state, true) { return true }
+    if !img_seen_ok(state, true) { return true }
+    if !img_optional_empty_object_ok(state, "pending") { return true }
+    if !img_optional_empty_list_ok(state, "queue") { return true }
+    if !img_optional_empty_object_ok(state, "permissionNotifications") { return true }
+    if !img_slack_engaged_ok(state, true) { return true }
+    if !img_admission_ok(state) { return true }
+    if !img_model_override_ok(state) { return true }
+    if !img_transport_ok(state) { return true }
+    if !img_announced_forms_ok(state) { return true }
+    if !img_slack_target_ok(state) { return true }
+    false
+}
+
+priv fn img_canary_state_error(state: std.json.Value) -> Option<str> {
+    if !json_truthy(state) { return .None }
+    if img_field_present(state, "slackControlHistory") &&
+        !img_has_benign_slack_control_history(state) {
+        return .Some(IMG_CANARY_TRUST_ERROR.clone())
+    }
+    if img_field_present(state, "workspaceRepository") {
+        let repository = match img_field(state, "workspaceRepository") {
+            .Some(found) => found,
+            .None => std.json.Value.Null,
+        }
+        if !img_binding_pending(repository) {
+            return .Some(IMG_CANARY_REPOSITORY_ERROR.clone())
+        }
+    }
+    if img_canary_generic_fails(state) {
+        return .Some(IMG_CANARY_FRESH_ERROR.clone())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Canary, broker and instance-profile decisions
+
+priv fn img_canary_match(canary_key: Option<str>, key: Option<str>) -> bool {
+    let raw = match canary_key {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    let trimmed = trim_js(raw)
+    if trimmed.len() == 0 { return false }
+    let candidate = match key {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    candidate == trimmed
+}
+
+priv fn img_canary_doc(document: std.json.Value) -> bool {
+    match img_field(document, "imageVariant") {
+        .Some(.Str { value }) => if value == "evented" { return true },
+        _ => {}
+    }
+    let canary_key = img_string_field(document, "canaryKey")
+    let key = img_string_field(document, "key")
+    img_canary_match(canary_key, key)
+}
+
+/// Private brokered-job conversation keys share the agent prefix plus the
+/// broker marker; reused by startup-context network classification.
+pub fn broker_turn_key(key: Option<str>) -> bool {
+    let text = match key {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    let agent = match parse_conversation_key_text(.Some(text.clone())) {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    let expected = agent_key_prefix_text(agent)
+    expected.push(IMG_BROKER_PREFIX)
+    text.starts_with(expected)
+}
+
+struct ImgProfileDecision {
+    kind: str
+    profile: str
+}
+
+priv fn img_profile_decision(profile_present: bool, profile: Option<std.json.Value>) -> ImgProfileDecision {
+    if !profile_present {
+        return ImgProfileDecision { kind: "container", profile: "" }
+    }
+    match profile {
+        .Some(.Str { value }) => {
+            if value == "" || value == "custom-1cpu-2gib" {
+                ImgProfileDecision { kind: "container", profile: "" }
+            } else if value == "custom-1cpu-3gib" {
+                ImgProfileDecision { kind: "custom", profile: "" }
+            } else if value == "standard-1" || value == "standard-2" {
+                ImgProfileDecision { kind: "standard", profile: value.clone() }
+            } else {
+                ImgProfileDecision { kind: "unsupported", profile: "" }
+            }
+        },
+        _ => ImgProfileDecision { kind: "unsupported", profile: "" },
+    }
+}
+
+priv fn img_container_instance_json() -> str {
+    "{\"vcpu\":1,\"memoryMib\":2048,\"diskMb\":8192}"
+}
+
+priv fn img_profile_json(decision: ImgProfileDecision) -> str {
+    if decision.kind == "container" {
+        return "{\"ok\":true,\"kind\":\"container\",\"instance\":${img_container_instance_json()}}"
+    }
+    if decision.kind == "custom" {
+        return "{\"ok\":true,\"kind\":\"custom\",\"instance\":{\"vcpu\":1,\"memoryMib\":3072,\"diskMb\":8192}}"
+    }
+    if decision.kind == "standard" {
+        return "{\"ok\":true,\"kind\":\"standard\",\"profile\":${img_str_json(decision.profile)}}"
+    }
+    "{\"ok\":false,\"error\":${img_str_json(IMG_UNSUPPORTED_PROFILE)}}"
+}
+
+// ---------------------------------------------------------------------------
+// ABI implementations

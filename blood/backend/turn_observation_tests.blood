@@ -1,0 +1,34 @@
+namespace aboiteau.backend
+
+priv fn to_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn to_out(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = project_turn_observation_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "turn_observation projects running, overdue, paused and legacy idle states" {
+    let running = "{\"state\":{\"phase\":\"running\",\"sessionID\":\"session-a\",\"runStartedAt\":1000000},\"now\":2800000,\"timeout\":null}"
+    assert to_out(running) == r#"{"policy":"observe_and_alert","thresholdMs":1800000,"executionDeadlineEnforced":false,"runStartedAt":1000000,"elapsedMs":1800000,"overdue":true,"timeoutObserved":false,"timeoutObservedAt":null,"settlement":"active"}"#
+    let mismatched = "{\"state\":{\"phase\":\"running\",\"sessionID\":\"session-a\",\"runStartedAt\":1000001,\"budgetReservation\":{\"reservationID\":\"new\",\"dispatched\":true}},\"now\":2800000,\"timeout\":{\"sessionID\":\"session-a\",\"runStartedAt\":1000000,\"observedAt\":2800000}}"
+    let parsed = to_parse(to_out(mismatched))
+    assert json_get(parsed, "timeoutObserved") == .Some(.Bool { value: false })
+    assert json_get(parsed, "timeoutObservedAt") == .Some(.Null)
+    assert json_get(parsed, "settlement") == .Some(.Str { value: "active" })
+    let paused = "{\"state\":{\"phase\":\"running\",\"sessionID\":\"session-a\",\"runStartedAt\":1000000,\"budgetReservation\":{\"reservationID\":\"hold-a\",\"dispatched\":true},\"settlementError\":\"turn exceeded its time limit\"},\"now\":2800000,\"timeout\":{\"sessionID\":\"session-a\",\"runStartedAt\":1000000,\"observedAt\":2800000}}"
+    let paused_parsed = to_parse(to_out(paused))
+    assert json_get(paused_parsed, "timeoutObserved") == .Some(.Bool { value: true })
+    assert std.json.encode<std.json.Value>(paused_parsed).contains("\"timeoutObservedAt\":2800000")
+    assert json_get(paused_parsed, "settlement") == .Some(.Str { value: "paused" })
+    let idle = "{\"state\":{\"phase\":\"idle\"},\"now\":1000000,\"timeout\":null}"
+    assert to_out(idle) == r#"{"policy":"observe_and_alert","thresholdMs":1800000,"executionDeadlineEnforced":false,"runStartedAt":null,"elapsedMs":null,"overdue":false,"timeoutObserved":false,"timeoutObservedAt":null,"settlement":"unknown"}"#
+    let settled = "{\"state\":{\"phase\":\"idle\",\"runStartedAt\":1000000},\"now\":1000000,\"timeout\":null}"
+    let settled_parsed = to_parse(to_out(settled))
+    assert json_get(settled_parsed, "settlement") == .Some(.Str { value: "settled" })
+    assert to_out("[]") == "REFUSED:-2"
+    assert project_turn_observation_value(to_parse("null"), 0.0).is_none()
+}

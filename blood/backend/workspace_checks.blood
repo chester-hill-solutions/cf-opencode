@@ -1,0 +1,491 @@
+namespace aboiteau.backend
+
+// Pure workspace-check decisions from src/conversation/workspace-checks.ts.
+//
+// Turn-owner matching and owner validation, public request projection,
+// freshness status/body projection, upload/read/stream validation, offline and
+// project setup source gates, embedded recovery and head fencing, list/create
+// /route/response plans and review evidence classification live here. Storage
+// reads/writes/transactions, R2/DO/crypto/git/network I/O, streams and timers,
+// clocks, error classes and orchestration stay in TypeScript. Existing Blood
+// modules (workspace_check, workspace_check_snapshot, workspace_repository,
+// workspace_project_setup_report, workspace_offline_setup_report) are reused
+// for their validation instead of duplicating policy.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   workspace_checks_constants .. workspace_checks_review_payload
+//   (see the @export wrappers at the end of this file)
+//
+// All status numbers in outputs are rendered through format_number so parsed
+// JSON values are ordinary JS numbers.
+
+const WC_ROW_PREFIX: str = "workspaceCheck:"
+const WC_OWNER_PREFIX: str = "workspaceCheckOwner:"
+const WC_MAX_INTENTS: f64 = 10.0
+const WC_LEGACY_SOURCE_BYTES: f64 = 8_388_608.0
+const WC_SOURCE_TIMEOUT_MS: f64 = 30_000.0
+const WC_HEAD_TIMEOUT_MS: f64 = 10_000.0
+const WC_REVIEW_TIMEOUT_MS: f64 = 30_000.0
+const WC_EXPORT_TIMEOUT_MS: f64 = 90_000.0
+const WC_STATE_UNAVAILABLE: str = "WORKSPACE_CHECK_STATE_UNAVAILABLE"
+const WC_SOURCE_UNAVAILABLE: str = "WORKSPACE_CHECK_SOURCE_UNAVAILABLE"
+const WC_SOURCE_TIMEOUT: str = "WORKSPACE_CHECK_SOURCE_TIMEOUT"
+const WC_SIZE_LIMIT: str = "WORKSPACE_CHECK_SIZE_LIMIT"
+const WC_SOURCE_CONFLICT: str = "WORKSPACE_CHECK_SOURCE_CONFLICT"
+const WC_REQUEST_CONFLICT: str = "WORKSPACE_CHECK_REQUEST_CONFLICT"
+const WC_BINDING_CONFLICT: str = "WORKSPACE_CHECK_BINDING_CONFLICT"
+const WC_REQUIRES_BOUND: str = "WORKSPACE_CHECK_REQUIRES_BOUND_REPOSITORY"
+const WC_WORKSPACE_BUSY: str = "WORKSPACE_CHECK_WORKSPACE_BUSY"
+const WC_RUNTIME_NOT_WARM: str = "WORKSPACE_CHECK_RUNTIME_NOT_WARM"
+const WC_ENCRYPTION_REQUIRED: str = "WORKSPACE_CHECK_ENCRYPTION_REQUIRED"
+const WC_TURN_AUTHORITY_CONFLICT: str = "WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT"
+const WC_EMBEDDED_OWNER_CONFLICT: str = "WORKSPACE_CHECK_EMBEDDED_OWNER_CONFLICT"
+const WC_NOT_FOUND: str = "WORKSPACE_CHECK_NOT_FOUND"
+const WC_NOT_EXPORTED: str = "WORKSPACE_CHECK_NOT_EXPORTED"
+const WC_INTENT_LIMIT: str = "WORKSPACE_CHECK_INTENT_LIMIT"
+const WC_HEAD_UNAVAILABLE: str = "WORKSPACE_CHECK_HEAD_UNAVAILABLE"
+const WC_INVALID_CHECK: str = "INVALID_WORKSPACE_CHECK"
+const WC_PROJECT_SETUP_TYPED: str = "PROJECT_SETUP_REQUIRES_TYPED_INTENT"
+const WC_PROJECT_SETUP_BINDING_MISMATCH: str = "PROJECT_SETUP_BINDING_MISMATCH"
+const WC_BASE_OPERATOR_REQUIRED: str = "WORKSPACE_CHECK_BASE_OPERATOR_REQUIRED"
+const WC_METHOD_NOT_ALLOWED: str = "method not allowed"
+const WC_CHECK_OPERATION_ERROR: str = "Workspace check operation could not be completed."
+const WC_INVALID_CHECK_MESSAGE: str = "Workspace check metadata is invalid."
+const WC_UNAVAILABLE_MESSAGE: str = "Workspace check data is unavailable or could not be verified."
+const WC_WARM_UNAVAILABLE: str = "Warm workspace unavailable."
+
+@derive(std.Json)
+pub struct WcConstantsOut {
+    rowPrefix: str
+    ownerPrefix: str
+    maxIntents: f64
+    legacySourceBytes: f64
+    sourceTimeoutMs: f64
+    headTimeoutMs: f64
+    reviewTimeoutMs: f64
+    exportTimeoutMs: f64
+    sourceUnavailableStatus: f64
+    sourceUnavailableCode: str
+    sourceTimeoutStatus: f64
+    sourceTimeoutCode: str
+    sizeLimitStatus: f64
+    sizeLimitCode: str
+}
+
+@derive(std.Json)
+pub struct WcGateOut {
+    ok: bool
+    status: f64
+    code: str
+}
+
+@derive(std.Json)
+pub struct WcMessageGateOut {
+    ok: bool
+    message: str
+}
+
+@derive(std.Json)
+pub struct WcKeysIn {
+    workspaceID: str = ""
+    id: str = ""
+}
+
+@derive(std.Json)
+pub struct WcKeysOut {
+    rowKey: str
+    ownerKey: str
+    sourceKey: str
+}
+
+@derive(std.Json)
+pub struct WcTurnOwnerIn {
+    state: std.json.Value = .Null
+    owner: std.json.Value = .Null
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcValueIn {
+    value: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct WcOwnerLookupGateIn {
+    ownerPresent: bool = false
+    intentPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WcBindingDecisionIn {
+    workspaceRepository: std.json.Value = .Null
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcBindingDecisionOut {
+    kind: str
+}
+
+@derive(std.Json)
+pub struct WcAssertBindingIn {
+    workspaceRepository: std.json.Value = .Null
+    expectedBinding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcBindingConflictIn {
+    current: std.json.Value = .Null
+    selected: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcFreshnessStatusIn {
+    intent: std.json.Value = .Null
+    bindingMatches: Option<bool> = .None
+    head: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcEmbeddedFreshnessStatusIn {
+    intent: std.json.Value = .Null
+    bindingMatches: Option<bool> = .None
+    ownerRevision: Option<str> = .None
+    head: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcFreshnessStatusOut {
+    status: str
+    observedCommitOID: Option<str>
+    observedTreeOID: Option<str>
+}
+
+@derive(std.Json)
+pub struct WcFreshnessBodyIn {
+    intent: std.json.Value = .Null
+    status: str = ""
+    observedCommitOID: Option<str> = .None
+    observedTreeOID: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct WcReadStartIn {
+    streamPresent: bool = false
+    timeoutMs: f64 = 30_000.0
+}
+
+@derive(std.Json)
+pub struct WcReadStartOut {
+    ok: bool
+    timeoutMs: f64
+    status: f64
+    code: str
+}
+
+@derive(Copy, std.Json)
+pub struct WcReadChunkIn {
+    current: f64 = 0.0
+    chunkBytes: f64 = 0.0
+    limit: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcReadChunkOut {
+    size: f64
+    exceeded: bool
+    status: f64
+    code: str
+}
+
+@derive(std.Json)
+pub struct WcUploadDescriptorIn {
+    bodyPresent: bool = false
+    bytesHeader: Option<str> = .None
+    digest: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WcUploadDescriptorOut {
+    ok: bool
+    bytes: f64
+    digest: str
+    status: f64
+    code: str
+}
+
+@derive(std.Json)
+pub struct WcStoredSourceMetadataIn {
+    objectSize: f64 = 0.0
+    metadata: std.json.Value = .Null
+    requestID: str = ""
+    requestSHA256: str = ""
+    encryptedLimit: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcStoredStreamLengthIn {
+    sourceBytes: std.json.Value = .Null
+    objectSize: f64 = 0.0
+    chunkSize: f64 = 1_048_576.0
+}
+
+@derive(std.Json)
+pub struct WcStoredStreamLengthOut {
+    ok: bool
+    bytes: f64
+    message: str
+}
+
+@derive(std.Json)
+pub struct WcStreamAcceptIn {
+    intent: std.json.Value = .Null
+    identity: std.json.Value = .Null
+    expectedDigest: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct WcStreamAcceptOut {
+    sourceConflict: bool
+    digestMismatch: bool
+}
+
+@derive(std.Json)
+pub struct WcSourceMetadataIn {
+    requestID: str = ""
+    requestSHA256: str = ""
+    digest: str = ""
+    extra: std.json.Value = .Null
+    keyId: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WcStreamSetupInputIn {
+    tree: std.json.Value = .Null
+    path: str = ""
+    expectedOID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcOfflineSourceGateOut {
+    ok: bool
+    status: f64
+    code: str
+    algorithm: str
+}
+
+@derive(Copy, std.Json)
+pub struct WcCountGateIn {
+    count: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcOfflineResultGateIn {
+    sourcePresent: bool = false
+    manifestSHA256: Option<str> = .None
+    lockfileSHA256: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct WcPresentGateIn {
+    present: bool = false
+}
+
+@derive(std.Json)
+pub struct WcRecoverUploadGateIn {
+    acknowledged: std.json.Value = .Null
+    digest: str = ""
+}
+
+@derive(std.Json)
+pub struct WcProjectSetupGateIn {
+    request: std.json.Value = .Null
+    projectPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WcProjectSetupBindingIn {
+    binding: std.json.Value = .Null
+    approvalRepository: str = ""
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcReuseGateIn {
+    intent: std.json.Value = .Null
+    retainedOwner: std.json.Value = .Null
+    request: std.json.Value = .Null
+    owner: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcReuseGateOut {
+    ok: bool
+    status: f64
+    code: str
+    exported: bool
+}
+
+@derive(std.Json)
+pub struct WcOwnerHeadGateIn {
+    head: std.json.Value = .Null
+    owner: std.json.Value = .Null
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcEmbeddedHeadGateIn {
+    head: std.json.Value = .Null
+    owner: std.json.Value = .Null
+    request: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcHeadShapeOut {
+    ok: bool
+    status: f64
+    code: str
+    revisionID: str
+    commit: str
+    tree: str
+}
+
+@derive(std.Json)
+pub struct WcVerifiedSnapshotGateIn {
+    verified: std.json.Value = .Null
+    binding: std.json.Value = .Null
+    commit: str = ""
+    tree: str = ""
+}
+
+@derive(std.Json)
+pub struct WcHeadFenceIn {
+    left: std.json.Value = .Null
+    right: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcRequestedIntentIn {
+    request: std.json.Value = .Null
+    binding: std.json.Value = .Null
+    createdAt: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcExportUpdateIn {
+    current: std.json.Value = .Null
+    intent: std.json.Value = .Null
+    source: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcMatchSourceGateIn {
+    intent: std.json.Value = .Null
+    source: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct WcPersistIntentGateIn {
+    existingIntentPresent: bool = false
+    existingOwnerPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct WcSizeGateIn {
+    size: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcListRowIn {
+    key: str = ""
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcEligibleBindingIn {
+    workspaceRepository: std.json.Value = .Null
+    bindingID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcBusyGateIn {
+    blocked: bool = false
+    state: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcCreateExistingIn {
+    intent: std.json.Value = .Null
+    request: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcCreateReplyIn {
+    intent: std.json.Value = .Null
+    created: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct WcSnapshotRefusalIn {
+    responseOk: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcSnapshotRefusalOut {
+    ok: bool
+    cancel: bool
+    status: f64
+    code: str
+}
+
+@derive(Copy, std.Json)
+pub struct WcBoolGateIn {
+    value: bool = false
+}
+
+@derive(std.Json)
+pub struct WcGetActionIn {
+    intent: std.json.Value = .Null
+    operation: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WcRouteIn {
+    pathname: str = ""
+    method: str = ""
+    bodyPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WcRouteOut {
+    kind: str
+    status: f64
+    message: str
+    allow: str
+    code: str
+    id: str
+    operation: Option<str>
+}
+
+@derive(std.Json)
+pub struct WcErrorReplyIn {
+    kind: str = ""
+    code: str = ""
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcErrorReplyOut {
+    status: f64
+    error: str
+    code: str
+}
+
+@derive(std.Json)
+pub struct WcReviewEvidenceIn {
+    status: f64 = 0.0
+    contentType: Option<str> = .None
+    expectedType: str = ""
+}

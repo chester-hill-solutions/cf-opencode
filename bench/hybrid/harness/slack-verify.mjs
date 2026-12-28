@@ -3,10 +3,10 @@ import { readFile, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { build } from "esbuild"
+import { workerModules } from "../../../scripts/lib/worker-modules.ts"
 import { Miniflare, Response, convertV4MiniflareOptions } from "miniflare"
 import { signedSlackEvent } from "../../../test/helpers/slack-events.ts"
-import { channelModel } from "../../../src/provider-channel/types.ts"
+import { channelModel } from "../../../src/provider-channel/channel-model.ts"
 
 const channel = "CISOLATED"
 const thread = "1710000000.000111"
@@ -120,16 +120,16 @@ function stream(first, answer) {
     { headers: { "content-type": "text/event-stream" } })
 }
 
-const result = await build({
-  entryPoints: ["bench/hybrid/harness/slack-entry.ts"], bundle: true, format: "esm", platform: "node",
+const modules = await workerModules({
+  entryPoints: ["bench/hybrid/harness/slack-entry.ts"], platform: "node", target: "esnext",
   mainFields: ["module", "main"], conditions: ["workerd", "worker"], external: ["cloudflare:*"],
   banner: { js: `import {createRequire} from "node:module"; const require = createRequire(import.meta.url);` },
-  write: false, minify: true,
+  minify: true,
 })
 const dir = await mkdtemp(join(tmpdir(), "slack-"))
 function boot(selected, target = key) {
   const options = convertV4MiniflareOptions({
-    modules: true, script: result.outputFiles[0].text, compatibilityDate: "2026-11-27", compatibilityFlags: ["nodejs_compat"],
+    modules, compatibilityDate: "2026-11-27", compatibilityFlags: ["nodejs_compat"],
     durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } },
     d1Databases: ["TENANCY"], outboundService,
     bindings: {

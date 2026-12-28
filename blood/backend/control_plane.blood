@@ -1,0 +1,521 @@
+namespace aboiteau.backend
+
+// Pure control-plane policy from src/conversation/control-plane.ts.
+//
+// Answer input validation, denial feedback trimming/bounds, owner/session/phase
+// gates, pending-form filters, question pre/post plans and projection,
+// repository-inspection turn resolution, Slack form selection/validation,
+// permission reply/error/telemetry plans, token/form response shapes and
+// observation plans live here. Storage/DO transactions and locks, OpenCode
+// calls, clocks (Date.now), crypto/token generation, SecretField sealing,
+// telemetry emission, error classes/throw mapping, Response construction and
+// orchestration stay in TypeScript. Reuses questions.blood project_questions_value,
+// slack_forms.blood parsing/visibility/secret-field/trim/JS-number helpers,
+// workspace_review_evidence.blood UTF-16 slicing and conversation_admissions.blood
+// ordered object helpers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   control_plane_constants .. control_plane_ok_response
+//   (see the @export wrappers at the end of this file)
+
+pub const CP_PERMISSION_FEEDBACK_MAX: u64 = 500
+pub const CP_DENIED_FEEDBACK: str = "The operator declined this tool call. Continue the original task without it or take a different approach. Do not repeat the same call."
+pub const CP_REPOSITORY_INSPECTION: str = "repository_inspection"
+pub const CP_ALLOW_REPOSITORY_INSPECTION: str = "allow_repository_inspection"
+pub const CP_USE_REPOSITORY_TOOLS: str = "use_repository_tools"
+pub const CP_FORM_COMPLETION_POLL_MS: f64 = 1000.0
+pub const CP_FORM_CANCEL_MESSAGE: str = "Cancelled from Slack"
+pub const CP_UPGRADE_PENDING_REPLY_MESSAGE: str = "A runtime upgrade is pending. Resume it before answering or cancelling a form."
+pub const CP_UPGRADE_PENDING_ERROR: str = "runtime upgrade is pending"
+pub const CP_QUESTIONS_UNAVAILABLE: str = "questions_unavailable"
+pub const CP_SLACK_INVALID_QUESTION: str = "invalid question"
+pub const CP_SLACK_STALE: str = "stale question or wrong channel"
+pub const CP_SLACK_INVALID_ANSWER: str = "invalid question answer"
+pub const CP_SLACK_SECRET: str = "credential_request_requires_work"
+pub const CP_UNKNOWN_REQUEST: str = "unknown request"
+pub const CP_FORM_NOT_PENDING_MESSAGE: str = "This question is no longer waiting for an answer."
+pub const CP_OWNER_STALE_MESSAGE: str = "This question belongs to an older session."
+
+pub struct CtrlpFeedback {
+    present: bool
+    message: str
+}
+
+pub struct CtrlpSession {
+    present: bool
+    id: str
+}
+
+pub struct CtrlpGate {
+    ok: bool
+    code: str
+    message: str
+}
+
+pub struct CtrlpAnswerInput {
+    ok: bool
+    kind: str
+    decision: str
+    turn_present: bool
+    turn_id: str
+    message_present: bool
+    message: str
+    answer_present: bool
+    answer: std.json.Value
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+pub fn ctrlp_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+pub fn ctrlp_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+pub fn ctrlp_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+pub fn ctrlp_field(document: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(document, key) {
+        .Some(value) => value,
+        .None => .Null,
+    }
+}
+
+priv fn ctrlp_bool_field(document: std.json.Value, key: str) -> bool {
+    match ca_opt_field(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn ctrlp_option_truthy(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(found) => json_truthy(found),
+        .None => false,
+    }
+}
+
+/// JavaScript String(value) for JSON values (property keys and value coercion).
+pub fn ctrlp_js_string(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Null => "null",
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => "NaN",
+        },
+        .List { items } => {
+            let joined: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { joined.push(",") }
+                match items[i].clone() {
+                    .Null => {}
+                    other => joined.push(ctrlp_js_string(other)),
+                }
+            }
+            joined
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn ctrlp_field_key(document: std.json.Value, key: str) -> str {
+    match ca_opt_field(document, key) {
+        .Some(value) => ctrlp_js_string(value),
+        .None => "undefined",
+    }
+}
+
+priv fn ctrlp_body_error(error: str) -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "error", ctrlp_str(error))
+}
+
+priv fn ctrlp_body_error_ok(error: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(false))
+    ca_set(out, "error", ctrlp_str(error))
+}
+
+priv fn ctrlp_response(status: f64, body: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", ctrlp_num(status))
+    ca_set(out, "body", body)
+}
+
+pub fn ctrlp_ok_response_value() -> std.json.Value {
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", ctrlp_bool(true))
+    ctrlp_response(200.0, body)
+}
+
+fn ctrlp_telemetry(event: str, result: str, reason_code: Option<str>) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "event", ctrlp_str(event))
+    let out = ca_set(out, "result", ctrlp_str(result))
+    match reason_code {
+        .Some(code) => ca_set(out, "reasonCode", ctrlp_str(code)),
+        .None => out,
+    }
+}
+
+fn ctrlp_empty_questions_body() -> std.json.Value {
+    let questions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let body = ca_empty_object()
+    ca_set(body, "questions", .List { items: questions })
+}
+
+fn ctrlp_questions_unavailable_value() -> std.json.Value {
+    ctrlp_response(503.0, ctrlp_body_error(CP_QUESTIONS_UNAVAILABLE))
+}
+
+fn ctrlp_empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items }
+}
+
+fn ctrlp_list_values(value: std.json.Value) -> Option<buf<std.json.Value>> {
+    match value {
+        .Null => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            .Some(out)
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants and denial feedback
+
+pub fn control_plane_constants_value() -> str {
+    let out = ca_empty_object()
+    let out = ca_set(out, "permissionFeedbackMax", ctrlp_num(CP_PERMISSION_FEEDBACK_MAX.to_f64()))
+    let out = ca_set(out, "deniedFeedback", ctrlp_str(CP_DENIED_FEEDBACK))
+    let out = ca_set(out, "repositoryInspection", ctrlp_str(CP_REPOSITORY_INSPECTION))
+    let out = ca_set(out, "allowRepositoryInspection", ctrlp_str(CP_ALLOW_REPOSITORY_INSPECTION))
+    let out = ca_set(out, "useRepositoryTools", ctrlp_str(CP_USE_REPOSITORY_TOOLS))
+    let out = ca_set(out, "formCompletionPollMs", ctrlp_num(CP_FORM_COMPLETION_POLL_MS))
+    let out = ca_set(out, "formCancelMessage", ctrlp_str(CP_FORM_CANCEL_MESSAGE))
+    let out = ca_set(out, "upgradePendingReplyMessage", ctrlp_str(CP_UPGRADE_PENDING_REPLY_MESSAGE))
+    ca_raw_json(out)
+}
+
+fn ctrlp_denial_text(candidate: Option<std.json.Value>) -> CtrlpFeedback {
+    match candidate {
+        .Some(.Str { value }) => {
+            let trimmed = trim_js(value)
+            if trimmed.len() == 0 {
+                return CtrlpFeedback { present: false, message: "" }
+            }
+            CtrlpFeedback { present: true, message: review_evidence_slice_utf16(trimmed, CP_PERMISSION_FEEDBACK_MAX) }
+        },
+        _ => CtrlpFeedback { present: false, message: "" },
+    }
+}
+
+pub fn control_plane_denial_feedback_value(document: std.json.Value) -> std.json.Value {
+    let feedback = ctrlp_denial_text(ca_opt_field(document, "message"))
+    let out = ca_empty_object()
+    let out = ca_set(out, "present", ctrlp_bool(feedback.present))
+    ca_set(out, "message", ctrlp_str(feedback.message))
+}
+
+pub fn control_plane_blocking_phase_value(document: std.json.Value) -> bool {
+    let phase = match ca_opt_field(document, "phase") {
+        .Some(.Str { value }) => value,
+        _ => { return false },
+    }
+    phase == "running" || phase == "settling" || phase == "admitting"
+}
+
+fn ctrlp_state_blocking_phase(state: std.json.Value) -> bool {
+    match ca_opt_field(state, "phase") {
+        .Some(.Str { value }) => value == "running" || value == "settling" || value == "admitting",
+        _ => false,
+    }
+}
+
+fn ctrlp_session_info(state: std.json.Value) -> CtrlpSession {
+    match ca_opt_field(state, "sessionID") {
+        .Some(value) => {
+            let truthy = json_truthy(value)
+            if !truthy { return CtrlpSession { present: false, id: "" } }
+            CtrlpSession { present: true, id: ctrlp_js_string(value) }
+        },
+        .None => CtrlpSession { present: false, id: "" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Answer input validation
+
+fn ctrlp_answer_input_invalid() -> CtrlpAnswerInput {
+    CtrlpAnswerInput {
+        ok: false,
+        kind: "",
+        decision: "",
+        turn_present: false,
+        turn_id: "",
+        message_present: false,
+        message: "",
+        answer_present: false,
+        answer: .Null,
+    }
+}
+
+fn ctrlp_answer_input_from_body(body: std.json.Value) -> CtrlpAnswerInput {
+    if !body.is_object() { return ctrlp_answer_input_invalid() }
+    let turn_present: bool = false
+    let turn_id: str = ""
+    match ca_opt_field(body, "turnID") {
+        .None => {}
+        .Some(.Str { value }) => {
+            if value.len() > 0 {
+                turn_present = true
+                turn_id = value
+            } else {
+                return ctrlp_answer_input_invalid()
+            }
+        },
+        .Some(_) => { return ctrlp_answer_input_invalid() },
+    }
+    let decision = match ca_opt_field(body, "decision") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    if decision == "once" || decision == "always" {
+        return CtrlpAnswerInput {
+            ok: true,
+            kind: "permission",
+            decision: decision,
+            turn_present: turn_present,
+            turn_id: turn_id,
+            message_present: false,
+            message: "",
+            answer_present: false,
+            answer: .Null,
+        }
+    }
+    if decision == "reject" {
+        let feedback = ctrlp_denial_text(ca_opt_field(body, "message"))
+        return CtrlpAnswerInput {
+            ok: true,
+            kind: "permission",
+            decision: decision,
+            turn_present: turn_present,
+            turn_id: turn_id,
+            message_present: feedback.present,
+            message: feedback.message,
+            answer_present: false,
+            answer: .Null,
+        }
+    }
+    if decision == CP_ALLOW_REPOSITORY_INSPECTION || decision == CP_USE_REPOSITORY_TOOLS {
+        return CtrlpAnswerInput {
+            ok: true,
+            kind: "repository_inspection",
+            decision: decision,
+            turn_present: turn_present,
+            turn_id: turn_id,
+            message_present: false,
+            message: "",
+            answer_present: false,
+            answer: .Null,
+        }
+    }
+    match ca_opt_field(body, "answer") {
+        .Some(answer) => {
+            if answer.is_object() {
+                return CtrlpAnswerInput {
+                    ok: true,
+                    kind: "question",
+                    decision: "",
+                    turn_present: turn_present,
+                    turn_id: turn_id,
+                    message_present: false,
+                    message: "",
+                    answer_present: true,
+                    answer: answer,
+                }
+            }
+            ctrlp_answer_input_invalid()
+        },
+        .None => ctrlp_answer_input_invalid(),
+    }
+}
+
+pub fn control_plane_answer_input_value(document: std.json.Value) -> std.json.Value {
+    let body = match ca_opt_field(document, "body") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let input = ctrlp_answer_input_from_body(body)
+    let answer: std.json.Value = if input.answer_present { input.answer } else { .Null }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(input.ok))
+    let out = ca_set(out, "kind", ctrlp_str(input.kind))
+    let out = ca_set(out, "decision", ctrlp_str(input.decision))
+    let out = ca_set(out, "turnIDPresent", ctrlp_bool(input.turn_present))
+    let out = ca_set(out, "turnID", ctrlp_str(input.turn_id))
+    let out = ca_set(out, "messagePresent", ctrlp_bool(input.message_present))
+    let out = ca_set(out, "message", ctrlp_str(input.message))
+    let out = ca_set(out, "answerPresent", ctrlp_bool(input.answer_present))
+    ca_set(out, "answer", answer)
+}
+
+fn ctrlp_answer_plan(
+    action: str,
+    status: f64,
+    body: std.json.Value,
+    session_id: str,
+    input: CtrlpAnswerInput,
+) -> std.json.Value {
+    let answer: std.json.Value = if input.answer_present { input.answer } else { .Null }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str(action))
+    let out = ca_set(out, "status", ctrlp_num(status))
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "sessionID", ctrlp_str(session_id))
+    let out = ca_set(out, "turnIDPresent", ctrlp_bool(input.turn_present))
+    let out = ca_set(out, "turnID", ctrlp_str(input.turn_id))
+    let out = ca_set(out, "decision", ctrlp_str(input.decision))
+    let out = ca_set(out, "messagePresent", ctrlp_bool(input.message_present))
+    let out = ca_set(out, "message", ctrlp_str(input.message))
+    let out = ca_set(out, "answerPresent", ctrlp_bool(input.answer_present))
+    ca_set(out, "answer", answer)
+}
+
+pub fn control_plane_answer_plan_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let session = ctrlp_session_info(state)
+    let body = match ca_opt_field(document, "body") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let input = ctrlp_answer_input_from_body(body)
+    if !session.present {
+        return ctrlp_answer_plan("stale", 409.0, ctrlp_body_error("stale"), "", ctrlp_answer_input_invalid())
+    }
+    if !input.ok {
+        return ctrlp_answer_plan("invalid", 400.0, ctrlp_body_error("answer or decision is required"), session.id, input)
+    }
+    if input.kind == "repository_inspection" && !input.turn_present {
+        return ctrlp_answer_plan("missing_turn", 400.0,
+            ctrlp_body_error("turnID is required for repository inspection decisions"), session.id, input)
+    }
+    ctrlp_answer_plan(input.kind, 0.0, .Null, session.id, input)
+}
+
+pub fn control_plane_answer_error_value(document: std.json.Value) -> std.json.Value {
+    let conflict: Option<str> = match ca_opt_field(document, "conflict") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    match conflict {
+        .Some(code) => { return ctrlp_response(409.0, ctrlp_body_error(code)) },
+        .None => {}
+    }
+    if ctrlp_bool_field(document, "secretField") {
+        return ctrlp_response(400.0, ctrlp_body_error("invalid_answer"))
+    }
+    if ctrlp_bool_field(document, "formNotFound") ||
+        ctrlp_bool_field(document, "formAlreadySettled") ||
+        ctrlp_bool_field(document, "permissionNotFound") {
+        return ctrlp_response(409.0, ctrlp_body_error("not_pending"))
+    }
+    if ctrlp_bool_field(document, "formInvalidAnswer") {
+        return ctrlp_response(400.0, ctrlp_body_error("invalid_answer"))
+    }
+    ctrlp_response(503.0, ctrlp_body_error(CP_QUESTIONS_UNAVAILABLE))
+}
+
+// ---------------------------------------------------------------------------
+// Owner, phase and form gates
+
+fn ctrlp_owner_gate(state: std.json.Value, owner: std.json.Value) -> CtrlpGate {
+    let state_session = ca_opt_field(state, "sessionID")
+    let owner_session = ca_opt_field(owner, "sessionID")
+    if !ca_strict_option_eq(state_session, owner_session) {
+        return CtrlpGate { ok: false, code: "stale", message: CP_OWNER_STALE_MESSAGE.clone() }
+    }
+    let owner_turn = ca_opt_field(owner, "turnID")
+    if ctrlp_option_truthy(owner_turn) {
+        let state_turn = ca_opt_field(state, "turnID")
+        let same_turn = ca_strict_option_eq(state_turn, owner_turn)
+        if !same_turn || !ctrlp_state_blocking_phase(state) {
+            return CtrlpGate { ok: false, code: "foreign_turn", message: "foreign_turn" }
+        }
+    }
+    CtrlpGate { ok: true, code: "", message: "" }
+}
+
+pub fn control_plane_owner_gate_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let owner = ctrlp_field(document, "owner")
+    let gate = ctrlp_owner_gate(state, owner)
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(gate.ok))
+    let out = ca_set(out, "code", ctrlp_str(gate.code))
+    ca_set(out, "message", ctrlp_str(gate.message))
+}
+
+fn ctrlp_pending_form_gate(session_id: str, form: std.json.Value) -> bool {
+    match ca_opt_field(form, "sessionID") {
+        .Some(.Str { value }) => if value != session_id { return false },
+        _ => { return false },
+    }
+    let state = ctrlp_field(form, "state")
+    match ca_opt_field(state, "status") {
+        .Some(.Str { value }) => value == "pending",
+        _ => false,
+    }
+}
+
+pub fn control_plane_pending_form_value(document: std.json.Value) -> bool {
+    let session_id = match ca_opt_field(document, "sessionID") {
+        .Some(.Str { value }) => value,
+        _ => { return false },
+    }
+    ctrlp_pending_form_gate(session_id, ctrlp_field(document, "form"))
+}
+
+pub fn control_plane_pending_forms_access_value(document: std.json.Value) -> std.json.Value {
+    let mode = match ca_opt_field(document, "access") {
+        .Some(.Str { value }) => if value == "warm" { "warm" } else { "prepare" },
+        _ => "prepare",
+    }
+    let out = ca_empty_object()
+    ca_set(out, "mode", ctrlp_str(mode))
+}
+
+// ---------------------------------------------------------------------------
+// Questions route plans
+
+pub fn control_plane_questions_precheck_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let session = ctrlp_session_info(state)
+    let blocking = ctrlp_state_blocking_phase(state)
+    let action = if session.present && blocking { "read" } else { "empty" }
+    let body: std.json.Value = if action == "empty" { ctrlp_empty_questions_body() } else { .Null }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str(action))
+    let out = ca_set(out, "status", ctrlp_num(200.0))
+    let out = ca_set(out, "body", body)
+    ca_set(out, "sessionID", ctrlp_str(session.id))
+}
+
+pub fn control_plane_questions_unavailable_value(_document: std.json.Value) -> std.json.Value {
+    ctrlp_questions_unavailable_value()
+}

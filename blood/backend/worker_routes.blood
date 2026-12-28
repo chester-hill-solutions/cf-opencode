@@ -1,0 +1,270 @@
+namespace aboiteau.backend
+
+// Return a static dispatch table. The host matches the URL locally so that
+// webhook credentials in path segments never enter reusable Wasm memory.
+priv fn worker_dispatch_table() -> str {
+    let exact = std.json.object()
+    for pair in [
+        ["/health", "health"], [WPF_FEEDBACK_REPORT_PATH, "feedback"],
+        [FEEDBACK_WEBHOOK_PATH, "feedback"], ["/api/webhooks/github/tickets", "tickets"],
+        ["/api/onboarding/github/callback", "callback"], ["/v1", "provider"],
+        ["/mcp", "mcp"], ["/mcp/branches", "branches"],
+    ] {
+        exact.push(pair[0], .Str { value: pair[1].clone() })
+    }
+    let prefixes = std.json.object()
+    for pair in [
+        ["/api/check-collector/", "collector"], ["/api/webhooks/github/", "github"],
+        ["/v1/", "provider"], [AWR_PREFIX, "automation"], ["/api/", "api"],
+        ["${WAR_CONNECT_PATH}/", "connect"],
+    ] {
+        prefixes.push(pair[0], .Str { value: pair[1].clone() })
+    }
+    let table = std.json.object()
+    table.push("exact", exact.finish())
+    table.push("prefixes", prefixes.finish())
+    table.push("fallback", .Str { value: "slack" })
+    std.json.encode<std.json.Value>(table.finish())
+}
+
+// Bits 0..4 are the required checks in health order. The second vault
+// observation, GitHub and a readable settings status affect details only.
+priv fn worker_readiness(flags: u32) -> str {
+    let ready = (flags & 31) == 31
+    let status: u32 = if ready { 200 } else { 503 }
+    let vault = if (flags & 32) == 0 { r#""vault""# } else { "null" }
+    let github = if (flags & 64) == 0 { r#""github""# } else { "null" }
+    let checkpoints = if (flags & 4) == 0 { r#""checkpoints""# } else { "null" }
+    let settings = if (flags & 8) != 0 { "null" }
+        else if (flags & 128) != 0 { r#""statusPrefix""# } else { r#""settings""# }
+    "{\"ok\":$ready,\"status\":$status,\"vault\":$vault,\"github\":$github,\"checkpoints\":$checkpoints,\"settings\":$settings}"
+}
+
+// One observation per step. IDs have already passed through safeDecode,
+// including the host UTF-8 decoder's handling of a leading BOM.
+priv fn worker_step(op: str, value: str, count: u32) -> str {
+    match op {
+        "suffixLabel" => r#"{"empty":"state","keep":1,"redacted":"/{value}"}"#,
+        "readiness" => worker_readiness(count),
+        "health" => r#"{
+            "required":["apiToken","vault","checkpoints","settings","identity"],
+            "github":"GitHub OAuth is not configured",
+            "vault":"VAULT_MASTER_KEY is not set; checkpoints and account seeds are disabled (set ALLOW_PLAINTEXT_ARCHIVES=1 to override)",
+            "checkpoints":"checkpoint storage unavailable",
+            "settings":"settings unavailable",
+            "statusPrefix":"status ",
+            "ready":200,"unavailable":503,"headers":{"cache-control":"no-store"}
+        }"#,
+        "access" => {
+            let plan = r#"{
+                "agentPaths":@agents,
+                "beforeAuth":{
+                    "provider":["provider"], "agent":["agent"], "automation":["automation"], "branches":["branches"],
+                    "api":["config","auth","transfer","tenancy"],
+                    "mcp":["config","auth","transfer","mcp","tenancy"]
+                },
+                "actors":{
+                    "api":{"githubCI":true,"browser":false,"gates":[]},
+                    "session":{"githubCI":true,"browser":true,"gates":["setup"]},
+                    "mcp":{"githubCI":false,"browser":false,"gates":["setup","restricted"]}
+                },
+                "conversation":"api/conversations",
+                "setup":{"suffix":"@setup","status":403,"error":"operator authorization required"},
+                "restricted":{"method":"DELETE","suffix":"@delete","status":401,"error":"unauthorized"},
+                "session":{"path":"/api/session","method":"GET"},
+                "select":"/api/session/agent",
+                "interactions":[
+                    {"method":"GET","kind":"questions","length":1,"url":"https://conversation/questions"},
+                    {"method":"POST","kind":"questions","length":2,"url":"https://conversation/questions/"},
+                    {"method":"POST","kind":"turns","length":3,"action":"cancel","url":"https://conversation/turns/"}
+                ]
+            }"#
+            let routes = plan.replace("@agents", std.json.encode<Vec<str>>(public_agent_tool_paths()))
+            routes.replace("@setup", WORKSPACE_PROJECT_SETUP_INTENT_PATH).replace("@delete", AM_AUTOMATION_PATH)
+        },
+        "setupAuthority" => if count == 1 { "null" } else {
+            r#"{"status":403,"error":"operator authorization required"}"#
+        },
+        "interactionAuthority" => if count == 1 {
+            r#"{"status":401,"error":"unauthorized"}"#
+        } else { "null" },
+        "restrictedDelete" => if value == AM_AUTOMATION_PATH { "true" } else { "false" },
+        "apiResource" => match value {
+            "health" | "usage" | "models" => "{\"action\":\"$value\",\"method\":\"GET\"}",
+            "metrics" => r#"{"action":"fetch","path":"/metrics","query":true,"method":"GET"}"#,
+            "leases" => r#"{"action":"fetch","path":"/leases","query":false,"method":"GET"}"#,
+            "alerts" => if count == 1 { r#"{"action":"check","method":"POST"}"# } else { "null" },
+            "settings" => r#"{"action":"settings"}"#,
+            "onboarding" => r#"{"action":"onboarding"}"#,
+            "conversations" => if count == 2 {
+                r#"{"action":"fetch","path":"/conversations","query":false,"method":"GET"}"#
+            } else { "null" },
+            _ => "null",
+        },
+        "settingsTarget" => match value {
+            "GET" => r#"{"url":"https://settings/get"}"#,
+            "PUT" | "POST" => r#"{"url":"https://settings/put","method":"POST"}"#,
+            _ => r#"{"status":404,"error":"not found"}"#,
+        },
+        "conversationKey" => if count == 0 { r#"{"status":404,"error":"not found"}"# }
+            else if !is_conversation_key(value) { r#"{"status":400,"error":"invalid conversation key"}"# }
+            else { "null" },
+        "operatorRoute" => {
+            let path = value
+            let target = "https://conversation$path"
+            if path == "/workspace/repository" || path == "/workspace/preflight" {
+                if count == 1 { return "{\"action\":\"read\",\"url\":\"$target\"}" }
+                if path == "/workspace/preflight" { return r#"{"action":"refuse","status":405,"error":"method not allowed","allow":"GET"}"# }
+                if count != 2 { return r#"{"action":"refuse","status":405,"error":"method not allowed","allow":"GET, PUT"}"# }
+                return "{\"action\":\"index\",\"url\":\"$target\",\"method\":\"PUT\"}"
+            }
+            let action = match path {
+                "/recovery" => "recover",
+                "/accounting/cutover" => "cutover",
+                "/accounting/reconciliation" => "reconcile",
+                "/runtime/upgrade" => "upgrade",
+                _ => { return "null" }
+            }
+            if count == 1 {
+                let read = if action == "reconcile" { "preview" } else { "read" }
+                return "{\"action\":\"$read\",\"url\":\"$target\"}"
+            }
+            if count != 3 { return r#"{"action":"refuse","status":405,"error":"method not allowed"}"# }
+            let json = if action == "upgrade" || action == "reconcile" { "true" } else { "false" }
+            let record = if action == "recover" { "false" } else { "true" }
+            "{\"action\":\"$action\",\"url\":\"$target\",\"method\":\"POST\",\"json\":$json,\"record\":$record}"
+        },
+        "planID" => if runtime_upgrade_sha256_text(value) { "true" } else { "false" },
+        "previewKind" => if value == "observed_actual" || value == "acknowledged_unknown" { "true" } else { "false" },
+        "scoped" => {
+            if value == WAR_MIGRATE_PATH {
+                return if count == 1 { r#"{"action":"migrate","method":"POST","url":"https://conversation/workspace-access/migrate"}"# } else { "null" }
+            }
+            if value != "/messages/replay" && value != NCR_REVOKE_PATH { return "null" }
+            if count != 1 { return r#"{"action":"refuse","status":405,"error":"method not allowed","allow":"POST"}"# }
+            if value == "/messages/replay" { return r#"{"action":"replay"}"# }
+            r#"{"action":"revoke","method":"POST","url":"https://conversation/native-check/grant/revoke"}"#
+        },
+        "revokeBody" => if count == 1 && value == "string" { "null" }
+            else { r#"{"status":400,"error":"turnID is required"}"# },
+        "forwarding" => r#"{"intake":{"name":"slack-intake","length":1},"workspace":"workspace","operations":{"review":{"query":true},"automation":{"query":false,"recordOnSuccess":"PUT"},"checks":{"query":false},"publish":{"query":false},"sync":{"query":false}},"message":{"method":"POST","name":"messages","length":1},"events":{"method":"GET","name":"events","length":1,"url":"https://conversation/events","accept":"text/event-stream","cursor":"last-event-id"},"deletion":{"method":"DELETE","length":0,"url":"https://conversation/delete","cleanup":"/conversations/delete"},"permission":{"method":"POST","name":"permissions","length":2},"missing":{"error":"not found","status":404}}"#,
+        "readRoute" => {
+            if value == "/" { return r#"{"record":true,"url":"https://conversation/state"}"# }
+            if value == "/debug/providers" { return r#"{"record":false,"url":"https://conversation/debug/providers"}"# }
+            if value == "/context" || value == "/debug" || value == "/debug/messages" {
+                return "{\"record\":true,\"url\":\"https://conversation$value\"}"
+            }
+            "null"
+        },
+        "writeRoute" => match value {
+            "/recycle" => r#"{"url":"https://conversation/recycle","query":true,"method":"POST"}"#,
+            "/debug/snapshot/invalidate" => r#"{"url":"https://conversation/debug/snapshot/invalidate","query":false,"method":"POST"}"#,
+            _ => "null",
+        },
+        "workspaceProxy" => {
+            let allow = match value {
+                "/workspace/profile" => "GET, PUT",
+                "/workspace/discard" | "/providers/repair" => "GET, POST",
+                _ => { return "null" }
+            }
+            let allowed = count == 1 || (count == 2 && value == "/workspace/profile") ||
+                (count == 3 && value != "/workspace/profile")
+            if !allowed { return "{\"status\":405,\"error\":\"method not allowed\",\"allow\":\"$allow\"}" }
+            let body = if count == 1 { "false" } else { "true" }
+            "{\"url\":\"https://conversation$value\",\"body\":$body}"
+        },
+        "dispatch" => worker_dispatch_table(),
+        "ticketConversation" => std.json.encode<str>(if is_conversation_key(value) { value } else { "ticket-intake" }),
+        "manualAdmission" => if count == 1 && (value == "/messages" || value.starts_with("/messages/") ||
+            value == AM_MANUAL_RUN_PATH || value == WR_RESTORE_PATH ||
+            value == WORKSPACE_PROJECT_SETUP_INTENT_PATH || value == WR_GITHUB_CI_PATH) { "true" } else { "false" },
+        "operatorPath" => if count == 1 && value == WORKSPACE_PROJECT_SETUP_INTENT_PATH { "true" } else { "false" },
+        "workspaceHeaders" => {
+            let headers = std.json.object()
+            if value != "GET" && value != "HEAD" { headers.push("content-type", .Str { value: "application/json" }) }
+            if count == 3 { headers.push(WR_GITHUB_CI_AUTHORITY_HEADER, .Str { value: "1" }) }
+            std.json.encode<std.json.Value>(headers.finish())
+        },
+        "reviewAuthority" => if value == "session" || count == 1 { "true" } else { "false" },
+        "authProvider" => {
+            if value == "/api/auth/slack" || value.starts_with("/api/auth/slack/") { return r#""slack""# }
+            if value == "/api/auth" || value.starts_with("/api/auth/") { return r#""email""# }
+            "null"
+        },
+        "permission" => {
+            if !ctrlp_supported_decision(value) { return r#"{"error":"decision is required"}"# }
+            if count.to_u64() > CP_PERMISSION_FEEDBACK_MAX {
+                return "{\"error\":\"message must be at most $CP_PERMISSION_FEEDBACK_MAX characters\"}"
+            }
+            if count == 0 { r#""decision""# } else { r#""note""# }
+        },
+        "permissionTarget" => if count == 0 {
+            r#"{"status":400,"error":"invalid request id"}"#
+        } else { r#"{"url":"https://conversation/permission","method":"POST"}"# },
+        "settings" => {
+            let method = if count >= 2 { "explicit" } else if count == 1 { "POST" } else { "GET" }
+            let body = if count % 2 == 1 { "true" } else { "false" }
+            "{\"method\":\"$method\",\"body\":$body}"
+        },
+        "token" => if count == 0 {
+            r#"{"status":503,"error":"API_TOKEN is not configured"}"#
+        } else { r#""verify""# },
+        "verified" => if count == 0 {
+            r#"{"status":401,"error":"unauthorized"}"#
+        } else { "null" },
+        "alerts" => if value == "alerts" { r#""method""# } else { "null" },
+        "alertRead" => if value == "GET" { r#"{"path":"/alerts"}"# } else { r#""method""# },
+        "alertClear" => if value == "DELETE" { r#"{"path":"/alerts","method":"DELETE"}"# } else { "null" },
+        "turn" => if value == "turns" { r#""length""# } else { "null" },
+        "turnLength" => if count == 1 {
+            r#"{"effect":"fetch","url":"https://conversation/turns"}"#
+        } else { r#""replyLength""# },
+        "replyLength" => if count == 3 { r#""turnAction""# } else { "null" },
+        "turnTarget" => if value == "reply" { r#""reply""# }
+            else if count == 2 { r#""detail""# } else { "null" },
+        "turnAction" => if value == "reply" { r#""reply""# } else { "null" },
+        "detail" | "reply" => {
+            if value.is_empty() { return r#"{"status":400,"error":"invalid turn id"}"# }
+            let id = encode_uri_component(value)
+            if op == "reply" {
+                "{\"effect\":\"fetch\",\"url\":\"https://conversation/turns/$id/reply\"}"
+            } else {
+                "{\"effect\":\"recordFetch\",\"url\":\"https://conversation/turns/$id\"}"
+            }
+        },
+        "prefix" => if value == "api/conversations" && count == 1 { "true" } else { "false" },
+        "interaction" => if value == "POST" { r#""decode""# }
+            else if value == "GET" { r#""length""# } else { "null" },
+        "questionLength" => if count == 1 { r#""kind""# } else { "null" },
+        "questionList" => if value == "questions" {
+            r#"{"effect":"recordForward","url":"https://conversation/questions"}"#
+        } else { "null" },
+        "post" => if count == 0 { "null" }
+            else if value == "questions" { r#""questionSize""# }
+            else if value == "turns" { r#""cancelSize""# } else { "null" },
+        "questionSize" => if count == 2 { r#""answer""# } else { "null" },
+        "cancelSize" => if count == 3 { r#""action""# } else { "null" },
+        "cancelAction" => if value == "cancel" { r#""cancel""# } else { "null" },
+        "answer" | "cancel" => {
+            if value.is_empty() { return "null" }
+            let id = encode_uri_component(value)
+            let path = if op == "answer" { "questions/$id" } else { "turns/$id/cancel" }
+            "{\"effect\":\"recordForward\",\"url\":\"https://conversation/$path\"}"
+        },
+        "forward" => if value == "GET" { r#""fetch""# }
+            else { r#"{"effect":"textFetch","method":"POST","headers":{"content-type":"application/json"}}"# },
+        "segment" => if value == "." || value == ".." || value.contains("/") || value.contains("\\") {
+            "false"
+        } else { "true" },
+        _ => "",
+    }
+}
+
+@export("worker_route_step")
+pub fn worker_route_step(operation: [u8], input: [u8], count: u32, mut out: [u8]) -> i32 {
+    let .Some(op) = read_text(operation) else { return -2 }
+    let .Some(value) = read_text(input) else { return -2 }
+    let result = worker_step(op, value, count)
+    if result.is_empty() { return -2 }
+    write_text(result, mut out)
+}

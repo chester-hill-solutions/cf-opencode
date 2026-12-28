@@ -1,4 +1,4 @@
-import { KEY_PATTERN } from "../../src/conversation-key"
+import { KEY_PATTERN } from "../../src/conversation-key-pattern"
 import type { AutomationScope } from "../../src/conversation-state"
 import type { AutomationAttempt } from "./work-data"
 

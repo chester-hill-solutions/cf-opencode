@@ -1,3 +1,5 @@
+import { backend } from "../src/blood/backend"
+import { wasm } from "../src/blood/runtime"
 import { describe, expect, test } from "bun:test"
 import {
   deriveGitHubReviewWebhookSecret,
@@ -126,4 +128,29 @@ describe("GitHub review webhook boundary", () => {
     expect(failed.status).toBe(503)
     expect(await failed.text()).toBe("")
   })
+})
+
+test("webhook planning keeps the master and signature outside shared Wasm memory", () => {
+  const secret = crypto.randomUUID()
+  const signature = "sha256=" + crypto.randomUUID().replaceAll("-", "").repeat(2)
+  const pathname = githubReviewWebhookPath(key, ruleID)
+  expect(backend.githubReviewWebhookSecretPlan(secret, key, ruleID).ok).toBe(true)
+  expect(backend.githubReviewWebhookSignatureValid(signature)).toBe(true)
+  expect(backend.githubReviewWebhookRequestPlan({
+    master: secret, pathname, method: "POST", signature, contentType: "application/json",
+  })).toEqual({ kind: "ok", key, ruleID, signature })
+  const provider = crypto.randomUUID()
+  const derived = crypto.randomUUID()
+  expect(backend.githubReviewAutomationAvailableCredentials(secret, key, provider)).toBe(true)
+  expect(backend.githubReviewAutomationConnectionSecretGate(derived)).toBe(true)
+  expect(backend.githubReviewAutomationConnectionReply(pathname, derived)).toEqual({
+    path: pathname, secret: derived, event: "pull_request",
+  })
+  const memory = Buffer.from(wasm.memory.buffer)
+  expect(memory.includes(secret)).toBe(false)
+  expect(memory.includes(signature)).toBe(false)
+  expect(memory.includes(provider)).toBe(false)
+  expect(memory.includes(derived)).toBe(false)
+  expect(backend.githubReviewWebhookSecretPlan("😀".repeat(8), key, ruleID).ok).toBe(true)
+  expect(backend.githubReviewWebhookSecretPlan("😀".repeat(7) + "abc", key, ruleID).ok).toBe(false)
 })

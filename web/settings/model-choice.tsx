@@ -3,7 +3,7 @@ import {
   Dial, Field, FieldDescription, FieldLabel,
 } from "@aboiteau/ui"
 import type { AgentModel } from "../../src/agent-providers"
-import { isTurnModel } from "../../src/turn-model"
+import { isTurnModel } from "../shared/contracts/turn-model"
 import { modelOptions, type ModelChoice as Choice } from "./model-options"
 import { useAgentResource } from "./use-agent-resource"
 import type { SettingsState } from "./use-settings"

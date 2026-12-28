@@ -1,0 +1,301 @@
+namespace aboiteau.backend
+
+priv fn rd_settings_restart_plan_value(input: RdSettingsRestartPlanIn) -> std.json.Value {
+    let repo_present = json_truthy(input.repository)
+    let repo_bound = rd_repo_bound_value(input.repository)
+    if input.containerPresent && input.versionChanged && input.containerRunning && input.busy {
+        if input.runtimeReady && input.apiPortPresent && input.generationPresent && (!repo_present || repo_bound) {
+            return rd_restart_result("returnApiPort", false)
+        }
+        return rd_restart_result("defer", true)
+    }
+    if !input.upgradePendingPresent && input.containerPresent && input.versionChanged && input.containerRunning {
+        return rd_restart_result("restart", false)
+    }
+    rd_restart_result("none", false)
+}
+
+priv fn rd_settings_restart_error_value(input: RdSettingsRestartErrorIn) -> str {
+    if input.step == "capture" { return RD_ERROR_SETTINGS_CAPTURE.clone() }
+    if input.step == "stop" { return RD_ERROR_SETTINGS_STOP.clone() }
+    if input.step == "lease" { return RD_ERROR_SETTINGS_LEASE.clone() }
+    ""
+}
+
+priv fn rd_fast_path_value(input: RdFastPathIn) -> bool {
+    if input.upgradePendingPresent { return false }
+    if !input.runtimeReady || !input.apiPortPresent || !input.generationPresent { return false }
+    if input.containerPresent && !input.containerRunning { return false }
+    if input.versionChanged { return false }
+    if input.providerSyncNeeded && !input.busy { return false }
+    let repo_present = json_truthy(input.repository)
+    if repo_present && !(input.busy && rd_repo_bound_value(input.repository)) { return false }
+    true
+}
+
+priv fn rd_running_internet_gate_value(input: RdRunningInternetGateIn) -> std.json.Value {
+    if input.changed { rd_error_out(RD_ERROR_RUNNING_INTERNET) } else { rd_error_out("") }
+}
+
+priv fn rd_configure_plan_value(input: RdConfigurePlanIn) -> std.json.Value {
+    let repo_present = json_truthy(input.repository)
+    let initialized = json_truthy(input.initialized)
+    let binding_only = repo_present && (input.busy || input.upgradePendingPresent)
+    let configure = (!input.upgradePendingPresent &&
+        (!initialized || (input.versionChanged && !input.deferSettingsRestart))) || repo_present
+    let out = ca_empty_object()
+    let out = ca_set(out, "configure", .Bool { value: configure })
+    ca_set(out, "bindingOnly", .Bool { value: binding_only })
+}
+
+priv fn rd_configure_body_value(input: RdConfigureBodyIn) -> std.json.Value {
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let broker_value: std.json.Value = match input.brokerToken {
+        .Some(token) => .Str { value: token.clone() },
+        .None => ca_undefined_value(),
+    }
+    ca_set_field(mut out_keys, mut out_values, "brokerToken", broker_value)
+    let repo_present = json_truthy(input.repository)
+    if !input.bindingOnly && input.settings.is_object() {
+        match input.settings {
+            .Object { keys: setting_keys, values: setting_values } => {
+                let n = std.num.min<u64>(setting_keys.len(), setting_values.len())
+                for i in 0..n {
+                    let key = setting_keys[i].clone()
+                    if repo_present && (key == "workspaceRepo" || key == "workspaceBranch") { continue }
+                    ca_set_field(mut out_keys, mut out_values, key, setting_values[i].clone())
+                }
+            },
+            _ => {}
+        }
+    }
+    match input.githubToken {
+        .Some(token) => if token.len() > 0 {
+            ca_set_field(mut out_keys, mut out_values, "githubToken", .Str { value: token.clone() })
+        },
+        .None => {}
+    }
+    if repo_present {
+        ca_set_field(mut out_keys, mut out_values, "workspaceRepository", input.repository)
+    }
+    .Object { keys: out_keys, values: out_values }
+}
+
+// ---------------------------------------------------------------------------
+// Container start and proof decisions
+
+priv fn rd_start_failure_plan_value(input: RdStartFailurePlanIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if input.ok {
+        return ca_set(out, "action", .Str { value: "ok" })
+    }
+    if json_truthy(input.repository) {
+        return ca_set(out, "action", .Str { value: "conflict" })
+    }
+    ca_set(out, "action", .Str { value: "error" })
+}
+
+priv fn rd_container_start_error_value(input: RdContainerStartErrorIn) -> str {
+    "container start failed: ${input.text}"
+}
+
+priv fn rd_start_proof_result(action: str, error: str, missing: bool, log: std.json.Value,
+    generation: str, event_persistence: bool, runtime_changed: bool) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", .Str { value: action.clone() })
+    let out = ca_set(out, "error", .Str { value: error.clone() })
+    let out = ca_set(out, "missingEventPersistence", .Bool { value: missing })
+    let out = ca_set(out, "log", log)
+    let out = ca_set(out, "generation", .Str { value: generation.clone() })
+    let out = ca_set(out, "eventPersistence", .Bool { value: event_persistence })
+    ca_set(out, "runtimeChanged", .Bool { value: runtime_changed })
+}
+
+priv fn rd_start_proof_plan_value(input: RdStartProofIn) -> std.json.Value {
+    let repository_present = json_truthy(input.repository)
+    let proof = input.proof
+    let proof_object = proof.is_object()
+    let has_workspace_repository = if proof_object {
+        ca_opt_field(proof, "workspaceRepository").is_some()
+    } else { false }
+    if !repository_present && proof_object && has_workspace_repository {
+        return rd_start_proof_result("conflict", "", false, .Null, "", false, false)
+    }
+    let ok_field = match ca_opt_field(proof, "ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let accounting = match ca_opt_field(proof, "accountingPolicy") {
+        .Some(.Str { value }) => value == input.accountingPolicyId,
+        _ => false,
+    }
+    let generation_opt: Option<str> = match ca_opt_field(proof, "opencodeGeneration") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    let valid = ok_field && accounting && generation_opt.is_some()
+    if !valid {
+        if repository_present {
+            return rd_start_proof_result("conflict", "", false, .Null, "", false, false)
+        }
+        return rd_start_proof_result("error", RD_ERROR_PROOF_INVALID, false, .Null, "", false, false)
+    }
+    let generation = match generation_opt { .Some(value) => value, .None => "" }
+    let event_persistence = match ca_opt_field(proof, "eventPersistence") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let evented = match input.imageVariant {
+        .Some(value) => value == "evented",
+        .None => false,
+    }
+    if evented && !event_persistence {
+        let log = rd_missing_event_log(proof, input.conversationID, input.configuredEventedImagePresent, input.configuredEventedImage)
+        return rd_start_proof_result("error", RD_ERROR_EVENT_PERSISTENCE, true, log, generation, false, false)
+    }
+    let runtime_changed = match input.currentGeneration {
+        .Some(value) => value != generation,
+        .None => true,
+    }
+    rd_start_proof_result("ok", "", false, .Null, generation, event_persistence, runtime_changed)
+}
+
+priv fn rd_upgrade_image_gate_value(input: RdUpgradeImageGateIn) -> std.json.Value {
+    let target_present = match input.targetImage.clone() {
+        .Some(value) => value.len() > 0,
+        .None => false,
+    }
+    let same_target = rd_opt_str_equal(input.targetImage, input.pendingTargetImage)
+    let evented = rd_opt_str_equal(input.imageVariant, .Some("evented"))
+    if !target_present || !same_target || !evented {
+        return rd_ok_error_value(false, RD_ERROR_RESTORE_IMAGE)
+    }
+    rd_ok_error_value(true, "")
+}
+
+priv fn rd_upgrade_quiescence_gate_value(input: RdUpgradeQuiescenceGateIn) -> std.json.Value {
+    let generation_same = rd_opt_str_equal(input.runtimeGeneration, input.proofGeneration)
+    let digest_same = rd_opt_str_equal(input.contextDigest, input.pendingContextDigest)
+    if !generation_same || !digest_same {
+        return rd_ok_error_value(false, RD_ERROR_RESTORE_QUIESCENCE)
+    }
+    rd_ok_error_value(true, "")
+}
+
+priv fn rd_upgrade_transaction_value(input: RdUpgradeTransactionIn) -> std.json.Value {
+    let plan_same = rd_opt_str_equal(input.currentPlanID, input.expectedPlanID)
+    let owner_same = rd_opt_str_equal(input.currentConversationID, input.conversationID)
+    let out = ca_empty_object()
+    if !plan_same || !owner_same {
+        let out = ca_set(out, "ok", .Bool { value: false })
+        return ca_set(out, "error", .Str { value: RD_ERROR_UPGRADE_CHANGED })
+    }
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "error", .Str { value: "" })
+    let out = ca_set(out, "pendingKey", .Str { value: RD_RUNTIME_UPGRADE_PENDING_KEY })
+    ca_set(out, "completionKey", .Str { value: RD_RUNTIME_UPGRADE_COMPLETION_KEY })
+}
+
+priv fn rd_provider_sync_setup_value(input: RdProviderSyncSetupIn) -> std.json.Value {
+    let has_sync_at = rd_opt_number_truthy(input.providerSyncAt)
+    let eligible = has_sync_at && input.key != RD_ONBOARDING_KEY && !input.skipCredentials
+    let needed = eligible && !rd_opt_number_equal(input.previous, input.providerSyncAt)
+    let out = ca_empty_object()
+    let out = ca_set(out, "eligible", .Bool { value: eligible })
+    let out = ca_set(out, "clearStored", .Bool { value: !eligible })
+    ca_set(out, "needed", .Bool { value: needed })
+}
+
+priv fn rd_provider_sync_after_value(input: RdProviderSyncAfterIn) -> std.json.Value {
+    let has_sync_at = rd_opt_number_truthy(input.providerSyncAt)
+    let clear_stored = input.eligible && has_sync_at && input.runtimeChanged && input.busy
+    let sync_now = input.eligible && has_sync_at && !input.busy && (input.needed || input.runtimeChanged)
+    let out = ca_empty_object()
+    let out = ca_set(out, "clearStored", .Bool { value: clear_stored })
+    ca_set(out, "syncNow", .Bool { value: sync_now })
+}
+
+priv fn rd_restore_fetch_plan_value(input: RdRestoreFetchIn) -> std.json.Value {
+    let initialized = json_truthy(input.initialized)
+    let out = ca_empty_object()
+    if initialized {
+        let out = ca_set(out, "fetch", .Bool { value: false })
+        return ca_set(out, "source", .Str { value: "" })
+    }
+    let source = if input.upgradePendingPresent { "upgrade" } else { "latest" }
+    let out = ca_set(out, "fetch", .Bool { value: true })
+    ca_set(out, "source", .Str { value: source })
+}
+
+priv fn rd_restore_branch_plan_value(input: RdRestoreBranchIn) -> std.json.Value {
+    let restore = input.checkpointPresent
+    let seed = !input.checkpointPresent && !input.upgradePendingPresent && !input.skipCredentials
+    let clear = ca_empty_object()
+    let clear = ca_set(clear, "checkpointFingerprint", ca_undefined_value())
+    let clear = ca_set(clear, "checkpointStateFingerprint", ca_undefined_value())
+    let out = ca_empty_object()
+    let out = ca_set(out, "restore", .Bool { value: restore })
+    let out = ca_set(out, "seed", .Bool { value: seed })
+    ca_set(out, "clearFingerprints", clear)
+}
+
+priv fn rd_seed_body_plan_value(input: RdSeedBodyIn) -> std.json.Value {
+    let process = input.seedPresent && input.bodyPresent
+    let decrypt = process && match input.encrypted {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "process", .Bool { value: process })
+    ca_set(out, "decrypt", .Bool { value: decrypt })
+}
+
+priv fn rd_seed_failure_plan_value(input: RdSeedFailureIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if input.ok { return ca_set(out, "log", .Null) }
+    let log = ca_empty_object()
+    let log = ca_set(log, "status", rd_number_value(input.status))
+    ca_set(out, "log", log)
+}
+
+priv fn rd_settings_version_patch_value(input: RdSettingsVersionPatchIn) -> std.json.Value {
+    let patch = false
+    if !input.upgradePendingPresent && !input.deferSettingsRestart {
+        if !input.stateSettingsVersionPresent {
+            patch = true
+        } else {
+            patch = !rd_strict_value_equals_number(input.stateSettingsVersion, input.settingsVersion)
+        }
+    }
+    let out = ca_empty_object()
+    ca_set(out, "patch", .Bool { value: patch })
+}
+
+priv fn rd_container_ready_log_value(input: RdContainerReadyLogIn) -> std.json.Value {
+    let log = ca_empty_object()
+    let log = ca_set(log, "durationMs", rd_number_value(input.durationMs))
+    let log = match input.restoreWorkspaceMs {
+        .Some(value) => ca_set(log, "restoreWorkspaceMs", rd_number_value(value)),
+        .None => log,
+    }
+    let log = match input.restoreStateMs {
+        .Some(value) => ca_set(log, "restoreStateMs", rd_number_value(value)),
+        .None => log,
+    }
+    match rd_timings_value(input.proof) {
+        .Some(timings) => ca_set(log, "startTimings", timings),
+        .None => log,
+    }
+}
+
+pub fn readiness_provider_sync_failure_value() -> str {
+    RD_ERROR_PROVIDER_SYNC.clone()
+}
+
+pub fn readiness_provider_setup_failure_value() -> str {
+    RD_ERROR_PROVIDER_SETUP.clone()
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

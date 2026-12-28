@@ -1,0 +1,54 @@
+namespace aboiteau.backend
+
+test "provider egress grant and strict expiration" {
+    assert provider_egress_grant(1, 1, 1)
+    assert !provider_egress_grant(0, 1, 1)
+    assert !provider_egress_grant(1, 0, 1)
+    assert !provider_egress_grant(1, 1, 0)
+    assert provider_egress_active(1.5, 2.0)
+    assert !provider_egress_active(2.0, 2.0)
+}
+
+test "provider egress guard failures and output contract" {
+    let out: [u8; 1024] = [0; 1024]
+    let tiny: [u8; 1] = [0; 1]
+    assert provider_egress_config(mut out) > 0
+    assert provider_egress_config(mut tiny) == -1
+    for i in 1..=13 {
+        let stage = i.to_i32()
+        assert provider_egress_guard(stage, 1.0) == 0
+        let bad = if i == 7 || i == 8 { 1048577.0 } else { 0.0 }
+        let code = provider_egress_guard(stage, bad)
+        assert code == (if i > 7 { stage - 1 } else { stage })
+        assert provider_egress_reply(code, mut out) > 0
+        assert provider_egress_reply(code, mut tiny) == -1
+    }
+    assert provider_egress_guard(7, 1048576.0) == 0
+    assert provider_egress_guard(8, 1048576.0) == 0
+    assert provider_egress_guard(13, 4096.0) == 0
+    assert provider_egress_guard(13, 4097.0) == 12
+    assert provider_egress_guard(15, 0.0) == -2
+    assert provider_egress_reply(0, mut out) == -2
+}
+
+test "provider egress response status stages" {
+    assert !provider_egress_status(1, 199.0)
+    assert provider_egress_status(1, 200.0)
+    assert provider_egress_status(2, 299.0)
+    assert !provider_egress_status(2, 300.0)
+    assert provider_egress_status(3, 204.0)
+    assert provider_egress_status(4, 205.0)
+    assert provider_egress_guard(14, 429.0) == 13
+    assert provider_egress_guard(14, 503.0) == 14
+}
+
+test "provider proxy model and credential boundaries" {
+    assert provider_proxy_model(std.bytes.of_str("A._-0"))
+    assert !provider_proxy_model(std.bytes.of_str("_a"))
+    assert !provider_proxy_model(std.bytes.of_str("a/b"))
+    assert !provider_proxy_model(std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    assert provider_proxy_token(1, 1, 64.0)
+    assert !provider_proxy_token(0, 1, 64.0)
+    assert !provider_proxy_token(1, 0, 64.0)
+    assert !provider_proxy_token(1, 1, 63.0)
+}

@@ -1,0 +1,459 @@
+namespace aboiteau.backend
+
+// Pure workspace-access catalog, URL-resolution and status-body policy from
+// src/workspace-access.ts (repo root; src/conversation/workspace-access.ts is
+// covered by workspace_access.blood).
+//
+// Constants/regex patterns, Slack field-order projection, environment-provider
+// and connection catalog JSON parsing/validation (zod-equivalent trim, URL,
+// duplicate and safe-destination rules), provider prefix/URL workspace-ID
+// resolution, connection/provider lookup, Slack link extraction canonicalization
+// and single-workspace selection, API-key validation, status fetch descriptor,
+// response outcome mapping, and status JSON parse/reviver-redaction/projection
+// shaping/size gate live here. TypeScript retains WebCrypto capability
+// generation, fetch/body-bounded network I/O, TextDecoder, AbortSignal
+// timeouts, Response handling, error swallowing and orchestration.
+//
+// Reused instead of duplicating: workspace_access.blood valid_workspace_access_key,
+// abi.blood read_json/write_text/trim_js/is_js_whitespace/utf16_length/
+// hex_value_any_case/number_as_f64, conversation_admissions.blood ordered
+// JSON/object helpers, slack_forms.blood js_number_to_string and
+// workspace_team_store.blood wts_js_lowercase.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a wrong
+// top-level shape returns -2, a too-small output buffer returns -1):
+//   workspace_access_root_constants {}
+//     -> constants and regex pattern strings
+//   workspace_access_root_slack_environment {}
+//     -> {"fields":[ordered env keys]}
+//   workspace_access_root_providers {raw}
+//     -> validated provider array (errors/duplicates -> [])
+//   workspace_access_root_connections {raw}
+//     -> validated safe connection array (errors/duplicates -> [])
+//   workspace_access_root_resolve {lookup,connections,providers}
+//     -> {kind:"connection",index} | {kind:"provider",index,workspace,label,url} | {kind:"none"}
+//   workspace_access_root_url_from_slack {text,catalog}
+//     -> {"url":string|null}
+//   workspace_access_root_valid_key {key}
+//     -> bool (scalar export)
+//   workspace_access_root_status_plan {connection,key}
+//     -> fetch descriptor {url,method,headers,redirect,timeoutMs,byteLimit}
+//   workspace_access_root_status_response {ok,status}
+//     -> {"kind":"read"|"denied"|"unavailable"}
+//   workspace_access_root_status_body {text,key,projection}
+//     -> {"ok":bool,"data":value}
+
+const WAR_ACTION: str = "connect_workspace"
+pub const WAR_CONNECT_PATH: str = "/connect/workspace"
+const WAR_ACCESS_INTERNAL_PATH: str = "/workspace-access"
+pub const WAR_MIGRATE_PATH: str = "/workspace-access/migrate"
+const WAR_STATUS_AGENT_PATH: str = "/agent/workspace-status"
+const WAR_TURN_ID_PATTERN: str = "^turn_[a-f0-9-]{36}$"
+const WAR_CAPABILITY_PATTERN: str = "^[a-f0-9]{64}$"
+const WAR_ACTOR_ID_PATTERN: str = "^[A-Z][A-Z0-9]{1,63}$"
+const WAR_WORKSPACE_SLUG_PATTERN: str = "^[a-z0-9][a-z0-9_-]{0,63}$"
+const WAR_SAFE_FIELD_PATTERN: str = "^[A-Za-z][A-Za-z0-9_]{0,63}$"
+const WAR_WORKSPACE_ID_PATTERN: str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"
+const WAR_STATUS_TIMEOUT_MS: f64 = 8000.0
+const WAR_STATUS_MAX_BYTES: f64 = 32768.0
+const WAR_PROJECTION_MAX_BYTES: f64 = 2097152.0
+const WAR_PROJECTION_ROWS: u64 = 100
+const WAR_CATALOG_LIMIT: u64 = 32
+const WAR_FIELDS_MIN: u64 = 1
+const WAR_FIELDS_MAX: u64 = 12
+const WAR_LABEL_MAX: u64 = 100
+const WAR_PROVIDER_LABEL_MAX: u64 = 80
+const WAR_URL_MAX: u64 = 512
+const WAR_WORKSPACE_PATH_MAX: u64 = 128
+const WAR_STATUS_PATH_MAX: u64 = 256
+
+@derive(std.Json)
+pub struct WaRootRawIn {
+    raw: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WaRootResolveIn {
+    lookup: str = ""
+    connections: std.json.Value = .Null
+    providers: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WaRootSlackIn {
+    text: str = ""
+    catalog: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WaRootKeyIn {
+    key: str = ""
+}
+
+@derive(std.Json)
+pub struct WaRootStatusPlanIn {
+    connection: std.json.Value = .Null
+    key: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct WaRootStatusResponseIn {
+    ok: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WaRootStatusBodyIn {
+    text: str = ""
+    key: str = ""
+    projection: std.json.Value = .Null
+}
+
+pub struct WarUrl {
+    origin: str
+    pathname: str
+    has_credentials: bool
+    hash_nonempty: bool
+}
+
+pub struct WarHostPort {
+    host: str
+    port: i64
+}
+
+// ---------------------------------------------------------------------------
+// JSON/value helpers
+
+priv fn war_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn war_num(value: f64) -> std.json.Value {
+    if std.f64.is_finite(value) {
+        .Number { value: std.json.Number { text: js_number_to_string(value) } }
+    } else {
+        .Null
+    }
+}
+
+/// Last property with this key, matching JSON.parse duplicate-key last-wins.
+priv fn war_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = n
+            while i > 0 {
+                i -= 1
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
+priv fn war_str_field(value: std.json.Value, key: str) -> Option<str> {
+    match war_field(value, key) {
+        .Some(.Str { value: text }) => .Some(text),
+        _ => .None
+    }
+}
+
+priv fn war_list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .List { items: out }
+}
+
+priv fn war_list_field(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let found = match war_field(value, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match found {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+priv fn war_codepoint_length(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+priv fn war_is_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn war_ascii_lower(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_scalar((b - 'A' + 'a').to_u32())
+        } else {
+            out.push_scalar(b.to_u32())
+        }
+    }
+    out
+}
+
+/// JavaScript trim() followed by URL-validator tab/newline removal.
+priv fn war_url_trimmed(raw: str) -> str {
+    let trimmed = trim_js(raw)
+    let out: str = ""
+    let segment_start: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 9 || b == 10 || b == 13 {
+            out.push(trimmed[segment_start..i])
+            segment_start = i + 1
+        }
+    }
+    if segment_start < trimmed.len() { out.push(trimmed[segment_start..trimmed.len()]) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Regex-equivalent validators
+
+priv fn war_valid_workspace_slug(text: str) -> bool {
+    if text.len() < 1 || text.len() > 64 { return false }
+    let first = text.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn war_valid_safe_field(text: str) -> bool {
+    if text.len() < 1 || text.len() > 64 { return false }
+    let first = text.byte(0)
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn war_valid_workspace_id(text: str) -> bool {
+    if text.len() < 1 || text.len() > 100 { return false }
+    let first = text.byte(0)
+    let first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn war_provider_path_char(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// ^\/(?:[A-Za-z0-9_-]+\/)+$
+priv fn war_valid_provider_path(text: str) -> bool {
+    if text.len() < 3 { return false }
+    if text.byte(0) != '/' || text.byte(text.len() - 1) != '/' { return false }
+    let segment: u64 = 0
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if c == '/' {
+            if segment == 0 { return false }
+            segment = 0
+        } else if war_provider_path_char(c) {
+            segment += 1
+        } else {
+            return false
+        }
+    }
+    segment == 0
+}
+
+priv fn war_find_literal(text: str, start: u64, needle: str) -> i64 {
+    if needle.len() == 0 || start >= text.len() || start + needle.len() > text.len() { return -1 }
+    let last = text.len() - needle.len()
+    let i: u64 = start
+    while i <= last {
+        let matches: bool = for j in 0..needle.len() {
+            if text.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matches { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// ^\/(?:[A-Za-z0-9_-]+\/)*\{workspace\}(?:\/[A-Za-z0-9_-]+)*$
+priv fn war_valid_status_path(text: str) -> bool {
+    if text.len() < 12 || text.byte(0) != '/' { return false }
+    let at = war_find_literal(text, 1, "{workspace}")
+    if at < 0 { return false }
+    let at_u = at.to_u64()
+    if at_u > 1 {
+        if text.byte(at_u - 1) != '/' { return false }
+        let segment: u64 = 0
+        for i in 1..at_u {
+            let c = text.byte(i)
+            if c == '/' {
+                if segment == 0 { return false }
+                segment = 0
+            } else if war_provider_path_char(c) {
+                segment += 1
+            } else {
+                return false
+            }
+        }
+        if segment != 0 { return false }
+    }
+    let suffix_start = at_u + 11
+    if suffix_start >= text.len() { return true }
+    if text.byte(suffix_start) != '/' { return false }
+    let segment: u64 = 0
+    for i in (suffix_start + 1)..text.len() {
+        let c = text.byte(i)
+        if c == '/' {
+            if segment == 0 { return false }
+            segment = 0
+        } else if war_provider_path_char(c) {
+            segment += 1
+        } else {
+            return false
+        }
+    }
+    segment > 0
+}
+
+// ---------------------------------------------------------------------------
+// URL parser (WHATWG https subset used by workspace-access policy)
+
+priv fn war_url_preprocess(input: str) -> str {
+    let len = input.len()
+    let start: u64 = 0
+    while start < len && input.byte(start) <= 0x20 { start += 1 }
+    let end: u64 = len
+    while end > start && input.byte(end - 1) <= 0x20 { end -= 1 }
+    let out: str = ""
+    let segment_start = start
+    let i = start
+    while i < end {
+        let b = input.byte(i)
+        if b == 9 || b == 10 || b == 13 {
+            out.push(input[segment_start..i])
+            segment_start = i + 1
+        }
+        i += 1
+    }
+    if segment_start < end { out.push(input[segment_start..end]) }
+    out
+}
+
+priv fn war_split_preserve(text: str, separator: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == separator {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+priv fn war_punycode_adapt(delta: u64, numpoints: u64, first: bool) -> u64 {
+    let d0 = if first { delta / 700 } else { delta / 2 }
+    let d1 = d0 + d0 / numpoints
+    let k: u64 = 0
+    let d = d1
+    while d > 455 {
+        d /= 35
+        k += 36
+    }
+    k + (36 * d) / (d + 38)
+}
+
+priv fn war_punycode_digit(d: u64) -> u8 {
+    if d < 26 { (97 + d).to_u8() } else { (22 + d).to_u8() }
+}
+
+priv fn war_punycode_digit_value(b: u8) -> Option<u64> {
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a').to_u64()) }
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u64()) }
+    if b >= '0' && b <= '9' { return .Some(26 + (b - '0').to_u64()) }
+    .None
+}
+
+priv fn war_punycode_encode(label: str) -> Option<str> {
+    let cps: Vec<std.text.Char> = []
+    for c in label.chars() { cps.push(c) }
+    let total = cps.len()
+    let out: str = ""
+    let basic: u64 = 0
+    for i in 0..total {
+        if cps[i] < 0x80u32 {
+            out.push_scalar(cps[i])
+            basic += 1
+        }
+    }
+    let h: u64 = basic
+    if basic > 0 && h < total { out.push("-") }
+    let n: u64 = 0x80
+    let delta: u64 = 0
+    let bias: u64 = 72
+    while h < total {
+        let found: bool = false
+        let m: std.text.Char = cps[0]
+        for i in 0..total {
+            let cp = cps[i]
+            if cp.to_u64() >= n {
+                if !found || cp < m {
+                    m = cp
+                    found = true
+                }
+            }
+        }
+        if !found { return .None }
+        delta += (m.to_u64() - n) * (h + 1)
+        n = m.to_u64()
+        for i in 0..total {
+            let cp = cps[i].to_u64()
+            if cp < n {
+                delta += 1
+            } else if cp == n {
+                let q: u64 = delta
+                let k: u64 = 36
+                loop {
+                    let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+                    if q < t { break }
+                    out.push_scalar(war_punycode_digit(t + ((q - t) % (36 - t))).to_u32())
+                    q = (q - t) / (36 - t)
+                    k += 36
+                }
+                out.push_scalar(war_punycode_digit(q).to_u32())
+                bias = war_punycode_adapt(delta, h + 1, h == basic)
+                delta = 0
+                h += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+    .Some(out)
+}

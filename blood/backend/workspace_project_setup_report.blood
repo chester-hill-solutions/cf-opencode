@@ -1,0 +1,676 @@
+namespace aboiteau.backend
+
+// Pure decision logic of src/workspace-project-setup-report.ts.
+//
+// Every ABI export receives one UTF-8 JSON document and writes one JSON result
+// envelope into the caller's output buffer:
+//     success: {"ok":true,"error":"","value":<value>}
+//     failure: {"ok":false,"error":"<exact TypeScript error message>","value":null}
+// Malformed UTF-8 or JSON returns -2. A too-small output buffer returns -1.
+// Scalar predicates return 1/0 (or -2 for malformed UTF-8/JSON).
+//
+// Hashing stays in TypeScript (node:crypto createHash):
+//   * parse_workspace_project_setup_approval returns the parsed approval in
+//     canonical key order; TypeScript hashes JSON.stringify(value).
+//   * parse_workspace_project_setup_work_receipt returns the parsed receipt.
+//   * parse_workspace_project_setup_report accepts either a raw report or
+//     {"report": <report>, "approvalSHA256": "<digest computed by TS>"}.
+//     The wrapper form also checks the digest equality; the raw form leaves
+//     that single comparison to TypeScript (same error message either way).
+//   * workspace_project_setup_inventory returns
+//     {"count":n,"rows":[{"name":..,"version":..}, ...]} sorted by name;
+//     TypeScript hashes JSON.stringify(rows) to complete the
+//     {count, sha256} result.
+//   * workspace_project_setup_approval_sha256_input and
+//     workspace_project_setup_report_sha256_input return the canonical JSON
+//     text as a JSON string value for TypeScript to hash.
+
+pub const WORKSPACE_PROJECT_SETUP_INTENTS_SEGMENT: str = "checks/project-setup"
+pub const WORKSPACE_PROJECT_SETUP_REPORTS_SEGMENT: str = "project-setup-receipts"
+pub const WORKSPACE_PROJECT_SETUP_INTENT_PATH: str = "/workspace/checks/project-setup"
+pub const WORKSPACE_PROJECT_SETUP_REPORT_ACTOR_PATH: str = "/workspace/check-collector/project-setup-receipts"
+pub const WORKSPACE_PROJECT_SETUP_REPORT_MAX_BYTES: u64 = 16384
+pub const WORKSPACE_PROJECT_SETUP_TIMEOUT_MS: f64 = 120000.0
+pub const WORKSPACE_PROJECT_SETUP_SOURCE_MARKER: str = "aboiteau-project-setup-v1"
+pub const WORKSPACE_PROJECT_SETUP_MAX_PACKAGES: f64 = 256.0
+pub const WORKSPACE_PROJECT_SETUP_MAX_CACHE_BYTES: f64 = 402653184.0
+pub const WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR: str = "Invalid Work project setup evidence."
+pub const WORKSPACE_PROJECT_SETUP_PROFILE_ERROR: str = "Committed project setup profile or dependency graph is unsupported."
+
+struct WprInventory {
+    count: f64
+    sha256: str
+}
+
+struct WprRow {
+    name: str
+    version: str
+}
+
+struct WprInputs {
+    manifestOID: str
+    lockfileOID: str
+}
+
+struct WprSource {
+    repository: str
+    commit: str
+    tree: str
+    manifestSHA256: str
+    lockfileSHA256: str
+}
+
+struct WprChecker {
+    imageID: str
+    platform: str
+    bunVersion: str
+}
+
+struct WprCache {
+    sha256: str
+    bytes: f64
+}
+
+struct WprProfile {
+    schemaVersion: f64
+    source: WprSource
+    checker: WprChecker
+    registry: str
+    cache: WprCache
+}
+
+struct WprApproval {
+    schemaVersion: f64
+    profile: WprProfile
+    inputs: WprInputs
+    inventory: WprInventory
+}
+
+struct WprFreshness {
+    before: str
+    after: str
+}
+
+struct WprReceipt {
+    requestID: str
+    approvalSHA256: str
+    binding: WorkspaceRepositoryBindingOut
+    commitOID: str
+    treeOID: str
+    sourceSHA256: str
+    startedAt: f64
+    finishedAt: f64
+    outcome: str
+    exitCode: Option<f64>
+    cleanupConfirmed: bool
+    freshness: WprFreshness
+    inventory: Option<WprInventory>
+}
+
+struct WprReport {
+    schemaVersion: f64
+    collectorID: str
+    approval: WprApproval
+    receipt: WprReceipt
+}
+
+struct WprHead {
+    commit: str
+    tree: str
+}
+
+struct WprInventoryResult {
+    ok: bool
+    error: str
+    value: Option<WprInventory>
+}
+
+struct WprRowsResult {
+    ok: bool
+    error: str
+    count: f64
+    rows: Vec<WprRow>
+}
+
+struct WprApprovalResult {
+    ok: bool
+    error: str
+    value: Option<WprApproval>
+}
+
+struct WprReceiptResult {
+    ok: bool
+    error: str
+    value: Option<WprReceipt>
+}
+
+struct WprReportResult {
+    ok: bool
+    error: str
+    value: Option<WprReport>
+}
+
+// ---------------------------------------------------------------------------
+// Error envelopes and result constructors
+
+priv fn wpr_inventory_failure(message: str) -> WprInventoryResult {
+    WprInventoryResult { ok: false, error: message.clone(), value: .None }
+}
+
+priv fn wpr_approval_failure(message: str) -> WprApprovalResult {
+    WprApprovalResult { ok: false, error: message.clone(), value: .None }
+}
+
+priv fn wpr_receipt_failure(message: str) -> WprReceiptResult {
+    WprReceiptResult { ok: false, error: message.clone(), value: .None }
+}
+
+priv fn wpr_report_failure(message: str) -> WprReportResult {
+    WprReportResult { ok: false, error: message.clone(), value: .None }
+}
+
+pub fn workspace_project_setup_success_json(value_json: str) -> str {
+    "{\"ok\":true,\"error\":\"\",\"value\":${value_json}}"
+}
+
+pub fn workspace_project_setup_failure_json(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)},\"value\":null}"
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding (exact key order of the TypeScript object literals)
+
+pub fn workspace_project_setup_row_json(row: WprRow) -> str {
+    let text: str = "{\"name\":"
+    text.push(std.json.encode<str>(row.name.clone()))
+    text.push(",\"version\":")
+    text.push(std.json.encode<str>(row.version.clone()))
+    text.push("}")
+    text
+}
+
+pub fn workspace_project_setup_rows_json(rows: Vec<WprRow>) -> str {
+    let text: str = "["
+    for i in 0..rows.len() {
+        if i > 0 { text.push(",") }
+        text.push(workspace_project_setup_row_json(rows[i]))
+    }
+    text.push("]")
+    text
+}
+
+pub fn workspace_project_setup_inventory_json(value: WprInventory) -> str {
+    let text: str = "{\"count\":"
+    text.push(format_number(value.count))
+    text.push(",\"sha256\":")
+    text.push(std.json.encode<str>(value.sha256.clone()))
+    text.push("}")
+    text
+}
+
+priv fn wpr_source_json(source: WprSource) -> str {
+    let text: str = "{\"repository\":"
+    text.push(std.json.encode<str>(source.repository.clone()))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(source.commit.clone()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(source.tree.clone()))
+    text.push(",\"manifestSHA256\":")
+    text.push(std.json.encode<str>(source.manifestSHA256.clone()))
+    text.push(",\"lockfileSHA256\":")
+    text.push(std.json.encode<str>(source.lockfileSHA256.clone()))
+    text.push("}")
+    text
+}
+
+priv fn wpr_checker_json(checker: WprChecker) -> str {
+    let text: str = "{\"imageID\":"
+    text.push(std.json.encode<str>(checker.imageID.clone()))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(checker.platform.clone()))
+    text.push(",\"bunVersion\":")
+    text.push(std.json.encode<str>(checker.bunVersion.clone()))
+    text.push("}")
+    text
+}
+
+priv fn wpr_cache_json(cache: WprCache) -> str {
+    let text: str = "{\"sha256\":"
+    text.push(std.json.encode<str>(cache.sha256.clone()))
+    text.push(",\"bytes\":")
+    text.push(format_number(cache.bytes))
+    text.push("}")
+    text
+}
+
+priv fn wpr_profile_json(profile: WprProfile) -> str {
+    let text: str = "{\"schemaVersion\":"
+    text.push(format_number(profile.schemaVersion))
+    text.push(",\"source\":")
+    text.push(wpr_source_json(profile.source))
+    text.push(",\"checker\":")
+    text.push(wpr_checker_json(profile.checker))
+    text.push(",\"registry\":")
+    text.push(std.json.encode<str>(profile.registry.clone()))
+    text.push(",\"cache\":")
+    text.push(wpr_cache_json(profile.cache))
+    text.push("}")
+    text
+}
+
+priv fn wpr_inputs_json(inputs: WprInputs) -> str {
+    let text: str = "{\"manifestOID\":"
+    text.push(std.json.encode<str>(inputs.manifestOID.clone()))
+    text.push(",\"lockfileOID\":")
+    text.push(std.json.encode<str>(inputs.lockfileOID.clone()))
+    text.push("}")
+    text
+}
+
+pub fn workspace_project_setup_approval_json(value: WprApproval) -> str {
+    let text: str = "{\"schemaVersion\":"
+    text.push(format_number(value.schemaVersion))
+    text.push(",\"profile\":")
+    text.push(wpr_profile_json(value.profile))
+    text.push(",\"inputs\":")
+    text.push(wpr_inputs_json(value.inputs))
+    text.push(",\"inventory\":")
+    text.push(workspace_project_setup_inventory_json(value.inventory))
+    text.push("}")
+    text
+}
+
+priv fn wpr_freshness_json(freshness: WprFreshness) -> str {
+    let text: str = "{\"before\":"
+    text.push(std.json.encode<str>(freshness.before.clone()))
+    text.push(",\"after\":")
+    text.push(std.json.encode<str>(freshness.after.clone()))
+    text.push("}")
+    text
+}
+
+priv fn wpr_optional_number_json(value: Option<f64>) -> str {
+    match value {
+        .Some(number) => format_number(number),
+        .None => "null",
+    }
+}
+
+priv fn wpr_receipt_json(receipt: WprReceipt) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(receipt.requestID.clone()))
+    text.push(",\"approvalSHA256\":")
+    text.push(std.json.encode<str>(receipt.approvalSHA256.clone()))
+    text.push(",\"binding\":")
+    text.push(workspace_repository_binding_json(receipt.binding))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(receipt.commitOID.clone()))
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(receipt.treeOID.clone()))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(receipt.sourceSHA256.clone()))
+    text.push(",\"startedAt\":")
+    text.push(format_number(receipt.startedAt))
+    text.push(",\"finishedAt\":")
+    text.push(format_number(receipt.finishedAt))
+    text.push(",\"outcome\":")
+    text.push(std.json.encode<str>(receipt.outcome.clone()))
+    text.push(",\"exitCode\":")
+    text.push(wpr_optional_number_json(receipt.exitCode))
+    text.push(",\"cleanupConfirmed\":")
+    text.push(if receipt.cleanupConfirmed { "true" } else { "false" })
+    text.push(",\"freshness\":")
+    text.push(wpr_freshness_json(receipt.freshness))
+    text.push(",\"inventory\":")
+    match receipt.inventory {
+        .Some(value) => text.push(workspace_project_setup_inventory_json(value)),
+        .None => text.push("null"),
+    }
+    text.push("}")
+    text
+}
+
+pub fn workspace_project_setup_report_json(value: WprReport) -> str {
+    let text: str = "{\"schemaVersion\":"
+    text.push(format_number(value.schemaVersion))
+    text.push(",\"collectorID\":")
+    text.push(std.json.encode<str>(value.collectorID.clone()))
+    text.push(",\"approval\":")
+    text.push(workspace_project_setup_approval_json(value.approval))
+    text.push(",\"receipt\":")
+    text.push(wpr_receipt_json(value.receipt))
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Pattern helpers
+
+priv fn wpr_safe_registry(text: str) -> bool {
+    if text == "https://registry.npmjs.org" { return true }
+    workspace_loopback(text, false)
+}
+
+priv fn wpr_repo_segment_text(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let ok: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn wpr_normalized_pathname(raw: str) -> str {
+    let path: str = raw.replace("\\", "/")
+    if path.len() == 0u64 || path.byte(0) != '/' { path = "/${path}" }
+    let parts = path.split("/")
+    let segments: Vec<str> = []
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        if part == "." {
+            if i + 1u64 == parts.len() { segments.push("") }
+            continue
+        }
+        if part == ".." {
+            if segments.len() > 0u64 {
+                match segments.try_pop() {
+                    .Some(_) => {},
+                    .None => {}
+                }
+            }
+            if i + 1u64 == parts.len() { segments.push("") }
+            continue
+        }
+        segments.push(part)
+    }
+    let text: str = "/"
+    for i in 0..segments.len() {
+        if i > 0 { text.push("/") }
+        text.push(segments[i])
+    }
+    text
+}
+
+priv fn wpr_safe_repository(text: str) -> bool {
+    let colon: i64 = -1
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == ':' {
+            colon = i.to_i64()
+            break
+        }
+        let ok: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    if colon < 0 { return false }
+    let scheme_end: u64 = colon.to_u64()
+    let scheme: str = text[0..scheme_end].clone()
+    if std.text.ascii_lower_str(scheme) != "https" { return false }
+    let at: u64 = scheme_end + 1u64
+    while at < text.len() && (text.byte(at) == '/' || text.byte(at) == '\\') { at += 1u64 }
+    let authority_start: u64 = at
+    while at < text.len() {
+        let c: u8 = text.byte(at)
+        if c == '/' || c == '\\' || c == '?' || c == '#' { break }
+        at += 1u64
+    }
+    if at == authority_start { return false }
+    let authority: str = text[authority_start..at].clone()
+    let host_start: u64 = 0
+    let at_sign: i64 = -1
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' { at_sign = i.to_i64() }
+    }
+    if at_sign >= 0 {
+        if at_sign != 0 { return false }
+        host_start = 1u64
+    }
+    let host_end: u64 = authority.len()
+    let port_start: i64 = -1
+    for i in host_start..authority.len() {
+        if authority.byte(i) == ':' {
+            host_end = i
+            port_start = i.to_i64()
+            break
+        }
+    }
+    if host_end <= host_start { return false }
+    let host: str = authority[host_start..host_end].clone()
+    if std.text.ascii_lower_str(host) != "github.com" { return false }
+    if port_start >= 0 {
+        let start: u64 = port_start.to_u64() + 1u64
+        if start < authority.len() {
+            let port: i64 = 0
+            for i in start..authority.len() {
+                let c: u8 = authority.byte(i)
+                if c < '0' || c > '9' { return false }
+                port = port * 10 + (c - '0').to_i64()
+                if port > 65535 { return false }
+            }
+        }
+    }
+    let rest: str = if at < text.len() { text[at..].clone() } else { "" }
+    let path_end: u64 = 0
+    while path_end < rest.len() {
+        let c: u8 = rest.byte(path_end)
+        if c == '?' || c == '#' { break }
+        path_end += 1u64
+    }
+    let raw_path: str = rest[0..path_end].clone()
+    let suffix: str = if path_end < rest.len() { rest[path_end..].clone() } else { "" }
+    if suffix.len() > 0u64 {
+        if suffix.byte(0) == '?' {
+            let hash_at: u64 = suffix.len()
+            for i in 1..suffix.len() {
+                if suffix.byte(i) == '#' {
+                    hash_at = i
+                    break
+                }
+            }
+            if hash_at > 1u64 { return false }
+            if hash_at < suffix.len() && suffix.len() - hash_at > 1u64 { return false }
+        } else if suffix.len() > 1u64 {
+            return false
+        }
+    }
+    let path: str = wpr_normalized_pathname(raw_path)
+    let parts = path.split("/")
+    if parts.len() != 3 { return false }
+    wpr_repo_segment_text(parts[1]) && wpr_repo_segment_text(parts[2])
+}
+
+// ---------------------------------------------------------------------------
+// Profile parsing (parseWorkspaceProjectSetupProfile)
+
+priv fn wpr_field_string(root: std.json.Cursor, key: str) -> Option<str> {
+    let value = match cursor_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    workspace_check_string_value(value)
+}
+
+priv fn wpr_field_number(root: std.json.Cursor, key: str) -> Option<f64> {
+    let value = match cursor_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    cursor_as_number(value)
+}
+
+priv fn wpr_field_present(root: std.json.Cursor, key: str) -> bool {
+    match cursor_field(root, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn wpr_parse_source(root: std.json.Cursor) -> Option<WprSource> {
+    let names: [str; 5] = ["repository", "commit", "tree", "manifestSHA256", "lockfileSHA256"]
+    if !workspace_check_has_exact_fields(root, names, []) { return .None }
+    let repository = match wpr_field_string(root, "repository") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !wpr_safe_repository(repository) { return .None }
+    let commit = match wpr_field_string(root, "commit") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_check_oid_text(commit) { return .None }
+    let tree = match wpr_field_string(root, "tree") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_check_oid_text(tree) { return .None }
+    if commit.len() != tree.len() { return .None }
+    let manifest = match wpr_field_string(root, "manifestSHA256") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_check_digest_text(manifest) { return .None }
+    let lockfile = match wpr_field_string(root, "lockfileSHA256") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_check_digest_text(lockfile) { return .None }
+    .Some(WprSource {
+        repository,
+        commit,
+        tree,
+        manifestSHA256: manifest,
+        lockfileSHA256: lockfile,
+    })
+}
+
+priv fn wpr_parse_checker(root: std.json.Cursor) -> Option<WprChecker> {
+    let names: [str; 3] = ["imageID", "platform", "bunVersion"]
+    if !workspace_check_has_exact_fields(root, names, []) { return .None }
+    let image = match wpr_field_string(root, "imageID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_check_image_text(image) { return .None }
+    let platform = match wpr_field_string(root, "platform") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if platform != "linux/amd64" { return .None }
+    let bun = match wpr_field_string(root, "bunVersion") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if bun != "1.4.5" { return .None }
+    .Some(WprChecker { imageID: image, platform, bunVersion: bun })
+}
+
+priv fn wpr_parse_cache(root: std.json.Cursor) -> Option<WprCache> {
+    let names: [str; 2] = ["sha256", "bytes"]
+    if !workspace_check_has_exact_fields(root, names, []) { return .None }
+    let sha = match wpr_field_string(root, "sha256") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_check_digest_text(sha) { return .None }
+    let bytes_cursor = match cursor_field(root, "bytes") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let bytes = match cursor_safe_integer(bytes_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if bytes < 1.0 || bytes > WORKSPACE_PROJECT_SETUP_MAX_CACHE_BYTES { return .None }
+    .Some(WprCache { sha256: sha, bytes })
+}
+
+priv fn wpr_parse_profile(root: std.json.Cursor) -> Option<WprProfile> {
+    let names: [str; 5] = ["schemaVersion", "source", "checker", "registry", "cache"]
+    if !workspace_check_has_exact_fields(root, names, []) { return .None }
+    let schema = match wpr_field_number(root, "schemaVersion") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if schema != 1.0 { return .None }
+    let registry = match wpr_field_string(root, "registry") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !wpr_safe_registry(registry) { return .None }
+    let source_cursor = match cursor_field(root, "source") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let source = match wpr_parse_source(source_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let checker_cursor = match cursor_field(root, "checker") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let checker = match wpr_parse_checker(checker_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let cache_cursor = match cursor_field(root, "cache") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let cache = match wpr_parse_cache(cache_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(WprProfile {
+        schemaVersion: 1.0,
+        source,
+        checker,
+        registry,
+        cache,
+    })
+}
+
+/// Public wrappers so workspace_project_setup.blood reuses profile validation/projection.
+pub fn workspace_project_setup_parse_profile_cursor(root: std.json.Cursor) -> Option<WprProfile> {
+    wpr_parse_profile(root)
+}
+
+pub fn workspace_project_setup_profile_json(value: WprProfile) -> str {
+    wpr_profile_json(value)
+}
+
+pub fn workspace_project_setup_registry_valid(text: str) -> bool {
+    wpr_safe_registry(text)
+}
+
+// ---------------------------------------------------------------------------
+// Inventory parsing (inventory helper + workspaceProjectSetupInventory)
+
+pub fn workspace_project_setup_parse_inventory(root: std.json.Cursor) -> WprInventoryResult {
+    let names: [str; 2] = ["count", "sha256"]
+    if !workspace_check_has_exact_fields(root, names, []) {
+        return wpr_inventory_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let count_cursor = match cursor_field(root, "count") {
+        .Some(v) => v,
+        .None => { return wpr_inventory_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let count = match workspace_check_integer_value(count_cursor, WORKSPACE_PROJECT_SETUP_MAX_PACKAGES) {
+        .Some(v) => v,
+        .None => { return wpr_inventory_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if count == 0.0 {
+        return wpr_inventory_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+    }
+    let sha = match wpr_field_string(root, "sha256") {
+        .Some(v) => v,
+        .None => { return wpr_inventory_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_digest_text(sha) {
+        return wpr_inventory_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    WprInventoryResult { ok: true, error: "", value: .Some(WprInventory { count, sha256: sha }) }
+}

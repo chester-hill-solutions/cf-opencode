@@ -1,0 +1,192 @@
+namespace aboiteau.backend
+
+priv fn nws_test_out(kind: str, input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let n = if kind == "intent" { native_writer_intent_sha256_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "validate" { native_writer_validate_proof_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "usage" { native_writer_usage_sample_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "inspect_setup" { native_writer_inspect_setup_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "inspect_result" { native_writer_inspect_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "settle_setup" { native_writer_settle_setup_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "published" { native_writer_published_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "discarded" { native_writer_discarded_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn nws_test_request() -> str {
+    "{\"requestID\":\"00000000-0000-4000-8000-000000000001\",\"expectedBindingID\":\"00000000-0000-4000-8000-000000000002\",\"commitOID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"imageID\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"timeoutMs\":5000,\"argv\":[\"bun\",\"test\"]}"
+}
+
+priv fn nws_test_job(paths: str) -> str {
+    "{\"requestID\":\"00000000-0000-4000-8000-000000000001\",\"inputRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevision\":\"22222222-2222-4222-8222-222222222222\",\"paths\":${paths},\"owner\":{\"turnID\":\"turn_1\",\"sessionID\":\"ses_1\",\"operationID\":\"op_1\",\"revisionID\":\"11111111-1111-4111-8111-111111111111\"},\"binding\":{\"schemaVersion\":1,\"bindingID\":\"00000000-0000-4000-8000-000000000002\",\"repository\":\"https://github.com/example/writer\",\"baseBranch\":\"main\",\"workingBranch\":\"work/writer\",\"status\":\"bound\",\"baseCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"request\":${nws_test_request()},\"treeOID\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"snapshotSHA256\":\"3333333333333333333333333333333333333333333333333333333333333333\"}"
+}
+
+priv fn nws_test_stop() -> str {
+    "{\"jobID\":\"00000000-0000-4000-8000-000000000001\",\"expectedRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevisionID\":\"22222222-2222-4222-8222-222222222222\",\"fence\":1,\"verified\":true,\"vmStarted\":true,\"qemuStopped\":true,\"cleanupConfirmed\":true,\"identitySHA256\":\"4444444444444444444444444444444444444444444444444444444444444444\"}"
+}
+
+priv fn nws_test_stop_with(cleanup: bool) -> str {
+    let cleanup_text: str = if cleanup { "true" } else { "false" }
+    "{\"jobID\":\"00000000-0000-4000-8000-000000000001\",\"expectedRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevisionID\":\"22222222-2222-4222-8222-222222222222\",\"fence\":1,\"verified\":true,\"vmStarted\":true,\"qemuStopped\":true,\"cleanupConfirmed\":${cleanup_text},\"identitySHA256\":\"4444444444444444444444444444444444444444444444444444444444444444\"}"
+}
+
+priv fn nws_test_publication(intent: str, edits: str) -> str {
+    "{\"jobID\":\"00000000-0000-4000-8000-000000000001\",\"expectedRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevisionID\":\"22222222-2222-4222-8222-222222222222\",\"fence\":1,\"intentSHA256\":${std.json.encode<str>(intent)},\"edits\":${edits},\"verifiedStopEvidence\":${nws_test_stop()}}"
+}
+
+priv fn nws_test_publication_with_stop(intent: str, edits: str, stop: str) -> str {
+    "{\"jobID\":\"00000000-0000-4000-8000-000000000001\",\"expectedRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevisionID\":\"22222222-2222-4222-8222-222222222222\",\"fence\":1,\"intentSHA256\":${std.json.encode<str>(intent)},\"edits\":${edits},\"verifiedStopEvidence\":${stop}}"
+}
+
+priv fn nws_test_facts_plain() -> str {
+    "{\"identity\":{\"imageID\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"identityHash\":\"2222222222222222222222222222222222222222222222222222222222222222\"},\"inputTree\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"snapshotSHA256\":\"3333333333333333333333333333333333333333333333333333333333333333\"}"
+}
+
+priv fn nws_test_facts_append(started: str, stopped: str) -> str {
+    let plain = nws_test_facts_plain()
+    let body = plain[0..plain.len() - 1]
+    "${body},\"startedAt\":${started},\"stoppedAt\":${stopped}}"
+}
+
+priv fn nws_test_facts_start_only(started: str) -> str {
+    let plain = nws_test_facts_plain()
+    let body = plain[0..plain.len() - 1]
+    "${body},\"startedAt\":${started}}"
+}
+
+priv fn nws_test_wrapped(facts: str, publication: str) -> str {
+    "{\"facts\":${facts},\"publication\":${publication}}"
+}
+
+priv fn nws_test_bare(facts: str, publication: str) -> str {
+    let body = facts[0..facts.len() - 1]
+    "${body},\"publication\":${publication}}"
+}
+
+priv fn nws_test_failure_row(with_edits: bool) -> str {
+    let base = "{\"jobID\":\"00000000-0000-4000-8000-000000000001\",\"expectedRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevisionID\":\"22222222-2222-4222-8222-222222222222\",\"fence\":1,\"intentSHA256\":\"4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112\",\"verifiedStopEvidence\":${nws_test_stop()}"
+    if with_edits { "${base},\"edits\":null,\"outcome\":\"failed\"}" } else { "${base},\"outcome\":\"failed\"}" }
+}
+
+priv fn nws_test_failed_proof(with_edits: bool) -> str {
+    "{\"facts\":${nws_test_facts_plain()},\"failure\":${nws_test_failure_row(with_edits)}}"
+}
+
+priv fn nws_test_input(job: str, proof: str) -> str {
+    "{\"job\":${job},\"proof\":${proof}}"
+}
+
+priv fn nws_test_validate(job: str, proof: str) -> str {
+    nws_test_out("validate", nws_test_input(job, proof))
+}
+
+priv fn nws_test_usage(job: str, proof: str, expected: str) -> str {
+    "{\"job\":${job},\"proof\":${proof},\"expectedMachineIdentitySHA256\":\"${expected}\"}"
+}
+
+priv fn nws_test_settle(job: str, proof: str, decision: str) -> str {
+    nws_test_out("settle_setup", "{\"job\":${job},\"proof\":${proof},\"decision\":${std.json.encode<str>(decision)}}")
+}
+
+priv fn nws_test_inspect_result(job: str, passed: bool, decision: str, receipt: str, digest: str) -> str {
+    let passed_text: str = if passed { "true" } else { "false" }
+    nws_test_out("inspect_result", "{\"job\":${job},\"passed\":${passed_text},\"decision\":${std.json.encode<str>(decision)},\"receipt\":${receipt},\"digest\":${std.json.encode<str>(digest)}}")
+}
+
+test "native_writer_intent hashes the canonical parsed request record" {
+    let input = "{\"expectedRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevisionID\":\"22222222-2222-4222-8222-222222222222\",\"request\":${nws_test_request()},\"machine\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"snapshotSHA256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"allowedPaths\":[\"logo.bin\"]}"
+    assert nws_test_out("intent", input) == "{\"ok\":true,\"value\":\"4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112\"}"
+    let invalid = "{\"expectedRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevisionID\":\"22222222-2222-4222-8222-222222222222\",\"request\":{\"requestID\":\"00000000-0000-4000-8000-000000000001\",\"extra\":true},\"machine\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"snapshotSHA256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"allowedPaths\":[\"logo.bin\"]}"
+    assert nws_test_out("intent", invalid) == "{\"ok\":false}"
+}
+
+test "native_writer_settlement validates proofs and edits" {
+    let job = nws_test_job("[\"logo.bin\"]")
+    let publication = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"data\":[0,255],\"executable\":false}]")
+    let facts = nws_test_facts_plain()
+    let proof = nws_test_wrapped(facts, publication)
+    assert nws_test_validate(job, proof) == "{\"ok\":true,\"outcome\":\"passed\"}"
+    let legacy = nws_test_wrapped(facts, publication)
+    assert nws_test_validate(job, legacy) == "{\"ok\":true,\"outcome\":\"passed\"}"
+    assert nws_test_validate(job, nws_test_bare(facts, publication)) == "{\"ok\":true,\"outcome\":\"passed\"}"
+    assert nws_test_validate(nws_test_job("[\"logo.bin\",\"secrets.bin\"]"), proof) == "{\"ok\":false,\"error\":\"Native writer stop proof does not match its reservation\"}"
+    let outside = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"secrets.bin\",\"data\":[0],\"executable\":false}]")
+    assert nws_test_validate(job, nws_test_wrapped(facts, outside)) == "{\"ok\":false,\"error\":\"Native change is outside the workspace grant\"}"
+    let bad_stop = nws_test_publication_with_stop("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"data\":[0],\"executable\":false}]", nws_test_stop_with(false))
+    assert nws_test_validate(job, nws_test_wrapped(facts, bad_stop)) == "{\"ok\":false,\"error\":\"Native writer stop proof does not match its reservation\"}"
+    let wrong_job = "{\"requestID\":\"00000000-0000-4000-8000-000000000001\",\"inputRevision\":\"11111111-1111-4111-8111-111111111111\",\"candidateRevision\":\"22222222-2222-4222-8222-222222222222\",\"paths\":[\"logo.bin\"],\"owner\":{\"turnID\":\"turn_1\",\"sessionID\":\"ses_1\",\"operationID\":\"op_1\",\"revisionID\":\"11111111-1111-4111-8111-111111111111\"},\"binding\":{\"schemaVersion\":1,\"bindingID\":\"00000000-0000-4000-8000-000000000002\",\"repository\":\"https://github.com/example/writer\",\"baseBranch\":\"main\",\"workingBranch\":\"work/writer\",\"status\":\"bound\",\"baseCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"request\":{\"requestID\":\"00000000-0000-4000-8000-000000000001\",\"expectedBindingID\":\"00000000-0000-4000-8000-000000000002\",\"commitOID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"imageID\":\"sha256:6666666666666666666666666666666666666666666666666666666666666666\",\"timeoutMs\":5000,\"argv\":[\"bun\",\"test\"]},\"treeOID\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"snapshotSHA256\":\"3333333333333333333333333333333333333333333333333333333333333333\"}"
+    assert nws_test_validate(wrong_job, proof) == "{\"ok\":false,\"error\":\"Native machine proof differs from the pinned input\"}"
+    let both = "{\"facts\":${facts},\"publication\":${publication},\"failure\":{\"outcome\":\"failed\"}}"
+    assert nws_test_validate(job, both) == "{\"ok\":false,\"error\":\"Invalid native machine settlement proof\"}"
+    assert nws_test_validate(job, nws_test_failed_proof(true)) == "{\"ok\":false,\"error\":\"Invalid native machine settlement proof\"}"
+    assert nws_test_validate(job, nws_test_failed_proof(false)) == "{\"ok\":true,\"outcome\":\"failed\"}"
+    let too_many = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"data\":[0,1],\"executable\":false},{\"path\":\"logo.bin\",\"data\":[2],\"executable\":true}]")
+    assert nws_test_validate(job, nws_test_wrapped(facts, too_many)) == "{\"ok\":false,\"error\":\"Native change count exceeds the workspace grant\"}"
+    let duplicate_job = nws_test_job("[\"logo.bin\",\"other.bin\"]")
+    let duplicate = nws_test_publication("e037eb39420eac22196db5a374b753fd0a940a5075c3e9e4302512372dab9e8a", "[{\"path\":\"logo.bin\",\"data\":[0],\"executable\":false},{\"path\":\"logo.bin\",\"data\":[1],\"executable\":false}]")
+    assert nws_test_validate(duplicate_job, nws_test_wrapped(facts, duplicate)) == "{\"ok\":false,\"error\":\"Native change is outside the workspace grant\"}"
+    let bad_byte = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"data\":[0,256],\"executable\":false}]")
+    assert nws_test_validate(job, nws_test_wrapped(facts, bad_byte)) == "{\"ok\":false,\"error\":\"Invalid native file output\"}"
+    let fractional = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"data\":[0.5],\"executable\":false}]")
+    assert nws_test_validate(job, nws_test_wrapped(facts, fractional)) == "{\"ok\":false,\"error\":\"Invalid native file output\"}"
+    let deleted = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"delete\":true}]")
+    assert nws_test_validate(job, nws_test_wrapped(facts, deleted)) == "{\"ok\":true,\"outcome\":\"passed\"}"
+    let executable = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"data\":[1],\"executable\":true}]")
+    assert nws_test_validate(job, nws_test_wrapped(facts, executable)) == "{\"ok\":true,\"outcome\":\"passed\"}"
+    let delete_extra = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"delete\":true,\"extra\":1}]")
+    assert nws_test_validate(job, nws_test_wrapped(facts, delete_extra)) == "{\"ok\":false,\"error\":\"Invalid native file output\"}"
+}
+
+test "native_writer_settlement meters verified timings only" {
+    let job = nws_test_job("[\"logo.bin\"]")
+    let publication = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"data\":[0,255],\"executable\":false}]")
+    let started = "\"2026-12-02T12:00:00.000Z\""
+    let stopped = "\"2026-12-02T12:00:02.500Z\""
+    let timed = nws_test_wrapped(nws_test_facts_append(started, stopped), publication)
+    assert nws_test_out("usage", nws_test_usage(job, timed, "2222222222222222222222222222222222222222222222222222222222222222")) == "{\"ok\":true,\"sample\":{\"state\":\"measured\",\"startedAt\":1796212800000,\"stoppedAt\":1796212802500,\"machineIdentitySHA256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"receiptSHA256\":\"4444444444444444444444444444444444444444444444444444444444444444\"}}"
+    let legacy = nws_test_wrapped(nws_test_facts_plain(), publication)
+    assert nws_test_out("usage", nws_test_usage(job, legacy, "2222222222222222222222222222222222222222222222222222222222222222")) == "{\"ok\":true,\"sample\":null}"
+    assert nws_test_out("usage", nws_test_usage(job, timed, "6666666666666666666666666666666666666666666666666666666666666666")) == "{\"ok\":false,\"error\":\"Native writer meter identity differs from its pinned machine\"}"
+    let bad_time = nws_test_wrapped(nws_test_facts_append("\"not-a-time\"", stopped), publication)
+    assert nws_test_out("usage", nws_test_usage(job, bad_time, "2222222222222222222222222222222222222222222222222222222222222222")) == "{\"ok\":false,\"error\":\"Native writer timing evidence is invalid\"}"
+    let null_stop = nws_test_wrapped(nws_test_facts_append(started, "null"), publication)
+    assert nws_test_out("usage", nws_test_usage(job, null_stop, "2222222222222222222222222222222222222222222222222222222222222222")) == "{\"ok\":false,\"error\":\"Native writer timing evidence is invalid\"}"
+    let start_only = nws_test_wrapped(nws_test_facts_start_only(started), publication)
+    assert nws_test_out("usage", nws_test_usage(job, start_only, "2222222222222222222222222222222222222222222222222222222222222222")) == "{\"ok\":false,\"error\":\"Native writer timing evidence is incomplete\"}"
+    let before = nws_test_wrapped(nws_test_facts_append(started, "\"2026-12-02T11:59:59.999Z\""), publication)
+    assert nws_test_out("usage", nws_test_usage(job, before, "2222222222222222222222222222222222222222222222222222222222222222")) == "{\"ok\":false,\"error\":\"Native writer stop precedes its start\"}"
+    let equal = nws_test_wrapped(nws_test_facts_append(started, started), publication)
+    assert nws_test_out("usage", nws_test_usage(job, equal, "2222222222222222222222222222222222222222222222222222222222222222")) == "{\"ok\":true,\"sample\":{\"state\":\"measured\",\"startedAt\":1796212800000,\"stoppedAt\":1796212800000,\"machineIdentitySHA256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"receiptSHA256\":\"4444444444444444444444444444444444444444444444444444444444444444\"}}"
+}
+
+test "native_writer_settlement selects settle payloads and observations" {
+    let job = nws_test_job("[\"logo.bin\"]")
+    let facts = nws_test_facts_plain()
+    let publication = nws_test_publication("4f3148af7439c6609c3d9c12804adeb2835392c6d3177a29360d36c8ca46f112", "[{\"path\":\"logo.bin\",\"data\":[0,255],\"executable\":false}]")
+    let proof = nws_test_wrapped(facts, publication)
+    let discard = nws_test_settle(job, proof, "discard")
+    assert discard.contains("\"ok\":true") && discard.contains("\"operation\":\"workspace-abort-native-writer\"") && discard.contains("\"outcome\":\"failed\"") && !discard.contains("\"edits\"")
+    let publish = nws_test_settle(job, proof, "publish")
+    assert publish.contains("\"ok\":true") && publish.contains("\"operation\":\"workspace-publish-native-edits\"") && publish.contains("\"edits\":[{")
+    assert nws_test_settle(job, nws_test_failed_proof(false), "publish") == "{\"ok\":false,\"error\":\"Cannot publish failed native output\"}"
+    let inspect = nws_test_out("inspect_setup", nws_test_input(job, proof))
+    assert inspect.contains("\"ok\":true") && inspect.contains("\"passed\":true") && inspect.contains("\"digest\":\"4444444444444444444444444444444444444444444444444444444444444444\"")
+    assert nws_test_validate("null", "null") == "{\"ok\":false,\"error\":\"Native machine proof differs from the pinned input\"}"
+    let receipt_none = "null"
+    assert nws_test_inspect_result(job, true, "publish", receipt_none, "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"unknown\"}"
+    assert nws_test_inspect_result(job, true, "publish", "{\"status\":\"stopped\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"stopped\",\"outcome\":\"passed\"}"
+    assert nws_test_inspect_result(job, false, "publish", "{\"status\":\"stopped\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"stopped\",\"outcome\":\"failed\"}"
+    assert nws_test_inspect_result(job, true, "publish", "{\"status\":\"publishing\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"settling\",\"decision\":\"publish\"}"
+    assert nws_test_inspect_result(job, true, "discard", "{\"status\":\"publishing\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"unknown\"}"
+    assert nws_test_inspect_result(job, true, "discard", "{\"status\":\"discarding\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"settling\",\"decision\":\"discard\"}"
+    assert nws_test_inspect_result(job, true, "publish", "{\"status\":\"committed\",\"revisionID\":\"22222222-2222-4222-8222-222222222222\",\"parentRevision\":\"11111111-1111-4111-8111-111111111111\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"published\",\"revisionID\":\"22222222-2222-4222-8222-222222222222\"}"
+    assert nws_test_inspect_result(job, true, "publish", "{\"status\":\"committed\",\"revisionID\":\"22222222-2222-4222-8222-222222222222\",\"parentRevision\":\"other\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"unknown\"}"
+    assert nws_test_inspect_result(job, true, "publish", "{\"status\":\"conflict\",\"candidateRevision\":\"22222222-2222-4222-8222-222222222222\",\"parentRevision\":\"11111111-1111-4111-8111-111111111111\",\"headRevision\":\"00000000-0000-4000-8000-000000000003\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"conflict\",\"candidateRevision\":\"22222222-2222-4222-8222-222222222222\"}"
+    assert nws_test_inspect_result(job, true, "publish", "{\"status\":\"conflict\",\"candidateRevision\":\"22222222-2222-4222-8222-222222222222\",\"parentRevision\":\"11111111-1111-4111-8111-111111111111\",\"headRevision\":\"bad\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"unknown\"}"
+    assert nws_test_inspect_result(job, true, "discard", "{\"status\":\"failed\",\"candidateRevision\":\"22222222-2222-4222-8222-222222222222\",\"parentRevision\":\"11111111-1111-4111-8111-111111111111\",\"identitySHA256\":\"4444444444444444444444444444444444444444444444444444444444444444\"}", "4444444444444444444444444444444444444444444444444444444444444444") == "{\"status\":\"discarded\"}"
+    assert nws_test_inspect_result(job, true, "discard", "{\"status\":\"failed\",\"candidateRevision\":\"22222222-2222-4222-8222-222222222222\",\"parentRevision\":\"11111111-1111-4111-8111-111111111111\",\"identitySHA256\":\"4444444444444444444444444444444444444444444444444444444444444444\"}", "other") == "{\"status\":\"unknown\"}"
+    assert nws_test_out("published", "{\"job\":${job},\"receipt\":{\"status\":\"committed\",\"revisionID\":\"22222222-2222-4222-8222-222222222222\",\"parentRevision\":\"11111111-1111-4111-8111-111111111111\"}}") == "{\"status\":\"published\",\"revisionID\":\"22222222-2222-4222-8222-222222222222\"}"
+    assert nws_test_out("discarded", "{\"job\":${job},\"receipt\":{\"status\":\"failed\",\"candidateRevision\":\"22222222-2222-4222-8222-222222222222\",\"parentRevision\":\"11111111-1111-4111-8111-111111111111\",\"identitySHA256\":\"4444444444444444444444444444444444444444444444444444444444444444\"},\"digest\":\"4444444444444444444444444444444444444444444444444444444444444444\"}") == "{\"status\":\"discarded\"}"
+}

@@ -1,0 +1,448 @@
+namespace aboiteau.backend
+
+// Repository inspection path and permission request parsing (src/repository-inspection.ts).
+
+pub const REPOSITORY_INSPECTION: str = "repository_inspection"
+pub const USE_REPOSITORY_TOOLS: str = "use_repository_tools"
+
+/// Unicode general categories Cc and Cf, as used by /[\\\p{Cc}\p{Cf}]/u.
+pub fn is_control_or_format(c: u32) -> bool {
+    // Cc
+    if c <= 0x1F || (c >= 0x7F && c <= 0x9F) { return true }
+    // Cf format characters
+    if c == 0xAD || (c >= 0x600 && c <= 0x605) || c == 0x61C || c == 0x6DD || c == 0x70F ||
+        (c >= 0x890 && c <= 0x891) || c == 0x8E2 || c == 0x180E ||
+        (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) ||
+        (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x206F) ||
+        c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB) || c == 0x110BD || c == 0x110CD ||
+        (c >= 0x13430 && c <= 0x1343F) || (c >= 0x1BCA0 && c <= 0x1BCA3) ||
+        (c >= 0x1D173 && c <= 0x1D17A) || c == 0xE0001 || (c >= 0xE0020 && c <= 0xE007F) {
+        return true
+    }
+    false
+}
+
+priv fn has_forbidden_char(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if decoded.c == '\\' || is_control_or_format(decoded.c) { return true }
+        at += decoded.len
+    }
+    false
+}
+
+priv fn protected_part(part: str) -> bool {
+    if part.len() == 0 || part == "." || part == ".." { return true }
+    let lower = std.text.ascii_lower_str(part)
+    if lower == ".git" || lower == ".ssh" || lower == ".stow" || lower == ".state" || lower == "node_modules" {
+        return true
+    }
+    lower.starts_with(".env")
+}
+
+/// Accept only relative workspace paths outside protected state and credential folders.
+pub fn repository_inspection_path_text(value: str) -> Option<str> {
+    if value.len() == 0 || utf16_length(value) > 512 { return .None }
+    if has_forbidden_char(value) { return .None }
+    if value == "." { return .Some(".") }
+    let parts = value.split("/")
+    for part in parts {
+        if protected_part(part) { return .None }
+    }
+    .Some(value.clone())
+}
+
+@export("repository_inspection_path")
+pub fn wasm_repository_inspection_path(input: [u8], mut out: [u8]) -> i32 {
+    let value = match json_string_value(input) {
+        .Some(text) => text,
+        .None => { return -2 }
+    }
+    let path = match repository_inspection_path_text(value) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(path, mut out)
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InspectionRequestOut {
+    ok: bool
+    path: str
+    operation: str
+}
+
+priv fn operation_allowed(text: str) -> bool {
+    text == "read" || text == "list" || text == "search"
+}
+
+/// Input JSON: { "action": ..., "resources": [...], "metadata"?: { "operation"?: ... } }
+pub fn repository_inspection_request_value(input: std.json.Cursor) -> InspectionRequestOut {
+    let none = InspectionRequestOut { ok: false, path: "", operation: "" }
+    match cursor_field(input, "action") {
+        .Some(cursor) => {
+            let action = try { cursor.as_str()? } catch { std.json.Bad { .. } => { return none } }
+            if action != REPOSITORY_INSPECTION { return none }
+        },
+        .None => { return none }
+    }
+    let resources = match cursor_field(input, "resources") {
+        .Some(cursor) => cursor,
+        .None => { return none }
+    }
+    if (resources.kind() ?? .Null) != .Array { return none }
+    // resources.length must be exactly 1; capture that element's string.
+    let first_path: Option<str> = .None
+    let count: u64 = 0
+    let iter: std.json.Cursor = resources
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        count += 1
+        if count == 1 {
+            first_path = try { .Some(item.as_str()?) } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    if count != 1 { return none }
+    let raw_path = match first_path {
+        .Some(v) => v,
+        .None => { return none }
+    }
+    let path = match repository_inspection_path_text(raw_path) {
+        .Some(v) => v,
+        .None => { return none }
+    }
+    let metadata = match cursor_field(input, "metadata") {
+        .Some(cursor) => cursor,
+        .None => { return none }
+    }
+    let operation = match cursor_string(metadata, "operation") {
+        .Some(v) => v,
+        .None => { return none }
+    }
+    if !operation_allowed(operation) { return none }
+    InspectionRequestOut { ok: true, path, operation }
+}
+
+@export("repository_inspection_request")
+pub fn wasm_repository_inspection_request(input: [u8], mut out: [u8]) -> i32 {
+    let cursor = std.json.Cursor.new(input)
+    let result = repository_inspection_request_value(cursor)
+    write_text(std.json.encode<InspectionRequestOut>(result), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Conversation inspection decisions from src/conversation/repository-inspection.ts
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or wrong top-level shape
+// returns -2, a too-small output buffer returns -1):
+//   repository_inspection_constants {} -> constants
+//   repository_inspection_owner {state, owner} -> {active,bindingID,priorPresent,prior}
+//   repository_inspection_owner_gate {state, owner, requestID}
+//     -> {action,status,error,bindingID,priorPresent,prior}
+//   repository_inspection_active_grant {grant,bindingID,sessionID,now}
+//     -> {active}
+//   repository_inspection_request_gate {request} -> {action,status,error}
+//   repository_inspection_apply_gate {request,sessionID} -> {ok}
+//   repository_inspection_client_gate {request,requestID,sessionID,decision}
+//     -> {action:"reply"|"redirect"|"approve",status,error}
+//   repository_inspection_redirect_gate {request} -> {action,status,error}
+//   repository_inspection_redirect_plan {sessionID,requestID}
+//     -> {status,permissionReply,clearPermission}
+//   repository_inspection_grant_plan {prior,bindingID,sessionID,now}
+//     -> {action:"existing"|"created",grant}
+//   repository_inspection_reply_plan {request,grant,sessionID,now}
+//     -> {action:"failed"|"acknowledged"|"transition",
+//         repositoryInspection,permissionReply,clearPermission}
+//   repository_inspection_reply_gate {state,owner,requestID,grant,now} -> {ok}
+//   repository_inspection_ack_plan {grant,requestID,now} -> {repositoryInspection}
+//   repository_inspection_result_plan {ok} -> {action,status,error}
+//   repository_inspection_upgrade_gate {pending} -> {action,status,error}
+
+pub const RI_GRANT_LIFETIME_MS: f64 = 1_800_000.0
+pub const RI_MAX_AUDITED_READS: u64 = 200u64
+pub const RI_ALLOW_DECISION: str = "allow_repository_inspection"
+pub const RI_USE_TOOLS_DECISION: str = "use_repository_tools"
+pub const RI_REDIRECT_MESSAGE: str = "Use OpenCode read, grep, or glob for checkout inspection. If repository_inspect is available, use that structured tool. Keep paths inside the bound repository. Continue the original task."
+pub const RI_ERROR_UPGRADE_PENDING: str = "runtime_upgrade_pending"
+pub const RI_ERROR_NOT_PENDING: str = "not_pending"
+pub const RI_ERROR_NOT_INSPECTION: str = "not_repository_inspection"
+pub const RI_ERROR_NOT_SHELL: str = "not_shell_permission"
+pub const RI_ERROR_LIMIT: str = "repository_inspection_limit"
+
+@derive(std.Json)
+pub struct InspectionConstantsOut {
+    grantLifetimeMs: f64
+    maxAuditedReads: f64
+    refusalStatus: f64
+    noContentStatus: f64
+    allowDecision: str
+    useToolsDecision: str
+    redirectMessage: str
+    runtimeUpgradePendingError: str
+    notPendingError: str
+    notRepositoryInspectionError: str
+    notShellPermissionError: str
+    inspectionLimitError: str
+}
+
+@derive(Copy, std.Json)
+pub struct InspectionUpgradeGateIn {
+    pending: bool = false
+}
+
+@derive(std.Json)
+pub struct InspectionGateOut {
+    action: str
+    status: f64
+    error: str
+}
+
+@derive(std.Json)
+pub struct InspectionOwnerIn {
+    state: std.json.Value = .Null
+    owner: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct InspectionOwnerOut {
+    active: bool
+    bindingID: str
+    priorPresent: bool
+    prior: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct InspectionOwnerGateIn {
+    state: std.json.Value = .Null
+    owner: std.json.Value = .Null
+    requestID: str = ""
+}
+
+@derive(std.Json)
+pub struct InspectionOwnerGateOut {
+    action: str
+    status: f64
+    error: str
+    bindingID: str
+    priorPresent: bool
+    prior: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct InspectionActiveGrantIn {
+    grant: std.json.Value = .Null
+    bindingID: str = ""
+    sessionID: str = ""
+    now: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct InspectionActiveGrantOut {
+    active: bool
+}
+
+@derive(std.Json)
+pub struct InspectionRequestGateIn {
+    request: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct InspectionApplyGateIn {
+    request: std.json.Value = .Null
+    sessionID: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct InspectionOkOut {
+    ok: bool
+}
+
+@derive(std.Json)
+pub struct InspectionClientGateIn {
+    request: std.json.Value = .Null
+    requestID: str = ""
+    sessionID: str = ""
+    decision: str = ""
+}
+
+@derive(std.Json)
+pub struct InspectionRedirectPlanIn {
+    sessionID: str = ""
+    requestID: str = ""
+}
+
+@derive(std.Json)
+pub struct InspectionRedirectReply {
+    sessionID: str
+    requestID: str
+    decision: str
+    message: str
+}
+
+@derive(std.Json)
+pub struct InspectionRedirectPlanOut {
+    status: f64
+    permissionReply: InspectionRedirectReply
+    clearPermission: str
+}
+
+@derive(std.Json)
+pub struct InspectionGrantPlanIn {
+    prior: std.json.Value = .Null
+    bindingID: str = ""
+    sessionID: str = ""
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct InspectionGrantPlanOut {
+    action: str
+    grant: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct InspectionReplyPlanIn {
+    request: std.json.Value = .Null
+    grant: std.json.Value = .Null
+    sessionID: str = ""
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct InspectionReplyPlanOut {
+    action: str
+    repositoryInspection: std.json.Value = .Null
+    permissionReply: std.json.Value = .Null
+    clearPermission: str
+}
+
+@derive(std.Json)
+pub struct InspectionReplyGateIn {
+    state: std.json.Value = .Null
+    owner: std.json.Value = .Null
+    requestID: str = ""
+    grant: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct InspectionReplyGateOut {
+    ok: bool
+}
+
+@derive(std.Json)
+pub struct InspectionAckPlanIn {
+    grant: std.json.Value = .Null
+    requestID: str = ""
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct InspectionAckPlanOut {
+    repositoryInspection: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct InspectionResultPlanIn {
+    ok: bool = false
+}
+
+@derive(std.Json)
+pub struct InspectionResultPlanOut {
+    action: str
+    status: f64
+    error: str
+}
+
+struct InspectionOwnerValue {
+    binding: std.json.Value
+    turn: std.json.Value
+}
+
+// ---------------------------------------------------------------------------
+// Value and equality helpers
+
+priv fn rins_number(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn rins_empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items }
+}
+
+priv fn rins_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    ca_opt_field(value, key)
+}
+
+priv fn rins_field_string(value: std.json.Value, key: str) -> Option<str> {
+    match rins_field(value, key) {
+        .Some(.Str { value: text }) => .Some(text),
+        _ => .None,
+    }
+}
+
+priv fn rins_field_eq_str(value: std.json.Value, key: str, expected: str) -> bool {
+    match rins_field_string(value, key) {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+}
+
+priv fn rins_field_same(
+    left: std.json.Value,
+    left_key: str,
+    right: std.json.Value,
+    right_key: str,
+) -> bool {
+    ca_strict_option_eq(rins_field(left, left_key), rins_field(right, right_key))
+}
+
+priv fn rins_expired_le(grant: std.json.Value, now: f64) -> bool {
+    match ca_field_number(grant, "expiresAt") {
+        .Some(expires) => expires <= now,
+        .None => false,
+    }
+}
+
+priv fn rins_grant_active(
+    grant: std.json.Value,
+    binding_id: str,
+    session_id: str,
+    now: f64,
+) -> bool {
+    if !grant.is_object() { return false }
+    if !rins_field_eq_str(grant, "bindingID", binding_id) { return false }
+    if !rins_field_eq_str(grant, "sessionID", session_id) { return false }
+    match ca_field_number(grant, "expiresAt") {
+        .Some(expires) => expires > now,
+        .None => false,
+    }
+}
+
+priv fn rins_pending_matches(state: std.json.Value, request_id: str, owner: std.json.Value) -> bool {
+    let pending = match rins_field(state, "pending") {
+        .Some(value) => if value.is_object() { value } else { return false },
+        .None => { return false },
+    }
+    ca_strict_option_eq(json_get(pending, request_id), rins_field(owner, "sessionID"))
+}
+
+// ---------------------------------------------------------------------------
+// Owner and request parsing decisions
+
+priv fn rins_cancellation_requested(turn: std.json.Value) -> bool {
+    let cancellation = match rins_field(turn, "cancellation") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    if !cancellation.is_object() { return false }
+    match rins_field(cancellation, "requested") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}

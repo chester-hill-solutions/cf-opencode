@@ -1,0 +1,294 @@
+namespace aboiteau.backend
+
+priv fn jrt_out(kind: str, input: str) -> str {
+    let out: [u8; 262144] = [0; 262144]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { github_review_journal_constants_abi(bytes, mut out) }
+    else if kind == "default" { github_review_journal_default_abi(bytes, mut out) }
+    else if kind == "sameScope" { github_review_journal_same_scope_abi(bytes, mut out) }
+    else if kind == "owns" { github_review_journal_rule_owns_delivery_abi(bytes, mut out) }
+    else if kind == "wake" { github_review_journal_next_wake_needed_abi(bytes, mut out) }
+    else if kind == "unresolved" { github_review_journal_has_unresolved_abi(bytes, mut out) }
+    else if kind == "head" { github_review_journal_head_abi(bytes, mut out) }
+    else if kind == "seed" { github_review_journal_seed_receipt_abi(bytes, mut out) }
+    else if kind == "save" { github_review_journal_save_plan_abi(bytes, mut out) }
+    else if kind == "enqueue" { github_review_journal_enqueue_decision_abi(bytes, mut out) }
+    else if kind == "skip" { github_review_journal_record_skip_plan_abi(bytes, mut out) }
+    else if kind == "queue" { github_review_journal_queue_plan_abi(bytes, mut out) }
+    else if kind == "update" { github_review_journal_update_plan_abi(bytes, mut out) }
+    else if kind == "finish" { github_review_journal_finish_plan_abi(bytes, mut out) }
+    else if kind == "retire" { github_review_journal_retire_plan_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn jrt_undef() -> str {
+    "{\"__aboiteauUndefined__\":true}"
+}
+
+priv fn jrt_scope() -> str {
+    r#"{"profileID":"p1","bindingID":"b1","repository":"acme/widget"}"#
+}
+
+priv fn jrt_rule() -> str {
+    "{\"repository\":\"acme/widget\",\"repositoryID\":123,\"reviewer\":{\"kind\":\"user\",\"id\":77},\"baseBranch\":\"main\",\"labels\":[\"ready\"],\"ruleID\":\"rule-1\",\"revision\":3,\"enabled\":true,\"task\":\"Review\",\"scope\":${jrt_scope()}}"
+}
+
+priv fn jrt_event() -> str {
+    r#"{"repository":"acme/widget","repositoryID":123,"pullNumber":42,"baseBranch":"main","baseRepositoryID":123,"headSHA":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","draft":false,"labels":["ready"],"state":"open","reviewer":{"kind":"user","id":77}}"#
+}
+
+priv fn jrt_delivery() -> str {
+    "{\"ruleID\":\"rule-1\",\"deliveryID\":\"d1\",\"event\":${jrt_event()}}"
+}
+
+priv fn jrt_receipt() -> str {
+    "{\"runID\":\"review_digest\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"queued\"}"
+}
+
+priv fn jrt_pending(run_id: str, turn_id: str, phase: str) -> str {
+    "{\"runID\":\"${run_id}\",\"rule\":${jrt_rule()},\"event\":${jrt_event()},\"receipt\":{\"runID\":\"${run_id}\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"queued\",\"turnID\":\"${turn_id}\"},\"phase\":\"${phase}\"}"
+}
+
+priv fn jrt_journal(pending: str, recent: str, unconfirmed: str) -> str {
+    "{\"rule\":${jrt_rule()},\"pending\":[${pending}],\"recent\":[${recent}]${unconfirmed}}"
+}
+
+test "github_review_journal constants, defaults and malformed refusals" {
+    assert jrt_out("constants", "{}") == r#"{"journalKey":"githubReviewJournal","queueLimit":25,"receiptLimit":80,"occurrencePrefix":"githubReviewOccurrence:"}"#
+    assert jrt_out("default", "{}") == r#"{"rule":null,"pending":[],"recent":[]}"#
+    assert jrt_out("sameScope", "{") == "REFUSED:-2"
+    assert jrt_out("owns", "[]") == "REFUSED:-2"
+    assert jrt_out("wake", "null") == "REFUSED:-2"
+    assert jrt_out("head", "1") == "REFUSED:-2"
+    assert jrt_out("save", r#"{"journal":null,"expectedRevision":null,"next":null}"#) == "REFUSED:-2"
+    assert jrt_out("enqueue", r#"{"journal":[]}"#) == "REFUSED:-2"
+    assert jrt_out("retire", "{}") == r#"{"action":"return","result":true}"#
+}
+
+test "github_review_journal same scope and rule ownership gates" {
+    assert jrt_out("sameScope", "{\"left\":${jrt_scope()},\"right\":${jrt_scope()}}") == "true"
+    assert jrt_out("sameScope", r#"{"left":{"a":1},"right":{"a":2}}"#) == "true"
+    assert jrt_out("sameScope", r#"{"left":null,"right":null}"#) == "false"
+    assert jrt_out("sameScope", "{\"right\":${jrt_scope()}}") == "false"
+    assert jrt_out("sameScope", r#"{"left":{"profileID":"p1","bindingID":"b1","repository":"x"},"right":{"profileID":"p1","bindingID":"b1","repository":"y"}}"#) == "false"
+    assert jrt_out("sameScope", r#"{"left":{"profileID":"p1","bindingID":"b1","repository":"x"},"right":{"profileID":"p2","bindingID":"b1","repository":"x"}}"#) == "false"
+    assert jrt_out("sameScope", r#"{"left":{"profileID":null,"bindingID":"b1","repository":"x"},"right":{"bindingID":"b1","repository":"x"}}"#) == "false"
+    assert jrt_out("sameScope", r#"{"left":{"profileID":"p1","bindingID":"b1","repository":"x"},"right":{"profileID":"p1","bindingID":"b2","repository":"x"}}"#) == "false"
+    assert jrt_out("owns", "{\"rule\":${jrt_rule()},\"delivery\":${jrt_delivery()},\"scope\":${jrt_scope()}}") == "true"
+    assert jrt_out("owns", "{\"rule\":null,\"delivery\":${jrt_delivery()},\"scope\":${jrt_scope()}}") == "false"
+    assert jrt_out("owns", "{\"rule\":${jrt_rule()},\"delivery\":{\"ruleID\":\"other\",\"deliveryID\":\"d1\",\"event\":${jrt_event()}},\"scope\":${jrt_scope()}}") == "false"
+    assert jrt_out("owns", "{\"rule\":${jrt_rule()},\"delivery\":${jrt_delivery()},\"scope\":{\"profileID\":\"p1\",\"bindingID\":\"b1\",\"repository\":\"other\"}}") == "false"
+    assert jrt_out("owns", "{\"rule\":${jrt_rule()},\"delivery\":{\"ruleID\":\"rule-1\",\"deliveryID\":\"d1\",\"event\":{\"repository\":\"acme/widget\",\"repositoryID\":999,\"pullNumber\":42,\"baseBranch\":\"main\",\"baseRepositoryID\":123,\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"draft\":false,\"labels\":[\"ready\"],\"state\":\"open\",\"reviewer\":{\"kind\":\"user\",\"id\":77}}},\"scope\":${jrt_scope()}}") == "false"
+}
+
+test "github_review_journal receipt seeding preserves field order and undefined keys" {
+    let expected = "{\"runID\":\"review_digest\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"queued\"}"
+    assert jrt_out("seed", "{\"rule\":${jrt_rule()},\"delivery\":${jrt_delivery()},\"runID\":\"review_digest\",\"at\":500}") == expected
+    let missing = "{\"runID\":${jrt_undef()},\"ruleID\":${jrt_undef()},\"ruleRevision\":${jrt_undef()},\"deliveryID\":${jrt_undef()},\"repository\":${jrt_undef()},\"headSHA\":${jrt_undef()},\"pullNumber\":${jrt_undef()},\"at\":${jrt_undef()},\"status\":\"queued\"}"
+    assert jrt_out("seed", "{}") == missing
+}
+
+test "github_review_journal save revision gate is strict and preserves journal key order" {
+    let journal = "{\"rule\":null,\"pending\":[],\"recent\":[]}"
+    let saved = jrt_out("save", "{\"journal\":${journal},\"expectedRevision\":null,\"next\":{\"revision\":1}}")
+    assert saved == "{\"save\":true,\"journal\":{\"rule\":{\"revision\":1},\"pending\":[],\"recent\":[]}}"
+    let mismatch = jrt_out("save", "{\"journal\":${journal},\"expectedRevision\":0,\"next\":{\"revision\":1}}")
+    assert mismatch == "{\"save\":false}"
+    let strict_undef = jrt_out("save", "{\"journal\":${journal},\"expectedRevision\":${jrt_undef()},\"next\":null}")
+    assert strict_undef == "{\"save\":false}"
+    let revision_journal = "{\"rule\":{\"revision\":3,\"ruleID\":\"r\"},\"pending\":[],\"recent\":[]}"
+    assert jrt_out("save", "{\"journal\":${revision_journal},\"expectedRevision\":3,\"next\":{\"revision\":4}}") ==
+        "{\"save\":true,\"journal\":{\"rule\":{\"revision\":4},\"pending\":[],\"recent\":[]}}"
+    assert jrt_out("save", "{\"journal\":${revision_journal},\"expectedRevision\":\"3\",\"next\":{}}") == "{\"save\":false}"
+    assert jrt_out("save", "{\"journal\":{\"rule\":{},\"pending\":[],\"recent\":[]},\"expectedRevision\":null,\"next\":{}}") ==
+        "{\"save\":true,\"journal\":{\"rule\":{},\"pending\":[],\"recent\":[]}}"
+}
+
+test "github_review_journal enqueue decision matches, pauses, dedupes and caps queue" {
+    let base = "{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[]}"
+    let input = "{\"journal\":${base},\"delivery\":${jrt_delivery()},\"occurrence\":null}"
+    assert jrt_out("enqueue", input) == "{\"action\":\"enqueue\"}"
+    let occurred = "{\"journal\":${base},\"delivery\":${jrt_delivery()},\"occurrence\":\"review_digest\"}"
+    assert jrt_out("enqueue", occurred) == "{\"action\":\"ack\"}"
+    let occurred_empty = "{\"journal\":${base},\"delivery\":${jrt_delivery()},\"occurrence\":\"\"}"
+    assert jrt_out("enqueue", occurred_empty) == "{\"action\":\"enqueue\"}"
+    let paused_rule = "{\"repository\":\"acme/widget\",\"repositoryID\":123,\"reviewer\":{\"kind\":\"user\",\"id\":77},\"baseBranch\":\"main\",\"labels\":[\"ready\"],\"ruleID\":\"rule-1\",\"revision\":3,\"enabled\":false,\"task\":\"Review\",\"scope\":${jrt_scope()}}"
+    let paused = "{\"journal\":{\"rule\":${paused_rule},\"pending\":[],\"recent\":[]},\"delivery\":${jrt_delivery()},\"occurrence\":null}"
+    assert jrt_out("enqueue", paused) == "{\"action\":\"skip\",\"reason\":\"paused\"}"
+    let missing_enabled = "{\"journal\":{\"rule\":{\"repository\":\"acme/widget\",\"repositoryID\":123,\"reviewer\":{\"kind\":\"user\",\"id\":77},\"baseBranch\":\"main\",\"labels\":[\"ready\"],\"ruleID\":\"rule-1\",\"revision\":3},\"pending\":[],\"recent\":[]},\"delivery\":${jrt_delivery()},\"occurrence\":null}"
+    assert jrt_out("enqueue", missing_enabled) == "{\"action\":\"skip\",\"reason\":\"paused\"}"
+    let wrong_reviewer = "{\"repository\":\"acme/widget\",\"repositoryID\":123,\"reviewer\":{\"kind\":\"team\",\"id\":77},\"baseBranch\":\"main\",\"labels\":[\"ready\"],\"ruleID\":\"rule-1\",\"revision\":3,\"enabled\":true,\"task\":\"Review\",\"scope\":${jrt_scope()}}"
+    let wrong = "{\"journal\":{\"rule\":${wrong_reviewer},\"pending\":[],\"recent\":[]},\"delivery\":${jrt_delivery()},\"occurrence\":null}"
+    assert jrt_out("enqueue", wrong) == "{\"action\":\"skip\",\"reason\":\"wrong-reviewer\"}"
+    let missing_labels_rule = "{\"repository\":\"acme/widget\",\"repositoryID\":123,\"reviewer\":{\"kind\":\"user\",\"id\":77},\"baseBranch\":\"main\",\"labels\":[\"ready\",\"security\"],\"ruleID\":\"rule-1\",\"revision\":3,\"enabled\":true,\"task\":\"Review\",\"scope\":${jrt_scope()}}"
+    let missing = "{\"journal\":{\"rule\":${missing_labels_rule},\"pending\":[],\"recent\":[]},\"delivery\":${jrt_delivery()},\"occurrence\":null}"
+    assert jrt_out("enqueue", missing) == "{\"action\":\"skip\",\"reason\":\"missing-labels\"}"
+    let drafts = "{\"journal\":{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[]},\"delivery\":{\"ruleID\":\"rule-1\",\"deliveryID\":\"d1\",\"event\":{\"repository\":\"acme/widget\",\"repositoryID\":123,\"pullNumber\":42,\"baseBranch\":\"main\",\"baseRepositoryID\":123,\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"draft\":true,\"labels\":[\"ready\"],\"state\":\"open\",\"reviewer\":{\"kind\":\"user\",\"id\":77}}},\"occurrence\":null}"
+    assert jrt_out("enqueue", drafts) == "{\"action\":\"skip\",\"reason\":\"draft\"}"
+    let closed = "{\"journal\":{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[]},\"delivery\":{\"ruleID\":\"rule-1\",\"deliveryID\":\"d1\",\"event\":{\"repository\":\"acme/widget\",\"repositoryID\":123,\"pullNumber\":42,\"baseBranch\":\"main\",\"baseRepositoryID\":123,\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"draft\":false,\"labels\":[\"ready\"],\"state\":\"closed\",\"reviewer\":{\"kind\":\"user\",\"id\":77}}},\"occurrence\":null}"
+    assert jrt_out("enqueue", closed) == "{\"action\":\"skip\",\"reason\":\"closed\"}"
+    let pending24 = ""
+    for i in 0..24 {
+        if i > 0 { pending24.push(",") }
+        pending24.push("{\"phase\":\"queued\"}")
+    }
+    let dirty24 = "{\"rule\":${jrt_rule()},\"pending\":[${pending24}],\"recent\":[]}"
+    assert jrt_out("enqueue", "{\"journal\":${dirty24},\"delivery\":${jrt_delivery()},\"occurrence\":null}") == "{\"action\":\"enqueue\"}"
+    let pending25 = "${pending24},{\"phase\":\"queued\"}"
+    let dirty25 = "{\"rule\":${jrt_rule()},\"pending\":[${pending25}],\"recent\":[]}"
+    assert jrt_out("enqueue", "{\"journal\":${dirty25},\"delivery\":${jrt_delivery()},\"occurrence\":null}") == "{\"action\":\"busy\"}"
+    let dirty26 = "{\"rule\":${jrt_rule()},\"pending\":[${pending25},{\"phase\":\"queued\"}],\"recent\":[]}"
+    assert jrt_out("enqueue", "{\"journal\":${dirty26},\"delivery\":${jrt_delivery()},\"occurrence\":null}") == "{\"action\":\"busy\"}"
+}
+
+test "github_review_journal record skip dedupes delivery and truncates recent at 80" {
+    let receipt = jrt_receipt()
+    let journal = jrt_journal("", "{\"ruleID\":\"rule-1\",\"deliveryID\":\"other\"}", "")
+    let plan = jrt_out("skip", "{\"journal\":${journal},\"receipt\":${receipt},\"reason\":\"paused\"}")
+    assert plan == "{\"changed\":true,\"journal\":{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[{\"runID\":\"review_digest\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"skipped\",\"reason\":\"paused\"},{\"ruleID\":\"rule-1\",\"deliveryID\":\"other\"}]}}"
+    let duplicate = jrt_journal("", "{\"ruleID\":\"rule-1\",\"deliveryID\":\"d1\",\"status\":\"completed\"}", "")
+    assert jrt_out("skip", "{\"journal\":${duplicate},\"receipt\":${receipt},\"reason\":\"paused\"}") == "{\"changed\":false}"
+    let different_rule = jrt_journal("", "{\"ruleID\":\"rule-2\",\"deliveryID\":\"d1\"}", "")
+    assert jrt_out("skip", "{\"journal\":${different_rule},\"receipt\":${receipt},\"reason\":\"paused\"}") ==
+        "{\"changed\":true,\"journal\":{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[{\"runID\":\"review_digest\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"skipped\",\"reason\":\"paused\"},{\"ruleID\":\"rule-2\",\"deliveryID\":\"d1\"}]}}"
+    let many = ""
+    for i in 0..80 {
+        if i > 0 { many.push(",") }
+        many.push("{\"ruleID\":\"r${i}\",\"deliveryID\":\"d\"}")
+    }
+    let full = jrt_journal("", many, "")
+    let trimmed = jrt_out("skip", "{\"journal\":${full},\"receipt\":${receipt},\"reason\":\"paused\"}")
+    assert trimmed.contains("\"recent\":[{\"runID\":\"review_digest\"")
+    assert trimmed.contains("\"ruleID\":\"r78\"")
+    assert !trimmed.contains("\"ruleID\":\"r79\"")
+    assert trimmed.contains("\"ruleID\":\"r0\"")
+}
+
+test "github_review_journal queue plan appends ordered pending, begins turn, marker and schedule gate" {
+    let journal = "{\"rule\":${jrt_rule()},\"pending\":[{\"runID\":\"old\",\"phase\":\"queued\"}],\"recent\":[]}"
+    let turn = r#"{"id":"turn_uuid","state":"queued","acceptedAt":900,"delivery":"queue","digest":"digest"}"#
+    let plan = jrt_out("queue", "{\"journal\":${journal},\"delivery\":${jrt_delivery()},\"digest\":\"digest\",\"turn\":${turn},\"at\":500}")
+    let receipt = "{\"runID\":\"review_digest\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"queued\",\"turnID\":\"turn_uuid\"}"
+    let entry = "{\"runID\":\"review_digest\",\"rule\":${jrt_rule()},\"event\":${jrt_event()},\"receipt\":${receipt},\"phase\":\"queued\"}"
+    let expected = "{\"journal\":{\"rule\":${jrt_rule()},\"pending\":[{\"runID\":\"old\",\"phase\":\"queued\"},${entry}],\"recent\":[]},\"beginTurn\":{\"id\":\"turn_uuid\",\"state\":\"queued\",\"acceptedAt\":900,\"delivery\":\"queue\",\"digest\":\"digest\",\"githubReview\":{\"held\":false}},\"runID\":\"review_digest\",\"occurrenceKey\":\"githubReviewOccurrence:digest\",\"signal\":true}"
+    assert plan == expected
+    let unconfirmed = "{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[],\"unconfirmed\":{\"runID\":\"u\"}}"
+    let plan_no_signal = jrt_out("queue", "{\"journal\":${unconfirmed},\"delivery\":${jrt_delivery()},\"digest\":\"digest\",\"turn\":${turn},\"at\":500}")
+    assert plan_no_signal.contains("\"signal\":false")
+    let overridden = r#"{"id":"t","state":"queued","githubReview":{"held":true}}"#
+    let overridden_plan = jrt_out("queue", "{\"journal\":{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[]},\"delivery\":${jrt_delivery()},\"digest\":\"d\",\"turn\":${overridden},\"at\":1}")
+    assert overridden_plan.contains("\"beginTurn\":{\"id\":\"t\",\"state\":\"queued\",\"githubReview\":{\"held\":false}}")
+    let missing_digest = jrt_out("queue", "{\"journal\":{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[]},\"delivery\":${jrt_delivery()},\"turn\":${turn},\"at\":1}")
+    assert missing_digest.contains("\"runID\":\"review_undefined\"")
+}
+
+test "github_review_journal update enforces ownership and merges patch/receipt with ordered plans" {
+    let pending = jrt_pending("run-1", "turn-1", "queued")
+    let journal = jrt_journal(pending, "", "")
+    let mismatch = jrt_out("update", "{\"journal\":${journal},\"runID\":\"other\",\"patch\":{\"phase\":\"running\"},\"receipt\":null}")
+    assert mismatch == "{\"action\":\"error\",\"error\":\"GitHub review ownership changed\"}"
+    let empty = jrt_out("update", "{\"journal\":{\"rule\":null,\"pending\":[],\"recent\":[]},\"runID\":\"run-1\",\"patch\":{},\"receipt\":null}")
+    assert empty == "{\"action\":\"error\",\"error\":\"GitHub review ownership changed\"}"
+    let extra = jrt_journal("{\"runID\":\"run-1\",\"phase\":\"queued\",\"receipt\":{\"runID\":\"run-1\",\"status\":\"queued\",\"turnID\":\"turn-1\",\"extra\":1}}", "", ", \"unconfirmed\":{\"x\":1}")
+    let updated = jrt_out("update", "{\"journal\":${extra},\"runID\":\"run-1\",\"patch\":{\"phase\":\"running\",\"reservation\":${jrt_undef()}},\"receipt\":{\"status\":\"running\",\"turnID\":\"forged\",\"source\":{\"headSHA\":\"a\"}}}")
+    assert updated == "{\"action\":\"ok\",\"journal\":{\"rule\":${jrt_rule()},\"pending\":[{\"runID\":\"run-1\",\"phase\":\"running\",\"receipt\":{\"runID\":\"run-1\",\"status\":\"running\",\"turnID\":\"turn-1\",\"extra\":1,\"source\":{\"headSHA\":\"a\"}},\"reservation\":${jrt_undef()}}],\"recent\":[],\"unconfirmed\":{\"x\":1}},\"next\":{\"runID\":\"run-1\",\"phase\":\"running\",\"receipt\":{\"runID\":\"run-1\",\"status\":\"running\",\"turnID\":\"turn-1\",\"extra\":1,\"source\":{\"headSHA\":\"a\"}},\"reservation\":${jrt_undef()}},\"transition\":{\"turnID\":\"turn-1\",\"state\":\"running\",\"githubReview\":{\"held\":true}}}"
+    let still = jrt_out("update", "{\"journal\":${journal},\"runID\":\"run-1\",\"patch\":{\"phase\":\"reserving\"},\"receipt\":{\"status\":\"settling\"}}")
+    assert still == "{\"action\":\"ok\",\"journal\":{\"rule\":${jrt_rule()},\"pending\":[{\"runID\":\"run-1\",\"rule\":${jrt_rule()},\"event\":${jrt_event()},\"receipt\":{\"runID\":\"run-1\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"settling\",\"turnID\":\"turn-1\"},\"phase\":\"reserving\"}],\"recent\":[]},\"next\":{\"runID\":\"run-1\",\"rule\":${jrt_rule()},\"event\":${jrt_event()},\"receipt\":{\"runID\":\"run-1\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"settling\",\"turnID\":\"turn-1\"},\"phase\":\"reserving\"}}"
+    let without_turn = jrt_journal("{\"runID\":\"run-1\",\"rule\":${jrt_rule()},\"event\":${jrt_event()},\"receipt\":{\"runID\":\"run-1\"},\"phase\":\"queued\"}", "", "")
+    let added = jrt_out("update", "{\"journal\":${without_turn},\"runID\":\"run-1\",\"patch\":{\"phase\":\"reserving\"},\"receipt\":null}")
+    assert added.contains("\"receipt\":{\"runID\":\"run-1\",\"turnID\":${jrt_undef()}}")
+    assert !added.contains("\"transition\"")
+}
+
+test "github_review_journal finish maps statuses, receipt reasons, prepends recent and appends reports" {
+    let pending = jrt_pending("run-1", "turn-1", "running")
+    let journal = jrt_journal(pending, "{\"runID\":\"old\"}", "")
+    let mismatch = jrt_out("finish", "{\"journal\":${journal},\"runID\":\"other\",\"status\":\"completed\",\"reason\":null,\"report\":null}")
+    assert mismatch == "{\"changed\":false}"
+    let empty = jrt_out("finish", "{\"journal\":{\"rule\":null,\"pending\":[],\"recent\":[]},\"runID\":\"run-1\",\"status\":\"completed\",\"reason\":null,\"report\":null}")
+    assert empty == "{\"changed\":false}"
+    let completed = jrt_out("finish", "{\"journal\":${journal},\"runID\":\"run-1\",\"status\":\"completed\",\"reason\":null,\"report\":\"Review text\"}")
+    let completed_receipt = "{\"runID\":\"run-1\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"completed\",\"turnID\":\"turn-1\"}"
+    assert completed == "{\"changed\":true,\"journal\":{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[${completed_receipt},{\"runID\":\"old\"}]},\"transition\":{\"turnID\":\"turn-1\",\"state\":\"completed\",\"githubReview\":{\"held\":false}},\"append\":{\"type\":\"assistant\",\"text\":\"Review text\",\"turnID\":\"turn-1\"}}"
+    let empty_report = jrt_out("finish", "{\"journal\":${journal},\"runID\":\"run-1\",\"status\":\"completed\",\"reason\":null,\"report\":\"\"}")
+    assert !empty_report.contains("\"append\"")
+    let unconfirmed = jrt_out("finish", "{\"journal\":${journal},\"runID\":\"run-1\",\"status\":\"unconfirmed\",\"reason\":\"dispatch_recovered\",\"report\":\"ignored\"}")
+    let unconfirmed_receipt = "{\"runID\":\"run-1\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"unconfirmed\",\"turnID\":\"turn-1\",\"reason\":\"dispatch_recovered\"}"
+    assert unconfirmed == "{\"changed\":true,\"journal\":{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[${unconfirmed_receipt},{\"runID\":\"old\"}],\"unconfirmed\":${unconfirmed_receipt}},\"transition\":{\"turnID\":\"turn-1\",\"state\":\"unknown\",\"githubReview\":{\"held\":false}},\"append\":{\"type\":\"assistant\",\"text\":\"ignored\",\"turnID\":\"turn-1\"}}"
+    let blocked = jrt_out("finish", "{\"journal\":${journal},\"runID\":\"run-1\",\"status\":\"blocked\",\"reason\":\"provider_not_configured\",\"report\":null}")
+    assert blocked.contains("\"status\":\"blocked\"")
+    assert blocked.contains("\"reason\":\"provider_not_configured\"")
+    assert blocked.contains("\"state\":\"failed\"")
+    let skipped = jrt_out("finish", "{\"journal\":${journal},\"runID\":\"run-1\",\"status\":\"skipped\",\"reason\":\"superseded\",\"report\":null}")
+    assert skipped.contains("\"state\":\"failed\"")
+    let old_reason_receipt = "{\"runID\":\"run-1\",\"ruleID\":\"rule-1\",\"status\":\"queued\",\"turnID\":\"turn-1\",\"reason\":\"old\"}"
+    let keep_old_reason = jrt_journal("{\"runID\":\"run-1\",\"rule\":${jrt_rule()},\"event\":${jrt_event()},\"receipt\":${old_reason_receipt},\"phase\":\"running\"}", "", "")
+    let kept = jrt_out("finish", "{\"journal\":${keep_old_reason},\"runID\":\"run-1\",\"status\":\"blocked\",\"reason\":\"\",\"report\":null}")
+    assert kept.contains("\"reason\":\"old\"")
+    let p1 = jrt_pending("run-1", "turn-1", "running")
+    let p2 = jrt_pending("run-2", "turn-2", "queued")
+    let two = jrt_journal("${p1},${p2}", "", "")
+    let shifted = jrt_out("finish", "{\"journal\":${two},\"runID\":\"run-1\",\"status\":\"completed\",\"reason\":null,\"report\":null}")
+    assert shifted.contains("\"pending\":[{\"runID\":\"run-2\"")
+}
+
+test "github_review_journal retire gates unresolved, retires rule and queues ordered cancellations" {
+    let dispatching = jrt_pending("run-1", "turn-1", "dispatching")
+    let unresolved = jrt_journal(dispatching, "", "")
+    assert jrt_out("retire", unresolved) == "{\"action\":\"return\",\"result\":false}"
+    let unconfirmed = jrt_journal("", "", ", \"unconfirmed\":{\"runID\":\"u\"}")
+    assert jrt_out("retire", unconfirmed) == "{\"action\":\"return\",\"result\":false}"
+    let missing_phase = jrt_journal("{\"runID\":\"run-1\",\"receipt\":{\"turnID\":\"turn-1\"}}", "", "")
+    assert jrt_out("retire", missing_phase) == "{\"action\":\"return\",\"result\":false}"
+    assert jrt_out("retire", "{\"rule\":null,\"pending\":[],\"recent\":[]}") == "{\"action\":\"return\",\"result\":true}"
+    assert jrt_out("retire", "{\"rule\":false,\"pending\":[{\"phase\":\"queued\"}],\"recent\":[]}") == "{\"action\":\"return\",\"result\":true}"
+    let q1 = jrt_pending("run-1", "turn-1", "queued")
+    let q2 = jrt_pending("run-2", "turn-2", "queued")
+    let queued = jrt_journal("${q1},${q2}", "{\"runID\":\"old\"}", "")
+    let retired_rule = "{\"repository\":\"acme/widget\",\"repositoryID\":123,\"reviewer\":{\"kind\":\"user\",\"id\":77},\"baseBranch\":\"main\",\"labels\":[\"ready\"],\"ruleID\":\"rule-1\",\"revision\":4,\"enabled\":false,\"task\":\"Review\",\"scope\":${jrt_scope()}}"
+    let skipped2 = "{\"runID\":\"run-2\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"skipped\",\"turnID\":\"turn-2\",\"reason\":\"workspace_retired\"}"
+    let skipped1 = "{\"runID\":\"run-1\",\"ruleID\":\"rule-1\",\"ruleRevision\":3,\"deliveryID\":\"d1\",\"repository\":\"acme/widget\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pullNumber\":42,\"at\":500,\"status\":\"skipped\",\"turnID\":\"turn-1\",\"reason\":\"workspace_retired\"}"
+    let expected = "{\"action\":\"retire\",\"journal\":{\"rule\":${retired_rule},\"pending\":[],\"recent\":[${skipped2},${skipped1},{\"runID\":\"old\"}]},\"transitions\":[{\"turnID\":\"turn-1\",\"state\":\"cancelled\",\"githubReview\":{\"held\":false}},{\"turnID\":\"turn-2\",\"state\":\"cancelled\",\"githubReview\":{\"held\":false}}]}"
+    assert jrt_out("retire", queued) == expected
+    let empty_pending = "{\"rule\":${jrt_rule()},\"pending\":[],\"recent\":[]}"
+    let retired_empty = jrt_out("retire", empty_pending)
+    assert retired_empty == "{\"action\":\"retire\",\"journal\":{\"rule\":${retired_rule},\"pending\":[],\"recent\":[]},\"transitions\":[]}"
+    let revision_zero = "{\"rule\":{\"revision\":0,\"enabled\":true},\"pending\":[],\"recent\":[]}"
+    assert jrt_out("retire", revision_zero) == "{\"action\":\"retire\",\"journal\":{\"rule\":{\"revision\":1,\"enabled\":false},\"pending\":[],\"recent\":[]},\"transitions\":[]}"
+}
+
+test "github_review_journal head, unresolved and wake gates follow truthiness and phases" {
+    let pending = jrt_pending("run-1", "turn-1", "queued")
+    let journal = jrt_journal(pending, "", "")
+    assert jrt_out("head", journal) == pending
+    assert jrt_out("wake", journal) == "true"
+    assert jrt_out("unresolved", journal) == "false"
+    let h = jrt_journal(pending, "", ", \"unconfirmed\":{\"runID\":\"u\"}")
+    assert jrt_out("head", h) == jrt_undef()
+    assert jrt_out("wake", h) == "false"
+    assert jrt_out("unresolved", h) == "true"
+    let falsy_unconfirmed = jrt_journal(pending, "", ", \"unconfirmed\":null")
+    assert jrt_out("head", falsy_unconfirmed) == pending
+    assert jrt_out("wake", falsy_unconfirmed) == "true"
+    let empty_unconfirmed = jrt_journal(pending, "", ", \"unconfirmed\":\"\"")
+    assert jrt_out("wake", empty_unconfirmed) == "true"
+    let empty_pending = "{\"rule\":null,\"pending\":[],\"recent\":[]}"
+    assert jrt_out("head", empty_pending) == jrt_undef()
+    assert jrt_out("wake", empty_pending) == "false"
+    assert jrt_out("unresolved", empty_pending) == "false"
+    let null_head = "{\"rule\":null,\"pending\":[null],\"recent\":[]}"
+    assert jrt_out("head", null_head) == "null"
+    let run_queued = jrt_pending("run-1", "turn-1", "queued")
+    let run_running = jrt_pending("run-2", "turn-2", "running")
+    let running = jrt_journal("${run_queued},${run_running}", "", "")
+    assert jrt_out("unresolved", running) == "true"
+    let missing_phase = "{\"rule\":null,\"pending\":[{\"runID\":\"r\"}],\"recent\":[]}"
+    assert jrt_out("unresolved", missing_phase) == "true"
+    let marker_phase = "{\"rule\":null,\"pending\":[{\"phase\":${jrt_undef()}}],\"recent\":[]}"
+    assert jrt_out("unresolved", marker_phase) == "true"
+    let marker_unconfirmed = "{\"rule\":null,\"pending\":[{\"phase\":\"queued\"}],\"recent\":[],\"unconfirmed\":${jrt_undef()}}"
+    assert jrt_out("wake", marker_unconfirmed) == "true"
+    assert jrt_out("head", marker_unconfirmed) == "{\"phase\":\"queued\"}"
+}

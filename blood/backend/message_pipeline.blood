@@ -1,0 +1,610 @@
+namespace aboiteau.backend
+
+// Pure HTTP message-pipeline policy from src/conversation/message-pipeline.ts.
+//
+// Message intake and validation (trim/empty text, delivery mode and replace
+// flags, work-order parsing, model/revision gates, idempotency key grammar and
+// native-check grant admission gates), maintenance gate order, steer/interrupt
+// branch and idempotency-topic decisions, duplicate-delivery and settlement
+// decisions, queue/admit/claim/replay ordering, dispatch and session-failure
+// effect plans, budget-refusal and unknown-dispatch plans, turn-record creation
+// and accepted/refused/duplicate response projections live here. Request /
+// Response construction, store/storage/DO reads and writes, budget/session/
+// delivery-control/OpenCode/Slack I/O, clocks, UUIDs, SHA-256 digests, error
+// classes/throw mapping and orchestration stay in TypeScript. Existing Blood
+// modules are reused for work-order parsing/prompt assembly (work_order.blood),
+// model grammar (turn_model.blood), grant parsing (native_check_grants.blood),
+// turn records/digest bodies (turns.blood) and queue receipts (turn_replies.blood).
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   message_identity_plan
+//     {"input":obj,"availability":{"grants":any,"writer":any},"replay":any}
+//     -> {"ok":true,"body":{text,delivery,model?,workOrder?},"hasKey":bool,
+//         "key"?,"route":"revision"|"delivery"|"queue","prompt":str,
+//         "digestInput":obj,"finalPrompt":str,"transport":any}
+//        | {"ok":false,"status":number,"body":obj}
+//   message_maintenance_plan
+//     {"delivery":"queue"|"steer"|"interrupt"}
+//     -> {"gates":[{kind,status,body}]}
+//   message_delivery_plan
+//     {"delivery":"steer"|"interrupt","keyPresent":bool,"key"?,
+//      "replaceQueuePresent":bool,"replaceQueue"?}
+//     -> {"mode":"steer"|"stop","claim":bool,"topic"?,"stopOptions"?}
+//   message_delivery_after_plan
+//     {"delivery":"steer"|"interrupt","keyPresent":bool,"key"?,"result":obj}
+//     -> {"settle":{action:"none"}|{action:"release"|"mark",topic},
+//         "fetchActiveTurn":bool}
+//   message_delivery_response    {"result":obj,"publicTurn"?:any}
+//                                -> {status,body}
+//   message_duplicate_response   {"state":obj,"key"?:any,"publicTurn"?:any}
+//                                -> {status,body}
+//   message_queue_plan           {"priorPresent":any,"replaceQueue"?:any,
+//                                 "model"?:any,"workOrder"?:any}
+//                                -> {"action":"replay"|"queued"|"admit"}
+//   message_queue_result_action  {"kind":str}
+//                                -> {"action":"refused"|"refusal"|"accepted"}
+//   message_enqueue_options      {"branchBindingID"?:any,"replaceQueue"?:any,
+//                                 "idempotencyKey"?:any,"turn":obj,"workOrder"?:any}
+//                                -> {branchBindingID?,replace,idempotencyKey?,turn,
+//                                    workOrder}
+//   message_turn                 {"id":str,"now"?:number,"state":str,
+//                                 "digest":str,"model"?:any,"nativeUsage"?:any,
+//                                 "grant"?:any}
+//                                -> TurnRecord
+//   message_admit_outcome        {"refused":any,"hasGrant":any,"claimed":any}
+//                                -> {"action":"refused"|"grant-refusal"|
+//                                    "dispatch"|"queued"}
+//   message_claim_decision       {"begunKind":str,"hasGrant"?:any,"key"?:any}
+//                                -> {"action":"created","reserveGrant":bool}
+//                                   | {"action":"refused"}
+//   message_grant_refusal_response {"kind":"admit"|"replay"} -> {status,body}
+//   message_replay_gate          {"hasGrant"?:any,"priorKind":str,"key"?:any,
+//                                 "checked"?:any,"allowed"?:any}
+//                                -> {"action":"refused"}
+//                                   | {"action":"check-grant"}
+//                                   | {"action":"grant-unavailable",status,body}
+//   message_replay_missing_response {} -> {status,body}
+//   message_session_failure_plan {"kind":str,"detail"?:any,"message"?:any,
+//                                 "code"?:any}
+//                                -> {"effects":[...],"response":{status,body}|null}
+//   message_budget_refusal_plan  {"result":obj}
+//                                -> {"effects":[...],"response":{status,body}}
+//   message_dispatch_failure_plan {} -> {"effects":[...],"response":{status,body}}
+//   message_unknown_dispatch_effects
+//     {"turnID":str,"now":number,"baseline"?:any,"errorMessage":any}
+//     -> {"effects":[...]}
+//   message_unknown_dispatch_response {"publicTurn"?:any} -> {status,body}
+//   message_accepted_response    {"sessionID":str,"settings"?:any,
+//                                 "publicTurn"?:any}
+//                                -> {"startStream":bool,"status":number,"body":obj}
+
+const MP_EMPTY_MESSAGE: str = "empty message"
+const MP_INVALID_DELIVERY: str = "invalid delivery options"
+const MP_INVALID_TURN_MODEL: str = "invalid_turn_model"
+const MP_INVALID_KEY: str = "invalid idempotencyKey"
+const MP_KEY_REQUIRED: str = "idempotencyKey is required"
+const MP_INVALID_GRANT_ADMISSION: str = "invalid native check grant admission"
+const MP_GRANTS_UNAVAILABLE: str = "native check grants are unavailable"
+const MP_WRITER_UNAVAILABLE: str = "native workspace writer is unavailable"
+const MP_ADMIT_GRANT_ERROR: str = "native check grant requires an immediately admitted turn"
+const MP_REPLAY_GRANT_ERROR: str = "native check grant receipt is unavailable"
+const MP_SUBMISSION_MISSING: str = "submission_key_missing"
+const MP_DISPATCH_FAILED: str = "could not persist budget dispatch state"
+const MP_UNKNOWN_DISPATCH: str = "prompt dispatch outcome is unknown; reservation retained"
+const MP_UNKNOWN_DISPATCH_PREFIX: str = "prompt dispatch outcome is unknown; reservation retained: "
+const MP_REPOSITORY_CONFLICT: str = "workspace repository verification failed; no message was queued"
+const MP_REPOSITORY_CONFLICT_CODE: str = "WORKSPACE_REPOSITORY_CONFLICT"
+
+// ---------------------------------------------------------------------------
+// Shared JSON, JavaScript-coercion and descriptor helpers
+
+priv fn mp_number_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn mp_truthy_option(candidate: Option<std.json.Value>) -> bool {
+    match candidate {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+priv fn mp_truthy_field(document: std.json.Value, key: str) -> bool {
+    mp_truthy_option(ca_opt_field(document, key))
+}
+
+/// JavaScript String(value) for JSON values, including primitive boxing and
+/// Array.prototype.join semantics used by template literals and RegExp.test.
+pub fn mp_js_to_string(candidate: std.json.Value) -> str {
+    match candidate {
+        .Str { value } => value.clone(),
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => "NaN",
+        },
+        .List { items } => {
+            let joined = ""
+            for i in 0..items.len() {
+                if i > 0u64 { joined.push(",") }
+                match items[i].clone() {
+                    .Null => {}
+                    other => joined.push(mp_js_to_string(other)),
+                }
+            }
+            joined
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn mp_delivery_ok(mode: str, replace_present: bool, replace_valid: bool) -> bool {
+    if mode != "queue" && mode != "steer" && mode != "interrupt" { return false }
+    !replace_present || (replace_valid && mode != "steer")
+}
+
+// Public ingress checks browser authority before grant parsing. The internal
+// pipeline has different error precedence and accepts a null delivery mode.
+@export("public_message_layout")
+pub fn public_message_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"bad":400,"forbidden":403,"operator":"operator authorization required","intake":"GET","methodError":"method not allowed","methodStatus":405,"settings":"https://settings","method":"POST","transport":"http","routes":[{"url":"https://conversation/message","record":true},{"url":"https://conversation/message/replay","record":false}]}"#, mut out)
+}
+
+@export("public_message_grant")
+pub fn public_message_grant(browser: i32, present: i32) -> i32 {
+    if present == 0 { return 0 }
+    if browser != 0 { return 2 }
+    1
+}
+
+@export("public_message_error")
+pub fn public_message_error(key: [u8], mode: [u8], user_ok: i32, key_ok: i32, grant: i32,
+                            missing: i32, nonblank: i32, replace: i32, boolean: i32, mut out: [u8]) -> i32 {
+    if user_ok == 0 { return write_text("invalid user", mut out) }
+    if key_ok == 0 { return write_text(MP_INVALID_KEY, mut out) }
+    if grant == 0 { return write_text("invalid nativeCheckGrant", mut out) }
+    if key.len() != 0 && !mp_valid_idempotency_key(read_text(key) ?? "") { return write_text(MP_INVALID_KEY, mut out) }
+    if missing != 0 { return write_text("text is required", mut out) }
+    if nonblank == 0 { return write_text(MP_EMPTY_MESSAGE, mut out) }
+    if !mp_delivery_ok(read_text(mode) ?? "", replace != 0, boolean != 0) {
+        return write_text(MP_INVALID_DELIVERY, mut out)
+    }
+    0
+}
+
+priv fn mp_valid_idempotency_key(text: str) -> bool {
+    if text.len() < 1u64 || text.len() > 128u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Parse one native-check grant with the shared native_check_grants grammar.
+priv fn mp_parse_grant(value: std.json.Value) -> Option<std.json.Value> {
+    let encoded = native_check_grant_parse_value(value)
+    let parsed = match read_json(std.bytes.of_str(encoded)) { .Some(v) => v, .None => { return .None } }
+    let ok = match json_get(parsed, "ok") {
+        .Some(.Bool { value: true }) => true,
+        _ => false,
+    }
+    if !ok { return .None }
+    json_get(parsed, "value")
+}
+
+priv fn mp_error_body(message: str) -> std.json.Value {
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: false })
+    ca_set(body, "error", .Str { value: message.clone() })
+}
+
+priv fn mp_error_plan(status: f64, message: str) -> std.json.Value {
+    mp_error_response(status, mp_error_body(message))
+}
+
+priv fn mp_response(status: f64, body: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", mp_number_value(status))
+    ca_set(out, "body", body)
+}
+
+priv fn mp_error_response(status: f64, body: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: false })
+    let out = ca_set(out, "status", mp_number_value(status))
+    ca_set(out, "body", body)
+}
+
+priv fn mp_set_opt(base: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(found) => ca_set(base, key, found),
+        .None => base,
+    }
+}
+
+priv fn mp_copy_fields(base: std.json.Value, source: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    match base {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                keys.push(old_keys[i].clone())
+                values.push(old_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                let key = source_keys[i].clone()
+                let value = source_values[i].clone()
+                let replaced = for j in 0..keys.len() {
+                    if keys[j] == key {
+                        values[j] = value.clone()
+                        break true
+                    }
+                } else { false }
+                if !replaced {
+                    keys.push(key)
+                    values.push(value)
+                }
+            }
+        },
+        _ => {}
+    }
+    .Object { keys: keys.clone(), values: values.clone() }
+}
+
+priv fn mp_error_effect(type_name: str, name: str, fields: Option<std.json.Value>) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "type", .Str { value: type_name.clone() })
+    let out = ca_set(out, "name", .Str { value: name.clone() })
+    let out = match fields {
+        .Some(value) => ca_set(out, "fields", value),
+        .None => out,
+    }
+    out
+}
+
+priv fn mp_simple_effect(type_name: str) -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "type", .Str { value: type_name.clone() })
+}
+
+priv fn mp_undo_effect_plan() -> std.json.Value {
+    let effects = std.buf.new<std.json.Value>()
+    effects.push(mp_simple_effect("finish_local"))
+    effects.push(mp_simple_effect("advance_idle"))
+    effects.push(mp_simple_effect("abandon"))
+    .List { items: effects }
+}
+
+// ---------------------------------------------------------------------------
+// Intake validation, grant gates and message description
+
+pub fn message_identity_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let input = match ca_opt_field(document, "input") { .Some(value) => value, .None => { return .None } }
+    let availability = match ca_opt_field(document, "availability") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let replay = mp_truthy_field(document, "replay")
+    let text = match ca_opt_field(input, "text") {
+        .Some(.Str { value }) => trim_js(value),
+        _ => "",
+    }
+    if text.len() == 0 { return .Some(mp_error_plan(400.0, MP_EMPTY_MESSAGE)) }
+    let delivery_value = match ca_opt_field(input, "delivery") {
+        .None => "queue",
+        .Some(.Null) => "queue",
+        .Some(.Str { value }) => value,
+        .Some(_) => "",
+    }
+    let replace_opt = ca_opt_field(input, "replaceQueue")
+    let replace_present = replace_opt.is_some()
+    let boolean = match replace_opt.clone() { .Some(.Bool { .. }) => true, _ => false }
+    if !mp_delivery_ok(delivery_value, replace_present, boolean) { return .Some(mp_error_plan(400.0, MP_INVALID_DELIVERY)) }
+    let work_opt = ca_opt_field(input, "workOrder")
+    let revision_opt = ca_opt_field(input, "revision")
+    let grant_opt = ca_opt_field(input, "nativeCheckGrant")
+    let model_opt = ca_opt_field(input, "model")
+    let key_opt = ca_opt_field(input, "idempotencyKey")
+    let order = parse_message_work_order_value(MessageWorkOrderInput {
+        present: work_opt.is_some(),
+        value: match work_opt.clone() { .Some(value) => value, .None => std.json.Value.Null },
+        goal: text.clone(),
+        delivery: .Str { value: delivery_value.clone() },
+        has_revision: revision_opt.is_some(),
+        has_grant: grant_opt.is_some(),
+    })
+    match order.error {
+        .Some(error_text) => {
+            let message = if error_text == "work_order_goal_too_long" { "work_order_goal_too_long" } else { "invalid_work_order" }
+            return .Some(mp_error_plan(400.0, message))
+        },
+        .None => {}
+    }
+    let work_order: Option<std.json.Value> = if order.has_order {
+        let value = ca_empty_object()
+        let value = ca_set(value, "goal", .Str { value: order.goal ?? "" })
+        let value = match order.context { .Some(v) => ca_set(value, "context", .Str { value: v }), .None => value }
+        let value = match order.constraints { .Some(v) => ca_set(value, "constraints", .Str { value: v }), .None => value }
+        let value = match order.acceptance_criteria { .Some(v) => ca_set(value, "acceptanceCriteria", .Str { value: v }), .None => value }
+        .Some(value)
+    } else {
+        .None
+    }
+    let model: Option<str> = match model_opt.clone() {
+        .None => .None,
+        .Some(.Str { value }) => {
+            if !valid_turn_model_text(value) || delivery_value != "queue" || revision_opt.is_some() {
+                return .Some(mp_error_plan(400.0, MP_INVALID_TURN_MODEL))
+            }
+            .Some(value)
+        },
+        .Some(_) => { return .Some(mp_error_plan(400.0, MP_INVALID_TURN_MODEL)) },
+    }
+    let key_present = key_opt.is_some()
+    let key_value: std.json.Value = match key_opt.clone() { .Some(value) => value, .None => std.json.Value.Null }
+    let key_truthy = key_present && json_truthy(key_value)
+    if key_present {
+        let key_text = mp_js_to_string(key_value)
+        if !mp_valid_idempotency_key(key_text) { return .Some(mp_error_plan(400.0, MP_INVALID_KEY)) }
+    }
+    let grant_value: std.json.Value = match grant_opt.clone() { .Some(value) => value, .None => std.json.Value.Null }
+    let parsed_grant: Option<std.json.Value> = if grant_opt.is_some() {
+        mp_parse_grant(grant_value)
+    } else { .None }
+    if grant_opt.is_some() {
+        let shape_valid = key_truthy && delivery_value == "queue" &&
+            !revision_opt.is_some() && !model_opt.is_some() && !replace_present
+        if parsed_grant.is_none() || !shape_valid {
+            return .Some(mp_error_plan(400.0, MP_INVALID_GRANT_ADMISSION))
+        }
+        if !mp_truthy_field(availability, "grants") {
+            return .Some(mp_error_plan(409.0, MP_GRANTS_UNAVAILABLE))
+        }
+        let string_grant = match parsed_grant.clone() { .Some(.Str { .. }) => true, _ => false }
+        if !string_grant && !mp_truthy_field(availability, "writer") {
+            return .Some(mp_error_plan(409.0, MP_WRITER_UNAVAILABLE))
+        }
+    }
+    if replay && !key_truthy { return .Some(mp_error_plan(400.0, MP_KEY_REQUIRED)) }
+    let body = ca_empty_object()
+    let body = ca_set(body, "text", .Str { value: text.clone() })
+    let body = ca_set(body, "delivery", .Str { value: delivery_value.clone() })
+    let body = match model.clone() { .Some(value) => ca_set(body, "model", .Str { value }), .None => body }
+    let body = match work_order.clone() { .Some(value) => ca_set(body, "workOrder", value), .None => body }
+    let user_opt = ca_opt_field(input, "user")
+    let prompt = if mp_truthy_option(user_opt) {
+        let user_text = mp_js_to_string(match user_opt { .Some(value) => value, .None => std.json.Value.Null })
+        "${user_text}: ${text}"
+    } else {
+        text.clone()
+    }
+    let digest_input = ca_empty_object()
+    let digest_input = ca_set(digest_input, "text", .Str { value: prompt.clone() })
+    let digest_input = ca_set(digest_input, "delivery", .Str { value: delivery_value.clone() })
+    let digest_input = match model.clone() { .Some(value) => ca_set(digest_input, "model", .Str { value }), .None => digest_input }
+    let digest_input = match parsed_grant.clone() { .Some(value) => ca_set(digest_input, "nativeCheckGrant", value), .None => digest_input }
+    let digest_input = match work_order.clone() { .Some(value) => ca_set(digest_input, "workOrder", value), .None => digest_input }
+    let final_prompt = match work_order.clone() {
+        .Some(value) => work_order_prompt(prompt, value),
+        .None => prompt.clone(),
+    }
+    let transport = match ca_opt_field(input, "transport") {
+        .None => std.json.Value.Str { value: "http" },
+        .Some(.Null) => std.json.Value.Str { value: "http" },
+        .Some(value) => value,
+    }
+    let route = if revision_opt.is_some() { "revision" }
+        else if delivery_value != "queue" { "delivery" }
+        else { "queue" }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "hasKey", .Bool { value: key_present })
+    let out = match key_opt { .Some(value) => ca_set(out, "key", value), .None => out }
+    let out = ca_set(out, "route", .Str { value: route })
+    let out = ca_set(out, "prompt", .Str { value: prompt })
+    let out = ca_set(out, "digestInput", digest_input)
+    let out = ca_set(out, "finalPrompt", .Str { value: final_prompt })
+    let out = ca_set(out, "transport", transport)
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance gate ordering
+
+priv fn mp_maintenance_gate(kind: str, body: std.json.Value) -> std.json.Value {
+    let gate = ca_empty_object()
+    let gate = ca_set(gate, "kind", .Str { value: kind.clone() })
+    let gate = ca_set(gate, "status", mp_number_value(409.0))
+    ca_set(gate, "body", body)
+}
+
+priv fn mp_maintenance_body(ok_field: bool, error_text: str, code: str) -> std.json.Value {
+    let body = ca_empty_object()
+    let body = if ok_field { ca_set(body, "ok", .Bool { value: false }) } else { body }
+    let body = ca_set(body, "error", .Str { value: error_text.clone() })
+    ca_set(body, "code", .Str { value: code.clone() })
+}
+
+pub fn message_maintenance_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let delivery = match ca_field_string(document, "delivery") { .Some(value) => value, .None => { return .None } }
+    if delivery != "queue" && delivery != "steer" && delivery != "interrupt" { return .None }
+    let gates = std.buf.new<std.json.Value>()
+    gates.push(mp_maintenance_gate("provider_repair",
+        mp_maintenance_body(false, "provider repair pending", "PROVIDER_REPAIR_PENDING")))
+    if delivery != "queue" {
+        gates.push(mp_maintenance_gate("workspace",
+            mp_maintenance_body(false, "workspace maintenance pending", "WORKSPACE_DISCARD_PENDING")))
+    }
+    let upgrade = ca_empty_object()
+    let upgrade = ca_set(upgrade, "ok", .Bool { value: false })
+    let upgrade = ca_set(upgrade, "error", .Str { value: "runtime upgrade is pending; no message was queued" })
+    gates.push(mp_maintenance_gate("upgrade", upgrade))
+    let out = ca_empty_object()
+    .Some(ca_set(out, "gates", .List { items: gates }))
+}
+
+// ---------------------------------------------------------------------------
+// Delivery branch, key settlement and response projections
+
+pub fn message_delivery_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let delivery = match ca_field_string(document, "delivery") { .Some(value) => value, .None => { return .None } }
+    if delivery != "steer" && delivery != "interrupt" { return .None }
+    let key_present = match ca_opt_field(document, "keyPresent") {
+        .Some(.Bool { value }) => value,
+        .None => false,
+        _ => { return .None }
+    }
+    let key_opt = ca_opt_field(document, "key")
+    let key_truthy = key_present && mp_truthy_option(key_opt)
+    let mode = if delivery == "steer" { "steer" } else { "stop" }
+    let out = ca_empty_object()
+    let out = ca_set(out, "mode", .Str { value: mode.clone() })
+    let out = ca_set(out, "claim", .Bool { value: key_truthy })
+    let out = if key_truthy {
+        let key_value: std.json.Value = match key_opt.clone() { .Some(value) => value, .None => std.json.Value.Null }
+        ca_set(out, "topic", .Str { value: "msg:${mp_js_to_string(key_value)}" })
+    } else { out }
+    if mode == "stop" {
+        let options = ca_empty_object()
+        let options = ca_set(options, "requireActive", .Bool { value: true })
+        let replace_present = match ca_opt_field(document, "replaceQueuePresent") {
+            .Some(.Bool { value }) => value,
+            _ => false,
+        }
+        let replace_opt: Option<std.json.Value> = if replace_present {
+            ca_opt_field(document, "replaceQueue")
+        } else { Option.None }
+        let options = ca_set(options, "replaceQueue",
+            match replace_opt { .Some(value) => value, .None => ca_undefined_value() })
+        let key_option_value = if key_present {
+            match key_opt { .Some(value) => value, .None => ca_undefined_value() }
+        } else { ca_undefined_value() }
+        let options = ca_set(options, "idempotencyKey", key_option_value)
+        out = ca_set(out, "stopOptions", options)
+    }
+    .Some(out)
+}
+
+pub fn message_delivery_after_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let delivery = match ca_field_string(document, "delivery") { .Some(value) => value, .None => { return .None } }
+    if delivery != "steer" && delivery != "interrupt" { return .None }
+    let key_present = match ca_opt_field(document, "keyPresent") {
+        .Some(.Bool { value }) => value,
+        .None => false,
+        _ => { return .None }
+    }
+    let result = match ca_opt_field(document, "result") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let key_opt = ca_opt_field(document, "key")
+    let key_truthy = key_present && mp_truthy_option(key_opt)
+    let settle = ca_empty_object()
+    let settle = if !key_truthy {
+        ca_set(settle, "action", .Str { value: "none" })
+    } else {
+        let key_value: std.json.Value = match key_opt { .Some(value) => value, .None => std.json.Value.Null }
+        let topic = "msg:${mp_js_to_string(key_value)}"
+        let ok = mp_truthy_field(result, "ok")
+        let ambiguous = match ca_opt_field(result, "outcome") {
+            .Some(.Str { value }) => value == "ambiguous",
+            _ => false,
+        }
+        let action = if !ok && !ambiguous { "release" } else { "mark" }
+        let settle = ca_set(settle, "action", .Str { value: action })
+        ca_set(settle, "topic", .Str { value: topic })
+    }
+    let fetch_active = mp_truthy_field(result, "ok") && delivery == "steer"
+    let out = ca_empty_object()
+    let out = ca_set(out, "settle", settle)
+    .Some(ca_set(out, "fetchActiveTurn", .Bool { value: fetch_active }))
+}
+
+priv fn mp_result_status(result: std.json.Value) -> f64 {
+    match ca_opt_field(result, "status") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed,
+            .None => 200.0,
+        },
+        _ => 200.0,
+    }
+}
+
+pub fn message_delivery_response_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let result = match ca_opt_field(document, "result") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let body = mp_copy_fields(ca_empty_object(), result)
+    let body = match ca_opt_field(document, "publicTurn") {
+        .Some(value) if json_truthy(value) => ca_set(body, "turn", value),
+        _ => body,
+    }
+    .Some(mp_response(mp_result_status(result), body))
+}
+
+pub fn message_duplicate_response_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let state = match ca_opt_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let key_opt = ca_opt_field(document, "key")
+    let items = match ca_opt_field(state, "queue") {
+        .Some(.List { items }) => items,
+        _ => std.buf.new<std.json.Value>(),
+    }
+    let found: i64 = -1
+    for i in 0..items.len() {
+        let entry = items[i].clone()
+        let candidate = ca_opt_field(entry, "idempotencyKey")
+        if ca_strict_option_eq(candidate, key_opt) {
+            found = i.to_i64()
+            break
+        }
+    }
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: true })
+    let body = ca_set(body, "duplicate", .Bool { value: true })
+    let body = match ca_opt_field(state, "sessionID") {
+        .Some(value) => ca_set(body, "sessionID", value),
+        .None => body,
+    }
+    let body = if found >= 0 {
+        let index = found.to_u64()
+        let entry = items[index].clone()
+        let id = match ca_opt_field(entry, "id") { .Some(.Str { value }) => value, _ => "" }
+        let projected = ca_empty_object()
+        let projected = ca_set(projected, "id", .Str { value: id })
+        let projected = ca_set(projected, "position", mp_number_value((index + 1u64).to_f64()))
+        let projected = ca_set(projected, "depth", mp_number_value(items.len().to_f64()))
+        let receipt = tr_queue_entry_receipt_value(projected)
+        mp_copy_fields(body, receipt)
+    } else { body }
+    let body = match ca_opt_field(document, "publicTurn") {
+        .Some(value) if json_truthy(value) => ca_set(body, "turn", value),
+        _ => body,
+    }
+    .Some(mp_response(200.0, body))
+}
+
+// ---------------------------------------------------------------------------
+// Queue classification, options and turn-record creation

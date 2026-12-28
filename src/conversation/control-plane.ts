@@ -1,13 +1,18 @@
+import { errorMessage } from "./mutation"
+import { controlPlaneBackend } from "../blood/api-control-plane"
+import { baseBackend } from "../blood/api-base"
+import type { ControlPlaneTelemetryJson } from "../blood/api-control-plane"
 import { dispatchApproval, dispatchRejection, withQuestionDeadline } from "./permission-dispatch"
 import { isFormAlreadySettledError, isFormInvalidAnswerError, isFormNotFoundError, isPermissionNotFoundError } from "@opencode/client"
 import type { makeClient } from "../opencode"
 import { traceId } from "../telemetry"
 import { ConversationStore, type ConversationState } from "../state"
-import { isSecretField, parseFormAnswer, visibleFields, type Form, type FormAnswer, type FormField } from "../slack-forms"
+import { isSecretField, type Form, type FormAnswer } from "../slack-forms"
 import { SecretFieldError, sealSecretAnswers } from "../secret-fields"
 import { withExtensionHandlers } from "./work-extension"
 import { browserAccess, browserAnswer, browserQuestionTurn, permissionScope } from "./browser-questions"
 import { slackConnected } from "./turn-list"
+export { PERMISSION_FEEDBACK_MAX } from "../questions"
 import { browserPermission, PERMISSION_FEEDBACK_MAX, projectQuestions, validAnswerIdempotencyKey, type BrowserQuestionAccess, type PendingQuestion, type PendingInteractionSummary } from "../questions"
 import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
 import { ConversationRepositoryInspection, type RepositoryInspectionDecision } from "./repository-inspection"
@@ -178,22 +183,18 @@ function secretForm(form: Form): boolean {
   return form.fields.some(isSecretField)
 }
 
-function validSlackAnswer(fields: FormField[], input: SlackFormRequest): boolean {
-  return fields.length === 1 && fields[0]?.key === input.field &&
-    ["string", "boolean", "number"].includes(typeof input.value)
-}
-
 function questionConflict(error: Conflict): Response {
   return Response.json({ error }, { status: 409 })
 }
 
 function questionsUnavailable(): Response {
-  return Response.json({ error: "questions_unavailable" }, { status: 503 })
+  const plan = controlPlaneBackend.controlPlaneQuestionsUnavailable()
+  return Response.json(plan.body, { status: plan.status })
 }
 
 /** Phases in which a turn can be blocked waiting for an answer. */
 function isBlockingPhase(phase: ConversationState["phase"]): boolean {
-  return phase === "running" || phase === "settling" || phase === "admitting"
+  return controlPlaneBackend.controlPlaneBlockingPhase(phase)
 }
 
 function matchesPermission(live: { sessionID: string; id: string; action: string }, sessionID: string, requestID: string) {
@@ -269,6 +270,17 @@ export class ConversationControlPlane {
     }, undefined, traceId)
   }
 
+  private emitTelemetry(plan: ControlPlaneTelemetryJson | null | undefined): void {
+    if (!plan) return
+    if (plan.event === "permission.resolved") {
+      this.emitPermissionTelemetry("permission.resolved", plan.result, plan.reasonCode)
+    } else if (plan.event === "permission.reply.blocked") {
+      this.emitPermissionTelemetry("permission.reply.blocked", plan.result, plan.reasonCode)
+    } else {
+      this.emitPermissionTelemetry("permission.reply.failed", plan.result, plan.reasonCode)
+    }
+  }
+
   get cachedToken(): string | undefined {
     return this.cached
   }
@@ -299,7 +311,7 @@ export class ConversationControlPlane {
       if (stored) return stored
       const bytes = new Uint8Array(32)
       crypto.getRandomValues(bytes)
-      const created = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")
+      const created = baseBackend.bytesToHex(bytes)
       await txn.put("controlToken", created)
       return created
     })
@@ -443,12 +455,13 @@ export class ConversationControlPlane {
 
   /** `warm` reads on the runtime that is already running instead of preparing one. */
   async pendingForms(sessionID: string, access: "prepare" | "warm" = "prepare", signal?: AbortSignal): Promise<Form[]> {
-    const read = access === "warm" ? this.options.withWarmClient : this.options.withClient
+    const accessPlan = controlPlaneBackend.controlPlanePendingFormsAccess(access)
+    const read = accessPlan.mode === "warm" ? this.options.withWarmClient : this.options.withClient
     const rows = await read((client) => client.session.form.list({ sessionID }, { signal }), false)
     const pending: Form[] = []
     for (const row of rows) {
       const form = await read((client) => client.session.form.get({ sessionID, formID: row.id }, { signal }), false)
-      if (form.id === row.id && form.sessionID === sessionID && form.state.status === "pending") pending.push(form)
+      if (form.id === row.id && controlPlaneBackend.controlPlanePendingForm(sessionID, form)) pending.push(form)
     }
     return pending
   }
@@ -460,9 +473,8 @@ export class ConversationControlPlane {
   private async replyOwnedForm(owner: QuestionOwner, formID: string, answer?: FormAnswer): Promise<void> {
     const { sessionID } = owner
     await this.options.withAdmissionLock(async () => {
-      if (await this.options.hasPendingRuntimeUpgrade()) {
-        throw new Error("A runtime upgrade is pending. Resume it before answering or cancelling a form.")
-      }
+      const upgrade = controlPlaneBackend.controlPlaneReplyUpgradeGate(await this.options.hasPendingRuntimeUpgrade())
+      if (upgrade.blocked) throw new Error(upgrade.message)
       assertQuestionOwner(await this.options.store.get(), owner)
       const form = await this.options.withClient(
         (client) => client.session.form.get({ sessionID, formID }),
@@ -482,13 +494,9 @@ export class ConversationControlPlane {
         (client) => client.session.form.cancel({ sessionID, formID, message: "Cancelled from Slack" }),
         false,
       )
-      const state = await this.options.store.get()
-      await this.options.scheduleObservation(Date.now() + 1000, {
-        reservationID: state.budgetReservation?.reservationID,
-        reservationDate: state.budgetReservation?.date,
-        sessionID,
-        reason: "form-completion-poll",
-      })
+      const current = await this.options.store.get()
+      const observation = controlPlaneBackend.controlPlaneFormObservationPlan(current, sessionID)
+      await this.options.scheduleObservation(Date.now() + observation.delayMs, observation.payload)
     })
   }
 
@@ -506,51 +514,53 @@ export class ConversationControlPlane {
       if (blocked) return blocked
       return await this.answerSlackForm(input)
     } catch (error) {
-      return Response.json({ error: errorMessage(error) }, { status: 409 })
+      const plan = controlPlaneBackend.controlPlaneSlackCatchPlan(errorMessage(error))
+      return Response.json(plan.body, { status: plan.status })
     }
   }
 
   private async slackFormBlocked(input: SlackFormRequest): Promise<Response | undefined> {
-    if (await this.options.hasPendingRuntimeUpgrade()) {
-      return Response.json({ error: "runtime upgrade is pending" }, { status: 409 })
-    }
-    if (!input || typeof input.sessionID !== "string" || typeof input.formID !== "string") {
-      return Response.json({ error: "invalid question" }, { status: 400 })
-    }
+    const inputGate = controlPlaneBackend.controlPlaneSlackInputGate({
+      pendingUpgrade: await this.options.hasPendingRuntimeUpgrade(),
+      input,
+    })
+    if (inputGate.blocked) return Response.json(inputGate.body, { status: inputGate.status })
     const state = await this.options.store.get()
-    if (state.sessionID !== input.sessionID || !state.slack || state.slack.channel !== input.channel) {
-      return Response.json({ error: "stale question or wrong channel" }, { status: 409 })
-    }
+    const gate = controlPlaneBackend.controlPlaneSlackBlocked({ pendingUpgrade: false, input, state })
+    if (gate.blocked) return Response.json(gate.body, { status: gate.status })
     return undefined
   }
 
   private async answerSlackForm(input: SlackFormRequest): Promise<Response> {
-    if (input.cancel === true) return this.cancelSlackForm(input)
-    const form = (await this.pendingForms(input.sessionID)).find((candidate) => candidate.id === input.formID)
-    if (!form) return Response.json({ error: "invalid question answer" }, { status: 400 })
-    if (secretForm(form)) return Response.json({ error: "credential_request_requires_work" }, { status: 409 })
-    const fields = visibleFields(form)
-    if (!validSlackAnswer(fields, input)) return Response.json({ error: "invalid question answer" }, { status: 400 })
-    const parsed = parseFormAnswer(form, String(input.value))
-    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    await this.replyToForm(input.sessionID, input.formID, parsed.answer)
-    return Response.json({ ok: true })
-  }
-
-  private async cancelSlackForm(input: SlackFormRequest): Promise<Response> {
-    await this.replyToForm(input.sessionID, input.formID)
-    return Response.json({ ok: true })
+    if (controlPlaneBackend.controlPlaneSlackCancel(input)) {
+      await this.replyToForm(input.sessionID, input.formID)
+      const ok = controlPlaneBackend.controlPlaneOkResponse()
+      return Response.json(ok.body, { status: ok.status })
+    }
+    const forms = await this.pendingForms(input.sessionID)
+    const match = controlPlaneBackend.controlPlaneSlackFormIndex(forms, input.formID)
+    const form = match.index >= 0 ? forms[match.index] : undefined
+    const plan = controlPlaneBackend.controlPlaneSlackFormPlan(form ?? null, input)
+    if (plan.action === "error") return Response.json(plan.body, { status: plan.status })
+    await this.replyToForm(input.sessionID, input.formID, plan.answer as FormAnswer)
+    const ok = controlPlaneBackend.controlPlaneOkResponse()
+    return Response.json(ok.body, { status: ok.status })
   }
 
   private async permissionSessionOrRefusal(input: PermissionRequest, owner?: QuestionOwner): Promise<{ sessionID: string } | { response: Response }> {
     const sessionID = await this.permissionSession(input, owner)
     if (sessionID) return { sessionID }
-    this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "unknown_request")
-    return { response: Response.json({ ok: false, error: "unknown request" }, { status: 404 }) }
+    const plan = controlPlaneBackend.controlPlanePermissionUnknown()
+    this.emitTelemetry(plan.telemetry)
+    return { response: Response.json(plan.body, { status: plan.status }) }
   }
 
   private async permissionSession(input: PermissionRequest, owner?: QuestionOwner): Promise<string | undefined> {
-    if (!owner) return (await this.options.store.peekPermission(input.requestID)) ?? input.sessionID
+    if (!owner) {
+      const peeked = await this.options.store.peekPermission(input.requestID)
+      const plan = controlPlaneBackend.controlPlanePermissionFallback(peeked, input.sessionID)
+      return plan.ok ? plan.sessionID : undefined
+    }
     const state = await this.options.store.get()
     assertQuestionOwner(state, owner)
     const pending = state.pending[input.requestID]
@@ -748,17 +758,14 @@ export class ConversationControlPlane {
       try {
         await this.options.store.clearPermission(input.requestID, resolved.sessionID)
       } catch (error) {
-        this.emitPermissionTelemetry("permission.reply.failed", "failed", "local_clear_failed")
+        this.emitTelemetry(controlPlaneBackend.controlPlanePermissionClearFailed())
         await this.recordDecision(input, context, {
           outcome: "unknown", reasonCode: "local_clear_failed", action: refusal.action, sessionID: resolved.sessionID,
         })
         throw error
       }
       await this.recordDecision(input, context, detail)
-      this.emitPermissionTelemetry(
-        "permission.resolved",
-        input.decision === "reject" ? "denied" : "approved",
-      )
+      this.emitTelemetry(controlPlaneBackend.controlPlanePermissionResolvedTelemetry(input.decision))
       return Response.json({ ok: true })
     })
   }
@@ -785,14 +792,5 @@ export class ConversationControlPlane {
     this.emitPermissionTelemetry("permission.resolved", response.ok ? "approved" : "blocked",
       response.ok ? undefined : "scoped_inspection_refused")
     return response.ok ? Response.json({ ok: true }) : response
-  }
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
   }
 }

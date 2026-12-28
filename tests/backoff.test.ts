@@ -5,6 +5,7 @@ describe("retryAfterSeconds", () => {
   test("reads a numeric Retry-After", () => {
     expect(retryAfterSeconds("7")).toBe(7)
     expect(retryAfterSeconds("0")).toBe(0)
+    expect(retryAfterSeconds("-0", 0)).toBe(-0)
   })
 
   test("falls back to one second when the header is missing or unusable", () => {

@@ -1,0 +1,39 @@
+namespace aboiteau.backend
+
+test "vault keys and payloads require nonempty parts, including bare strings" {
+    assert vault_stale(true) == 0
+    assert vault_stale(false) == 1
+    let invalid: [i32; 3] = [-1, 0, 3]
+    for separator in invalid {
+        assert vault_identity(separator, 4) == 0
+    }
+    assert vault_identity(1, 3) == 1
+    assert vault_identity(1, 8) == 1
+    assert vault_read(false, 1) == 0
+    assert vault_read(true, -1) == 0
+    assert vault_read(true, 0) == 0
+    assert vault_read(true, 1) == 1
+}
+
+test "vault replay omits put and timestamp projection is independent" {
+    assert vault_after_read(false) == 0
+    assert vault_after_read(true) == 1
+    let out: [u8; 256] = [0; 256]
+    let n = vault_projection(0, 1, mut out)
+    assert read_text(out[0..n.to_u64()]) == .Some(r#"{"createdAt":false,"updatedAt":true,"lastUsedAt":null,"expiresAt":null}"#)
+    let m = vault_projection(1, -1, mut out)
+    assert read_text(out[0..m.to_u64()]) == .Some(r#"{"createdAt":true,"updatedAt":false,"lastUsedAt":null,"expiresAt":null}"#)
+}
+
+test "vault report and final guard are independent" {
+    assert vault_report(0, 0) == 0
+    assert vault_report(1, 0) == 1
+    assert vault_report(0, 1) == 1
+    let out: [u8; 256] = [0; 256]
+    assert vault_guard(0, mut out) == 0
+    let n = vault_guard(12, mut out)
+    assert read_text(out[0..n.to_u64()]) == .Some("Found 12 vault record(s) that predate the package swap; sample key: \x00. Delete them or re-enter the credential.")
+    let tiny: [u8; 1] = [0; 1]
+    assert vault_guard(1, mut tiny) == -1
+    assert vault_projection(0, 0, mut tiny) == -1
+}

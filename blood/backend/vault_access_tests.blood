@@ -1,0 +1,29 @@
+namespace aboiteau.backend
+
+test "vault access passes through the vault or returns the operator refusal" {
+    let out: [u8; 256] = [0; 256]
+    let n = wasm_vault_access_open(1, mut out)
+    assert auth_result(out, n) == "null"
+    n = wasm_vault_access_open(0, mut out)
+    assert auth_result(out, n) == r#"{"status":503,"body":{"error":"VAULT_MASTER_KEY is not configured; set it before connecting accounts"}}"#
+}
+
+test "vault access distinguishes construction and read failures independently of message source" {
+    let out: [u8; 128] = [0; 128]
+    let n = wasm_vault_access_failure(0, 1, mut out)
+    assert auth_result(out, n) == r#"{"status":500,"message":null,"fields":{}}"#
+    n = wasm_vault_access_failure(0, 0, mut out)
+    assert auth_result(out, n) == r#"{"status":500,"message":"vault unavailable","fields":{}}"#
+    n = wasm_vault_access_failure(1, 1, mut out)
+    assert auth_result(out, n) == r#"{"status":500,"message":null,"fields":{"code":"VAULT_UNREADABLE"}}"#
+    n = wasm_vault_access_failure(1, 0, mut out)
+    assert auth_result(out, n) == r#"{"status":500,"message":"vault unavailable","fields":{"code":"VAULT_UNREADABLE"}}"#
+}
+
+test "vault access projects opaque list and secret slots" {
+    let out: [u8; 8] = [0; 8]
+    let n = wasm_vault_access_projection(1, mut out)
+    assert auth_result(out, n) == "keys"
+    n = wasm_vault_access_projection(0, mut out)
+    assert auth_result(out, n) == "value"
+}

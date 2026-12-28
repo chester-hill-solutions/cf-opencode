@@ -1,0 +1,44 @@
+namespace aboiteau.backend
+
+test "conversation client exclusions precede transport and timeout" {
+    for i in 10..=14 {
+        assert conversation_client(i.to_i32(), true) == 0
+        assert conversation_client(i.to_i32(), false) == i.to_i32() + 1
+    }
+    assert conversation_client(15, true) == 18
+    assert conversation_client(15, false) == 16
+    assert conversation_client(16, false) == 0
+    assert conversation_client(17, false) == 0
+    assert conversation_client(18, false) == 1
+    assert conversation_client(19, true) == 0
+    assert conversation_client(19, false) == 1
+}
+
+test "conversation client generation and stop fences" {
+    assert !conversation_client_recycle(1.0)
+    assert conversation_client_recycle(2.0)
+    for i in 20..=24 {
+        assert conversation_client(i.to_i32(), false) == 0
+    }
+    assert conversation_client(22, true) == 2
+    assert conversation_client(24, true) == 4
+}
+
+test "conversation client preparation and binding" {
+    assert conversation_client(30, false) == 0
+    assert conversation_client(31, true) == 5
+    assert conversation_client(32, true) == 6
+    assert conversation_client(33, true) == 7
+    assert conversation_client(34, false) == 9
+    assert conversation_client(40, false) == 0
+    assert conversation_client(41, true) == 6
+    assert conversation_client(42, false) == 0
+}
+
+test "conversation client sync blockers" {
+    assert conversation_client(50, false) == 54
+    for i in 51..=58 {
+        if i != 54 { assert conversation_client(i.to_i32(), true) == 54 }
+    }
+    assert conversation_client(58, false) == 59
+}

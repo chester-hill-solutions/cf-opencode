@@ -1,13 +1,12 @@
-/** Budget rules kept pure so their boundary semantics remain easy to test. */
+/** Budget rules. The decision runs in blood/backend/budget.blood. */
+import { baseBackend as backend } from "./blood/api-base"
 
 /**
  * A daily cap of 0 (or less) disables enforcement. Spend equal to the cap
  * blocks the next turn, because the cap is a ceiling, not a target.
  */
 export function budgetExceeded(spentUSD: number, budgetUSD: number): boolean {
-  if (!Number.isFinite(budgetUSD) || budgetUSD <= 0) return false
-  if (!Number.isFinite(spentUSD)) return false
-  return spentUSD >= budgetUSD
+  return backend.budgetExceeded(spentUSD, budgetUSD)
 }
 
 /**
@@ -16,7 +15,5 @@ export function budgetExceeded(spentUSD: number, budgetUSD: number): boolean {
  * the last second of the old day.
  */
 export function nextBudgetReset(now: number): number {
-  const date = new Date(now)
-  const midnight = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1)
-  return Math.max(midnight + 60_000, now + 60_000)
+  return backend.nextBudgetReset(now)
 }

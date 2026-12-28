@@ -1,0 +1,77 @@
+namespace aboiteau.backend
+
+priv fn air_empty(status: u64) -> Option<str> {
+    .Some("{\"action\":\"reply\",\"status\":${status},\"body\":null}")
+}
+
+priv fn air_validate(doc: std.json.Value) -> Option<str> {
+    let expected = ca_field_number(doc, "expected")
+    if ca_field_number(doc, "keys") != .Some(2.0) || expected.is_none() ||
+        !review_summary_is_safe_integer(expected ?? 0.0) {
+        return .Some(pref_error(400, "Send internetBounds and expectedVersion.", ""))
+    }
+    .Some(r#"{"action":"compare"}"#)
+}
+
+priv fn air_compare(doc: std.json.Value) -> Option<str> {
+    let .Some(expected) = ca_field_number(doc, "expected") else { return .None }
+    if ca_field_number(doc, "version") != .Some(expected) {
+        return .Some(pref_error(409, "Settings changed.", ""))
+    }
+    .Some(r#"{"action":"parse"}"#)
+}
+
+priv fn air_plan(doc: std.json.Value) -> Option<str> {
+    match (ca_field_string(doc, "step") ?? "") {
+        "gate" => pref_gate(doc),
+        "validate" => air_validate(doc),
+        "compare" => air_compare(doc),
+        "policy" => {
+            let .Some(error) = ca_field_string(doc, "error") else { return .None }
+            .Some(pref_error(400, error, ""))
+        },
+        "finish" => {
+            let .Some(same) = ca_field_bool(doc, "same") else { return .None }
+            if same { return .Some(r#"{"action":"view"}"#) }
+            .Some(r#"{"action":"save"}"#)
+        },
+        "increment" => {
+            let .Some(version) = ca_field_number(doc, "version") else { return .None }
+            pref_version_plan(false, version)
+        },
+        "operator" => {
+            let .Some(method) = ca_field_string(doc, "method") else { return .None }
+            if method != "GET" && method != "PUT" { return air_empty(405) }
+            .Some(r#"{"action":"lookup"}"#)
+        },
+        "access" => {
+            let .Some(member) = ca_field_bool(doc, "member") else { return .None }
+            if !member { return air_empty(404) }
+            let .Some(bound) = ca_field_bool(doc, "bound") else { return .None }
+            if !bound { return air_empty(503) }
+            .Some(r#"{"action":"connect"}"#)
+        },
+        "dispatch" => {
+            let .Some(method) = ca_field_string(doc, "method") else { return .None }
+            if method == "GET" { return .Some(r#"{"action":"get"}"#) }
+            .Some(r#"{"action":"read","maxBytes":16384,"timeoutMs":5000}"#)
+        },
+        "forward" => {
+            let .Some(truthy) = ca_field_bool(doc, "truthy") else { return .None }
+            if !truthy { return .Some(pref_error(400, "Expected a bounded JSON object.", "")) }
+            .Some(r#"{"action":"put"}"#)
+        },
+        _ => .None,
+    }
+}
+
+pub fn agent_internet_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let .Some(text) = air_plan(doc) else { return -2 }
+    write_text(text, mut out)
+}
+
+@export("agent_internet_route")
+pub fn wasm_agent_internet_route(input: [u8], mut out: [u8]) -> i32 {
+    agent_internet_route_abi(input, mut out)
+}

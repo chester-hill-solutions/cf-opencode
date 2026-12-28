@@ -3,13 +3,12 @@ import {
   type LifecycleJobContext,
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
+import { eventStreamBackend as backend } from "../blood/api-event-stream"
 import { EventReplay, type EventReplayStore } from "./event-replay"
 import type { ConversationEvent } from "../events"
 export type { EventReplayEntry, EventReplayStore } from "./event-replay"
 
-const HEARTBEAT_JOB_ID = "sse:heartbeat"
-const HEARTBEAT_FN = "heartbeat"
-const HEARTBEAT_INTERVAL_MS = 15_000
+const { heartbeatJobID } = backend.eventStreamConstants()
 
 /** Worker lifecycle adapter. Only the durable heartbeat job belongs here. */
 export class ConversationEventStream extends LifecycleCapability {
@@ -23,33 +22,29 @@ export class ConversationEventStream extends LifecycleCapability {
   open(request: Request) { return this.replay.open(request) }
   publish(event: ConversationEvent, seq: number) { return this.replay.publish(event, seq) }
 
-  async onStart(): Promise<void> {
-    await this.lifecycle.jobs.cancel(HEARTBEAT_JOB_ID)
+  override async onStart(): Promise<void> {
+    await this.lifecycle.jobs.cancel(heartbeatJobID)
   }
 
   async onJob(context: LifecycleJobContext): Promise<LifecycleJobOutcome | void> {
-    if (context.job.fn !== HEARTBEAT_FN || !this.replay.heartbeat()) return
-    return { rescheduleAt: Date.now() + HEARTBEAT_INTERVAL_MS }
+    if (!backend.eventStreamJobPlan(context.job.fn).sendHeartbeat) return
+    this.replay.heartbeat()
+    return this.reschedule(context)
   }
 
   async onJobError(context: LifecycleJobContext): Promise<LifecycleJobOutcome | void> {
-    if (context.job.fn !== HEARTBEAT_FN || !this.replay.active) return
-    return { rescheduleAt: Date.now() + HEARTBEAT_INTERVAL_MS }
+    return this.reschedule(context)
+  }
+
+  private reschedule(context: LifecycleJobContext) {
+    const plan = backend.eventStreamReschedulePlan(context.job.fn, Number(this.replay.active), Date.now())
+    return plan.rescheduleAt === null ? undefined : { rescheduleAt: plan.rescheduleAt }
   }
 
   private async scheduleHeartbeat(active: boolean) {
     const jobs = this.lifecycle.jobs
-    if (!active) {
-      await jobs.cancel(HEARTBEAT_JOB_ID)
-      return
-    }
-    if (jobs.get(HEARTBEAT_JOB_ID)) return
-    await jobs.push({
-      id: HEARTBEAT_JOB_ID,
-      fn: HEARTBEAT_FN,
-      time: Date.now() + HEARTBEAT_INTERVAL_MS,
-      retry: { maxAttempts: 1 },
-      singleflight: true,
-    })
+    const plan = backend.eventStreamHeartbeatPlan(Number(active), active && Boolean(jobs.get(heartbeatJobID)), Date.now())
+    if (plan.action === "cancel") await jobs.cancel(heartbeatJobID)
+    else if (plan.job) await jobs.push(plan.job)
   }
 }

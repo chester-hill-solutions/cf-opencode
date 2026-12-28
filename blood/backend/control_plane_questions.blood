@@ -1,0 +1,330 @@
+namespace aboiteau.backend
+
+pub fn control_plane_form_observation_plan_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let session_id = match ca_opt_field(document, "sessionID") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let budget = ctrlp_field(state, "budgetReservation")
+    let reservation_id: std.json.Value = if budget.is_object() {
+        match ca_opt_field(budget, "reservationID") {
+            .Some(value) => value,
+            .None => ca_undefined_value(),
+        }
+    } else { ca_undefined_value() }
+    let reservation_date: std.json.Value = if budget.is_object() {
+        match ca_opt_field(budget, "date") {
+            .Some(value) => value,
+            .None => ca_undefined_value(),
+        }
+    } else { ca_undefined_value() }
+    let payload = ca_empty_object()
+    let payload = ca_set(payload, "reservationID", reservation_id)
+    let payload = ca_set(payload, "reservationDate", reservation_date)
+    let payload = ca_set(payload, "sessionID", ctrlp_str(session_id))
+    let payload = ca_set(payload, "reason", ctrlp_str("form-completion-poll"))
+    let out = ca_empty_object()
+    let out = ca_set(out, "delayMs", ctrlp_num(CP_FORM_COMPLETION_POLL_MS))
+    ca_set(out, "payload", payload)
+}
+
+// ---------------------------------------------------------------------------
+// ABI glue
+
+priv fn ctrlp_input_object(input: [u8]) -> Option<std.json.Value> {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    if !document.is_object() { return .None }
+    .Some(document)
+}
+
+pub fn control_plane_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(control_plane_constants_value(), mut out)
+}
+
+pub fn control_plane_ok_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(ca_raw_json(ctrlp_ok_response_value()), mut out)
+}
+
+pub fn control_plane_slack_input_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_input_gate_value(document)), mut out)
+}
+
+pub fn control_plane_denial_feedback_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_denial_feedback_value(document)), mut out)
+}
+
+pub fn control_plane_answer_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_answer_input_value(document)), mut out)
+}
+
+pub fn control_plane_answer_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_answer_plan_value(document)), mut out)
+}
+
+pub fn control_plane_answer_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_answer_error_value(document)), mut out)
+}
+
+pub fn control_plane_owner_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_owner_gate_value(document)), mut out)
+}
+
+pub fn control_plane_pending_forms_access_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_pending_forms_access_value(document)), mut out)
+}
+
+pub fn control_plane_questions_precheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_questions_precheck_value(document)), mut out)
+}
+
+pub fn control_plane_questions_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_questions_plan_value(document)), mut out)
+}
+
+pub fn control_plane_questions_unavailable_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_questions_unavailable_value(document)), mut out)
+}
+
+pub fn control_plane_slack_blocked_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_blocked_value(document)), mut out)
+}
+
+pub fn control_plane_slack_form_index_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_form_index_value(document)), mut out)
+}
+
+pub fn control_plane_slack_form_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_form_plan_value(document)), mut out)
+}
+
+pub fn control_plane_slack_catch_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_catch_plan_value(document)), mut out)
+}
+
+pub fn control_plane_permission_unknown_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_unknown_value(document)), mut out)
+}
+
+pub fn control_plane_permission_fallback_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_fallback_value(document)), mut out)
+}
+
+pub fn control_plane_permission_owner_session_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_owner_session_value(document)), mut out)
+}
+
+pub fn control_plane_permission_reply_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_reply_decision_value(document)), mut out)
+}
+
+pub fn control_plane_permission_live_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_live_plan_value(document)), mut out)
+}
+
+pub fn control_plane_permission_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_error_plan_value(document)), mut out)
+}
+
+pub fn control_plane_permission_generic_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_generic_gate_value(document)), mut out)
+}
+
+pub fn control_plane_permission_scoped_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_scoped_result_value(document)), mut out)
+}
+
+pub fn control_plane_permission_resolved_telemetry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_resolved_telemetry_value(document)), mut out)
+}
+
+pub fn control_plane_permission_clear_failed_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_clear_failed_value(document)), mut out)
+}
+
+pub fn control_plane_repository_turn_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_repository_turn_id_value(document)), mut out)
+}
+
+pub fn control_plane_reply_upgrade_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_reply_upgrade_gate_value(document)), mut out)
+}
+
+pub fn control_plane_reply_form_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_reply_form_plan_value(document)), mut out)
+}
+
+pub fn control_plane_form_observation_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_form_observation_plan_value(document)), mut out)
+}
+
+pub fn control_plane_blocking_phase_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    if control_plane_blocking_phase_value(document) { 1 } else { 0 }
+}
+
+pub fn control_plane_pending_form_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    if control_plane_pending_form_value(document) { 1 } else { 0 }
+}
+
+pub fn control_plane_slack_cancel_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    if control_plane_slack_cancel_value(document) { 1 } else { 0 }
+}
+
+pub fn control_plane_permission_scoped_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    if control_plane_permission_scoped_value(document) { 1 } else { 0 }
+}
+
+@export("control_plane_constants")
+pub fn wasm_control_plane_constants(input: [u8], mut out: [u8]) -> i32 { control_plane_constants_abi(input, mut out) }
+
+@export("control_plane_blocking_phase")
+pub fn wasm_control_plane_blocking_phase(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    control_plane_blocking_phase_abi(input, mut out) == 1
+}
+
+@export("control_plane_denial_feedback")
+pub fn wasm_control_plane_denial_feedback(input: [u8], mut out: [u8]) -> i32 { control_plane_denial_feedback_abi(input, mut out) }
+
+@export("control_plane_answer_input")
+pub fn wasm_control_plane_answer_input(input: [u8], mut out: [u8]) -> i32 { control_plane_answer_input_abi(input, mut out) }
+
+@export("control_plane_answer_plan")
+pub fn wasm_control_plane_answer_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_answer_plan_abi(input, mut out) }
+
+@export("control_plane_answer_error")
+pub fn wasm_control_plane_answer_error(input: [u8], mut out: [u8]) -> i32 { control_plane_answer_error_abi(input, mut out) }
+
+@export("control_plane_owner_gate")
+pub fn wasm_control_plane_owner_gate(input: [u8], mut out: [u8]) -> i32 { control_plane_owner_gate_abi(input, mut out) }
+
+@export("control_plane_pending_forms_access")
+pub fn wasm_control_plane_pending_forms_access(input: [u8], mut out: [u8]) -> i32 { control_plane_pending_forms_access_abi(input, mut out) }
+
+@export("control_plane_questions_precheck")
+pub fn wasm_control_plane_questions_precheck(input: [u8], mut out: [u8]) -> i32 { control_plane_questions_precheck_abi(input, mut out) }
+
+@export("control_plane_questions_plan")
+pub fn wasm_control_plane_questions_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_questions_plan_abi(input, mut out) }
+
+@export("control_plane_questions_unavailable")
+pub fn wasm_control_plane_questions_unavailable(input: [u8], mut out: [u8]) -> i32 { control_plane_questions_unavailable_abi(input, mut out) }
+
+@export("control_plane_slack_blocked")
+pub fn wasm_control_plane_slack_blocked(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_blocked_abi(input, mut out) }
+
+@export("control_plane_slack_input_gate")
+pub fn wasm_control_plane_slack_input_gate(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_input_gate_abi(input, mut out) }
+
+@export("control_plane_slack_form_index")
+pub fn wasm_control_plane_slack_form_index(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_form_index_abi(input, mut out) }
+
+@export("control_plane_slack_form_plan")
+pub fn wasm_control_plane_slack_form_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_form_plan_abi(input, mut out) }
+
+@export("control_plane_slack_catch_plan")
+pub fn wasm_control_plane_slack_catch_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_catch_plan_abi(input, mut out) }
+
+@export("control_plane_permission_unknown")
+pub fn wasm_control_plane_permission_unknown(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_unknown_abi(input, mut out) }
+
+@export("control_plane_permission_fallback")
+pub fn wasm_control_plane_permission_fallback(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_fallback_abi(input, mut out) }
+
+@export("control_plane_permission_owner_session")
+pub fn wasm_control_plane_permission_owner_session(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_owner_session_abi(input, mut out) }
+
+@export("control_plane_permission_reply_decision")
+pub fn wasm_control_plane_permission_reply_decision(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_reply_decision_abi(input, mut out) }
+
+@export("control_plane_permission_live_plan")
+pub fn wasm_control_plane_permission_live_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_live_plan_abi(input, mut out) }
+
+@export("control_plane_permission_error_plan")
+pub fn wasm_control_plane_permission_error_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_error_plan_abi(input, mut out) }
+
+@export("control_plane_permission_generic_gate")
+pub fn wasm_control_plane_permission_generic_gate(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_generic_gate_abi(input, mut out) }
+
+@export("control_plane_permission_scoped_result")
+pub fn wasm_control_plane_permission_scoped_result(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_scoped_result_abi(input, mut out) }
+
+@export("control_plane_permission_resolved_telemetry")
+pub fn wasm_control_plane_permission_resolved_telemetry(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_resolved_telemetry_abi(input, mut out) }
+
+@export("control_plane_permission_clear_failed")
+pub fn wasm_control_plane_permission_clear_failed(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_clear_failed_abi(input, mut out) }
+
+@export("control_plane_repository_turn_id")
+pub fn wasm_control_plane_repository_turn_id(input: [u8], mut out: [u8]) -> i32 { control_plane_repository_turn_id_abi(input, mut out) }
+
+@export("control_plane_reply_upgrade_gate")
+pub fn wasm_control_plane_reply_upgrade_gate(input: [u8], mut out: [u8]) -> i32 { control_plane_reply_upgrade_gate_abi(input, mut out) }
+
+@export("control_plane_reply_form_plan")
+pub fn wasm_control_plane_reply_form_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_reply_form_plan_abi(input, mut out) }
+
+@export("control_plane_form_observation_plan")
+pub fn wasm_control_plane_form_observation_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_form_observation_plan_abi(input, mut out) }
+
+@export("control_plane_pending_form")
+pub fn wasm_control_plane_pending_form(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    control_plane_pending_form_abi(input, mut out) == 1
+}
+
+@export("control_plane_slack_cancel")
+pub fn wasm_control_plane_slack_cancel(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    control_plane_slack_cancel_abi(input, mut out) == 1
+}
+
+@export("control_plane_permission_scoped")
+pub fn wasm_control_plane_permission_scoped(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    control_plane_permission_scoped_abi(input, mut out) == 1
+}
+
+@export("control_plane_ok_response")
+pub fn wasm_control_plane_ok_response(input: [u8], mut out: [u8]) -> i32 { control_plane_ok_response_abi(input, mut out) }

@@ -1,0 +1,286 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/turn_replies.blood.
+
+priv fn tr_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = if kind == "entry" { turn_queue_entry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "receipt" { turn_queue_receipt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "receipt_plan" { turn_receipt_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "refused" { turn_refused_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "replay" { turn_replay_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "refusal" { turn_queue_refusal_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "accepted" { turn_queue_accepted_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cancel" { turn_cancel_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reply" { turn_reply_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "id" { turn_id_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "status" { turn_status_projection_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { turn_route_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "transfer" { turn_transfer_source_plan_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn tr_fits(input: str) -> bool {
+    tr_transfer_reply_fits_json(std.bytes.of_str(input))
+}
+
+priv fn tr_route(method: str, pathname: str) -> str {
+    tr_out("route", "{\"method\":\"${method}\",\"pathname\":\"${pathname}\",\"transferPrefix\":\"/internal/work-run-transfer/source/\",\"slackEngagementPath\":\"/slack/engagement\"}")
+}
+
+test "turn_replies receipts, refused decisions and static plans" {
+    assert tr_out("receipt_plan", r#"{"kind":"expired","turnID":null,"engaged":null}"#) ==
+        r#"{"status":410.0,"json":true,"body":{"ok":false,"error":"turn_expired"}}"#
+    assert tr_out("receipt_plan", r#"{"kind":"conflict","turnID":"turn_1","engaged":null}"#) ==
+        r#"{"status":409.0,"json":true,"body":{"ok":false,"error":"idempotency_conflict","turnID":"turn_1"}}"#
+    assert tr_out("receipt_plan", r#"{"kind":"unknown","turnID":null,"engaged":null}"#) ==
+        r#"{"status":404.0,"json":true,"body":{"error":"unknown_turn"}}"#
+    assert tr_out("receipt_plan", r#"{"kind":"slack_engagement","turnID":null,"engaged":true}"#) ==
+        r#"{"status":204.0,"json":false,"body":null}"#
+    assert tr_out("receipt_plan", r#"{"kind":"slack_engagement","turnID":null,"engaged":false}"#) ==
+        r#"{"status":404.0,"json":false,"body":null}"#
+    assert tr_out("receipt_plan", r#"{"kind":"slack_engagement","turnID":null,"engaged":"yes"}"#) ==
+        r#"{"status":204.0,"json":false,"body":null}"#
+    assert tr_out("receipt_plan", r#"{"kind":"invalid_turn_id"}"#) ==
+        r#"{"status":400.0,"json":true,"body":{"error":"invalid turn id"}}"#
+    assert tr_out("receipt_plan", r#"{"kind":"invalid_question_id"}"#) ==
+        r#"{"status":400.0,"json":true,"body":{"error":"invalid question id"}}"#
+    assert tr_out("refused", r#"{"kind":"conflict","turnID":"turn_1"}"#) ==
+        r#"{"action":"conflict","status":409.0,"json":true,"body":{"ok":false,"error":"idempotency_conflict","turnID":"turn_1"}}"#
+    assert tr_out("refused", r#"{"kind":"expired","turnID":null}"#) ==
+        r#"{"action":"expired","status":410.0,"json":true,"body":{"ok":false,"error":"turn_expired"}}"#
+    assert tr_out("refused", r#"{"kind":"replayed","turnID":null}"#) ==
+        r#"{"action":"replay","status":0.0,"json":false,"body":null}"#
+    assert tr_out("receipt_plan", "{") == "REFUSED:-2"
+    assert tr_out("refused", "{") == "REFUSED:-2"
+}
+
+test "turn_replies queue entry projection and receipt fragment" {
+    let queue = r#"{"queue":[{"id":"q1"},{"id":"q2"},{"id":"q3"}],"index":1}"#
+    assert tr_out("entry", queue) == r#"{"id":"q2","position":2.0,"depth":3.0}"#
+    assert tr_out("entry", r#"{"queue":[{"id":"q1"}],"index":0}"#) == r#"{"id":"q1","position":1.0,"depth":1.0}"#
+    assert tr_out("entry", r#"{"queue":[{"id":"q1"}],"index":-1}"#) == "null"
+    assert tr_out("entry", r#"{"queue":[{"id":"q1"}],"index":1}"#) == "null"
+    assert tr_out("entry", r#"{"queue":[],"index":0}"#) == "null"
+    assert tr_out("entry", r#"{"queue":null,"index":0}"#) == "null"
+    assert tr_out("entry", "{") == "REFUSED:-2"
+    assert tr_out("receipt", r#"{"entry":null}"#) == "{}"
+    assert tr_out("receipt", r#"{"entry":{"id":"q2","position":2,"depth":3}}"#) ==
+        r#"{"queued":true,"delivery":"queue","queue":{"id":"q2","position":2,"depth":3}}"#
+    assert tr_out("receipt", "{") == "REFUSED:-2"
+}
+
+test "turn_replies replay decision and response prefix ordering" {
+    // A turn still admitting cannot replay; a missing or accepted current turn keeps it in progress.
+    let turn = r#"{"id":"t1","state":"accepted"}"#
+    assert tr_out("replay", "{\"state\":{},\"turn\":${turn},\"current\":null,\"observed\":${turn}}") ==
+        r#"{"kind":"in_progress","status":409.0,"body":{"ok":false,"error":"admission_in_progress"}}"#
+    let accepted = r#"{"id":"t1","state":"accepted"}"#
+    assert tr_out("replay", "{\"state\":{},\"turn\":${turn},\"current\":${accepted},\"observed\":${turn}}") ==
+        r#"{"kind":"in_progress","status":409.0,"body":{"ok":false,"error":"admission_in_progress"}}"#
+    // A non-accepted turn with no current record still replays.
+    let running = r#"{"id":"t1","state":"running","queueID":"q1","sessionID":"ses_observed"}"#
+    let replay_state = r#"{"sessionID":"ses_state","queue":[{"id":"q0"},{"id":"q1"},{"id":"q2"}]}"#
+    assert tr_out("replay", "{\"state\":${replay_state},\"turn\":{\"id\":\"t1\",\"state\":\"queued\"},\"current\":null,\"observed\":${running}}") ==
+        r#"{"kind":"replay","status":200.0,"body":{"ok":true,"replayed":true,"duplicate":true,"sessionID":"ses_observed","queued":true,"delivery":"queue","queue":{"id":"q1","position":2,"depth":3}}}"#
+    let replay_turn = r#"{"id":"t1","state":"running","queueID":"q1","sessionID":"ses_observed"}"#
+    assert tr_out("replay", "{\"state\":${replay_state},\"turn\":{\"id\":\"t1\",\"state\":\"queued\"},\"current\":${running},\"observed\":${replay_turn}}") ==
+        r#"{"kind":"replay","status":200.0,"body":{"ok":true,"replayed":true,"duplicate":true,"sessionID":"ses_observed","queued":true,"delivery":"queue","queue":{"id":"q1","position":2,"depth":3}}}"#
+    // The observed session falls back to the state session.
+    let queued_observed = r#"{"id":"t1","state":"queued","queueID":"missing"}"#
+    assert tr_out("replay", "{\"state\":${replay_state},\"turn\":{\"id\":\"t1\",\"state\":\"queued\"},\"current\":null,\"observed\":${queued_observed}}") ==
+        r#"{"kind":"replay","status":200.0,"body":{"ok":true,"replayed":true,"duplicate":true,"sessionID":"ses_state"}}"#
+    // A null state session is retained; missing sessions on both sides are omitted.
+    assert tr_out("replay", r#"{"state":{"sessionID":null},"turn":{"id":"t1","state":"completed"},"current":null,"observed":{"id":"t1","state":"completed"}}"#) ==
+        r#"{"kind":"replay","status":200.0,"body":{"ok":true,"replayed":true,"duplicate":true,"sessionID":null}}"#
+    assert tr_out("replay", r#"{"state":{},"turn":{"id":"t1","state":"completed"},"current":null,"observed":{"id":"t1","state":"completed"}}"#) ==
+        r#"{"kind":"replay","status":200.0,"body":{"ok":true,"replayed":true,"duplicate":true}}"#
+    assert tr_out("replay", "{") == "REFUSED:-2"
+}
+
+test "turn_replies queue refusal bodies, statuses and ordering" {
+    assert tr_out("refusal", r#"{"kind":"queue_full","depth":4,"limit":4}"#) ==
+        r#"{"status":429.0,"json":true,"body":{"ok":false,"error":"queue_full","kind":"queue_full","depth":4,"limit":4}}"#
+    assert tr_out("refusal", r#"{"kind":"admission_in_progress","depth":1,"limit":10}"#) ==
+        r#"{"status":409.0,"json":true,"body":{"ok":false,"error":"admission_in_progress","kind":"admission_in_progress","depth":1,"limit":10}}"#
+    assert tr_out("refusal", r#"{"kind":"unavailable","message":"runtime upgrade is pending"}"#) ==
+        r#"{"status":503.0,"json":true,"body":{"ok":false,"error":"unavailable","kind":"unavailable","message":"runtime upgrade is pending"}}"#
+    assert tr_out("refusal", "{") == "REFUSED:-2"
+    assert tr_out("refusal", "null") == "REFUSED:-2"
+}
+
+test "turn_replies queue accepted body, duplicate and queuePosition fields" {
+    let public_turn = r#"{"id":"t1","state":"queued","configuration":{}}"#
+    let result = r#"{"kind":"enqueued","id":"q1","position":1,"depth":2,"limit":10}"#
+    let input = "{\"result\":${result},\"publicTurn\":${public_turn},\"workOrderPresent\":true,\"workOrder\":{\"goal\":\"g\"}}"
+    assert tr_out("accepted", input) ==
+        r#"{"status":202.0,"json":true,"body":{"ok":true,"replayed":false,"queued":true,"delivery":"queue","queue":{"id":"q1","position":1,"depth":2,"limit":10},"turn":{"id":"t1","state":"queued","configuration":{},"workOrder":{"goal":"g"},"queuePosition":1}}}"#
+    let input_no_order = "{\"result\":${result},\"publicTurn\":${public_turn},\"workOrderPresent\":false,\"workOrder\":null}"
+    assert tr_out("accepted", input_no_order) ==
+        r#"{"status":202.0,"json":true,"body":{"ok":true,"replayed":false,"queued":true,"delivery":"queue","queue":{"id":"q1","position":1,"depth":2,"limit":10},"turn":{"id":"t1","state":"queued","configuration":{},"queuePosition":1}}}"#
+    let duplicate = r#"{"kind":"enqueued","id":"q1","position":2,"depth":3,"limit":10,"duplicate":true}"#
+    let duplicate_input = "{\"result\":${duplicate},\"publicTurn\":${public_turn},\"workOrderPresent\":true,\"workOrder\":{\"goal\":\"g\"}}"
+    assert tr_out("accepted", duplicate_input) ==
+        r#"{"status":202.0,"json":true,"body":{"ok":true,"replayed":false,"queued":true,"delivery":"queue","queue":{"id":"q1","position":2,"depth":3,"limit":10,"duplicate":true},"turn":{"id":"t1","state":"queued","configuration":{},"workOrder":{"goal":"g"}}}}"#
+    assert tr_out("accepted", "{") == "REFUSED:-2"
+}
+
+test "turn_replies cancel response plans" {
+    assert tr_out("cancel", r#"{"ok":true,"status":202,"queuedCleared":true}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"ok":true,"cancellation":{"requested":true,"queuedCleared":true,"observedStop":false,"settled":true}}}"#
+    assert tr_out("cancel", r#"{"ok":true,"status":202,"queuedCleared":false}"#) ==
+        r#"{"status":202.0,"json":true,"body":{"ok":true,"cancellation":{"requested":true,"queuedCleared":false,"observedStop":false,"settled":false}}}"#
+    assert tr_out("cancel", r#"{"ok":false,"status":404,"error":"unknown_turn"}"#) ==
+        r#"{"status":404.0,"json":true,"body":{"error":"unknown_turn"}}"#
+    assert tr_out("cancel", r#"{"ok":false,"status":409,"error":"already_terminal"}"#) ==
+        r#"{"status":409.0,"json":true,"body":{"ok":false,"error":"already_terminal"}}"#
+    assert tr_out("cancel", r#"{"ok":false,"status":409}"#) ==
+        r#"{"status":409.0,"json":true,"body":{"ok":false,"error":"cannot_target"}}"#
+    assert tr_out("cancel", r#"{"ok":false,"status":502,"error":"acknowledgement lost"}"#) ==
+        r#"{"status":502.0,"json":true,"body":{"ok":false,"error":"acknowledgement lost"}}"#
+    assert tr_out("cancel", "{") == "REFUSED:-2"
+}
+
+test "turn_replies output availability and reply plans" {
+    assert tr_out("reply", r#"{"found":false,"turn":null,"replyLength":0}"#) ==
+        r#"{"found":false,"status":404.0,"body":{"error":"unknown_turn"},"output":{"available":false,"replay":""}}"#
+    assert tr_out("reply", r#"{"found":true,"turn":{"startedAt":5},"replyLength":3}"#) ==
+        r#"{"found":true,"status":200.0,"body":null,"output":{"available":true,"replay":"retained"}}"#
+    assert tr_out("reply", r#"{"found":true,"turn":{"startedAt":5},"replyLength":0}"#) ==
+        r#"{"found":true,"status":200.0,"body":null,"output":{"available":false,"replay":"expired"}}"#
+    assert tr_out("reply", r#"{"found":true,"turn":{},"replyLength":0}"#) ==
+        r#"{"found":true,"status":200.0,"body":null,"output":{"available":false,"replay":"none"}}"#
+    assert tr_out("reply", r#"{"found":true,"turn":{"startedAt":0},"replyLength":0}"#) ==
+        r#"{"found":true,"status":200.0,"body":null,"output":{"available":false,"replay":"none"}}"#
+    assert tr_out("reply", r#"{"found":true,"turn":{"startedAt":null},"replyLength":0}"#) ==
+        r#"{"found":true,"status":200.0,"body":null,"output":{"available":false,"replay":"none"}}"#
+    assert tr_out("reply", "{") == "REFUSED:-2"
+}
+
+test "turn_replies id validation decisions" {
+    assert tr_out("id", r#"{"kind":"status","decoded":"turn_1","decodeFailed":false}"#) ==
+        r#"{"ok":true,"id":"turn_1","status":0.0,"error":""}"#
+    assert tr_out("id", r#"{"kind":"status","decoded":"","decodeFailed":false}"#) ==
+        r#"{"ok":false,"id":"","status":400.0,"error":"invalid turn id"}"#
+    assert tr_out("id", r#"{"kind":"status","decoded":"turn_1","decodeFailed":true}"#) ==
+        r#"{"ok":false,"id":"","status":400.0,"error":"invalid turn id"}"#
+    assert tr_out("id", r#"{"kind":"cancel","decoded":"","decodeFailed":false}"#) ==
+        r#"{"ok":false,"id":"","status":400.0,"error":"invalid turn id"}"#
+    assert tr_out("id", r#"{"kind":"question","decoded":"","decodeFailed":false}"#) ==
+        r#"{"ok":false,"id":"","status":400.0,"error":"invalid question id"}"#
+    assert tr_out("id", r#"{"kind":"question","decoded":"q-1","decodeFailed":false}"#) ==
+        r#"{"ok":true,"id":"q-1","status":0.0,"error":""}"#
+    assert tr_out("id", "{") == "REFUSED:-2"
+}
+
+test "turn_replies status projection ownership and completion ordering" {
+    let state = r#"{"turnCompletion":{"turnID":"t1","outcome":"completed","at":10},"budgetReservation":{"reservationID":"r1"},"turnRetry":{"turnID":"t1"}}"#
+    let turn = r#"{"id":"t1","reservationID":"r1","startedAt":2}"#
+    assert tr_out("status", "{\"state\":${state},\"turn\":${turn},\"hasOutput\":true}") ==
+        r#"{"completion":{"at":10,"outcome":"completed"},"ownsSettlement":true,"ownsRetry":true,"output":{"available":true,"replay":"retained"}}"#
+    // Wrong owner never leaks completion, settlement, or retry evidence.
+    let wrong_state = r#"{"turnCompletion":{"turnID":"t2","outcome":"failed","at":10},"budgetReservation":{"reservationID":"r2"},"turnRetry":{"turnID":"t2"}}"#
+    assert tr_out("status", "{\"state\":${wrong_state},\"turn\":${turn},\"hasOutput\":false}") ==
+        r#"{"completion":null,"ownsSettlement":false,"ownsRetry":false,"output":{"available":false,"replay":"expired"}}"#
+    // Empty reservation ids are falsy and settle nothing.
+    let empty_res = r#"{"budgetReservation":{"reservationID":""}}"#
+    let empty_turn = r#"{"id":"t1","reservationID":"","startedAt":0}"#
+    assert tr_out("status", "{\"state\":${empty_res},\"turn\":${empty_turn},\"hasOutput\":false}") ==
+        r#"{"completion":null,"ownsSettlement":false,"ownsRetry":false,"output":{"available":false,"replay":"none"}}"#
+    // Missing current reservation does not match a named turn reservation.
+    let absent_res = r#"{"turnRetry":null}"#
+    let reserved_turn = r#"{"id":"t1","reservationID":"r1"}"#
+    assert tr_out("status", "{\"state\":${absent_res},\"turn\":${reserved_turn},\"hasOutput\":false}") ==
+        r#"{"completion":null,"ownsSettlement":false,"ownsRetry":false,"output":{"available":false,"replay":"none"}}"#
+    assert tr_out("status", "{") == "REFUSED:-2"
+}
+
+test "turn_replies passive route classification and ordering" {
+    assert tr_route("POST", "/turns/t1/cancel") == r#"{"kind":"cancel","id":"t1"}"#
+    assert tr_route("POST", "/turns/%2F/cancel") == r#"{"kind":"cancel","id":"%2F"}"#
+    assert tr_route("POST", "/turns//cancel") == r#"{"kind":"cancel","id":""}"#
+    assert tr_route("POST", "/turns/cancel") == r#"{"kind":"cancel","id":""}"#
+    assert tr_route("POST", "/questions/q-1") == r#"{"kind":"question_answer","id":"q-1"}"#
+    assert tr_route("POST", "/questions/") == r#"{"kind":"question_answer","id":""}"#
+    assert tr_route("GET", "/questions") == r#"{"kind":"questions","id":""}"#
+    assert tr_route("GET", "/branch-receipt") == r#"{"kind":"branch_receipt","id":""}"#
+    assert tr_route("GET", "/turns") == r#"{"kind":"turns","id":""}"#
+    assert tr_route("GET", "/turns/t1/reply") == r#"{"kind":"turn_reply","id":"t1"}"#
+    assert tr_route("GET", "/turns//reply") == r#"{"kind":"turn_reply","id":""}"#
+    assert tr_route("GET", "/turns/t1") == r#"{"kind":"turn_status","id":"t1"}"#
+    // GET cancel-looking paths are status reads, not cancel actions.
+    assert tr_route("GET", "/turns/t1/cancel") == r#"{"kind":"turn_status","id":"t1/cancel"}"#
+    assert tr_route("GET", "/internal/work-run-transfer/source/turn_1") ==
+        r#"{"kind":"transfer_source","id":"turn_1"}"#
+    assert tr_route("GET", "/slack/engagement") == r#"{"kind":"slack_engagement","id":""}"#
+    assert tr_route("POST", "/turns/t1/reply") == r#"{"kind":"none","id":""}"#
+    assert tr_route("DELETE", "/turns/t1/cancel") == r#"{"kind":"none","id":""}"#
+    assert tr_route("GET", "/other") == r#"{"kind":"none","id":""}"#
+    assert tr_out("route", "{") == "REFUSED:-2"
+}
+
+test "turn_replies transfer reply fit boundaries" {
+    assert tr_fits(r#""hello""#)
+    assert !tr_fits(r#""   \n\t  ""#)
+    assert !tr_fits("null")
+    assert !tr_fits("42")
+    assert !tr_fits(r#""\ud800""#)
+    assert !tr_fits(r#""\udc00""#)
+    assert tr_fits(r#""\ud83d\ude00""#)
+    assert tr_fits("\"\u{FEFF}hello\"")
+    assert !tr_fits(r#""\uFEFF""#)
+    // 65,536 UTF-8 bytes pass; 65,537 do not.
+    let exact: str = "\""
+    for _i in 0..65_536u64 { exact.push("a") }
+    exact.push("\"")
+    assert tr_fits(exact)
+    let over: str = "\""
+    for _i in 0..65_537u64 { over.push("a") }
+    over.push("\"")
+    assert !tr_fits(over)
+    let exact_multibyte: str = "\""
+    for _i in 0..32_768u64 { exact_multibyte.push("é") }
+    exact_multibyte.push("\"")
+    assert tr_fits(exact_multibyte)
+    assert tr_transfer_reply_fits_text("a".repeat(65_536))
+    assert !tr_transfer_reply_fits_text("a".repeat(65_537))
+    assert !tr_transfer_reply_fits_text("  \n\t ")
+}
+
+test "turn_replies transfer source eligibility, gates and source field ordering" {
+    let settled_state = r#"{"budgetReservation":{"reservationID":"r1"}}"#
+    assert tr_out("transfer", "{\"retained\":false,\"state\":null,\"turn\":null,\"reply\":null,\"replyFits\":false}") ==
+        r#"{"ok":false,"status":404.0,"body":{"error":"unknown_turn"},"source":null}"#
+    // Not completed, missing finishedAt, owned settlement and held review all refuse.
+    let running = r#"{"id":"t1","state":"running","finishedAt":123}"#
+    assert tr_out("transfer", "{\"retained\":true,\"state\":{},\"turn\":${running},\"reply\":\"ok\",\"replyFits\":true}") ==
+        r#"{"ok":false,"status":409.0,"body":{"error":"transfer_source_not_settled"},"source":null}"#
+    let unfinished = r#"{"id":"t1","state":"completed"}"#
+    assert tr_out("transfer", "{\"retained\":true,\"state\":{},\"turn\":${unfinished},\"reply\":\"ok\",\"replyFits\":true}") ==
+        r#"{"ok":false,"status":409.0,"body":{"error":"transfer_source_not_settled"},"source":null}"#
+    let owned = r#"{"id":"t1","state":"completed","finishedAt":123,"reservationID":"r1"}"#
+    assert tr_out("transfer", "{\"retained\":true,\"state\":${settled_state},\"turn\":${owned},\"reply\":\"ok\",\"replyFits\":true}") ==
+        r#"{"ok":false,"status":409.0,"body":{"error":"transfer_source_not_settled"},"source":null}"#
+    let held = r#"{"id":"t1","state":"completed","finishedAt":123,"reservationID":"other","githubReview":{"held":true}}"#
+    assert tr_out("transfer", "{\"retained\":true,\"state\":${settled_state},\"turn\":${held},\"reply\":\"ok\",\"replyFits\":true}") ==
+        r#"{"ok":false,"status":409.0,"body":{"error":"transfer_source_not_settled"},"source":null}"#
+    // Released review and non-matching reservation pass settlement; reply gates follow.
+    let released = r#"{"id":"t1","state":"completed","finishedAt":123,"reservationID":"other","githubReview":{"held":false}}"#
+    assert tr_out("transfer", "{\"retained\":true,\"state\":${settled_state},\"turn\":${released},\"reply\":null,\"replyFits\":false}") ==
+        r#"{"ok":false,"status":409.0,"body":{"error":"transfer_reply_unavailable"},"source":null}"#
+    assert tr_out("transfer", "{\"retained\":true,\"state\":${settled_state},\"turn\":${released},\"reply\":\"ok\",\"replyFits\":false}") ==
+        r#"{"ok":false,"status":409.0,"body":{"error":"transfer_reply_unavailable"},"source":null}"#
+    assert tr_out("transfer", "{\"retained\":true,\"state\":${settled_state},\"turn\":${released},\"reply\":7,\"replyFits\":true}") ==
+        r#"{"ok":false,"status":409.0,"body":{"error":"transfer_reply_unavailable"},"source":null}"#
+    // Valid source keeps reply out of the plan and orders turnID before finishedAt.
+    assert tr_out("transfer", "{\"retained\":true,\"state\":${settled_state},\"turn\":${released},\"reply\":\"answer\",\"replyFits\":true}") ==
+        r#"{"ok":true,"status":200.0,"body":null,"source":{"turnID":"t1","finishedAt":123}}"#
+    // A present null finishedAt still satisfies finishedAt !== undefined, matching TS.
+    let null_finished = r#"{"id":"t1","state":"completed","finishedAt":null}"#
+    assert tr_out("transfer", "{\"retained\":true,\"state\":{},\"turn\":${null_finished},\"reply\":\"answer\",\"replyFits\":true}") ==
+        r#"{"ok":true,"status":200.0,"body":null,"source":{"turnID":"t1","finishedAt":null}}"#
+    assert tr_out("transfer", "{") == "REFUSED:-2"
+    assert tr_out("transfer", "null") == "REFUSED:-2"
+}

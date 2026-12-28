@@ -1,0 +1,556 @@
+namespace aboiteau.backend
+
+// Pure policy, validation, request planning and result projection from
+// src/github-workflow-runs.ts.
+//
+// Repository URL-to-slug, commit/token input validation, workflow-run GET
+// request plan (endpoint, headers, timeout, byte cap), repository identity gate,
+// provider page validation, push/same-SHA/same-repository row matching, nested
+// updated_at ISO Date.parse normalization, run schema projection via
+// workspace_github_ci.blood, empty-page handling, duplicate rejection and
+// truncation projection live here. TypeScript keeps GitHub network I/O,
+// Headers/AbortSignal construction, bounded JSON response reading and body
+// cancellation, GitHubWorkflowRunsError construction/throw mapping and async
+// orchestration.
+//
+// Reuses github_review_source.blood constants/authorization/lowercase
+// equality/GET plan/response gate, workspace_github_ci.blood run schema and run
+// URL/page limit, workspace_repository.blood commit predicate,
+// conversation_admissions.blood ordered JSON helpers, slack_forms.blood number
+// formatting and abi.blood JSON/UTF helpers.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or wrong wrapper shape returns
+// -2, a too-small output buffer returns -1):
+//   github_workflow_runs_constants {} -> constants
+//   github_workflow_runs_request_plan {input} ->
+//     {ok:false} | {ok:true,slug,url,method,accept,apiVersion,userAgent,
+//      authorization,redirect,timeoutMs,maxResponseBytes}
+//   github_workflow_runs_repository_gate {repository,repositoryID,slug} -> bool
+//   github_workflow_runs_result {value,repositoryID,slug,commit} ->
+//     {ok:true,value:{repositoryID,runs,truncated}} | {ok:false,value:null}
+
+pub const GWR_ERROR_NAME: str = "GitHubWorkflowRunsError"
+pub const GWR_ERROR_MESSAGE: str = "GitHub Actions workflow runs are unavailable or invalid."
+pub const GWR_MAX_RESPONSE_BYTES: u64 = 1048576u64
+pub const GWR_REQUEST_TIMEOUT_MS: f64 = 15_000.0
+pub const GWR_SHA_LENGTH: u64 = 40u64
+pub const GWR_MAX_UPDATED_AT_LENGTH: u64 = 64u64
+
+@derive(std.Json)
+pub struct GwrInputIn {
+    input: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct GwrRepositoryGateIn {
+    repository: std.json.Value = .Null
+    repositoryID: std.json.Value = .Null
+    slug: str = ""
+}
+
+@derive(std.Json)
+pub struct GwrResultIn {
+    value: std.json.Value = .Null
+    repositoryID: f64 = 0.0
+    slug: str = ""
+    commit: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+priv fn gwr_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn gwr_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn gwr_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn gwr_positive_safe_integer_value(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    parsed > 0.0 && parsed <= GRS_MAX_SAFE_INTEGER {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn gwr_nonnegative_safe_integer_value(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    parsed >= 0.0 && parsed <= GRS_MAX_SAFE_INTEGER {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JS ISO timestamp parsing (Date.parse for the validated grammar)
+
+priv fn gwr_digit(c: u8) -> Option<i64> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_i64()) } else { .None }
+}
+
+priv fn gwr_two_digits(text: str, at: u64) -> Option<i64> {
+    if at + 2u64 > text.len() { return .None }
+    let hi = match gwr_digit(text.byte(at)) { .Some(v) => v, .None => { return .None } }
+    let lo = match gwr_digit(text.byte(at + 1u64)) { .Some(v) => v, .None => { return .None } }
+    .Some(hi * 10 + lo)
+}
+
+priv fn gwr_four_digits(text: str, at: u64) -> Option<i64> {
+    if at + 4u64 > text.len() { return .None }
+    let a = match gwr_digit(text.byte(at)) { .Some(v) => v, .None => { return .None } }
+    let b = match gwr_digit(text.byte(at + 1u64)) { .Some(v) => v, .None => { return .None } }
+    let c = match gwr_digit(text.byte(at + 2u64)) { .Some(v) => v, .None => { return .None } }
+    let d = match gwr_digit(text.byte(at + 3u64)) { .Some(v) => v, .None => { return .None } }
+    .Some(a * 1000 + b * 100 + c * 10 + d)
+}
+
+priv fn gwr_is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Days from 0000-01-01 to year-01-01 in the proleptic Gregorian calendar.
+priv fn gwr_days_before_year(year: i64) -> i64 {
+    let leap_count: i64 = if year == 0 {
+        0
+    } else {
+        let last = year - 1
+        (last / 4) - (last / 100) + (last / 400) + 1
+    }
+    365 * year + leap_count
+}
+
+priv fn gwr_days_before_month(year: i64, month: i64) -> i64 {
+    let days: i64 = match month {
+        1 => 0,
+        2 => 31,
+        3 => 59,
+        4 => 90,
+        5 => 120,
+        6 => 151,
+        7 => 181,
+        8 => 212,
+        9 => 243,
+        10 => 273,
+        11 => 304,
+        12 => 334,
+        _ => 0,
+    }
+    if month > 2 && gwr_is_leap_year(year) { days + 1 } else { days }
+}
+
+priv fn gwr_epoch_days(year: i64, month: i64, day: i64) -> i64 {
+    gwr_days_before_year(year) + gwr_days_before_month(year, month) + (day - 1) -
+        gwr_days_before_year(1970)
+}
+
+/// JS Date.parse for /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+/// with the length <= 64 guard applied before the pattern.
+priv fn gwr_parse_updated_at_value(candidate: std.json.Value) -> Option<f64> {
+    let text = match candidate {
+        .Str { value } => value,
+        _ => { return .None }
+    }
+    let len = text.len()
+    if len > GWR_MAX_UPDATED_AT_LENGTH || len < 20u64 { return .None }
+    if text.byte(4) != '-' || text.byte(7) != '-' || text.byte(10) != 'T' ||
+        text.byte(13) != ':' || text.byte(16) != ':' {
+        return .None
+    }
+    let year = match gwr_four_digits(text, 0u64) { .Some(v) => v, .None => { return .None } }
+    let month = match gwr_two_digits(text, 5u64) { .Some(v) => v, .None => { return .None } }
+    let day = match gwr_two_digits(text, 8u64) { .Some(v) => v, .None => { return .None } }
+    let hour = match gwr_two_digits(text, 11u64) { .Some(v) => v, .None => { return .None } }
+    let minute = match gwr_two_digits(text, 14u64) { .Some(v) => v, .None => { return .None } }
+    let second = match gwr_two_digits(text, 17u64) { .Some(v) => v, .None => { return .None } }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour < 0 || hour > 24 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+        return .None
+    }
+    let at: u64 = 19u64
+    let millis: i64 = 0
+    let fraction_nonzero: bool = false
+    if at < len && text.byte(at) == '.' {
+        at += 1u64
+        let count: u64 = 0u64
+        let weight: i64 = 100
+        while at < len {
+            let c = text.byte(at)
+            if c < '0' || c > '9' { break }
+            let digit = (c - '0').to_i64()
+            if digit != 0 { fraction_nonzero = true }
+            if count < 3u64 {
+                millis += digit * weight
+                weight = weight / 10
+            }
+            count += 1u64
+            at += 1u64
+        }
+        if count == 0u64 { return .None }
+    }
+    if hour == 24 && (minute != 0 || second != 0 || fraction_nonzero) { return .None }
+    if at >= len { return .None }
+    let offset_minutes: i64 = if text.byte(at) == 'Z' {
+        at += 1u64
+        0
+    } else if text.byte(at) == '+' || text.byte(at) == '-' {
+        if at + 6u64 != len { return .None }
+        if text.byte(at + 3u64) != ':' { return .None }
+        let off_h = match gwr_two_digits(text, at + 1u64) { .Some(v) => v, .None => { return .None } }
+        let off_m = match gwr_two_digits(text, at + 4u64) { .Some(v) => v, .None => { return .None } }
+        if off_h > 23 || off_m > 59 { return .None }
+        let total = off_h * 60 + off_m
+        at += 6u64
+        if text.byte(at - 6u64) == '-' { -total } else { total }
+    } else {
+        return .None
+    }
+    if at != len { return .None }
+    let days = gwr_epoch_days(year, month, day)
+    let local_ms = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 +
+        second * 1_000 + millis
+    let ms = local_ms - offset_minutes * 60_000
+    .Some(ms.to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// Input validation and repository identity
+
+priv fn gwr_repository_slug(candidate: std.json.Value) -> Option<str> {
+    let text = match candidate {
+        .Str { value } => value,
+        _ => { return .None }
+    }
+    let prefix = "https://github.com/"
+    if !text.starts_with(prefix) { return .None }
+    let start: u64 = prefix.len()
+    if start >= text.len() { return .None }
+    let slug = text[start..text.len()].clone()
+    if !github_review_source_valid_repository_value(.Str { value: slug.clone() }) {
+        return .None
+    }
+    .Some(slug)
+}
+
+priv fn gwr_validate_input(input: std.json.Value) -> Option<str> {
+    if !input.is_object() { return .None }
+    let repository = match ca_opt_field(input, "repository") {
+        .Some(.Str { value }) => value,
+        _ => { return .None }
+    }
+    let commit = match ca_opt_field(input, "commit") {
+        .Some(.Str { value }) => value,
+        _ => { return .None }
+    }
+    if commit.len() != GWR_SHA_LENGTH || !workspace_repository_commit_text(commit) {
+        return .None
+    }
+    match ca_opt_field(input, "token") {
+        .None => {}
+        .Some(.Str { value }) => if value.len() == 0u64 { return .None },
+        _ => { return .None },
+    }
+    gwr_repository_slug(.Str { value: repository })
+}
+
+// ---------------------------------------------------------------------------
+// Provider row matching and projection
+
+priv fn gwr_repository_matches(repository: std.json.Value, repository_id: f64, slug: str) -> bool {
+    if !repository.is_object() { return false }
+    let id = match ca_field_number(repository, "id") {
+        .Some(found) => found,
+        .None => { return false }
+    }
+    if id != repository_id { return false }
+    let full_name = match ca_opt_field(repository, "full_name") {
+        .Some(.Str { value }) => value,
+        _ => { return false }
+    }
+    github_review_source_lower_equals_text(full_name, slug)
+}
+
+priv fn gwr_run_source_matches(run: std.json.Value, repository_id: f64, slug: str, commit: str) -> bool {
+    if !run.is_object() { return false }
+    let event = match ca_opt_field(run, "event") {
+        .Some(.Str { value }) => value,
+        _ => { return false }
+    }
+    if event != "push" { return false }
+    let head_sha = match ca_opt_field(run, "head_sha") {
+        .Some(.Str { value }) => value,
+        _ => { return false }
+    }
+    if head_sha != commit { return false }
+    let repository = match ca_opt_field(run, "repository") {
+        .Some(found) => found,
+        .None => { return false }
+    }
+    if !gwr_repository_matches(repository, repository_id, slug) { return false }
+    let head_repository = match ca_opt_field(run, "head_repository") {
+        .Some(found) => found,
+        .None => { return false }
+    }
+    if !gwr_repository_matches(head_repository, repository_id, slug) { return false }
+    let pull_requests = match ca_opt_field(run, "pull_requests") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    if pull_requests.len() != 0u64 { return false }
+    true
+}
+
+priv fn gwr_parse_run(
+    value: std.json.Value,
+    repository_id: f64,
+    slug: str,
+    commit: str,
+) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    if !gwr_run_source_matches(value, repository_id, slug, commit) { return .None }
+    let run_id = match ca_opt_field(value, "id") {
+        .Some(found) => match gwr_positive_safe_integer_value(found) {
+            .Some(parsed) => parsed,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let attempt = match ca_opt_field(value, "run_attempt") {
+        .Some(found) => match gwr_positive_safe_integer_value(found) {
+            .Some(parsed) => parsed,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let workflow_id = match ca_opt_field(value, "workflow_id") {
+        .Some(found) => match gwr_positive_safe_integer_value(found) {
+            .Some(parsed) => parsed,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let name = match ca_opt_field(value, "name") {
+        .Some(.Str { value: name_text }) => name_text,
+        _ => { return .None }
+    }
+    let status = match ca_opt_field(value, "status") {
+        .Some(.Str { value: status_text }) => status_text,
+        _ => { return .None }
+    }
+    let conclusion: std.json.Value = match ca_opt_field(value, "conclusion") {
+        .Some(.Null) => .Null,
+        .Some(.Str { value: conclusion_text }) => .Str { value: conclusion_text },
+        _ => { return .None }
+    }
+    let updated_at = match ca_opt_field(value, "updated_at") {
+        .Some(found) => match gwr_parse_updated_at_value(found) {
+            .Some(parsed) => parsed,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let url = github_ci_run_url("https://github.com/${slug}", run_id, attempt)
+    let candidate = ca_empty_object()
+    let candidate = ca_set(candidate, "runID", gwr_num(run_id))
+    let candidate = ca_set(candidate, "attempt", gwr_num(attempt))
+    let candidate = ca_set(candidate, "workflowID", gwr_num(workflow_id))
+    let candidate = ca_set(candidate, "name", gwr_str(name))
+    let candidate = ca_set(candidate, "status", gwr_str(status))
+    let candidate = ca_set(candidate, "conclusion", conclusion)
+    let candidate = ca_set(candidate, "updatedAt", gwr_num(updated_at))
+    let candidate = ca_set(candidate, "url", gwr_str(url))
+    workspace_github_ci_validate_run_value(candidate)
+}
+
+// ---------------------------------------------------------------------------
+// Public decisions
+
+pub fn github_workflow_runs_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "errorName", gwr_str(GWR_ERROR_NAME))
+    let out = ca_set(out, "errorMessage", gwr_str(GWR_ERROR_MESSAGE))
+    let out = ca_set(out, "maxResponseBytes", gwr_num(GWR_MAX_RESPONSE_BYTES.to_f64()))
+    let out = ca_set(out, "requestTimeoutMs", gwr_num(GWR_REQUEST_TIMEOUT_MS))
+    let out = ca_set(out, "pageSize", gwr_num(WGC_RUN_LIMIT.to_f64()))
+    let out = ca_set(out, "apiOrigin", gwr_str(GRS_API_ORIGIN))
+    let out = ca_set(out, "accept", gwr_str(GRS_API_ACCEPT))
+    let out = ca_set(out, "apiVersion", gwr_str(GRS_API_VERSION))
+    ca_set(out, "userAgent", gwr_str(GRS_USER_AGENT))
+}
+
+pub fn github_workflow_runs_request_plan_value(input: std.json.Value) -> std.json.Value {
+    let slug = match gwr_validate_input(input) {
+        .Some(value) => value,
+        .None => {
+            let failed = ca_empty_object()
+            return ca_set(failed, "ok", gwr_bool(false))
+        }
+    }
+    let commit = match ca_field_string(input, "commit") {
+        .Some(value) => value,
+        .None => {
+            let failed = ca_empty_object()
+            return ca_set(failed, "ok", gwr_bool(false))
+        }
+    }
+    let authorization = github_review_source_authorization_value(input)
+    let url = "${GRS_API_ORIGIN}/repos/${slug}/actions/runs?head_sha=${commit}&event=push&per_page=${format_number(WGC_RUN_LIMIT.to_f64())}&exclude_pull_requests=true"
+    github_review_source_get_plan_value(
+        url, authorization, GWR_REQUEST_TIMEOUT_MS, GWR_MAX_RESPONSE_BYTES.to_f64(), .Some(slug),
+    )
+}
+
+pub fn github_workflow_runs_repository_gate_value(input: GwrRepositoryGateIn) -> bool {
+    let repository = match input.repository {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    if repository != input.slug { return false }
+    match gwr_positive_safe_integer_value(input.repositoryID) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn gwr_result_failure() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", gwr_bool(false))
+    ca_set(out, "value", .Null)
+}
+
+priv fn gwr_result_success(repository_id: f64, runs: std.json.Value, truncated: bool) -> std.json.Value {
+    let result = ca_empty_object()
+    let result = ca_set(result, "repositoryID", gwr_num(repository_id))
+    let result = ca_set(result, "runs", runs)
+    let result = ca_set(result, "truncated", gwr_bool(truncated))
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", gwr_bool(true))
+    ca_set(out, "value", result)
+}
+
+pub fn github_workflow_runs_result_value(input: GwrResultIn) -> std.json.Value {
+    if !std.f64.is_finite(input.repositoryID) ||
+        std.f64.floor(input.repositoryID) != input.repositoryID ||
+        input.repositoryID <= 0.0 || input.repositoryID > GRS_MAX_SAFE_INTEGER {
+        return gwr_result_failure()
+    }
+    let repository_id = input.repositoryID
+    let payload = input.value
+    if !payload.is_object() { return gwr_result_failure() }
+    let total = match ca_opt_field(payload, "total_count") {
+        .Some(found) => match gwr_nonnegative_safe_integer_value(found) {
+            .Some(parsed) => parsed,
+            .None => { return gwr_result_failure() }
+        },
+        .None => { return gwr_result_failure() }
+    }
+    let provider_rows = match ca_opt_field(payload, "workflow_runs") {
+        .Some(.List { items }) => items,
+        _ => { return gwr_result_failure() }
+    }
+    if provider_rows.len() > WGC_RUN_LIMIT || provider_rows.len().to_f64() > total {
+        return gwr_result_failure()
+    }
+    let runs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..provider_rows.len() {
+        let row = provider_rows[i].clone()
+        match gwr_parse_run(row, repository_id, input.slug, input.commit) {
+            .Some(run) => runs.push(run),
+            .None => {}
+        }
+    }
+    if total == 0.0 {
+        let empty: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        return gwr_result_success(repository_id, .List { items: empty }, false)
+    }
+    if runs.len() == 0u64 { return gwr_result_failure() }
+    for i in 0..runs.len() {
+        let left = runs[i].clone()
+        let left_id = match ca_field_number(left, "runID") {
+            .Some(value) => value,
+            .None => { return gwr_result_failure() }
+        }
+        for j in 0..i {
+            let right = runs[j].clone()
+            let right_id = match ca_field_number(right, "runID") {
+                .Some(value) => value,
+                .None => { return gwr_result_failure() }
+            }
+            if left_id == right_id { return gwr_result_failure() }
+        }
+    }
+    let truncated = total > runs.len().to_f64()
+    gwr_result_success(repository_id, .List { items: runs }, truncated)
+}
+
+// ---------------------------------------------------------------------------
+// ABI exports
+
+pub fn github_workflow_runs_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(github_workflow_runs_constants_value()), mut out)
+}
+
+pub fn github_workflow_runs_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: GwrInputIn = try { std.json.decode_bytes<GwrInputIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(github_workflow_runs_request_plan_value(parsed.input)), mut out)
+}
+
+pub fn github_workflow_runs_repository_gate_abi(input: [u8]) -> i32 {
+    let parsed: GwrRepositoryGateIn = try { std.json.decode_bytes<GwrRepositoryGateIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    if github_workflow_runs_repository_gate_value(parsed) { 1 } else { 0 }
+}
+
+pub fn github_workflow_runs_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: GwrResultIn = try { std.json.decode_bytes<GwrResultIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(github_workflow_runs_result_value(parsed)), mut out)
+}
+
+@export("github_workflow_runs_constants")
+pub fn wasm_github_workflow_runs_constants(input: [u8], mut out: [u8]) -> i32 {
+    github_workflow_runs_constants_abi(input, mut out)
+}
+
+@export("github_workflow_runs_request_plan")
+pub fn wasm_github_workflow_runs_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_workflow_runs_request_plan_abi(input, mut out)
+}
+
+@export("github_workflow_runs_repository_gate")
+pub fn wasm_github_workflow_runs_repository_gate(input: [u8]) -> i32 {
+    github_workflow_runs_repository_gate_abi(input)
+}
+
+@export("github_workflow_runs_result")
+pub fn wasm_github_workflow_runs_result(input: [u8], mut out: [u8]) -> i32 {
+    github_workflow_runs_result_abi(input, mut out)
+}

@@ -1,35 +1,61 @@
 import type { Env } from "./env"
-import { DEFAULT_AGENT } from "./vault"
+import { DEFAULT_AGENT, type SettingsEnv } from "./vault"
 import type { AgentRef, TenancyDatabase } from "./tenancy"
-import { validTenantID } from "./tenancy"
 import { accessResponse } from "./agent-access-grant"
-import type { SettingsEnv } from "./vault"
 import { workspaceAction, workspaceDirectory, workspaceHints } from "./workspace-team-store"
 import type { DelegatedRole } from "./workspace-team"
 import { readBoundedJsonResponse } from "./http-json"
+import { teamRequest } from "./blood/api-workspace-team-route"
 
-const actions: Readonly<Record<string, string>> = {
-  "GET members": "people", "POST invitations": "invite", "DELETE invitations": "cancel",
-  "PATCH members": "edit", "DELETE members": "remove",
-  "POST invitations/preview": "preview", "POST accept": "accept",
-}
 type EnvAccess = SettingsEnv & { TENANCY: TenancyDatabase }
 
-function send(env: SettingsEnv, id: string, userID: string, { action, body }: { action: string; body: object }) {
+function send(env: SettingsEnv, id: string, userID: string | null, { action, body }: { action: string; body: object }) {
   return workspaceDirectory(env, id).fetch(workspaceAction(action), {
     method: "POST", body: JSON.stringify({ userID, body }),
   })
 }
 
+function reject(plan: { error: string; status: number }) {
+  return accessResponse({ error: plan.error }, plan.status)
+}
+
+function read(request: Request, limit: number) {
+  return readBoundedJsonResponse(new Response(request.body), limit, 5000).catch(() => null)
+}
+
+type Target =
+  | { route: "team"; env: Env; agent: AgentRef; userID: string }
+  | { route: "bootstrap"; settings: SettingsEnv["SETTINGS"] | undefined; tenant: string }
+
+function requestObject(value: unknown) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : undefined
+}
+
+function requestTenant(target: Target, fromBody: boolean, body: object | undefined): unknown {
+  if (!body) return undefined
+  if (target.route === "bootstrap") return target.tenant
+  return fromBody ? Reflect.get(body, "workspaceID") : target.agent.tenantID
+}
+
+async function directoryRequest(request: Request, suffix: string, target: Target) {
+  const bootstrap = target.route === "bootstrap"
+  const plan = teamRequest.start(target.route, request.method, suffix, !bootstrap || Boolean(target.settings))
+  if (plan.action === "reject") return reject(plan)
+  const value = plan.limit ? await read(request, plan.limit) : {}
+  const body = requestObject(value)
+  const tenant = requestTenant(target, plan.fromBody, body)
+  const gate = teamRequest.body({ action: plan.action, bootstrap, body, tenant })
+  if (gate.action === "reject") return reject(gate)
+  if (!body || typeof tenant !== "string") throw new Error("Incomplete team request plan")
+  const operation = { action: plan.action, body }
+  if (!bootstrap) return send(target.env, tenant, target.userID, operation)
+  if (!target.settings) throw new Error("Missing team settings")
+  return send({ SETTINGS: target.settings }, tenant, null, operation)
+}
+
 export async function teamRoute(request: Request, env: Env, userID: string, agent: AgentRef) {
   const suffix = new URL(request.url).pathname.slice("/api/workspace/".length)
-  const action = actions[request.method + " " + suffix]
-  if (!action) return accessResponse({ error: "Unknown workspace operation" }, 405)
-  const body = action === "people" ? {} : await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
-  if (!body || typeof body !== "object" || Array.isArray(body)) return accessResponse({ error: "Invalid request" }, 400)
-  const id = action === "accept" || action === "preview" ? Reflect.get(body, "workspaceID") : agent.tenantID
-  if (!validTenantID(id)) return accessResponse({ error: "Invalid workspace" }, 400)
-  return send(env, id, userID, { action, body })
+  return directoryRequest(request, suffix, { route: "team", env, userID, agent })
 }
 
 interface Current { role?: DelegatedRole; incarnation?: string; workspaceName: string }
@@ -37,47 +63,41 @@ interface Agent { agentID: string; name: string; created: number; slack: number 
 
 async function lookup(env: EnvAccess, user: string, tenantID: string) {
   const response = await send(env, tenantID, user, { action: "access", body: {} })
-  if (response.status === 403) return []
-  if (!response.ok) throw new Error("Workspace unavailable")
+  const access = teamRequest.access(response)
+  if (access.action === "empty") return []
+  if (access.action === "throw") throw new Error(access.error)
   const { role, incarnation, workspaceName } = await response.json<Current>()
-  if (!(role === "member" || role === "admin") || !incarnation) return []
+  const membership = teamRequest.membership(role, incarnation)
+  if (membership.action === "empty") return []
   const { results } = await env.TENANCY.prepare(`SELECT a.id AS agentID,a.name,a.created_at AS created,
     t.slack_team_id IS NOT NULL AS slack FROM agents a JOIN tenants t ON a.tenant_id=t.id
     WHERE t.id=?1 ORDER BY a.created_at, a.id`).bind(tenantID).all<Agent>()
   return results.map(({ agentID, name, slack, created }) => ({
-    tenantID, agentID, name, role, workspaceName, personal: false, slack: Boolean(slack),
-    selector: ["team", tenantID, agentID, created, incarnation].join(":"),
+    tenantID, agentID, name, role: membership.role, workspaceName, personal: membership.personal, slack: Boolean(slack),
+    selector: [membership.prefix, tenantID, agentID, created, incarnation].join(":"),
   }))
 }
 
 /** Hints discover workspaces without conferring authority. The selected
  * workspace is checked live without depending on the discovery index. */
 export async function teamOptions(env: EnvAccess, user: string, selector?: string | null) {
-  if (selector === undefined) {
+  const plan = teamRequest.options(selector, DEFAULT_AGENT.tenantID)
+  if (plan.action === "hints") {
     const ids = await workspaceHints(env, user)
     return (await Promise.all(ids.map(id => lookup(env, user, id).catch(() => [])))).flat()
   }
-  if (!selector) return []
-  const tenant = selector.startsWith("team:") ? selector.split(":")[1] : DEFAULT_AGENT.tenantID
-  return tenant && validTenantID(tenant) ? lookup(env, user, tenant) : []
+  return plan.action === "lookup" ? lookup(env, user, plan.tenant) : []
 }
 
 export async function slackRoute(request: Request, env: Env, userID: string, agent: AgentRef) {
-  if (request.method !== "GET" && request.method !== "PUT") return accessResponse({ error: "Invalid operation" }, 405)
-  const value = request.method === "GET" ? undefined : await readBoundedJsonResponse(new Response(request.body), 16384, 5000).catch(() => null)
-  return send(env, agent.tenantID, userID, { action: "slack", body: { agentID: agent.agentID, value } })
+  const plan = teamRequest.slack(request.method)
+  if (plan.action === "reject") return reject(plan)
+  const value = plan.limit ? await read(request, plan.limit) : undefined
+  return send(env, agent.tenantID, userID, { action: plan.action, body: { agentID: agent.agentID, value } })
 }
 
 /** Only the API operator may bootstrap administrators on ownerless
  * workspaces. The recipient still needs their verified browser session. */
 export async function bootstrapRoute(request: Request, settings: SettingsEnv["SETTINGS"] | undefined, tenant: string, suffix: string) {
-  if (!settings) return accessResponse({ error: "Workspace unavailable" }, 503)
-  const action = actions[request.method + " " + suffix]
-  if (!action || !["people", "invite", "cancel", "remove"].includes(action)) return accessResponse({ error: "Unknown operation" }, 405)
-  const body = action === "people" ? {} : await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
-  if (!body || typeof body !== "object" || Array.isArray(body)) return accessResponse({ error: "Invalid request" }, 400)
-  if (action === "invite" && Reflect.get(body, "role") !== "admin") return accessResponse({ error: "Administrator role required" }, 400)
-  return workspaceDirectory({ SETTINGS: settings }, tenant).fetch(workspaceAction(action), {
-    method: "POST", body: JSON.stringify({ userID: null, body }),
-  })
+  return directoryRequest(request, suffix, { route: "bootstrap", settings, tenant })
 }

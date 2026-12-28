@@ -1,0 +1,513 @@
+namespace aboiteau.backend
+
+// Pure Slack adapter policy from src/conversation/slack-adapter.ts.
+//
+// Event classification and mention stripping, command/target/event identity
+// routing, workspace-detail and access-context parsing, prompt/brief assembly,
+// image compatibility messaging, admission/refusal/queue/error text selection,
+// context/reset patches, delivery and stop-notice plans, final-reply and
+// permission card bodies, and Slack API retry/error decisions live here.
+// Slack HTTP/Web API clients, Request/Response, store/storage/DO reads and
+// writes, runtime/container/OpenCode/session I/O, clocks, hashing, error
+// classes and orchestration stay in TypeScript.
+//
+// ABI exports use UTF-8 JSON input/output; malformed JSON or wrong top-level
+// shape returns -2, a too-small output buffer returns -1.
+
+// ---------------------------------------------------------------------------
+// Static policy text
+
+pub const SA_GENERAL_WORKSPACE: str = "/workspace is this conversation's general workspace. No repository is configured; existing files or checkouts may still be present. Durable projects, scripts, analysis, documents, prototypes and new projects may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote. A project name alone does not identify a checkout. Inspect relevant /workspace contents, consult available project context, or ask for the repository/location when needed. Do not blindly search other filesystem roots for a named project."
+pub const SA_WORKSPACE_PATH: str = "/workspace is this conversation's working directory; files, checkouts and scripts live there. Keep a new checkout in its own subdirectory, copy only the work the user asked for, and report conflicts before overwriting."
+pub const SA_ENVIRONMENT: str = "This container ships a fixed toolset. Only the tools that are installed are available: there is no package manager configured for adding others, so do not install packages to work around a missing tool; name the missing tool and stop. No credentials are configured unless the workspace profile or the user names them: do not hunt for tokens in environment variables, home directories or /data. Outbound network access may be restricted per workspace; when a host is unreachable, say which one and stop instead of retrying. If the data, repository or service a task needs is not in /workspace and no credential is configured for it, say so in your first reply rather than searching filesystem roots."
+pub const SA_CARRY_WORK: str = "If the user explicitly asks to clone, use or create a repository within /workspace and carry existing work, keep a new checkout in a separate subdirectory unless the user chose an existing checkout. Copy only requested work, excluding workspace/runtime metadata; preserve originals and report conflicts before overwriting. Creating a checkout with tools does not register a conversation repository binding or establish credential access. Push or publish only when the user instructs it."
+pub const SA_SECURE_SLACK_ACCESS: str = "Slack credential handling: API keys, tokens, passwords and session cookies must only be entered in a secure credential form. Never ask for them in a Slack message or DM or accept them from conversation history. Use a secure credential tool if one is available. If none can connect the service, say that secure entry is unavailable and ask only for non-secret details, such as the workspace URL."
+pub const SA_SLACK_WORKSPACE_STATUS: str = "For a request about a hosted workspace, call workspace_status before inspecting local files, fetching the login page or replying. Pass the workspace URL from this message or earlier in the same thread, including when the latest message offers an API key. If only a name or ID is known, use workspace_status to discover supported workspaces and ask for the workspace URL when the match is unclear. When the tool requests access, it posts a Connect workspace button and will resume this turn. Let the secure form handle the key."
+
+pub const SA_IMAGE_PROMPT: str = "Describe the attached image."
+pub const SA_WORKSPACE_CONTROLS_LIMITED: str = "Workspace controls are limited here."
+pub const SA_REVIEW_ONLY_CHECK: str = "Checks run in the configured check channel. No check was requested."
+pub const SA_REVIEW_ONLY_CHECKS: str = "Checks are listed in the configured check channel."
+pub const SA_LEAVE_DM: str = "This is a DM; use `!new` for a fresh session or `!stop` to interrupt work."
+pub const SA_LEAVE_DONE: str = "Stopped following this thread. Mention me to re-engage; use `!stop` to interrupt current work."
+pub const SA_UPGRADE_PENDING_MESSAGE: str = "Runtime upgrade is pending. No message was queued; an operator must resume the upgrade first."
+pub const SA_UPGRADE_PENDING_ERROR: str = "runtime upgrade pending"
+pub const SA_IMAGE_BUSY: str = "⏳ I'm busy with another turn, so I didn't send or queue this image. Please resend it when I'm ready."
+pub const SA_IMAGE_CONTEXT_FAILED: str = "⚠️ I couldn't prepare that image message. Nothing was sent or reserved; please resend the image."
+pub const SA_IMAGE_SESSION_START: str = "⚠️ I couldn't start the session, so I didn't send or queue this image. No usage hold was created; please resend it later."
+pub const SA_IMAGE_SESSION_MODEL: str = "⚠️ I couldn't confirm the session's image model, so I didn't send or queue this image. No usage hold was created. Check with `!model`, then resend the image."
+pub const SA_ALREADY_DISPATCHED: str = "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles."
+pub const SA_MARK_DISPATCH_FAILED: str = "⚠️ Could not persist dispatch state. No prompt was sent; please retry shortly."
+pub const SA_SLACK_TOKEN_MISSING: str = "SLACK_BOT_TOKEN is not configured"
+pub const SA_FINAL_REPLY_UNAVAILABLE: str = "Slack delivery is unavailable"
+pub const SA_FINAL_REPLY_UNACKNOWLEDGED: str = "Slack delivery was not acknowledged"
+pub const SA_MODEL_REF_INVALID: str = "Use a provider/model reference from `!model`."
+pub const SA_SESSION_WORKSPACE_MISMATCH: str = "That session does not belong to this conversation's workspace."
+pub const SA_SETUP_FALLBACK: str = "the web app's /onboarding/ page"
+pub const SA_IDLE_UPGRADE_ERROR: str = "A runtime upgrade is pending. Resume it before changing the model or session."
+pub const SA_IDLE_BUSY_ERROR: str = "This conversation has unfinished work. Use `!stop`, then wait for settlement; `!status` shows any retained usage hold."
+pub const SA_RETENTION_UNAVAILABLE: str = "Workspace retention could not be verified. Do not infer permission to discard or delete workspace data."
+pub const SA_RETENTION_PERSISTENT: str = "Persistent is the default and keeps existing work in place. "
+pub const SA_RETENTION_DISPOSABLE: str = "A disposable profile uses recovery checkpoints until the user explicitly chooses !workspace discard. "
+pub const SA_RETENTION_TAIL: str = "Finishing work or going idle never authorizes automatic deletion. Only explicit user workspace controls change retention; words such as temporary do not authorize disposal. Do not perform workspace disposal with shell tools; direct the user to !workspace discard."
+pub const SA_IMAGE_COMPAT_CATALOGUE: str = "⚠️ I couldn't check image support right now, so nothing was sent or reserved. Please resend the image when the bot is ready."
+pub const SA_IMAGE_COMPAT_UNKNOWN: str = "⚠️ I couldn't confirm that the selected model can read images, so nothing was sent or reserved. Use `!model` to check available models or `!setup` to connect a provider, then resend the image."
+pub const SA_IMAGE_COMPAT_UNSUPPORTED: str = "⚠️ No connected model reports image input support, so nothing was sent or reserved. Use `!setup` to connect a compatible provider, then resend the image."
+
+pub const SA_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+pub const SA_REPOSITORY_INSPECTION: str = REPOSITORY_INSPECTION
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct SaPrecheckIn {
+    event: std.json.Value = .Null
+    botUserId: str = ""
+}
+
+@derive(std.Json)
+pub struct SaPrecheckOut {
+    ignore: bool
+    channel: str
+    text: str
+    hasImage: bool
+    isDm: bool
+    commandValid: bool
+    commandName: str
+    commandArgs: str
+}
+
+@derive(std.Json)
+pub struct SaTargetIn {
+    channel: str = ""
+    replyTs: str = ""
+}
+
+@derive(std.Json)
+pub struct SaRouteIn {
+    eventType: str = ""
+    channel: str = ""
+    ts: str = ""
+    threadTs: str = ""
+    hasEventID: bool = false
+    eventID: str = ""
+    isDm: bool = false
+    slackEngaged: bool = false
+    commandValid: bool = false
+}
+
+@derive(std.Json)
+pub struct SaRouteOut {
+    ignore: bool
+    patchEngaged: bool
+    eventIDPresent: bool
+    eventID: str
+}
+
+@derive(std.Json, Copy)
+pub struct SaWorkspaceServicesIn {
+    enabledConfigured: bool = false
+    enabled: bool = false
+    reviewEnabled: bool = false
+    hasReview: bool = false
+}
+
+@derive(std.Json)
+pub struct SaWorkspaceServicesOut {
+    mode: str
+}
+
+@derive(std.Json, Copy)
+pub struct SaLeaveIn {
+    isDm: bool = false
+}
+
+@derive(std.Json)
+pub struct SaLeaveOut {
+    patch: bool
+    reply: str
+}
+
+@derive(std.Json)
+pub struct SaSetupUrlIn {
+    origin: str = ""
+}
+
+@derive(std.Json)
+pub struct SaMessageIn {
+    key: str = ""
+    detail: str = ""
+}
+
+@derive(std.Json)
+pub struct SaReservationIn {
+    kind: str = ""
+    message: str = ""
+}
+
+@derive(std.Json)
+pub struct SaReservationOut {
+    action: str
+    message: str
+}
+
+@derive(std.Json)
+pub struct SaImageSelectionIn {
+    session: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaImageSelectionOut {
+    present: bool
+    providerID: str
+    id: str
+}
+
+@derive(std.Json)
+pub struct SaImageCompatibilityIn {
+    status: str = ""
+    suggestions: std.json.Value = .Null
+    catalogueUnavailable: bool = false
+}
+
+@derive(std.Json)
+pub struct SaSecureAccessBriefIn {
+    prompt: str = ""
+    workspaceStatusOrigin: bool = false
+}
+
+@derive(std.Json)
+pub struct SaRetentionIn {
+    ok: bool = false
+    retention: str = ""
+    status: str = ""
+}
+
+@derive(std.Json)
+pub struct SaWorkspaceBriefIn {
+    enabled: bool = false
+    hasWorkspaceRepository: bool = false
+    workspaceRepo: str = ""
+    retention: str = ""
+}
+
+@derive(std.Json)
+pub struct SaPromptContextIn {
+    channel: str = ""
+    threadTs: str = ""
+    text: str = ""
+    messages: std.json.Value = .Null
+    botUserId: str = ""
+    excludeTs: str = ""
+}
+
+@derive(std.Json)
+pub struct SaPromptFinalIn {
+    remembered: str = ""
+    workspaceBrief: str = ""
+    prompt: str = ""
+    workspaceStatusOrigin: bool = false
+}
+
+@derive(std.Json)
+pub struct SaAccessIdentityIn {
+    event: std.json.Value = .Null
+    teamID: std.json.Value = .Null
+    appUrl: std.json.Value = .Null
+    target: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaWorkspaceContextIn {
+    workspaceURLPresent: bool = false
+    workspaceURL: str = ""
+    retryWorkspace: bool = false
+}
+
+@derive(std.Json)
+pub struct SaErrorTextIn {
+    message: str = ""
+    turnID: str = ""
+    turns: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaQueueFailureIn {
+    result: std.json.Value = .Null
+    priorError: str = ""
+}
+
+@derive(std.Json)
+pub struct SaQueueResultIn {
+    result: std.json.Value = .Null
+}
+
+@derive(std.Json, Copy)
+pub struct SaRequireIdleIn {
+    upgradePending: bool = false
+    active: bool = false
+    pumping: bool = false
+    recovery: bool = false
+    busyPhase: bool = false
+    hasQueue: bool = false
+    hasBudgetReservation: bool = false
+}
+
+@derive(std.Json)
+pub struct SaRequireIdleOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+pub struct SaUsageTextIn {
+    usage: std.json.Value = .Null
+    dailyBudgetUSD: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaSessionDetailIn {
+    sessionID: str = ""
+    detail: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaSessionDetailOut {
+    ok: bool
+    error: str
+    modelPresent: bool
+    model: str
+}
+
+@derive(std.Json)
+pub struct SaSessionPatchIn {
+    hasSessionID: bool = false
+    sessionID: str = ""
+    hasModelOverride: bool = false
+    modelOverride: str = ""
+    channel: str = ""
+    hasReplyTs: bool = false
+    replyTs: str = ""
+}
+
+@derive(std.Json)
+pub struct SaTurnIn {
+    id: str = ""
+    now: f64 = 0.0
+    digest: str = ""
+    state: str = ""
+    hasRequester: bool = false
+    requester: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaStopGateIn {
+    result: std.json.Value = .Null
+    followUp: str = ""
+}
+
+@derive(std.Json)
+pub struct SaStopGateOut {
+    action: str
+    message: str
+}
+
+@derive(std.Json)
+pub struct SaStopPostBodyIn {
+    channel: str = ""
+    hasReplyTs: bool = false
+    replyTs: str = ""
+    text: str = ""
+    blocks: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaStopStoreIn {
+    channel: str = ""
+    hasReplyTs: bool = false
+    replyTs: str = ""
+    ts: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaStopNoticeGateIn {
+    turn: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaStopNoticeGateOut {
+    update: bool
+    channel: str
+    messageTs: str
+}
+
+@derive(std.Json)
+pub struct SaStopUpdateBodyIn {
+    channel: str = ""
+    messageTs: str = ""
+    text: str = ""
+    blocks: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaDeliveryRefreshIn {
+    eventType: str = ""
+    hasTurnID: bool = false
+    hasToken: bool = false
+}
+
+@derive(std.Json)
+pub struct SaDeliveryActionIn {
+    eventType: str = ""
+    hasToken: bool = false
+    hasSlack: bool = false
+}
+
+@derive(std.Json)
+pub struct SaDeliveryActionOut {
+    action: str
+}
+
+@derive(std.Json)
+pub struct SaPostChunkedIn {
+    channel: str = ""
+    text: str = ""
+    hasThreadTs: bool = false
+    threadTs: str = ""
+    hasBlocks: bool = false
+    blocks: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaFinalReplyIn {
+    channel: str = ""
+    replyTs: str = ""
+    text: str = ""
+    format: str = ""
+    hasToken: bool = false
+}
+
+@derive(std.Json)
+pub struct SaFinalReplyOut {
+    ok: bool
+    error: str
+    body: str
+    responseLimit: f64
+}
+
+@derive(std.Json)
+pub struct SaFinalReplyAckIn {
+    body: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SaFinalReplyAckOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+pub struct SaPermissionPostIn {
+    event: std.json.Value = .Null
+    key: str = ""
+    channel: str = ""
+    replyTs: str = ""
+}
+
+@derive(std.Json)
+pub struct SaApiRetryIn {
+    method: str = ""
+    status: f64 = 0.0
+    attempt: f64 = 0.0
+    retryAfter: str = ""
+}
+
+@derive(std.Json)
+pub struct SaApiRetryOut {
+    action: str
+    delayMs: f64
+    error: str
+}
+
+@derive(std.Json)
+pub struct SaApiResultIn {
+    method: str = ""
+    ok: bool = false
+    hasError: bool = false
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct SaApiResultOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+pub struct SaControlEventIdIn {
+    hasEventID: bool = false
+    eventID: str = ""
+    channel: str = ""
+    ts: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// JSON/text helpers
+
+priv fn sa_str_json(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn sa_bool_json(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn sa_num_json(value: f64) -> str {
+    js_number_to_string(value)
+}
+
+priv fn sa_num_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn sa_undefined_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push(SA_UNDEFINED_KEY.clone())
+    values.push(.Bool { value: true })
+    .Object { keys, values }
+}
+
+priv fn sa_encode_value(document: std.json.Value) -> str {
+    match document {
+        .Null => "null",
+        .Bool { value } => sa_bool_json(value),
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) { js_number_to_string(n) } else { "null" },
+            .None => "null",
+        },
+        .Str { value } => sa_str_json(value),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(sa_encode_value(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if i > 0 { out.push(",") }
+                out.push(sa_str_json(keys[i].clone()))
+                out.push(":")
+                out.push(sa_encode_value(values[i].clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}

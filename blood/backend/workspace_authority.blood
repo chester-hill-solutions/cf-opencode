@@ -1,0 +1,53 @@
+namespace aboiteau.backend
+
+@derive(std.Json)
+priv struct WorkspaceManagerInput {
+    agent: AgentRef
+    active: AgentRef
+    role: Option<str>
+    binding: Option<AgentRef>
+}
+
+// A selected owner label alone never establishes a personal binding.
+priv fn workspace_manager_role(input: WorkspaceManagerInput) -> Option<str> {
+    if input.active != input.agent { return .None }
+    if input.role == .Some("admin") { return .Some("admin") }
+    if input.binding is .Some(home) {
+        if home == input.agent { return .Some("owner") }
+    }
+    .None
+}
+
+pub fn workspace_manager_abi(input: [u8], mut out: [u8]) -> i32 {
+    let facts = try { std.json.decode_bytes<WorkspaceManagerInput>(input)? }
+        catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode(workspace_manager_role(facts)), mut out)
+}
+
+@export("workspace_manager")
+pub fn wasm_workspace_manager(input: [u8], mut out: [u8]) -> i32 {
+    workspace_manager_abi(input, mut out)
+}
+
+pub fn workspace_owner_error(available: bool, mut out: [u8]) -> i32 {
+    write_text(if available { "" } else { "Workspace authority unavailable" }, mut out)
+}
+
+// JS serializes original values, including lone surrogates.
+pub fn workspace_owner_fields(has_user: bool, user: f64, tenant: f64, agent: f64, mut out: [u8]) -> i32 {
+    if !has_user || !review_summary_is_safe_integer(user) ||
+        !review_summary_is_safe_integer(tenant) || !review_summary_is_safe_integer(agent) {
+        return write_text("null", mut out)
+    }
+    write_text(r#"["tenantID","agentID","userID","userCreated","tenantCreated","agentCreated"]"#, mut out)
+}
+
+@export("workspace_owner_error")
+pub fn wasm_workspace_owner_error(available: bool, mut out: [u8]) -> i32 {
+    workspace_owner_error(available, mut out)
+}
+
+@export("workspace_owner_fields")
+pub fn wasm_workspace_owner_fields(has_user: bool, user: f64, tenant: f64, agent: f64, mut out: [u8]) -> i32 {
+    workspace_owner_fields(has_user, user, tenant, agent, mut out)
+}

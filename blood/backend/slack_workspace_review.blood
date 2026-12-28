@@ -1,0 +1,186 @@
+namespace aboiteau.backend
+
+priv fn swr_text(value: std.json.Value, key: str) -> str {
+    review_summary_optional_text(json_get(value, key)) ?? ""
+}
+
+priv fn swr_code(value: str, limit: u64) -> str {
+    let clipped = review_evidence_slice_utf16(value, limit)
+    // The original mrkdwnEscape bridge decoded each result with TextDecoder.
+    let start: u64 = if clipped.starts_with("\u{feff}") { 3 } else { 0 }
+    let escaped = mrkdwn_escape(clipped[start..clipped.len()].clone().replace("`", "'"))
+    "`$escaped`"
+}
+
+priv fn swr_check_line(check: std.json.Value) -> str {
+    let id = swr_code(swr_text(check, "requestID"), 8)
+    let result = json_get(check, "result") ?? .Null
+    if !json_truthy(result) {
+        let status = swr_text(check, "status")
+        return "Check $id · $status; no result recorded."
+    }
+    let outcome = swr_text(result, "outcome")
+    let cleanup = swr_text(result, "cleanup")
+    "Check $id · $outcome; local checker; cleanup $cleanup."
+}
+
+priv fn swr_checks(mut lines: Vec<str>, checks: std.json.Value, head: std.json.Value) -> bool {
+    let .List { items } = checks else { return false }
+    let current: u64 = 0
+    let historical: u64 = 0
+    let details: Vec<str> = []
+    if json_truthy(head) {
+        for i in 0..items.len() {
+            let comparison = swr_text(items[i], "comparison")
+            if comparison == "different" { historical += 1 }
+            if comparison != "matches" { continue }
+            let .Some(tree) = ca_field_string(items[i], "tree") else { continue }
+            if workspace_review_matches_head_value(head, swr_text(items[i], "commit"), tree) {
+                current += 1
+                if current <= 6 { details.push(swr_check_line(items[i])) }
+            }
+        }
+    }
+    let unverified = items.len() - current - historical
+    lines.push("Checks for the observed revision · $current current, $historical historical, $unverified unverified.")
+    if current == 0 { lines.push("No check matches an observed commit and tree.") }
+    for detail in details { lines.push(detail.clone()) }
+    if current > 6 { lines.push("${current - 6} more current checks are available in Work.") }
+    true
+}
+
+priv fn swr_frozen(status: str, request: std.json.Value, repo: std.json.Value) -> str {
+    let id = swr_text(request, "requestID")
+    let revision = json_get(request, "revision") ?? .Null
+    let commit = swr_text(revision, "commit")
+    let tree = swr_text(revision, "tree")
+    if !is_publication_uuid(id) || swr_text(revision, "bindingID") != swr_text(repo, "bindingID") ||
+        !ca_strict_json_eq(json_get(revision, "base") ?? .Null, json_get(repo, "baseCommit") ?? .Null) ||
+        !is_publication_commit(commit) || !is_publication_commit(tree) {
+        return "$status publication could not be verified against this repository binding."
+    }
+    let next = if status == "Pending" { "Use `!publish retry $id` to resume this request." }
+        else { "Refresh Review in Work before publishing." }
+    "$status publication `$id` · frozen commit `$commit`, tree `$tree`. $next"
+}
+
+priv fn swr_comment(url: str, prefix: str) -> bool {
+    if !wts_js_lowercase(url).starts_with(wts_js_lowercase(prefix)) { return false }
+    let units = std.utf16.utf8_to_utf16(url)
+    let start = utf16_length(prefix)
+    if units.len() <= start { return false }
+    for i in start..units.len() {
+        if units[i] < 48 || units[i] > 57 { return false }
+    }
+    true
+}
+
+priv fn swr_evidence(evidence: std.json.Value, repository: str, number: u64) -> str {
+    if !json_truthy(evidence) { return "" }
+    let state = swr_text(evidence, "state")
+    if state == "failed" { return " Review evidence for this commit was not delivered; retry publication to deliver it." }
+    if state == "pending" { return " Review evidence for this commit is pending." }
+    let url = swr_text(evidence, "commentURL")
+    if swr_comment(url, "$repository/issues/$number#issuecomment-") {
+        return " Review evidence for this commit: <$url|GitHub evidence>."
+    }
+    " Review evidence is recorded for this commit."
+}
+
+priv fn swr_retained(receipt: std.json.Value, repository: str, evidence: std.json.Value) -> str {
+    let pr = json_get(receipt, "pullRequest") ?? .Null
+    let n = ca_field_number(pr, "number") ?? 0.0
+    let commit = swr_text(receipt, "commit")
+    let invalid = "The retained publication could not be verified against this bound repository."
+    if !repository.starts_with("https://github.com/") || swr_text(receipt, "repository") != repository ||
+        !review_summary_is_safe_integer(n) || n < 1.0 || !is_publication_commit(commit) { return invalid }
+    let number = n.to_u64()
+    let expected = "$repository/pull/$number"
+    if wts_js_lowercase(swr_text(pr, "url")) != wts_js_lowercase(expected) { return invalid }
+    let label = if ca_truthy_field(pr, "draft") { "Draft PR" } else { "PR" }
+    let suffix = swr_evidence(evidence, repository, number)
+    "Retained publication for commit `$commit` · <$expected|$label #$number>.$suffix"
+}
+
+priv fn swr_publications(mut lines: Vec<str>, pub_state: std.json.Value, repo: std.json.Value, head: std.json.Value) {
+    if !json_truthy(pub_state) {
+        lines.push("Publication state is unavailable.")
+        return
+    }
+    let before = lines.len()
+    let pending = json_get(pub_state, "pending") ?? .Null
+    let stale = json_get(pub_state, "stale") ?? .Null
+    let retained = json_get(pub_state, "publication") ?? .Null
+    if json_truthy(pending) { lines.push(swr_frozen("Pending", pending, repo)) }
+    if json_truthy(stale) { lines.push(swr_frozen("Stale", stale, repo)) }
+    if json_truthy(retained) {
+        lines.push(swr_retained(retained, swr_text(repo, "repository"), json_get(pub_state, "evidence") ?? .Null))
+        if json_truthy(head) && swr_text(head, "commit") != swr_text(retained, "commit") {
+            lines.push("Observed head differs from the published commit; no evidence is attached to the observed head yet.")
+        }
+    }
+    if before == lines.len() { lines.push("No retained publication for this binding.") }
+}
+
+pub fn slack_review_format(input: std.json.Value) -> Option<str> {
+    let .Some(review) = json_get(input, "review") else { return .None }
+    if !json_truthy(review) { return .None }
+    let repo = json_get(review, "repository") ?? .Null
+    let lines: Vec<str> = ["*Workspace review*"]
+    if !json_truthy(repo) {
+        lines.push("No repository is bound to this workspace. Use `!repo` to inspect setup.")
+        return .Some(std.text.join(lines, "\n"))
+    }
+    lines.push(swr_code(swr_text(repo, "repository"), 256))
+    let base_branch = swr_code(swr_text(repo, "baseBranch"), 200)
+    let working = swr_code(swr_text(repo, "workingBranch"), 200)
+    lines.push("Base $base_branch · working branch $working")
+    if swr_text(repo, "status") == "pending" {
+        lines.push("Repository setup is pending. Send a normal message to attempt checkout.")
+        return .Some(std.text.join(lines, "\n"))
+    }
+    let base = swr_text(repo, "baseCommit")
+    if !base.is_empty() { lines.push("Base commit ${swr_code(base, 64)}") }
+    let head = json_get(review, "head") ?? .Null
+    if json_truthy(head) {
+        let commit = swr_text(head, "commit")
+        let tree = swr_text(head, "tree")
+        lines.push("Observed commit ${swr_code(commit, 64)} · tree ${swr_code(tree, 64)}")
+        if ca_field_string(repo, "baseCommit") == .Some(commit) { lines.push("No committed candidate differs from the base.") }
+    } else {
+        lines.push("Warm checkout or committed head is unavailable. Current revision checks are unverified.")
+    }
+    if !swr_checks(mut lines, json_get(review, "checks") ?? .Null, head) { return .None }
+    swr_publications(mut lines, json_get(input, "publication") ?? .Null, repo, head)
+    let coverage = json_get(review, "coverage") ?? .Null
+    if !json_truthy(coverage) { return .None }
+    let baseline = if swr_text(coverage, "baselineChecks") == "recorded" { "Recorded checks for the base commit." }
+        else { "No retained baseline results." }
+    lines.push("Coverage · $baseline Working-tree edits are unverified. Test/config impact and acceptance criteria were not evaluated.")
+    lines.push("Open Review in Work for details. Publication requires a separate `!publish` request.")
+    let text = std.text.join(lines, "\n")
+    if utf16_length(text) > 3800 {
+        return .Some("This summary exceeds one Slack message. Open Review in Work for the exact revision and results.")
+    }
+    .Some(text)
+}
+
+priv fn slack_review_gate(args: str, available: bool, failed: bool) -> str {
+    if failed { return "Workspace review is unavailable right now. Run `!review` to try again." }
+    if !trim_js(args).is_empty() { return "Use `!review` with no arguments to read the workspace review." }
+    if !available { return "Workspace review is unavailable here." }
+    ""
+}
+
+@export("slack_review_gate")
+pub fn wasm_slack_review_gate(input: [u8], available: i32, failed: i32, mut out: [u8]) -> i32 {
+    let .Some(args) = read_text(input) else { return -2 }
+    write_text(slack_review_gate(args, available != 0, failed != 0), mut out)
+}
+
+@export("format_slack_workspace_review")
+pub fn wasm_format_slack_workspace_review(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(value) = read_json(input) else { return -2 }
+    let .Some(text) = slack_review_format(value) else { return -2 }
+    write_text(text, mut out)
+}

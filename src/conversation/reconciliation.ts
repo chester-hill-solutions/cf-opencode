@@ -1,12 +1,9 @@
-import { makeClient, portFetch } from "../opencode"
-import { validCalendarDate as validDateString } from "../calendar-date"
-import type { ConversationStore, ConversationState } from "../state"
+import { makeClient } from "../opencode"
+import type { ConversationStore } from "../state"
 import type { ConversationRuntime } from "./runtime"
-import type { ConversationUsage, UsageCutoverLedger } from "./usage"
+import type { ConversationUsage } from "./usage"
 import type { ConversationRecoveryActions } from "./recovery-actions"
-import type { MessageInfo } from "../messages"
-import { isSettled, turnMessages, toMillis } from "../messages"
-import { classifyRecovery, recoverySnapshotID, type RecoveryAuthority, type RecoveryRetirement } from "../recovery"
+import { recoverySnapshotID, type RecoveryAuthority } from "../recovery"
 import { ACCOUNTING_POLICY_ID } from "../accounting-policy"
 import { proveRuntimeQuiescence } from "../runtime-quiescence"
 import {
@@ -14,14 +11,17 @@ import {
   operatorReconciliationDigest,
   type OperatorReconciliationKind,
   type OperatorReconciliationProposal,
-  type OperatorReconciliationReceipt,
 } from "../operator-reconciliation"
+import { reconciliationBackend as backend } from "../blood/api-reconciliation"
 
 type UnknownRecord = Record<string, unknown>
-type OperatorReconciliationDraft = Omit<OperatorReconciliationProposal, "operator" | "approvalReference" | "acceptUnknownRisk">
-type OperatorReconciliationPreviewResult =
-  | { ok: true; draft: OperatorReconciliationDraft; body: UnknownRecord }
-  | { ok: false; status: number; error: string; blockers?: string[] }
+
+type PreviewResult =
+  | { ok: true; receiptID: string; draftBaseJson: string; bodyText: string }
+  | { ok: false; status: number; body: UnknownRecord }
+type ReviewEvidenceResult =
+  | { ok: true; state: Awaited<ReturnType<ConversationStore["get"]>>; authority: RecoveryAuthority }
+  | { ok: false; status: number; body: UnknownRecord }
 
 const CONTROL_PORT = 4001
 
@@ -53,119 +53,108 @@ async function sha256Hex(value: string): Promise<string> {
   return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("")
 }
 
-function sameOperatorReview(draft: OperatorReconciliationDraft, proposal: OperatorReconciliationProposal): boolean {
-  const fields: Array<keyof OperatorReconciliationDraft> = [
-    "receiptID", "conversationID", "sessionID", "reservationID", "originDate", "usageDate",
-    "expectedLedgerSnapshotID", "expectedLocalSnapshotID", "quiescence", "quiescenceDigest",
-    "kind", "actualCostUSD", "input", "output", "assistantMessageID", "evidenceReference", "evidenceSHA256",
-  ]
-  return JSON.stringify(fields.map((field) => [field, draft[field] ?? null])) ===
-    JSON.stringify(fields.map((field) => [field, proposal[field] ?? null]))
-}
-
 /** Operator-reviewed reconciliation preview and receipt application for one conversation. */
 export class ConversationReconciliation {
   constructor(private readonly options: ConversationReconciliationOptions) {}
 
   async preview(kind: OperatorReconciliationKind): Promise<Response> {
     return this.options.withAdmissionLock(async () => {
-      const live = this.options.live()
-      if (live.admitting || live.pumping || this.options.recoveryActions.active) {
-        return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
-      }
+      const blocked = this.liveGate()
+      if (blocked) return blocked
       try {
         return await this.options.recoveryActions.runAction(() => this.options.usage.serialize(async () => {
           const result = await this.buildDraft(kind)
-          if (!result.ok) {
-            return Response.json({ error: result.error, ...(result.blockers ? { blockers: result.blockers } : {}) }, { status: result.status })
-          }
-          return Response.json(result.body)
+          if (!result.ok) return this.send(result)
+          return Response.json(JSON.parse(result.bodyText) as Record<string, unknown>)
         }))
       } catch {
-        return Response.json({ error: "reconciliation preview could not be verified", retryable: true }, { status: 503 })
+        return this.staticResponse("preview_failed")
       }
     })
   }
 
-  private async buildDraft(kind: OperatorReconciliationKind): Promise<OperatorReconciliationPreviewResult> {
+  private async buildDraft(kind: OperatorReconciliationKind): Promise<PreviewResult> {
     const conversationID = this.options.conversationID
     const state = await this.options.store.get()
-    const live = this.options.live()
-    if (live.admitting || live.pumping || !this.options.recoveryActions.active || (state.queue?.length ?? 0) > 0) {
-      return { ok: false, status: 409, error: "conversation has live or queued work" }
-    }
-    const reservation = state.budgetReservation
-    const sessionID = state.sessionID
-    if (!reservation || reservation.dispatched !== true || !validDateString(reservation.date) || !sessionID) {
-      return { ok: false, status: 409, error: "a dispatched dated reservation and current session are required" }
-    }
-
-    let authorityLedger: UsageCutoverLedger
+    const build = backend.reconciliationBuildGate({
+      state,
+      live: this.options.live(),
+      recoveryActive: this.options.recoveryActions.active,
+    })
+    if (!build.ok) return { ok: false, status: build.status, body: build.body }
+    const { reservation, sessionID } = build
+    let ledger: Awaited<ReturnType<ConversationUsage["ledger"]>>
     let central: UnknownRecord
     try {
-      authorityLedger = await this.options.usage.ledger(reservation.reservationID)
+      ledger = await this.options.usage.ledger(reservation.reservationID)
       central = await this.operatorReconciliationSnapshot(conversationID, sessionID, reservation.reservationID)
     } catch {
-      return { ok: false, status: 503, error: "reconciliation authority is unavailable" }
+      return this.staticFailure("authority_unavailable")
     }
-    const matchingHolds = authorityLedger.holds.filter((hold) =>
-      hold.kind === "reservation" && hold.conversationID === conversationID &&
-      hold.reservationID === reservation.reservationID && hold.date === reservation.date,
-    )
-    if (authorityLedger.conversationID !== conversationID || authorityLedger.blockers.length ||
-      authorityLedger.legacyRows.length || authorityLedger.receipt || authorityLedger.holds.length !== 1 ||
-      matchingHolds.length !== 1 || authorityLedger.retirement) {
-      return { ok: false, status: 409, error: "central hold ownership or accounting history is ambiguous", blockers: ["central_authority_blocked"] }
-    }
-    if (central.conversationID !== conversationID || central.sessionID !== sessionID ||
-      central.reservationID !== reservation.reservationID || central.originDate !== reservation.date ||
-      typeof central.snapshotID !== "string" || !/^[a-f0-9]{64}$/.test(central.snapshotID) ||
-      !Array.isArray(central.blockers) || central.blockers.length !== 0 ||
-      !isRecord(central.hold) || central.hold.conversationID !== conversationID ||
-      central.hold.reservationID !== reservation.reservationID || central.hold.date !== reservation.date ||
-      typeof central.hold.costUSD !== "number" || !Number.isFinite(central.hold.costUSD) || central.hold.costUSD < 0 ||
-      !isRecord(central.projectedDayBasis) || !Array.isArray(central.observedActualBlockers)) {
-      return { ok: false, status: 409, error: "central reconciliation snapshot is blocked", blockers: ["central_snapshot_invalid"] }
-    }
-    const projectedBasis = central.projectedDayBasis
-    if (projectedBasis.basis !== "historical_origin_date_attribution" || projectedBasis.date !== reservation.date ||
-      ![projectedBasis.actualUSD, projectedBasis.reservedUSD, projectedBasis.attributedUSD]
-        .every((amount) => typeof amount === "number" && Number.isFinite(amount) && amount >= 0) ||
-      !isRecord(central.currentBudgetBasis) ||
-      !central.observedActualBlockers.every((blocker) => typeof blocker === "string")) {
-      return { ok: false, status: 409, error: "central projected accounting basis is malformed", blockers: ["central_basis_invalid"] }
-    }
-    const budgetBasis = central.currentBudgetBasis
-    if (!validDateString(budgetBasis.date) ||
-      ![budgetBasis.actualUSD, budgetBasis.reservedUSD, budgetBasis.budgetUSD, budgetBasis.admittedUSD]
-        .every((amount) => typeof amount === "number" && Number.isFinite(amount) && amount >= 0) ||
-      !(budgetBasis.remainingUSD === null || typeof budgetBasis.remainingUSD === "number" &&
-        Number.isFinite(budgetBasis.remainingUSD) && budgetBasis.remainingUSD >= 0) ||
-      !Array.isArray(budgetBasis.blockers) || budgetBasis.blockers.length) {
-      return { ok: false, status: 409, error: "current budget basis is malformed", blockers: ["current_budget_basis_invalid"] }
-    }
-    if (kind === "observed_actual" && central.observedActualBlockers.length) {
-      return { ok: false, status: 409, error: "existing usage has ambiguous session ownership", blockers: central.observedActualBlockers as string[] }
-    }
-    if (central.existingReceipt) {
-      return { ok: false, status: 409, error: "this reservation already has a reconciliation receipt" }
-    }
-
-    const authority: RecoveryAuthority = {
+    const authority = backend.reconciliationAuthorityGate({
       conversationID,
-      snapshotID: authorityLedger.snapshotID,
-      holds: authorityLedger.holds,
-      legacyRows: authorityLedger.legacyRows,
-      ...(authorityLedger.retirement ? { retirement: authorityLedger.retirement } : {}),
-    }
-    const classification = classifyRecovery({ conversationID, state, authority, live: { admitting: false, pumping: false } })
-    if (classification.kind !== "dispatched" || classification.blockers.length) {
-      return { ok: false, status: 409, error: "local reservation ownership is not safe to reconcile", blockers: classification.blockers }
-    }
+      sessionID,
+      reservation,
+      kind,
+      state,
+      ledger,
+      central,
+    })
+    if (!authority.ok) return { ok: false, status: authority.status, body: authority.body }
+    const evidence = await this.proveQuiescence(sessionID)
+    if (!evidence) return this.staticFailure("quiescence_unverified")
+    const review = await this.reviewEvidence({
+      conversationID,
+      sessionID,
+      reservation,
+      originalLedgerSnapshotID: ledger.snapshotID,
+      originalCentralSnapshotID: authority.snapshotID,
+    })
+    if (!review.ok) return { ok: false, status: review.status, body: review.body }
+    const observed = backend.reconciliationObservedActual({
+      kind,
+      sessionID,
+      reservationDate: reservation.date,
+      state: review.state,
+      messages: evidence.context,
+    })
+    if (!observed.ok) return { ok: false, status: observed.status, body: observed.body }
+    const localSnapshotID = await recoverySnapshotID({
+      conversationID,
+      state: review.state,
+      authority: review.authority,
+      live: { admitting: false, pumping: false },
+    })
+    const draft = backend.reconciliationDraftBase({
+      conversationID,
+      sessionID,
+      reservationID: reservation.reservationID,
+      originDate: reservation.date,
+      kind,
+      observed,
+      evidenceProof: evidence.proof,
+      evidenceDigest: evidence.digest,
+      centralSnapshotID: authority.snapshotID,
+      localSnapshotID,
+      centralHoldUSD: authority.holdUSD,
+      projectedDayBasis: authority.projectedDayBasis,
+      currentBudgetBasis: authority.currentBudgetBasis,
+    })
+    const receiptID = "operator-" + (await sha256Hex(draft.draftBaseJson)).slice(0, 40)
+    const bodyText = backend.reconciliationDraftBody({
+      kind,
+      receiptID,
+      draftBaseJson: draft.draftBaseJson,
+      tailJson: draft.tailJson,
+    })
+    return { ok: true, receiptID, draftBaseJson: draft.draftBaseJson, bodyText }
+  }
 
-    let evidence: Awaited<ReturnType<typeof proveRuntimeQuiescence>>
+  private async proveQuiescence(
+    sessionID: string,
+  ): Promise<Awaited<ReturnType<typeof proveRuntimeQuiescence>> | undefined> {
     try {
-      evidence = await this.options.withClient((client) => proveRuntimeQuiescence({
+      return await this.options.withClient((client) => proveRuntimeQuiescence({
         client,
         sessionID,
         getRuntimeGeneration: async (signal) => {
@@ -177,185 +166,41 @@ export class ConversationReconciliation {
             typeof proof.opencodeGeneration !== "string" || !proof.opencodeGeneration) {
             throw new Error("runtime generation proof invalid")
           }
-          this.options.runtime.recordGeneration(proof.opencodeGeneration)
-          return proof.opencodeGeneration
+          const generation = proof.opencodeGeneration
+          this.options.runtime.recordGeneration(generation)
+          return generation
         },
       }), false)
     } catch {
-      return { ok: false, status: 409, error: "native session quiescence could not be proved", blockers: ["quiescence_unverified"] }
+      return undefined
     }
+  }
 
-    const reviewState = await this.options.store.get()
-    const reviewLedger = await this.options.usage.ledger(reservation.reservationID).catch(() => undefined)
-    const reviewCentral = await this.operatorReconciliationSnapshot(conversationID, sessionID, reservation.reservationID).catch(() => undefined)
-    if (!reviewLedger || !reviewCentral || reviewState.sessionID !== sessionID || (reviewState.queue?.length ?? 0) > 0 ||
-      reviewState.budgetReservation?.reservationID !== reservation.reservationID ||
-      reviewState.budgetReservation?.date !== reservation.date || reviewState.budgetReservation?.dispatched !== true ||
-      reviewCentral.snapshotID !== central.snapshotID || reviewLedger.snapshotID !== authorityLedger.snapshotID) {
-      return { ok: false, status: 409, error: "reconciliation evidence changed while quiescence was checked", blockers: ["snapshot_changed"] }
+  private async reviewEvidence(input: {
+    conversationID: string
+    sessionID: string
+    reservation: { reservationID: string; date: string }
+    originalLedgerSnapshotID: string
+    originalCentralSnapshotID: string
+  }): Promise<ReviewEvidenceResult> {
+    const { conversationID, sessionID, reservation, originalLedgerSnapshotID, originalCentralSnapshotID } = input
+    const review = {
+      state: await this.options.store.get(),
+      ledger: await this.options.usage.ledger(reservation.reservationID).catch(() => undefined),
+      central: await this.operatorReconciliationSnapshot(conversationID, sessionID, reservation.reservationID).catch(() => undefined),
     }
-    const reviewAuthority: RecoveryAuthority = {
-      conversationID,
-      snapshotID: reviewLedger.snapshotID,
-      holds: reviewLedger.holds,
-      legacyRows: reviewLedger.legacyRows,
-      ...(reviewLedger.retirement ? { retirement: reviewLedger.retirement } : {}),
-    }
-    const reviewClassification = classifyRecovery({
-      conversationID, state: reviewState, authority: reviewAuthority,
-      live: { admitting: false, pumping: false },
-    })
-    if (reviewClassification.kind !== "dispatched" || reviewClassification.blockers.length) {
-      return { ok: false, status: 409, error: "local reservation ownership changed during quiescence", blockers: reviewClassification.blockers }
-    }
-
-    let usageDate: string | null = null
-    let actualCostUSD: number | null = null
-    let input: number | null = null
-    let output: number | null = null
-    let assistantMessageID: string | undefined
-    let evidenceReference = "opencode://session/" + encodeURIComponent(sessionID) + "/quiescent-context"
-    if (kind === "observed_actual") {
-      const messages = evidence.context as MessageInfo[]
-      const baseline = reviewState.turnBaseline
-      const runStartedAt = reviewState.runStartedAt
-      if (!Array.isArray(messages) ||
-        (baseline !== undefined && (typeof baseline !== "string" || !baseline || !messages.some((message) => message.id === baseline))) ||
-        typeof runStartedAt !== "number" || !Number.isFinite(runStartedAt) || runStartedAt <= 0 ||
-        !isSettled(messages, baseline)) {
-        return { ok: false, status: 409, error: "a settled current-turn assistant with exact usage is unavailable", blockers: ["settled_assistant_usage_missing"] }
-      }
-      const currentTurn = baseline ? turnMessages(messages, baseline) : messages
-      const users = currentTurn.filter((message) => message.type === "user")
-      const assistants = currentTurn.filter((message) => message.type === "assistant")
-      // This first reconciliation slice only imports a single assistant step.
-      // Tool-call continuations and auxiliary assistant entries can each carry
-      // billable usage, so summing or selecting only the final step is unsafe.
-      const terminal = assistants.length === 1 ? assistants[0] : undefined
-      const userCreated = users[0]?.time?.created
-      const assistantCreated = terminal?.time?.created
-      const completed = terminal?.time?.completed
-      const tokens = terminal?.tokens
-      const incomplete: string[] = []
-      if (currentTurn.some((message) => !["user", "assistant", "idle", "model-switched"].includes(message.type ?? ""))) {
-        incomplete.push("current_turn_contains_unpriced_or_auxiliary_entries")
-      }
-      if (users.length !== 1) incomplete.push("current_turn_user_boundary_ambiguous")
-      if (assistants.length !== 1) incomplete.push("current_turn_assistant_steps_ambiguous")
-      if (typeof userCreated !== "number" || !Number.isFinite(userCreated) || userCreated <= 0 ||
-        toMillis(userCreated) < runStartedAt) incomplete.push("current_turn_user_time_unverified")
-      if (typeof assistantCreated !== "number" || !Number.isFinite(assistantCreated) || assistantCreated <= 0 ||
-        toMillis(assistantCreated) < runStartedAt ||
-        typeof userCreated === "number" && toMillis(assistantCreated) < toMillis(userCreated)) {
-        incomplete.push("assistant_creation_time_unverified")
-      }
-      if (!terminal?.id) incomplete.push("assistant_id_missing")
-      if (typeof completed !== "number" || !Number.isFinite(completed) || completed <= 0 ||
-        toMillis(completed) < runStartedAt ||
-        typeof assistantCreated === "number" && toMillis(completed) < toMillis(assistantCreated)) incomplete.push("completed_time_missing_or_unordered")
-      if (typeof terminal?.cost !== "number" || !Number.isFinite(terminal.cost) || terminal.cost < 0) incomplete.push("assistant_cost_missing")
-      if (typeof tokens?.input !== "number" || !Number.isFinite(tokens.input) || tokens.input < 0) incomplete.push("input_tokens_missing")
-      if (typeof tokens?.output !== "number" || !Number.isFinite(tokens.output) || tokens.output < 0) incomplete.push("output_tokens_missing")
-      if (incomplete.length) return { ok: false, status: 409, error: "terminal assistant usage fields are incomplete", blockers: incomplete }
-      usageDate = new Date(toMillis(completed as number)).toISOString().slice(0, 10)
-      if (usageDate !== reservation.date) {
-        return { ok: false, status: 409, error: "cross-midnight observed usage requires a separate reviewed projection", blockers: ["usage_date_differs_from_reservation_date"] }
-      }
-      actualCostUSD = terminal!.cost as number
-      input = tokens!.input as number
-      output = tokens!.output as number
-      assistantMessageID = terminal!.id
-      const source = baseline ? "settled-current-turn" : "first-turn-context-and-timing"
-      evidenceReference = "opencode://session/" + encodeURIComponent(sessionID) + "/assistant/" +
-        encodeURIComponent(assistantMessageID as string) + "?source=" + source
-    }
-
-    const localSnapshot = await recoverySnapshotID({
-      conversationID,
-      state: reviewState,
-      authority: reviewAuthority,
-      live: { admitting: false, pumping: false },
-    })
-    const draftBase = {
+    const gate = backend.reconciliationReviewGate({
       conversationID,
       sessionID,
-      reservationID: reservation.reservationID,
-      originDate: reservation.date,
-      usageDate,
-      expectedLedgerSnapshotID: central.snapshotID as string,
-      expectedLocalSnapshotID: localSnapshot,
-      quiescence: evidence.proof,
-      quiescenceDigest: evidence.digest,
-      kind,
-      actualCostUSD,
-      input,
-      output,
-      ...(assistantMessageID ? { assistantMessageID } : {}),
-      evidenceReference,
-      evidenceSHA256: evidence.proof.contextDigest,
-    } satisfies Omit<OperatorReconciliationDraft, "receiptID">
-    const receiptID = "operator-" + (await sha256Hex(JSON.stringify(draftBase))).slice(0, 40)
-    const draft: OperatorReconciliationDraft = { receiptID, ...draftBase }
-
-    const basis = central.projectedDayBasis as Record<string, unknown>
-    const holdUSD = central.hold.costUSD as number
-    const actualUSD = kind === "observed_actual" ? actualCostUSD as number : 0
-    const historicalAfter = Math.max(0, (basis.attributedUSD as number) - holdUSD + actualUSD)
-    const currentBefore = budgetBasis as Record<string, unknown>
-    const currentActualAfter = (currentBefore.actualUSD as number) +
-      (kind === "observed_actual" && usageDate === currentBefore.date ? actualUSD : 0)
-    const currentReservedAfter = Math.max(0, (currentBefore.reservedUSD as number) - holdUSD)
-    const currentAdmittedAfter = currentActualAfter + currentReservedAfter
-    const currentBudgetUSD = currentBefore.budgetUSD as number
-    const currentRemainingAfter = currentBudgetUSD > 0 ? Math.max(0, currentBudgetUSD - currentAdmittedAfter) : null
-    const amount = kind === "observed_actual"
-      ? "Measured actual: $" + actualUSD.toFixed(7) + "; " + input + " input / " + output + " output tokens."
-      : "Actual amount: unknown (null, not $0). Releasing the $" + holdUSD.toFixed(4) + " reservation does not establish that no historical charge occurred."
-    const body: UnknownRecord = {
-      ok: true,
-      canApply: true,
-      kind,
-      proposal: draft,
-      evidence: kind === "observed_actual"
-        ? {
-            source: reviewState.turnBaseline ? "settled_current_turn_assistant" : "first_turn_context_and_timing",
-            assistantMessageID,
-            usageDate,
-            ...(reviewState.turnBaseline ? {} : {
-              attributionLimit: "Uses the sole timestamped user/assistant turn after runStartedAt; no prompt ID proves exclusivity, so this requires operator review of an isolated run with no other writer.",
-            }),
-          }
-        : { source: "quiescent_session_context", usageDate: null },
-      accounting: {
-        originDate: reservation.date,
-        usageDate,
-        reservationUSD: holdUSD,
-        historicalOriginDateAttribution: {
-          date: basis.date,
-          beforeUSD: basis.attributedUSD,
-          afterUSD: historicalAfter,
-        },
-        currentBudget: {
-          date: currentBefore.date,
-          reportedSpendBeforeUSD: currentBefore.actualUSD,
-          reportedSpendAfterUSD: currentActualAfter,
-          reservedBeforeUSD: currentBefore.reservedUSD,
-          reservedAfterUSD: currentReservedAfter,
-          admittedBeforeUSD: currentBefore.admittedUSD,
-          admittedAfterUSD: currentAdmittedAfter,
-          budgetUSD: currentBudgetUSD,
-          remainingBeforeUSD: currentBefore.remainingUSD,
-          remainingAfterUSD: currentRemainingAfter,
-        },
-        uncertainty: kind === "acknowledged_unknown"
-          ? "Reported spend and available headroom exclude any possible historical charge represented by this unknown amount."
-          : "Measured from the settled assistant usage fields; provider billing may differ.",
-        summary: amount,
-      },
-      localSnapshotID: localSnapshot,
-      centralSnapshotID: central.snapshotID,
-    }
-    return { ok: true, draft, body }
+      reservation,
+      originalLedgerSnapshotID,
+      originalCentralSnapshotID,
+      reviewState: review.state,
+      reviewLedger: review.ledger ?? null,
+      reviewCentral: review.central ?? null,
+    })
+    if (!gate.ok) return { ok: false, status: gate.status, body: gate.body }
+    return { ok: true, state: review.state, authority: gate.authority }
   }
 
   private async operatorReconciliationSnapshot(
@@ -372,114 +217,107 @@ export class ConversationReconciliation {
   }
 
   async apply(proposal: OperatorReconciliationProposal): Promise<Response> {
-    if (proposal.conversationID !== this.options.conversationID) {
-      return Response.json({ error: "conversation owner does not match this route" }, { status: 409 })
-    }
+    const entry = backend.reconciliationApplyEntry({
+      conversationID: this.options.conversationID,
+      proposalConversationID: proposal.conversationID,
+    })
+    if (!entry.ok) return this.send(entry)
     if (await hashOperatorQuiescence(proposal.quiescence) !== proposal.quiescenceDigest) {
-      return Response.json({ error: "quiescence proof digest does not match" }, { status: 400 })
+      return this.staticResponse("digest_mismatch")
     }
-
     return this.options.withAdmissionLock(async () => {
-      const live = this.options.live()
-      if (live.admitting || live.pumping || this.options.recoveryActions.active) {
-        return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
-      }
+      const blocked = this.liveGate()
+      if (blocked) return blocked
       try {
-        return await this.options.recoveryActions.runAction(() => this.options.usage.serialize(async () => {
-          const digest = await operatorReconciliationDigest(proposal)
-          const central = await this.operatorReconciliationSnapshot(
-            proposal.conversationID, proposal.sessionID, proposal.reservationID,
-          ).catch(() => undefined)
-          if (!central) return Response.json({ error: "reconciliation authority is unavailable" }, { status: 503 })
-          const existingReceipt = isRecord(central.existingReceipt)
-            ? central.existingReceipt as unknown as OperatorReconciliationReceipt
-            : undefined
-          const completeRetirement = async (): Promise<RecoveryRetirement & { operatorReceiptID?: string } | undefined> => {
-            const ledger = await this.options.usage.ledger(proposal.reservationID).catch(() => undefined)
-            const retirement = ledger?.retirement
-            return retirement?.conversationID === proposal.conversationID &&
-              retirement.reservationID === proposal.reservationID && retirement.date === proposal.originDate &&
-              retirement.reason === "released" && retirement.released === true &&
-              retirement.operatorReceiptID === proposal.receiptID
-              ? retirement
-              : undefined
-          }
-          if (existingReceipt) {
-            if (existingReceipt.requestDigest !== digest || existingReceipt.receiptID !== proposal.receiptID ||
-              existingReceipt.conversationID !== proposal.conversationID || existingReceipt.sessionID !== proposal.sessionID ||
-              existingReceipt.reservationID !== proposal.reservationID) {
-              return Response.json({ error: "a conflicting reconciliation receipt already exists" }, { status: 409 })
-            }
-            const retirement = await completeRetirement()
-            if (!retirement) return Response.json({ error: "central receipt retirement is not confirmed" }, { status: 503 })
-            return this.clearAcknowledgedOperatorReservation(proposal, existingReceipt, retirement, true)
-          }
-
-          const preview = await this.buildDraft(proposal.kind)
-          if (!preview.ok) {
-            return Response.json({ error: preview.error, ...(preview.blockers ? { blockers: preview.blockers } : {}) }, { status: preview.status })
-          }
-          if (!sameOperatorReview(preview.draft, proposal)) {
-            return Response.json({ error: "proposal no longer matches the reviewed preview" }, { status: 409 })
-          }
-          const response = await this.options.settings().fetch("https://settings/usage/reconciliation", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(proposal),
-          })
-          const result: unknown = await response.json().catch(() => undefined)
-          if (!response.ok) {
-            return Response.json(isRecord(result) ? result : { error: "central reconciliation rejected" }, { status: response.status })
-          }
-          if (!isRecord(result) || result.ok !== true || !isRecord(result.receipt) || !isRecord(result.retirement)) {
-            return Response.json({ error: "central reconciliation acknowledgement is unreadable" }, { status: 502 })
-          }
-          const receipt = result.receipt as unknown as OperatorReconciliationReceipt
-          const retirement = result.retirement as unknown as RecoveryRetirement & { operatorReceiptID?: string }
-          if (receipt.requestDigest !== digest || receipt.receiptID !== proposal.receiptID ||
-            receipt.conversationID !== proposal.conversationID || receipt.sessionID !== proposal.sessionID ||
-            receipt.reservationID !== proposal.reservationID || retirement.conversationID !== proposal.conversationID ||
-            retirement.reservationID !== proposal.reservationID || retirement.date !== proposal.originDate ||
-            retirement.reason !== "released" || retirement.released !== true || retirement.operatorReceiptID !== proposal.receiptID ||
-            typeof receipt.createdAt !== "number" || !Number.isFinite(receipt.createdAt) || receipt.createdAt <= 0) {
-            return Response.json({ error: "central reconciliation receipt did not match the reviewed owner" }, { status: 502 })
-          }
-          return this.clearAcknowledgedOperatorReservation(proposal, receipt, retirement, Boolean(result.replayed))
-        }))
+        return await this.options.recoveryActions.runAction(() => this.options.usage.serialize(() => this.applyOwned(proposal)))
       } catch {
-        return Response.json({ error: "operator reconciliation could not be completed", retryable: true }, { status: 503 })
+        return this.staticResponse("apply_failed")
       }
     })
   }
 
+  private async applyOwned(proposal: OperatorReconciliationProposal): Promise<Response> {
+    const { digest, central } = {
+      digest: await operatorReconciliationDigest(proposal),
+      central: await this.operatorReconciliationSnapshot(
+        proposal.conversationID, proposal.sessionID, proposal.reservationID,
+      ).catch(() => undefined),
+    }
+    if (!central) return this.staticResponse("authority_unavailable")
+    const existing = backend.reconciliationApplyExistingGate({ proposal, central, digest })
+    if (existing.action === "conflict") return this.staticResponse("conflicting_receipt")
+    if (existing.action === "existing") {
+      return this.applyExistingReceipt(proposal, existing.receipt)
+    }
+    const preview = await this.buildDraft(proposal.kind)
+    if (!preview.ok) return this.send({ status: preview.status, body: preview.body })
+    if (!backend.reconciliationSameReview({
+      draftBaseJson: preview.draftBaseJson,
+      receiptID: preview.receiptID,
+      proposal,
+    })) {
+      return this.staticResponse("preview_changed")
+    }
+    const response = await this.options.settings().fetch("https://settings/usage/reconciliation", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(proposal),
+    })
+    const result: unknown = await response.json().catch(() => undefined)
+    const ack = backend.reconciliationApplyAckPlan({
+      proposal,
+      digest,
+      httpOk: response.ok,
+      httpStatus: response.status,
+      result: result === undefined ? null : result,
+    })
+    if (ack.action === "response") return this.send(ack)
+    return this.clearAcknowledgedOperatorReservation(proposal, ack.receipt, ack.retirement, ack.replayed)
+  }
+
+  private async applyExistingReceipt(
+    proposal: OperatorReconciliationProposal,
+    receipt: UnknownRecord,
+  ): Promise<Response> {
+    const ledger = await this.options.usage.ledger(proposal.reservationID).catch(() => undefined)
+    const retirement = backend.reconciliationRetirementGate({ proposal, ledger: ledger ?? null })
+    if (!retirement.ok) return this.staticResponse("retirement_unconfirmed")
+    return this.clearAcknowledgedOperatorReservation(proposal, receipt, retirement.retirement, true)
+  }
+
   private async clearAcknowledgedOperatorReservation(
     proposal: OperatorReconciliationProposal,
-    receipt: OperatorReconciliationReceipt,
-    retirement: RecoveryRetirement & { operatorReceiptID?: string },
+    receipt: UnknownRecord,
+    retirement: UnknownRecord,
     replayed: boolean,
   ): Promise<Response> {
     const state = await this.options.store.get()
-    const marker = {
-      receiptID: receipt.receiptID,
-      reservationID: receipt.reservationID,
-      kind: receipt.kind,
-      createdAt: receipt.createdAt,
-      usageDate: receipt.usageDate,
-      actualCostUSD: receipt.actualCostUSD,
-    } as const
-    if (!state.budgetReservation) {
-      if (state.operatorReconciliation?.receiptID === receipt.receiptID && state.sessionID === proposal.sessionID) {
-        return Response.json({ ok: true, replayed: true, localCleared: false, receipt: marker, retirement })
-      }
-      return Response.json({ error: "central receipt exists, but the local reservation owner has changed" }, { status: 409 })
-    }
-    const cleared = await this.options.store.clearOperatorReconciledReservation({
-      sessionID: proposal.sessionID,
-      reservationID: proposal.reservationID,
-      date: proposal.originDate,
-      marker,
+    const plan = backend.reconciliationClearPlan({ proposal, receipt, retirement, replayed, state })
+    if (plan.action === "response") return this.send(plan)
+    const cleared = await this.options.store.clearOperatorReconciledReservation(plan.plan)
+    const reply = backend.reconciliationClearReply({ cleared, replayed, receipt, retirement })
+    return this.send(reply)
+  }
+
+  private liveGate(): Response | undefined {
+    const live = backend.reconciliationLiveGate({
+      live: this.options.live(),
+      recoveryActive: this.options.recoveryActions.active,
     })
-    if (!cleared) return Response.json({ error: "central receipt exists, but the local owner or work changed" }, { status: 409 })
-    return Response.json({ ok: true, replayed, localCleared: true, receipt: marker, retirement })
+    return live.ok ? undefined : this.send(live)
+  }
+
+  private send(plan: { status: number; body: unknown }): Response {
+    return Response.json(plan.body, { status: plan.status })
+  }
+
+  private staticResponse(kind: string): Response {
+    const plan = backend.reconciliationStaticResponse({ kind })
+    return this.send(plan)
+  }
+
+  private staticFailure(kind: string): PreviewResult {
+    const plan = backend.reconciliationStaticResponse({ kind })
+    return { ok: false, status: plan.status, body: plan.body }
   }
 }

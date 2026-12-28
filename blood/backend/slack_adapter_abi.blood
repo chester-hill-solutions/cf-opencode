@@ -1,0 +1,449 @@
+namespace aboiteau.backend
+
+pub fn slack_adapter_precheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaPrecheckIn = try { std.json.decode_bytes<SaPrecheckIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaPrecheckOut>(sa_precheck(parsed.event, parsed.botUserId)), mut out)
+}
+
+@export("slack_adapter_precheck")
+pub fn wasm_slack_adapter_precheck(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_precheck_abi(input, mut out)
+}
+
+pub fn slack_adapter_target_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaTargetIn = try { std.json.decode_bytes<SaTargetIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_target(parsed.channel, parsed.replyTs), mut out)
+}
+
+@export("slack_adapter_target")
+pub fn wasm_slack_adapter_target(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_target_abi(input, mut out)
+}
+
+pub fn slack_adapter_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaRouteIn = try { std.json.decode_bytes<SaRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaRouteOut>(sa_route_value(parsed)), mut out)
+}
+
+@export("slack_adapter_route")
+pub fn wasm_slack_adapter_route(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_route_abi(input, mut out)
+}
+
+pub fn slack_adapter_upgrade_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    let doc = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !doc.is_object() { return -2 }
+    let result = std.json.object()
+    result.push("message", .Str { value: SA_UPGRADE_PENDING_MESSAGE.clone() })
+    result.push("error", .Str { value: SA_UPGRADE_PENDING_ERROR.clone() })
+    result.push("status", sa_num_value(409.0))
+    write_text(sa_encode_value(result.finish()), mut out)
+}
+
+@export("slack_adapter_upgrade_pending")
+pub fn wasm_slack_adapter_upgrade_pending(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_upgrade_pending_abi(input, mut out)
+}
+
+pub fn slack_adapter_workspace_services_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaWorkspaceServicesIn = try { std.json.decode_bytes<SaWorkspaceServicesIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaWorkspaceServicesOut>(sa_workspace_services_value(parsed)), mut out)
+}
+
+@export("slack_adapter_workspace_services")
+pub fn wasm_slack_adapter_workspace_services(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_workspace_services_abi(input, mut out)
+}
+
+pub fn slack_adapter_leave_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaLeaveIn = try { std.json.decode_bytes<SaLeaveIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaLeaveOut>(sa_leave_value(parsed)), mut out)
+}
+
+@export("slack_adapter_leave")
+pub fn wasm_slack_adapter_leave(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_leave_abi(input, mut out)
+}
+
+pub fn slack_adapter_setup_url_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaSetupUrlIn = try { std.json.decode_bytes<SaSetupUrlIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_setup_url(parsed.origin), mut out)
+}
+
+@export("slack_adapter_setup_url")
+pub fn wasm_slack_adapter_setup_url(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_setup_url_abi(input, mut out)
+}
+
+pub fn slack_adapter_message_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaMessageIn = try { std.json.decode_bytes<SaMessageIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let text = match sa_message_text(parsed.key, parsed.detail) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    write_text(text, mut out)
+}
+
+@export("slack_adapter_message")
+pub fn wasm_slack_adapter_message(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_message_abi(input, mut out)
+}
+
+pub fn slack_adapter_reservation_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaReservationIn = try { std.json.decode_bytes<SaReservationIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaReservationOut>(sa_reservation_value(parsed)), mut out)
+}
+
+@export("slack_adapter_reservation_decision")
+pub fn wasm_slack_adapter_reservation_decision(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_reservation_decision_abi(input, mut out)
+}
+
+pub fn slack_adapter_image_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaImageSelectionIn = try { std.json.decode_bytes<SaImageSelectionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaImageSelectionOut>(sa_image_selection_value(parsed)), mut out)
+}
+
+@export("slack_adapter_image_selection")
+pub fn wasm_slack_adapter_image_selection(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_image_selection_abi(input, mut out)
+}
+
+pub fn slack_adapter_image_compatibility_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaImageCompatibilityIn = try { std.json.decode_bytes<SaImageCompatibilityIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_image_compatibility(parsed), mut out)
+}
+
+@export("slack_adapter_image_compatibility")
+pub fn wasm_slack_adapter_image_compatibility(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_image_compatibility_abi(input, mut out)
+}
+
+pub fn slack_adapter_secure_access_brief_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaSecureAccessBriefIn = try { std.json.decode_bytes<SaSecureAccessBriefIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_secure_access_brief(parsed), mut out)
+}
+
+@export("slack_adapter_secure_access_brief")
+pub fn wasm_slack_adapter_secure_access_brief(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_secure_access_brief_abi(input, mut out)
+}
+
+pub fn slack_adapter_retention_prompt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaRetentionIn = try { std.json.decode_bytes<SaRetentionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_retention_prompt(parsed), mut out)
+}
+
+@export("slack_adapter_retention_prompt")
+pub fn wasm_slack_adapter_retention_prompt(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_retention_prompt_abi(input, mut out)
+}
+
+pub fn slack_adapter_workspace_brief_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaWorkspaceBriefIn = try { std.json.decode_bytes<SaWorkspaceBriefIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_workspace_brief(parsed), mut out)
+}
+
+@export("slack_adapter_workspace_brief")
+pub fn wasm_slack_adapter_workspace_brief(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_workspace_brief_abi(input, mut out)
+}
+
+pub fn slack_adapter_prompt_context_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaPromptContextIn = try { std.json.decode_bytes<SaPromptContextIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_prompt_context(parsed), mut out)
+}
+
+@export("slack_adapter_prompt_context")
+pub fn wasm_slack_adapter_prompt_context(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_prompt_context_abi(input, mut out)
+}
+
+pub fn slack_adapter_prompt_final_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaPromptFinalIn = try { std.json.decode_bytes<SaPromptFinalIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_prompt_final(parsed), mut out)
+}
+
+@export("slack_adapter_prompt_final")
+pub fn wasm_slack_adapter_prompt_final(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_prompt_final_abi(input, mut out)
+}
+
+pub fn slack_adapter_access_identity_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaAccessIdentityIn = try { std.json.decode_bytes<SaAccessIdentityIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_access_identity(parsed), mut out)
+}
+
+@export("slack_adapter_access_identity")
+pub fn wasm_slack_adapter_access_identity(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_access_identity_abi(input, mut out)
+}
+
+pub fn slack_adapter_workspace_context_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaWorkspaceContextIn = try { std.json.decode_bytes<SaWorkspaceContextIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_workspace_context(parsed), mut out)
+}
+
+@export("slack_adapter_workspace_context")
+pub fn wasm_slack_adapter_workspace_context(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_workspace_context_abi(input, mut out)
+}
+
+pub fn slack_adapter_error_text_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaErrorTextIn = try { std.json.decode_bytes<SaErrorTextIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_error_text(parsed), mut out)
+}
+
+@export("slack_adapter_error_text")
+pub fn wasm_slack_adapter_error_text(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_error_text_abi(input, mut out)
+}
+
+pub fn slack_adapter_queue_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaQueueFailureIn = try { std.json.decode_bytes<SaQueueFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_queue_failure(parsed), mut out)
+}
+
+@export("slack_adapter_queue_failure")
+pub fn wasm_slack_adapter_queue_failure(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_queue_failure_abi(input, mut out)
+}
+
+pub fn slack_adapter_queue_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaQueueResultIn = try { std.json.decode_bytes<SaQueueResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_queue_result(parsed.result), mut out)
+}
+
+@export("slack_adapter_queue_result")
+pub fn wasm_slack_adapter_queue_result(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_queue_result_abi(input, mut out)
+}
+
+pub fn slack_adapter_require_idle_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaRequireIdleIn = try { std.json.decode_bytes<SaRequireIdleIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaRequireIdleOut>(sa_require_idle(parsed)), mut out)
+}
+
+@export("slack_adapter_require_idle")
+pub fn wasm_slack_adapter_require_idle(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_require_idle_abi(input, mut out)
+}
+
+pub fn slack_adapter_usage_text_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaUsageTextIn = try { std.json.decode_bytes<SaUsageTextIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_usage_text(parsed), mut out)
+}
+
+@export("slack_adapter_usage_text")
+pub fn wasm_slack_adapter_usage_text(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_usage_text_abi(input, mut out)
+}
+
+pub fn slack_adapter_session_detail_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaSessionDetailIn = try { std.json.decode_bytes<SaSessionDetailIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaSessionDetailOut>(sa_session_detail(parsed)), mut out)
+}
+
+@export("slack_adapter_session_detail")
+pub fn wasm_slack_adapter_session_detail(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_session_detail_abi(input, mut out)
+}
+
+pub fn slack_adapter_session_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaSessionPatchIn = try { std.json.decode_bytes<SaSessionPatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_session_patch(parsed), mut out)
+}
+
+@export("slack_adapter_session_patch")
+pub fn wasm_slack_adapter_session_patch(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_session_patch_abi(input, mut out)
+}
+
+pub fn slack_adapter_turn_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaTurnIn = try { std.json.decode_bytes<SaTurnIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_turn(parsed), mut out)
+}
+
+@export("slack_adapter_turn")
+pub fn wasm_slack_adapter_turn(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_turn_abi(input, mut out)
+}
+
+pub fn slack_adapter_stop_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaStopGateIn = try { std.json.decode_bytes<SaStopGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaStopGateOut>(sa_stop_gate(parsed)), mut out)
+}
+
+@export("slack_adapter_stop_gate")
+pub fn wasm_slack_adapter_stop_gate(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_stop_gate_abi(input, mut out)
+}
+
+pub fn slack_adapter_stop_post_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaStopPostBodyIn = try { std.json.decode_bytes<SaStopPostBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_stop_post_body(parsed), mut out)
+}
+
+@export("slack_adapter_stop_post_body")
+pub fn wasm_slack_adapter_stop_post_body(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_stop_post_body_abi(input, mut out)
+}
+
+pub fn slack_adapter_stop_store_notice_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaStopStoreIn = try { std.json.decode_bytes<SaStopStoreIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_stop_store_notice(parsed), mut out)
+}
+
+@export("slack_adapter_stop_store_notice")
+pub fn wasm_slack_adapter_stop_store_notice(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_stop_store_notice_abi(input, mut out)
+}
+
+pub fn slack_adapter_stop_notice_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaStopNoticeGateIn = try { std.json.decode_bytes<SaStopNoticeGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaStopNoticeGateOut>(sa_stop_notice_gate(parsed)), mut out)
+}
+
+@export("slack_adapter_stop_notice_gate")
+pub fn wasm_slack_adapter_stop_notice_gate(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_stop_notice_gate_abi(input, mut out)
+}
+
+pub fn slack_adapter_stop_update_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaStopUpdateBodyIn = try { std.json.decode_bytes<SaStopUpdateBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_stop_update_body(parsed), mut out)
+}
+
+@export("slack_adapter_stop_update_body")
+pub fn wasm_slack_adapter_stop_update_body(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_stop_update_body_abi(input, mut out)
+}
+
+pub fn slack_adapter_delivery_refresh_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return 0 } }
+    let parsed: SaDeliveryRefreshIn = try { std.json.decode_bytes<SaDeliveryRefreshIn>(input)? } catch { std.json.Bad { .. } => { return 0 } }
+    if sa_delivery_refresh(parsed) { 1 } else { 0 }
+}
+
+@export("slack_adapter_delivery_refresh")
+pub fn wasm_slack_adapter_delivery_refresh(input: [u8]) -> i32 {
+    slack_adapter_delivery_refresh_abi(input)
+}
+
+pub fn slack_adapter_delivery_action_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaDeliveryActionIn = try { std.json.decode_bytes<SaDeliveryActionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaDeliveryActionOut>(sa_delivery_action(parsed)), mut out)
+}
+
+@export("slack_adapter_delivery_action")
+pub fn wasm_slack_adapter_delivery_action(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_delivery_action_abi(input, mut out)
+}
+
+pub fn slack_adapter_post_chunked_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaPostChunkedIn = try { std.json.decode_bytes<SaPostChunkedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_post_chunked(parsed), mut out)
+}
+
+@export("slack_adapter_post_chunked")
+pub fn wasm_slack_adapter_post_chunked(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_post_chunked_abi(input, mut out)
+}
+
+pub fn slack_adapter_final_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaFinalReplyIn = try { std.json.decode_bytes<SaFinalReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaFinalReplyOut>(sa_final_reply(parsed)), mut out)
+}
+
+@export("slack_adapter_final_reply")
+pub fn wasm_slack_adapter_final_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_final_reply_abi(input, mut out)
+}
+
+pub fn slack_adapter_final_reply_ack_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaFinalReplyAckIn = try { std.json.decode_bytes<SaFinalReplyAckIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaFinalReplyAckOut>(sa_final_reply_ack(parsed)), mut out)
+}
+
+@export("slack_adapter_final_reply_ack")
+pub fn wasm_slack_adapter_final_reply_ack(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_final_reply_ack_abi(input, mut out)
+}
+
+pub fn slack_adapter_permission_post_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaPermissionPostIn = try { std.json.decode_bytes<SaPermissionPostIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_permission_post(parsed), mut out)
+}
+
+@export("slack_adapter_permission_post")
+pub fn wasm_slack_adapter_permission_post(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_permission_post_abi(input, mut out)
+}
+
+pub fn slack_adapter_api_retry_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaApiRetryIn = try { std.json.decode_bytes<SaApiRetryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaApiRetryOut>(sa_api_retry(parsed)), mut out)
+}
+
+@export("slack_adapter_api_retry")
+pub fn wasm_slack_adapter_api_retry(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_api_retry_abi(input, mut out)
+}
+
+pub fn slack_adapter_api_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaApiResultIn = try { std.json.decode_bytes<SaApiResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<SaApiResultOut>(sa_api_result(parsed)), mut out)
+}
+
+@export("slack_adapter_api_result")
+pub fn wasm_slack_adapter_api_result(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_api_result_abi(input, mut out)
+}
+
+pub fn slack_adapter_control_event_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: SaControlEventIdIn = try { std.json.decode_bytes<SaControlEventIdIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(sa_control_event_id(parsed), mut out)
+}
+
+@export("slack_adapter_control_event_id")
+pub fn wasm_slack_adapter_control_event_id(input: [u8], mut out: [u8]) -> i32 {
+    slack_adapter_control_event_id_abi(input, mut out)
+}

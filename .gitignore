@@ -10,6 +10,7 @@ vendor/crab-mcp/crab-mcp
 vendor/crab-mcp/crab-mcp.sha256
 vendor/crab-mcp/crab-mcp.version
 
+blood/backend/.blood/
 hillclimb/runs/
 public/assets/
 public/brand/

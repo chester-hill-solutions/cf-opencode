@@ -1,0 +1,261 @@
+namespace aboiteau.backend
+
+// Each probe may synchronously decline. A returned promise commits the route,
+// except for the explicit passive read, whose resolved value can decline.
+priv fn cv_workspace(path: str) -> str {
+    if path == "/workspace/preflight" { return "preflight" }
+    if path == "/workspace/profile" || path == "/workspace/discard" { return "workspace" }
+    if path == "/workspace/repository" { return "repository" }
+    ""
+}
+
+priv fn cv_passive(path: str) -> Vec<str> {
+    if source_checkpoint_is_path_value(ScPathIn { path: path.clone() }) { return ["checkpoint"] }
+    if path == WA_MIGRATE_PATH { return ["access", "read"] }
+    let plan: Vec<str> = []
+    if path == "/harness-feedback/report" { plan.push("feedback") }
+    plan.push("native")
+    let workspace = cv_workspace(path)
+    if workspace != "" { plan.push(workspace) } else { plan.push("automationMethod") }
+    plan
+}
+
+priv fn cv_active(path: str, doc: std.json.Value) -> Vec<str> {
+    if harness_feedback_issue_work_path_value(path) { return ["issue"] }
+    if github_review_automation_is_path_value(doc) ?? false { return ["github"] }
+    let workspace = cv_workspace(path)
+    if workspace != "" { return [workspace] }
+    if path == AM_AUTOMATION_PATH || path == AM_MANUAL_RUN_PATH { return ["automation"] }
+    if path.starts_with("/onboarding") { return ["onboarding"] }
+    match path {
+        "/workspace/sync" => ["sync"],
+        "/providers/repair" => ["repair"],
+        "/workspace/review/restore" => ["restore"],
+        "/message" => ["message"],
+        "/message/replay" => ["replay"],
+        "/slack" => ["slack"],
+        "/permission" => ["permission"],
+        "/events" => ["events"],
+        "/context" => ["context"],
+        "/state" => ["state"],
+        "/health" => ["ok"],
+        "/provider-credentials" => ["credentials"],
+        "/provider-status" => ["providerStatus"],
+        "/accounting/cutover" => ["getMethod"],
+        "/accounting/reconciliation" => ["getMethod"],
+        "/runtime/upgrade" => ["getMethod"],
+        "/recovery" => ["getMethod"],
+        "/debug" => ["getMethod"],
+        "/debug/messages" => ["getMethod"],
+        "/debug/providers" => ["getMethod"],
+        "/delete" => ["deleteMethod"],
+        "/form" => ["postMethod"],
+        "/reset" => ["postMethod"],
+        "/recycle" => ["postMethod"],
+        "/debug/snapshot/invalidate" => ["postMethod"],
+        _ => ["missing"]
+    }
+}
+
+priv fn cv_get(path: str, method: str) -> Vec<str> {
+    if path == "/debug" || path == "/debug/messages" || path == "/debug/providers" {
+        if method != "GET" { return ["missing"] }
+        if path == "/debug" { return ["debug"] }
+        if path == "/debug/messages" { return ["session"] }
+        return ["debugProviders"]
+    }
+    if method != "GET" { return ["postMethod"] }
+    match path {
+        "/accounting/cutover" => ["cutoverPreview"],
+        "/accounting/reconciliation" => ["kind"],
+        "/runtime/upgrade" => ["upgradePreview"],
+        "/recovery" => ["inspect"],
+        _ => ["missing"]
+    }
+}
+
+priv fn cv_post(path: str, method: str) -> Vec<str> {
+    if method != "POST" { return ["missing"] }
+    match path {
+        "/accounting/cutover" => ["cutover"],
+        "/accounting/reconciliation" => ["reconcile"],
+        "/runtime/upgrade" => ["upgrade"],
+        "/recovery" => ["recover"],
+        "/form" => ["form"],
+        "/reset" => ["reset"],
+        "/recycle" => ["restart"],
+        "/debug/snapshot/invalidate" => ["snapshot"],
+        _ => ["missing"]
+    }
+}
+
+priv fn cv_effects(stage: str, doc: std.json.Value) -> Vec<str> {
+    let path = ca_field_string(doc, "path") ?? ""
+    let method = ca_field_string(doc, "method") ?? ""
+    let yes = ca_field_bool(doc, "yes") ?? false
+    match stage {
+        "cleanupPhases" => ["admitting", "running", "settling", "queued"],
+        "cleanupWork" => ["pending", "reservation", "active", "recovery", "jobs", "checkpoint"],
+        "cleanupRemove" => ["archives", "checks", "dispatcher", "repair", "repliesAndAccess", "sync", "automation", "scheduler", "finish"],
+        "cleanupUpgrade" => if yes { ["upgradePending"] } else { ["continue"] },
+        "cleanupReview" => if yes { ["reviewPending"] } else { ["continue"] },
+        "cleanupDrain" => if yes { ["continue"] } else { ["drainFailed"] },
+        "cleanupStop" => if yes { ["continue"] } else { ["stopFailed"] },
+        "cleanupRelease" => if yes { ["continue"] } else { ["releaseFailed"] },
+        "cleanupWorkspace" => if yes { ["cleanupPending"] } else { ["continue"] },
+        "cleanupReply" => if yes { ["replyPending"] } else { ["continue"] },
+        "cleanupRepair" => if yes { ["repairBlocked"] } else { ["continue"] },
+        "cleanupCheck" => if yes { ["checkUnresolved"] } else { ["continue"] },
+        "cleanupSealed" => if yes { ["jobsSealed"] } else { ["continue"] },
+        "fetch" => ["identity", "account", "passive"],
+        "request" => ["identity", "protected"],
+        "protected" => ["access", "active"],
+        "passive" => cv_passive(path),
+        "automationMethod" => if automations_is_control_value(doc) ?? false { ["automation"] } else { ["reviewMethod"] },
+        "reviewMethod" => {
+            if github_review_automation_is_read_value(doc) ?? false { return ["github"] }
+            if path == "/workspace/publish" { return ["publish"] }
+            if path == "/providers/repair" { return ["repair"] }
+            ["read"]
+        },
+        "unhandled" => ["migrate", "lifecycle"],
+        "active" => cv_active(path, doc),
+        "getMethod" => cv_get(path, method),
+        "postMethod" => cv_post(path, method),
+        "deleteMethod" => if method == "DELETE" { ["delete"] } else { ["missing"] },
+        "workspacePending" => if yes { ["command"] } else { ["repairPending"] },
+        "command" => if yes { ["repairPending"] } else { ["discardBlocked"] },
+        "repairPending" => if yes { ["repairBlocked"] } else { ["event"] },
+        "session" => if yes { ["messages"] } else { ["empty"] },
+        "snapshot" => if yes { ["invalidate", "ok"] } else { ["noSnapshot"] },
+        "restart" => if yes { ["restartNow"] } else { ["recycle"] },
+        "kind" => if yes { ["preview"] } else { ["badKind"] },
+        "cutover" => if yes { ["checkPlan"] } else { ["badPlan"] },
+        "upgrade" => if yes { ["singleField"] } else { ["badPlan"] },
+        "singleField" => if yes { ["checkPlan"] } else { ["badPlan"] },
+        "checkPlan" => if yes { ["apply"] } else { ["badPlan"] },
+        "recover" => if yes { ["apply"] } else { ["badRecovery"] },
+        "reconcile" => if yes { ["apply"] } else { ["proposalError"] },
+        _ => []
+    }
+}
+
+priv fn cv_reply(stage: str) -> str {
+    match stage {
+        "identityMismatch" => r#"{"status":400,"body":{"error":"conversation identity mismatch"}}"#,
+        "noSession" => r#"{"status":404,"body":{"error":"no session"}}"#,
+        "contextFailed" => r#"{"status":502}"#,
+        "upgradePending" => r#"{"status":409,"body":{"error":"runtime upgrade is pending"}}"#,
+        "reviewPending" => r#"{"status":409,"body":{"error":"GitHub review accounting is unresolved","code":"GITHUB_REVIEW_ACCOUNTING_UNRESOLVED"}}"#,
+        "drainFailed" => r#"{"status":503,"body":{"ok":false,"error":"runtime stream did not drain; state was kept"}}"#,
+        "stopFailed" => r#"{"status":503,"body":{"ok":false,"error":"container stop was not confirmed; state was kept"}}"#,
+        "releaseFailed" => r#"{"status":503,"body":{"ok":false,"error":"container lease release is pending; state was kept"}}"#,
+        "cleanupPending" => r#"{"status":409,"body":{"error":"workspace cleanup pending","code":"WORKSPACE_DISCARD_PENDING"}}"#,
+        "replyPending" => r#"{"status":409,"body":{"error":"final reply delivery is pending","code":"FINAL_REPLY_PENDING"}}"#,
+        "checkUnresolved" => r#"{"status":409,"body":{"error":"workspace check execution or delivery is unresolved; reconcile the collector before reset/delete","code":"CHECK_EXECUTION_UNRESOLVED"}}"#,
+        "jobsSealed" => r#"{"status":409,"body":{"ok":false,"error":"lifecycle jobs are sealed; inspect recovery and retry before cleanup"}}"#,
+        "workUnresolved" => r#"{"status":409,"body":{"ok":false,"error":"conversation has unresolved work; wait for it to settle before reset or delete"}}"#,
+        "missing" => r#"{"status":404,"text":"not found"}"#,
+        "ok" => r#"{"status":200,"body":{"ok":true}}"#,
+        "empty" => r#"{"status":200,"body":{"messages":[]}}"#,
+        "noSnapshot" => r#"{"status":404,"body":{"ok":false,"error":"no snapshot"}}"#,
+        "conflict" => r#"{"status":409,"body":{"error":"workspace repository conflicts with the selected task; use a new conversation","code":"WORKSPACE_REPOSITORY_CONFLICT"}}"#,
+        "closing" => r#"{"status":503,"body":{"error":"container close is pending; retry after stop recovery","retryable":true}}"#,
+        "discardBlocked" => r#"{"status":409,"notice":"Workspace cleanup is pending. Use !workspace to inspect or resume the same discard; no message was queued.","body":{"error":"workspace maintenance pending","code":"WORKSPACE_DISCARD_PENDING"}}"#,
+        "repairBlocked" => r#"{"status":409,"notice":"Provider credential repair is pending. No message was queued; an operator must finish the same repair first.","body":{"error":"provider repair pending","code":"PROVIDER_REPAIR_PENDING"}}"#,
+        "badKind" => r#"{"status":400,"body":{"error":"kind must be observed_actual or acknowledged_unknown"}}"#,
+        "badJson" => r#"{"status":400,"body":{"error":"valid JSON is required"}}"#,
+        "badPlan" => r#"{"status":400,"body":{"error":"expectedPlanID must be a SHA-256 plan id"}}"#,
+        "badRecovery" => r#"{"status":400,"body":{"error":"action and SHA-256 expectedSnapshotID are required"}}"#,
+        "proposalError" => r#"{"status":400}"#,
+        _ => ""
+    }
+}
+
+@derive(std.Json)
+priv struct CommandNotices {
+    cold: str
+    failed: str
+    idle: str
+    accepted: str
+    ambiguous: str
+    unknown: str
+    refused: str
+    usage: str
+    provider: str
+    threadPattern: str
+    providerBytes: i32
+    coldCode: str
+    inactive: str
+}
+
+priv fn command_notices() -> str {
+    std.json.encode<CommandNotices>(CommandNotices {
+        cold: "Check not queued: the workspace is not warm. Restore it in Work Review if a checkpoint is available, or start it from its conversation. When the workspace is idle, retry the same check command. This command did not start a runtime or model.",
+        failed: "Check could not be queued. A bound, idle, warm workspace and the configured trusted collector are required. Inspect !repo and !checks; no check execution was authorized by this refusal.",
+        idle: "No running turn to steer. Send a normal message to start or queue work.",
+        accepted: "Guidance accepted; the running turn may use it at its next step. No new budget hold was created.",
+        ambiguous: "ambiguous",
+        unknown: "Steering outcome is unknown; do not resend automatically: ",
+        refused: "Steering was refused: ",
+        usage: "Usage is temporarily unavailable",
+        provider: "Provider source unavailable",
+        threadPattern: r"^{channel}:\d+\.\d+$",
+        providerBytes: 65536,
+        coldCode: WC_RUNTIME_NOT_WARM,
+        inactive: DC_NO_ACTIVE_TURN,
+    })
+}
+
+pub fn conversation_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let .Some(stage) = ca_field_string(doc, "stage") else { return -2 }
+    if ca_opt_field(doc, "path").is_some() && ca_field_string(doc, "path").is_none() { return -2 }
+    if ca_opt_field(doc, "method").is_some() && ca_field_string(doc, "method").is_none() { return -2 }
+    if ca_opt_field(doc, "yes").is_some() && ca_field_bool(doc, "yes").is_none() { return -2 }
+    if stage == "commands" { return write_text(command_notices(), mut out) }
+    let reply = cv_reply(stage)
+    if reply != "" { return write_text(reply, mut out) }
+    let effects = cv_effects(stage, doc)
+    if effects.is_empty() { return -2 }
+    write_text(std.json.encode<Vec<str>>(effects), mut out)
+}
+@export("conversation_route")
+pub fn wasm_conversation_route(input: [u8], mut out: [u8]) -> i32 {
+    conversation_route_abi(input, mut out)
+}
+
+// RouteStep in api-conversation-route.ts mirrors these probe and effect IDs.
+// Only booleans cross the boundary. Zero ends the sequence without an effect.
+@export("conversation_boundary")
+pub fn conversation_boundary(step: i32, yes: bool) -> i32 {
+    match step {
+        // Canonical presence, forwarded presence, equality. Repeat against
+        // the current key, then re-read it before binding an unowned object.
+        10 | 11 => if yes { step + 1 } else { 13 },
+        12 => if yes { 13 } else { 1 },
+        13 | 14 => if yes { step + 1 } else { 16 },
+        15 => if yes { 16 } else { 1 },
+        16 => if yes { 0 } else { 17 },
+        17 => if yes { 2 } else { 0 },
+
+        // Container, transport, URL, onboarding. Adoption separately probes
+        // enabled, running, persisted intent and the renewal job.
+        20 => if yes { 21 } else { 0 },
+        21 | 22 => if yes { 0 } else { step + 1 },
+        23 => if yes { 0 } else { 3 },
+        24 | 25 => if yes { step + 1 } else { 0 },
+        26 => if yes { 0 } else { 27 },
+        27 => if yes { 0 } else { 4 },
+
+        30 => if yes { 5 } else { 6 }, // session: fetch context or refuse
+        40 => if yes { 7 } else { 41 }, // nullish turn: consult storage
+        41 => if yes { 8 } else { 0 }, // truthy turn: copy and stamp
+        50 => if yes { 54 } else { 55 }, // check failure
+        51 => if yes { 56 } else { 52 }, // inactive turn
+        52 => if yes { 57 } else { 53 }, // steering accepted
+        53 => if yes { 58 } else { 59 }, // ambiguous or refused
+        42 => if yes { 0 } else { 9 }, // explicit Slack opt-out
+        _ => 0,
+    }
+}

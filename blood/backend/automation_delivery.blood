@@ -1,0 +1,146 @@
+namespace aboiteau.backend
+
+// Automation Slack delivery text and reason advice from src/automation-delivery.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AdviceEntry {
+    key: str
+    reason: str
+    next: str
+}
+
+pub struct Advice {
+    found: bool
+    reason: str
+    next: str
+}
+
+@derive(std.Json)
+pub struct AutomationRunInput {
+    trigger: str = ""
+    status: str = ""
+    reason: Option<str> = .None
+    ruleRevision: f64 = 0.0
+    turnID: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct AutomationDeliveryInput {
+    run: AutomationRunInput
+    resultText: Option<str> = .None
+}
+
+pub const RESULT_LIMIT: u64 = 3000
+pub const DEFAULT_REASON: str = "This run could not start."
+
+priv fn missing() -> Advice {
+    Advice { found: false, reason: "", next: "" }
+}
+
+/// Lookup into the fixed advice table.
+pub fn advice_for(code: str) -> Advice {
+    if code == "webhook_paused" { return Advice { found: true, reason: "The automation or webhook was paused.", next: "Resume both to accept new events." } }
+    if code == "event_filtered" { return Advice { found: true, reason: "The event did not match this webhook.", next: "Check the event filter and test a sample." } }
+    if code == "invalid_mapping" { return Advice { found: true, reason: "The event or selected fields were missing or invalid.", next: "Test a sample against the saved field mapping." } }
+    if code == "missed" { return Advice { found: true, reason: "The scheduled time was missed and this rule skips missed runs.", next: "Wait for the next scheduled run, or enable catch-up in the schedule." } }
+    if code == "budget_denied" { return Advice { found: true, reason: "The daily budget cannot admit another turn.", next: "Raise the daily budget in Work, then use Run now." } }
+    if code == "scope_changed" { return Advice { found: true, reason: "The workspace or repository scope changed.", next: "Open the schedule in Work and save it again in the current workspace." } }
+    if code == "repository_unavailable" { return Advice { found: true, reason: "The repository could not be verified with the current access.", next: "Check repository access in Work, then retry with Run now." } }
+    if code == "session_unavailable" { return Advice { found: true, reason: "The agent session could not start.", next: "Open the conversation in Work and retry with Run now." } }
+    if code == "queue_full" { return Advice { found: true, reason: "The work queue is full.", next: "Wait for queued work to finish, then use Run now." } }
+    if code == "admission_in_progress" { return Advice { found: true, reason: "Another request is being admitted.", next: "Retry Run now shortly." } }
+    if code == "unavailable" { return Advice { found: true, reason: "The workspace is temporarily unavailable.", next: "Retry Run now shortly; if it persists, open the run in Work." } }
+    if code == "idempotency_conflict" { return Advice { found: true, reason: "This run request conflicts with an earlier request.", next: "Open the earlier run in Work; do not resend the same request." } }
+    if code == "idempotency_expired" { return Advice { found: true, reason: "The earlier run request has expired.", next: "Use Run now to start a fresh run." } }
+    if code == "slack_unverified" { return Advice { found: true, reason: "Slack delivery could not be verified for this thread.", next: "The result is retained in Work. Re-verify the Slack thread in the Work schedule, then use Run now or wait for the next run." } }
+    if code == "delivery_failed" { return Advice { found: true, reason: "Slack did not accept the delivery.", next: "The result is retained in Work. Re-verify the Slack thread in the Work schedule." } }
+    missing()
+}
+
+/// The complete advice table in declaration order.
+pub fn advice_entries() -> Vec<AdviceEntry> {
+    let codes: [str; 15] = ["webhook_paused", "event_filtered", "invalid_mapping", "missed", "budget_denied",
+        "scope_changed", "repository_unavailable", "session_unavailable", "queue_full", "admission_in_progress",
+        "unavailable", "idempotency_conflict", "idempotency_expired", "slack_unverified", "delivery_failed"]
+    let entries: Vec<AdviceEntry> = []
+    for code in codes {
+        let advice = advice_for(code)
+        entries.push(AdviceEntry { key: code.clone(), reason: advice.reason, next: advice.next })
+    }
+    entries
+}
+
+/// Reason text for status lines; unknown or missing reasons fall back honestly.
+pub fn automation_reason_text_value(reason: Option<str>) -> str {
+    match reason {
+        .Some(text) => {
+            if text.len() > 0 {
+                let advice = advice_for(text)
+                if advice.found { return advice.reason }
+            }
+            DEFAULT_REASON.clone()
+        },
+        .None => DEFAULT_REASON.clone(),
+    }
+}
+
+priv fn bounded_result(text: str) -> str {
+    if utf16_length(text) <= RESULT_LIMIT { return text.clone() }
+    "${chs.encoding.utf16_prefix(text, RESULT_LIMIT)}\n… The full result is in Work."
+}
+
+/// One bounded Slack notice per saved-rule receipt; Work remains the retained record.
+pub fn format_automation_slack_delivery_value(input: AutomationDeliveryInput) -> str {
+    let run = input.run
+    let title: str = if run.trigger == "webhook" { "Webhook run" }
+        else if run.trigger == "scheduled" { "Scheduled run" }
+        else { "Manual run" }
+    let trigger_label: str = if run.trigger == "webhook" { "Webhook" }
+        else if run.trigger == "scheduled" { "Scheduled" }
+        else { "Run now" }
+    let heading: str = "${trigger_label} · rule revision ${format_number(run.ruleRevision)}"
+    match run.turnID {
+        .Some(turn_id) => {
+            if turn_id.len() > 0 {
+                heading.push(" · turn `${chs.encoding.utf16_prefix(turn_id, 8)}`")
+            }
+        },
+        .None => {}
+    }
+    if run.status == "queued" {
+        let body: str = match input.resultText {
+            .Some(text) => if text.len() > 0 { bounded_result(text) } else { "The run finished in Work. Open Work for the result." },
+            .None => "The run finished in Work. Open Work for the result.",
+        }
+        return "*${title} complete*\n${heading}\n\n${body}"
+    }
+    let advice: Advice = match run.reason {
+        .Some(reason) => advice_for(reason),
+        .None => missing(),
+    }
+    let label: str = if run.status == "skipped" { "${title} skipped" } else { "${title} blocked" }
+    let reason_text: str = if advice.found { advice.reason.clone() } else { DEFAULT_REASON.clone() }
+    let next_text: str = if advice.found { advice.next.clone() } else { "Open this run in Work for details." }
+    "*${label}*\n${heading}\n${reason_text}\nNext: ${next_text}"
+}
+
+@export("automation_reason_text")
+pub fn wasm_automation_reason_text(input: [u8], mut out: [u8]) -> i32 {
+    let text = automation_reason_text_value(json_string_value(input))
+    write_text(text, mut out)
+}
+
+@export("automation_reason_advice")
+pub fn wasm_automation_reason_advice(mut out: [u8]) -> i32 {
+    let entries = advice_entries()
+    write_text(std.json.encode<Vec<AdviceEntry>>(entries), mut out)
+}
+
+@export("format_automation_slack_delivery")
+pub fn wasm_format_automation_slack_delivery(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: AutomationDeliveryInput = try { std.json.decode_bytes<AutomationDeliveryInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let text = format_automation_slack_delivery_value(parsed)
+    write_text(text, mut out)
+}

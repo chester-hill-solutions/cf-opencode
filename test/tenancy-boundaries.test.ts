@@ -41,6 +41,15 @@ async function treeSources(): Promise<TenancySource[]> {
 }
 
 describe("tenancy boundary guard on the integrated tree", () => {
+  it("restricts both the seed getter and its literal type to the tenancy export", () => {
+    const declaration = 'export const LEGACY_ACCOUNT_STATE_KEY = backend.legacyAccountStateKey() as "account/state.tar.gz"'
+    expect(rules([source("src/tenancy.ts", declaration)])).toEqual([])
+    for (const text of [declaration, "return backend.legacyAccountStateKey()"]) {
+      expect(rules([source("src/other.ts", text)])).toEqual(["account-state-literal"])
+    }
+    expect(rules([source("src/tenancy.ts", 'return "account/state.tar.gz"')])).toEqual(["account-state-literal"])
+  })
+
   it("scans every source file and passes", async () => {
     const sources = await treeSources()
     expect(sources.length).toBeGreaterThan(100)

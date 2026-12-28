@@ -1,6 +1,10 @@
+import { WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER } from "../workspace-check-stream"
+import type { ConversationState } from "../state"
+import type { WorkspaceCheckSnapshot } from "../workspace-check-snapshot"
 import type { WorkspaceCheckIntent, WorkspaceCheckRequest } from "../workspace-check"
-import { type WorkspaceCheckSnapshot, WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "../workspace-check-snapshot"
-import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
+import { WorkspaceRepositoryValidationError } from "../workspace-repository"
+import { workspaceCheckSourceBackend } from "../blood/api-workspace-check-source"
+import { workspaceChecksBackend } from "../blood/api-workspace-checks"
 
 type Binding = WorkspaceCheckIntent["binding"]
 type Target = WorkspaceCheckRequest["target"]
@@ -18,33 +22,73 @@ export interface EmbeddedWorkspaceCheckSource {
   head(binding: WorkspaceCheckIntent["binding"]): Promise<{ revisionID: string; commit: string; tree: string }>
 }
 
-const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
-
 export class CheckError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code) }
 }
 
 export function isOID(value: unknown): value is string {
-  return typeof value === "string" && oid.test(value)
+  return workspaceCheckSourceBackend.workspaceCheckSourceIsOID(value)
 }
 
 /** Source metadata uses separate control endpoints for the bound base and working HEAD. */
-export function checkHeadRequest(binding: Binding, { ancestor, target }: CheckReadOptions) {
-  const path = target === "bound_base" ? WORKSPACE_BASE_CHECK_HEAD_PATH : "/workspace/checks/head"
-  return { path, body: { workspaceRepository: binding, ancestor } }
+export function checkHeadRequest(binding: Binding, { ancestor, target }: CheckReadOptions): {
+  path: string
+  body: { workspaceRepository: Binding; ancestor: string | undefined }
+} {
+  return workspaceCheckSourceBackend.workspaceCheckSourceHeadRequest({ binding, ancestor, target })
 }
 
-export function snapshotRequest(intent: WorkspaceCheckIntent) {
-  const binding = { workspaceRepository: intent.binding }
-  if (intent.target === "bound_base") return { path: WORKSPACE_BASE_CHECK_SNAPSHOT_PATH, body: binding }
-  return { path: "/workspace/checks/snapshot", body: { ...binding, commit: intent.commitOID } }
+export function snapshotRequest(intent: WorkspaceCheckIntent): {
+  path: string
+  body: { workspaceRepository: Binding } | { workspaceRepository: Binding; commit: string }
+} {
+  return workspaceCheckSourceBackend.workspaceCheckSourceSnapshotRequest({ intent })
 }
 
 export function checkedHead(value: unknown, binding: Binding, target?: Target): { commit: string; tree: string } {
-  const body = value as Record<string, unknown>
-  if (JSON.stringify(parseWorkspaceRepositoryReceipt(body.workspaceRepository)) !== JSON.stringify(binding) || body.mode !== "committed_only" ||
-    body.worktreeChanges !== "unverified" || !isOID(body.commit) || !isOID(body.tree) ||
-    body.commit.length !== body.tree.length) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
-  if (target === "bound_base" && body.commit !== binding.baseCommit) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
-  return { commit: body.commit, tree: body.tree }
+  const decision = workspaceCheckSourceBackend.workspaceCheckSourceCheckedHead({
+    value: value ?? null,
+    valueUndefined: value === undefined,
+    binding,
+    target: target ?? null,
+  })
+  if (decision.kind === "ok") return { commit: decision.commit, tree: decision.tree }
+  if (decision.kind === "nullish") {
+    // Preserve the original native TypeError for a null/undefined response body.
+    const body = value as Record<string, unknown>
+    void body
+    void body.workspaceRepository
+  }
+  if (decision.kind === "invalid") throw new WorkspaceRepositoryValidationError()
+  throw new CheckError(decision.status, decision.code)
+}
+
+export function bindingDecision(state: ConversationState, binding: WorkspaceCheckIntent["binding"]) {
+  return workspaceChecksBackend.workspaceChecksBindingDecision({
+    workspaceRepository: state.workspaceRepository ?? null,
+    binding: binding ?? null,
+  }).kind
+}
+/** Check the recorded owner and repository before a native check claims work or applies its result. */
+export function matchesWorkspaceCheckTurnOwner(state: ConversationState, owner: WorkspaceCheckTurnOwner,
+  binding: WorkspaceCheckIntent["binding"]): boolean {
+  return workspaceChecksBackend.workspaceChecksTurnOwnerMatches({ state, owner, binding })
+}
+
+export function cancel(stream: ReadableStream<Uint8Array> | null): void {
+  try { void stream?.cancel().catch(() => {}) } catch { /* Best effort on an already closed or locked stream. */ }
+}
+
+export function uploadDescriptor(response: Response) {
+  const body = response.body
+  const decision = workspaceChecksBackend.workspaceChecksUploadDescriptor({
+    bodyPresent: body !== null,
+    bytesHeader: response.headers.get(WORKSPACE_CHECK_BYTES_HEADER),
+    digest: response.headers.get(WORKSPACE_CHECK_DIGEST_HEADER),
+  })
+  if (!decision.ok || !body) {
+    cancel(body)
+    throw new CheckError(decision.status, decision.code)
+  }
+  return { bytes: decision.bytes, digest: decision.digest, body }
 }

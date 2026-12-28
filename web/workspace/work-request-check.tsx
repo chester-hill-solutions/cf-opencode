@@ -1,8 +1,9 @@
 import { useId, useRef, useState } from "react"
 import { Button, Field, FieldError, FieldLabel, Input } from "@aboiteau/ui"
-import { DEFAULT_WORKSPACE_CHECK_ARGV, parseWorkspaceCheckArgv, parseWorkspaceCheckIntent } from "../../src/workspace-check"
-import { parseWorkspaceCheckExecution } from "../../src/workspace-check-dispatch"
-import { WORKSPACE_CHECK_REQUEST_PATH, type BrowserWorkspaceCheckRequest } from "../../src/workspace-check-request"
+import { DEFAULT_WORKSPACE_CHECK_ARGV, parseWorkspaceCheckArgv, parseWorkspaceCheckIntent } from "../shared/contracts/workspace-check"
+import { parseWorkspaceCheckExecution } from "../shared/contracts/workspace-check-dispatch"
+import type { BrowserWorkspaceCheckRequest } from "../../src/workspace-check-request"
+import { WORKSPACE_CHECK_REQUEST_PATH } from "../shared/contracts/workspace-check-request"
 import { api, ApiError } from "../shared/api"
 import { conversationPath, errorMessage } from "./work-data"
 

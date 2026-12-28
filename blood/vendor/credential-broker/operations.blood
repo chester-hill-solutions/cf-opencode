@@ -1,0 +1,57 @@
+namespace chs.credential_broker
+
+/// Both methods must already be uppercased by the host. Test before reading
+/// the path rule: a mismatched method skips the rule entirely.
+pub fn method_matches(rule: str, method: str) -> bool {
+    rule == "*" || rule == method
+}
+
+/// Match the complete serialized URL pathname. Only '*' is special; it may
+/// span slashes. Each literal must consume distinct bytes, including the tail.
+pub fn path_matches(pattern: str, pathname: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == pathname }
+    if !pathname.starts_with(parts[0]) { return false }
+    let offset = parts[0].len()
+    let last = parts.len() - 1
+    for i in 1..last {
+        if parts[i].is_empty() { continue }
+        let found = pathname.find_from(parts[i], offset) ?? std.u64.MAX
+        if found == std.u64.MAX { return false }
+        offset = found + parts[i].len()
+    }
+    pathname.len() - offset >= parts[last].len() && pathname.ends_with(parts[last])
+}
+
+/// One ordered rule from the host's provider operation catalog.
+@derive(std.Json)
+pub struct Operation {
+    pub method: str
+    pub path: str
+}
+
+/// Mirrors packages/credential-broker/src/operations.ts. Call only for a
+/// provider enabled by the host. An unknown name grants no operations.
+pub fn default_operations(provider: str) -> Vec<Operation> {
+    let rules: Vec<Operation> = [Operation { method: "GET", path: "*" }]
+    match provider {
+        "resend" => {
+            for path in ["/emails", "/emails/batch", "/emails/*/cancel"] {
+                rules.push(Operation { method: "POST", path: path.clone() })
+            }
+        },
+        "cloudflare" => {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                rules.push(Operation { method: method.clone(), path: "/client/v4/zones/*" })
+            }
+        },
+        "github" => {
+            for method in ["POST", "PUT", "PATCH"] {
+                rules.push(Operation { method: method.clone(), path: "/repos/*" })
+            }
+        },
+        "google-search-console" => { return rules },
+        _ => { return [] }
+    }
+    rules
+}

@@ -77,6 +77,13 @@ function checkoutFile(root: string, path: string) {
   return existsSync(path) && inside(relative(root, realpathSync(path)))
 }
 
+// The backend is a binary leaf, never TypeScript source or an external package.
+function bloodAsset(root: string, file: string, specifier: string) {
+  if (file !== "src/blood/runtime.ts" || specifier !== "../../blood/backend/aboiteau_backend.wasm") return false
+  const binary = resolve(root, dirname(file), specifier)
+  return ts.sys.fileExists(binary) && realpathSync(binary) === binary
+}
+
 function stagedAsset(profile: Profile, file: string, specifier: string) {
   return profile === "worker" && file === "bench/hybrid/storage/worker.js" &&
     ["./assets/wasm_exec.js", "./assets/stow-runtime.wasm"].includes(specifier)
@@ -99,7 +106,7 @@ export function scan(root: string, profile: Profile, files = entries[profile]) {
     for (const edge of sourceEdges(absolute)) {
       const target = resolveEdge(base, file, edge.specifier)
       // The storage probe stages these two digest-checked assets separately.
-      if (stagedAsset(profile, file, edge.specifier)) continue
+      if (stagedAsset(profile, file, edge.specifier) || bloodAsset(base, file, edge.specifier)) continue
       const location = profile + " " + file + ":" + edge.line + " -> " + safeSpecifier(edge.specifier)
       const next = dependency(target, profile, edge.specifier)
       if (next.error) errors.push(location + " — " + next.error)

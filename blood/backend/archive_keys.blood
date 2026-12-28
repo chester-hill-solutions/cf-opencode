@@ -1,0 +1,129 @@
+namespace aboiteau.backend
+
+// Pure archive-key ring policy from src/conversation/archive-keys.ts.
+//
+// Master-secret parsing/order/dedupe, the configured-key-ring gate and archive
+// key selection by identity live here. Key fingerprints, key derivation,
+// WebCrypto, error-class throwing and async orchestration stay in TypeScript.
+// This module reuses abi.blood write_text/trim_js helpers instead of
+// duplicating them.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level shape
+// returns -2, a too-small output buffer returns -1):
+//   archive_configured_masters {master?,previous?} -> JSON string array
+//   archive_key_ring_plan {master?,previous?}
+//     -> {"ok":bool,"error":str,"masters":[str]}
+//   archive_select_key {ids,keyId?}
+//     -> {"ok":bool,"error":str,"index":number}
+
+pub const AK_NO_KEY_ID_ERROR: str = "archive has no key id and more than one master key is configured; restore the single key that wrote it"
+pub const AK_UNKNOWN_KEY_PREFIX: str = "archive key "
+pub const AK_UNKNOWN_KEY_SUFFIX: str = " is not configured; set VAULT_MASTER_KEY_PREVIOUS to the secret that wrote it"
+pub const AK_NO_MASTER_ERROR: str = "no archive master key is configured"
+
+@derive(std.Json)
+pub struct AkMastersIn {
+    master: str = ""
+    previous: str = ""
+}
+
+@derive(std.Json)
+pub struct AkRingOut {
+    ok: bool
+    error: str
+    masters: Vec<str>
+}
+
+@derive(std.Json)
+pub struct AkSelectIn {
+    ids: Vec<str> = []
+    keyId: str = ""
+}
+
+@derive(std.Json)
+pub struct AkSelectOut {
+    ok: bool
+    error: str
+    index: f64
+}
+
+/// Active secret first, then retained secrets trimmed/filtered from CSV,
+/// without duplicates (first occurrence wins).
+pub fn archive_configured_masters_value(input: AkMastersIn) -> Vec<str> {
+    let masters: Vec<str> = []
+    if input.master.len() > 0 { masters.push(input.master.clone()) }
+    for raw in input.previous.split(",") {
+        let entry = trim_js(raw)
+        if entry.len() == 0 { continue }
+        if masters.contains(entry.clone()) { continue }
+        masters.push(entry)
+    }
+    masters
+}
+
+/// Configured masters plus the empty-ring refusal used by archiveKeyRing.
+pub fn archive_key_ring_plan_value(input: AkMastersIn) -> AkRingOut {
+    let masters = archive_configured_masters_value(input)
+    if masters.len() == 0 {
+        return AkRingOut { ok: false, error: AK_NO_MASTER_ERROR.clone(), masters }
+    }
+    AkRingOut { ok: true, error: "", masters }
+}
+
+/// Select the key ring index (0 = active, 1.. = previous) by id.
+///
+/// An archive without a key id is ambiguous once more than one key is
+/// configured and is refused before any stream decryption is attempted.
+pub fn archive_select_key_value(input: AkSelectIn) -> AkSelectOut {
+    if input.keyId.len() == 0 {
+        if input.ids.len() > 1 {
+            return AkSelectOut { ok: false, error: AK_NO_KEY_ID_ERROR.clone(), index: -1.0 }
+        }
+        return AkSelectOut { ok: true, error: "", index: 0.0 }
+    }
+    for i in 0..input.ids.len() {
+        if input.ids[i] == input.keyId {
+            return AkSelectOut { ok: true, error: "", index: i.to_f64() }
+        }
+    }
+    let error: str = AK_UNKNOWN_KEY_PREFIX.clone()
+    error.push(input.keyId)
+    error.push(AK_UNKNOWN_KEY_SUFFIX.clone())
+    AkSelectOut { ok: false, error, index: -1.0 }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn ak_masters_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: AkMastersIn = try { std.json.decode_bytes<AkMastersIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<Vec<str>>(archive_configured_masters_value(parsed)), mut out)
+}
+
+pub fn ak_key_ring_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: AkMastersIn = try { std.json.decode_bytes<AkMastersIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<AkRingOut>(archive_key_ring_plan_value(parsed)), mut out)
+}
+
+pub fn ak_select_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: AkSelectIn = try { std.json.decode_bytes<AkSelectIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<AkSelectOut>(archive_select_key_value(parsed)), mut out)
+}
+
+@export("archive_configured_masters")
+pub fn wasm_archive_configured_masters(input: [u8], mut out: [u8]) -> i32 {
+    ak_masters_abi(input, mut out)
+}
+
+@export("archive_key_ring_plan")
+pub fn wasm_archive_key_ring_plan(input: [u8], mut out: [u8]) -> i32 {
+    ak_key_ring_plan_abi(input, mut out)
+}
+
+@export("archive_select_key")
+pub fn wasm_archive_select_key(input: [u8], mut out: [u8]) -> i32 {
+    ak_select_key_abi(input, mut out)
+}

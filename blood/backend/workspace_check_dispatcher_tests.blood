@@ -1,0 +1,562 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_check_dispatcher.blood.
+
+priv fn wcdpt_req_id() -> str { "55555555-5555-4555-8555-555555555555" }
+priv fn wcdpt_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wcdpt_collector() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wcdpt_claim() -> str { "33333333-3333-4333-8333-333333333333" }
+priv fn wcdpt_attempt() -> str { "44444444-4444-4444-8444-444444444444" }
+priv fn wcdpt_commit() -> str { "a".repeat(40) }
+priv fn wcdpt_tree() -> str { "b".repeat(40) }
+priv fn wcdpt_digest() -> str { "c".repeat(64) }
+priv fn wcdpt_hash() -> str { "d".repeat(64) }
+priv fn wcdpt_machine() -> str { "e".repeat(64) }
+priv fn wcdpt_image() -> str { "sha256:${ "1".repeat(64) }" }
+
+priv fn wcdpt_binding() -> str {
+    let text: str = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":"
+    text.push(std.json.encode<str>(wcdpt_binding_id()))
+    text.push(",\"status\":\"bound\",\"baseCommit\":")
+    text.push(std.json.encode<str>(wcdpt_commit()))
+    text.push("}")
+    text
+}
+
+priv fn wcdpt_request(target_json: str) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(wcdpt_req_id()))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(wcdpt_binding_id()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(wcdpt_commit()))
+    text.push(",\"argv\":[\"bun\",\"--no-env-file\",\"--no-install\",\"test\"],\"imageID\":")
+    text.push(std.json.encode<str>(wcdpt_image()))
+    text.push(",\"timeoutMs\":1000")
+    if target_json != "" {
+        text.push(",\"target\":")
+        text.push(target_json)
+    }
+    text.push("}")
+    text
+}
+
+priv fn wcdpt_intent_with(status: str, source_json: str, argv_json: str, image: str, commit: str, timeout_ms: str) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(wcdpt_req_id()))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(wcdpt_binding_id()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"argv\":")
+    text.push(argv_json)
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"timeoutMs\":")
+    text.push(timeout_ms)
+    text.push(",\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":")
+    text.push(wcdpt_binding())
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"checksNotRun\":true,\"createdAt\":10,\"source\":")
+    text.push(source_json)
+    text.push(",\"worktreeChanges\":\"unverified\"}")
+    text
+}
+
+priv fn wcdpt_source() -> str {
+    "{\"treeOID\":${std.json.encode<str>(wcdpt_tree())},\"sourceSHA256\":${std.json.encode<str>(wcdpt_digest())}}"
+}
+
+priv fn wcdpt_intent() -> str {
+    wcdpt_intent_with("exported", wcdpt_source(), "[\"bun\",\"--no-env-file\",\"--no-install\",\"test\"]", wcdpt_image(), wcdpt_commit(), "1000")
+}
+
+priv fn wcdpt_log() -> str {
+    "{\"sha256\":${std.json.encode<str>(wcdpt_hash())},\"bytes\":5,\"capturedBytes\":5,\"truncated\":false}"
+}
+
+priv fn wcdpt_receipt_targeted(target_json: str, outcome: str, cleanup: bool, before: str, platform: str, started_at: str, finished_at: str, machine_json: str) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"provenance\":\"local_operator\",\"request\":"
+    text.push(wcdpt_request(target_json))
+    text.push(",\"binding\":")
+    text.push(wcdpt_binding())
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(wcdpt_tree()))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(wcdpt_digest()))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(platform))
+    text.push(",\"startedAt\":")
+    text.push(started_at)
+    text.push(",\"finishedAt\":")
+    text.push(finished_at)
+    text.push(",\"outcome\":")
+    text.push(std.json.encode<str>(outcome))
+    text.push(",\"exitCode\":0,\"cleanupConfirmed\":")
+    text.push(if cleanup { "true" } else { "false" })
+    text.push(",\"freshness\":{\"before\":")
+    text.push(std.json.encode<str>(before))
+    text.push(",\"after\":\"matched\"},\"worktreeChanges\":\"unverified\",\"baselineChecks\":\"not_run\",\"testOrConfigChanges\":\"not_evaluated\",\"logs\":{\"stdout\":")
+    text.push(wcdpt_log())
+    text.push(",\"stderr\":")
+    text.push(wcdpt_log())
+    text.push("}")
+    if machine_json != "" {
+        text.push(",\"machineExecution\":")
+        text.push(machine_json)
+    }
+    text.push("}")
+    text
+}
+
+priv fn wcdpt_receipt() -> str {
+    wcdpt_receipt_targeted("", "passed", true, "matched", "linux/amd64", "1000", "2000", "")
+}
+
+priv fn wcdpt_attempt_json(claimed_at: str) -> str {
+    let text: str = "{\"attemptID\":"
+    text.push(std.json.encode<str>(wcdpt_attempt()))
+    text.push(",\"collectorID\":")
+    text.push(std.json.encode<str>(wcdpt_collector()))
+    text.push(",\"claimRequestID\":")
+    text.push(std.json.encode<str>(wcdpt_claim()))
+    text.push(",\"claimedAt\":")
+    text.push(claimed_at)
+    text.push("}")
+    text
+}
+
+priv fn wcdpt_note(status: str, attempts: str, next_at: str) -> str {
+    let text: str = "{\"status\":"
+    text.push(std.json.encode<str>(status))
+    text.push(",\"attempts\":")
+    text.push(attempts)
+    text.push(",\"nextAttemptAt\":")
+    text.push(next_at)
+    text.push("}")
+    text
+}
+
+priv fn wcdpt_execution(request_id: str, status: str, queued_at: str, target: str, attempt: str, receipt: str,
+    completed_at: str, completion_sha: str, cleanup_at: str, logs: str, notification: str, machine_extra: str) -> str {
+    let text: str = "{\"schemaVersion\":1,\"requestID\":"
+    text.push(std.json.encode<str>(request_id))
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"queuedAt\":")
+    text.push(queued_at)
+    text.push(",\"target\":")
+    text.push(target)
+    text.push(",\"attempt\":")
+    text.push(attempt)
+    text.push(",\"receipt\":")
+    text.push(receipt)
+    text.push(",\"completedAt\":")
+    text.push(completed_at)
+    text.push(",\"completionSHA256\":")
+    text.push(completion_sha)
+    text.push(",\"cleanupReconciledAt\":")
+    text.push(cleanup_at)
+    text.push(",\"logs\":")
+    text.push(logs)
+    text.push(",\"notification\":")
+    text.push(notification)
+    text.push(machine_extra)
+    text.push("}")
+    text
+}
+
+priv fn wcdpt_queued(request_id: str, queued_at: str) -> str {
+    wcdpt_execution(request_id, "queued", queued_at, "null", "null", "null", "null", "null", "null", "null",
+        wcdpt_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":null,\"machinePlatform\":null")
+}
+
+priv fn wcdpt_claimed(request_id: str, queued_at: str) -> str {
+    wcdpt_execution(request_id, "claimed", queued_at, "null", wcdpt_attempt_json("100"), "null", "null", "null", "null", "null",
+        wcdpt_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":null,\"machinePlatform\":null")
+}
+
+priv fn wcdpt_completed_with(request_id: str, target: str, receipt: str, cleanup_at: str, notification: str, machine_extra: str) -> str {
+    let logs: str = "{\"key\":\"logs/check.json\",\"sha256\":${std.json.encode<str>(wcdpt_hash())}}"
+    wcdpt_execution(request_id, "completed", "100", target, wcdpt_attempt_json("100"), receipt, "2000",
+        std.json.encode<str>(wcdpt_hash()), cleanup_at, logs, notification, machine_extra)
+}
+
+priv fn wcdpt_completed(request_id: str, target: str, cleanup_at: str, notification: str, machine_extra: str) -> str {
+    wcdpt_completed_with(request_id, target, wcdpt_receipt(), cleanup_at, notification, machine_extra)
+}
+
+priv fn wcdpt_pin_row(identity: str, platform: str) -> str {
+    let text: str = "{\"schemaVersion\":1,\"requestID\":"
+    text.push(std.json.encode<str>(wcdpt_req_id()))
+    text.push(",\"status\":\"completed\",\"queuedAt\":100.0,\"target\":null,\"attempt\":")
+    text.push(wcdpt_attempt_json("100"))
+    text.push(",\"receipt\":")
+    text.push(wcdpt_receipt())
+    text.push(",\"completedAt\":2000,\"completionSHA256\":")
+    text.push(std.json.encode<str>(wcdpt_hash()))
+    text.push(",\"cleanupReconciledAt\":null,\"logs\":{\"key\":\"logs/check.json\",\"sha256\":")
+    text.push(std.json.encode<str>(wcdpt_hash()))
+    text.push("},\"notification\":")
+    text.push(wcdpt_note("not_requested", "0", "0"))
+    if identity != "" {
+        text.push(",\"machineIdentitySHA256\":")
+        text.push(std.json.encode<str>(identity))
+        text.push(",\"machinePlatform\":")
+        text.push(std.json.encode<str>(platform))
+    } else {
+        text.push(",\"machineIdentitySHA256\":null,\"machinePlatform\":null")
+    }
+    text.push("}")
+    text
+}
+
+priv fn wcdpt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "checkNotification" { workspace_check_dispatcher_check_notification_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "receiptUsageSample" { workspace_check_dispatcher_receipt_usage_sample_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "verifyPrior" { workspace_check_dispatcher_verify_prior_execution_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requestId" { workspace_check_dispatcher_request_id_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "statusText" { workspace_check_dispatcher_status_text_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pendingIndices" { workspace_check_dispatcher_pending_indices_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pendingItem" { workspace_check_dispatcher_pending_item_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "exportedGate" { workspace_check_dispatcher_exported_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "turnBindingPlan" { workspace_check_dispatcher_turn_binding_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "turnAllowedGate" { workspace_check_dispatcher_turn_allowed_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimIntentGate" { workspace_check_dispatcher_claim_intent_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "exportedIntentGate" { workspace_check_dispatcher_exported_intent_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sourcePresentGate" { workspace_check_dispatcher_source_present_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueEventGate" { workspace_check_dispatcher_queue_event_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueReply" { workspace_check_dispatcher_queue_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueSourcePlan" { workspace_check_dispatcher_queue_source_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "exportResultGate" { workspace_check_dispatcher_export_result_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "collectorGate" { workspace_check_dispatcher_collector_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "collectorImageGate" { workspace_check_dispatcher_collector_image_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "attemptUnresolvedGate" { workspace_check_dispatcher_attempt_unresolved_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimPriorIndex" { workspace_check_dispatcher_claim_prior_index_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queuedOrder" { workspace_check_dispatcher_queued_order_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "attemptFind" { workspace_check_dispatcher_attempt_find_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "attemptCollectorGate" { workspace_check_dispatcher_attempt_collector_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimedRow" { workspace_check_dispatcher_claimed_row_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "completionAttemptGate" { workspace_check_dispatcher_completion_attempt_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "completionState" { workspace_check_dispatcher_completion_state_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "receiptGate" { workspace_check_dispatcher_receipt_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "machineEvidenceGate" { workspace_check_dispatcher_machine_evidence_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "logLengthGate" { workspace_check_dispatcher_log_length_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "logDigestGate" { workspace_check_dispatcher_log_digest_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "logKey" { workspace_check_dispatcher_log_key_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "existingLogGate" { workspace_check_dispatcher_existing_log_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "existingLogDigestGate" { workspace_check_dispatcher_existing_log_digest_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "encryptionGate" { workspace_check_dispatcher_encryption_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "completedRow" { workspace_check_dispatcher_completed_row_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reconciledRow" { workspace_check_dispatcher_reconciled_row_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "notifyNextAttempt" { workspace_check_dispatcher_notify_next_attempt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "notifyRowGate" { workspace_check_dispatcher_notify_row_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "notifyMessage" { workspace_check_dispatcher_notify_message_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "notifyDeliveryPlan" { workspace_check_dispatcher_notify_delivery_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "notifyResult" { workspace_check_dispatcher_notify_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { workspace_check_dispatcher_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "collectorError" { workspace_check_dispatcher_collector_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reconcileAttemptGate" { workspace_check_dispatcher_reconcile_attempt_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reconcileStatePlan" { workspace_check_dispatcher_reconcile_state_plan_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wcdpt_out_route_not_found() -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = workspace_check_dispatcher_route_not_found_reply_abi(mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "workspace check dispatcher notification and usage sample are exact" {
+    let receipt = wcdpt_receipt()
+    let text = wcdpt_out("checkNotification", "{\"receipt\":${receipt},\"cleanedUp\":true}")
+    assert text == "\"Check ${wcdpt_req_id()}: passed. Commit ${wcdpt_commit()[0..12]}. Cleanup confirmed. Revision freshness after check: matched. Committed tree only. Working edits and test or configuration behavior remain unverified.\""
+    let base_receipt = wcdpt_receipt_targeted("", "cleanup_unknown", false, "stale", "linux/amd64", "1000", "2000", "")
+    let base_text = wcdpt_out("checkNotification", "{\"receipt\":${base_receipt},\"cleanedUp\":false}")
+    assert base_text == "\"Check ${wcdpt_req_id()}: cleanup_unknown. Commit ${wcdpt_commit()[0..12]}. Cleanup UNKNOWN. Revision freshness after check: matched. Committed tree only. Working edits and test or configuration behavior remain unverified.\""
+    let bound_receipt = wcdpt_receipt_targeted("\"bound_base\"", "passed", true, "matched", "linux/amd64", "1000", "2000", "")
+    let bound_text = wcdpt_out("checkNotification", "{\"receipt\":${bound_receipt},\"cleanedUp\":true}")
+    assert bound_text.contains("Recorded base commit")
+    assert !bound_text.contains(": Commit ")
+
+    let measured = "{\"state\":\"measured\",\"startedAt\":1000,\"stoppedAt\":2000,\"machineIdentitySHA256\":${std.json.encode<str>(wcdpt_machine())},\"receiptSHA256\":${std.json.encode<str>(wcdpt_hash())}}"
+    let machine_receipt = wcdpt_receipt_targeted("", "passed", true, "matched", "linux/amd64", "1000", "2000", measured)
+    let pinned_row = wcdpt_completed_with(wcdpt_req_id(), "null", machine_receipt, "null", wcdpt_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":${std.json.encode<str>(wcdpt_machine())},\"machinePlatform\":\"linux/amd64\"")
+    let sample = wcdpt_out("receiptUsageSample", "{\"row\":${pinned_row}}")
+    assert sample == "{\"state\":\"measured\",\"startedAt\":1000,\"stoppedAt\":2000,\"machineIdentitySHA256\":\"${wcdpt_machine()}\",\"receiptSHA256\":\"${wcdpt_hash()}\"}"
+    let wrong_pin = wcdpt_out("receiptUsageSample", "{\"row\":${wcdpt_pin_row("0".repeat(64), "linux/amd64")}}")
+    assert wrong_pin == "null"
+    let legacy = wcdpt_out("receiptUsageSample", "{\"row\":${wcdpt_pin_row("", "")}}")
+    assert legacy == "null"
+    assert workspace_check_dispatcher_machine_usage_pin_matches_abi(std.bytes.of_str("{\"row\":${pinned_row},\"receipt\":${machine_receipt}}")) == 1
+    assert workspace_check_dispatcher_machine_usage_pin_matches_abi(std.bytes.of_str("{\"row\":${wcdpt_pin_row("0".repeat(64), "linux/amd64")},\"receipt\":${machine_receipt}}")) == 0
+
+    let not_started_machine = "{\"state\":\"not_started\",\"machineIdentitySHA256\":${std.json.encode<str>(wcdpt_machine())}}"
+    let not_started_receipt = wcdpt_receipt_targeted("", "not_run", true, "stale", "linux/amd64", "1000", "2000", not_started_machine)
+    let ns_row = wcdpt_completed_with(wcdpt_req_id(), "null", not_started_receipt, "null", wcdpt_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":${std.json.encode<str>(wcdpt_machine())},\"machinePlatform\":\"linux/amd64\"")
+    assert wcdpt_out("receiptUsageSample", "{\"row\":${ns_row}}") == "{\"state\":\"not_started\"}"
+}
+
+test "workspace check dispatcher unresolved and request ID decisions" {
+    let queued = wcdpt_queued(wcdpt_req_id(), "100")
+    let claimed = wcdpt_claimed(wcdpt_req_id(), "100")
+    let completed = wcdpt_completed(wcdpt_req_id(), "null", "null", wcdpt_note("not_requested", "0", "0"), "")
+    let unresolved_receipt = wcdpt_receipt_targeted("", "cleanup_unknown", false, "matched", "linux/amd64", "1000", "2000", "")
+    let completed_unresolved = wcdpt_completed_with(wcdpt_req_id(), "null", unresolved_receipt, "null", wcdpt_note("not_requested", "0", "0"), "")
+    assert workspace_check_dispatcher_unresolved_abi(std.bytes.of_str("{\"row\":${queued}}")) == 0
+    assert workspace_check_dispatcher_unresolved_abi(std.bytes.of_str("{\"row\":${claimed}}")) == 1
+    assert workspace_check_dispatcher_unresolved_abi(std.bytes.of_str("{\"row\":${completed}}")) == 0
+    assert workspace_check_dispatcher_unresolved_abi(std.bytes.of_str("{\"row\":${completed_unresolved}}")) == 1
+    let reconciled_unresolved = wcdpt_completed_with(wcdpt_req_id(), "null", unresolved_receipt, "150", wcdpt_note("not_requested", "0", "0"), "")
+    assert workspace_check_dispatcher_unresolved_abi(std.bytes.of_str("{\"row\":${reconciled_unresolved}}")) == 0
+    assert workspace_check_dispatcher_has_unresolved_abi(std.bytes.of_str("{\"rows\":[${queued}]}")) == 1
+    assert workspace_check_dispatcher_has_unresolved_abi(std.bytes.of_str("{\"rows\":[${claimed}]}")) == 1
+    assert workspace_check_dispatcher_has_unresolved_abi(std.bytes.of_str("{\"rows\":[${completed}]}")) == 0
+    let pending = wcdpt_completed(wcdpt_req_id(), "{\"channel\":\"CARFINTEST\"}", "null", wcdpt_note("pending", "1", "50"), "")
+    assert workspace_check_dispatcher_has_unresolved_abi(std.bytes.of_str("{\"rows\":[${pending}]}")) == 1
+
+    let id = wcdpt_out("requestId", "{\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}")
+    assert id == "\"01234567-89ab-4def-8123-456789abcdef\""
+    let short = wcdpt_out("requestId", "{\"hash\":\"abc\"}")
+    assert short == "\"abc--4-8-\""
+}
+
+test "workspace check dispatcher exported matching, prior verification and each request gate" {
+    let request = wcdpt_request("")
+    let intent = wcdpt_intent()
+    let config = "{\"imageID\":${std.json.encode<str>(wcdpt_image())},\"timeoutMs\":1000}"
+    assert workspace_check_dispatcher_matches_exported_request_abi(std.bytes.of_str("{\"intent\":${intent},\"request\":${request},\"config\":${config}}")) == 1
+    let project_argv = "[\"${WORKSPACE_PROJECT_SETUP_SOURCE_MARKER}\",\"${wcdpt_digest()}\"]"
+    let project_intent = wcdpt_intent_with("exported", wcdpt_source(), project_argv, wcdpt_image(), wcdpt_commit(), "1000")
+    assert workspace_check_dispatcher_matches_exported_request_abi(std.bytes.of_str("{\"intent\":${project_intent},\"request\":${request},\"config\":${config}}")) == 0
+    let wrong_timeout = "{\"imageID\":${std.json.encode<str>(wcdpt_image())},\"timeoutMs\":999}"
+    assert workspace_check_dispatcher_matches_exported_request_abi(std.bytes.of_str("{\"intent\":${intent},\"request\":${request},\"config\":${wrong_timeout}}")) == 0
+    assert workspace_check_dispatcher_matches_exported_request_abi(std.bytes.of_str("{\"intent\":null,\"request\":${request},\"config\":${config}}")) == 0
+    assert wcdpt_out("exportedGate", "{\"intent\":null,\"request\":${request},\"config\":${config}}") == "{\"ok\":false,\"code\":\"CHECK_REQUEST_CONFLICT\",\"status\":409.0}"
+    assert wcdpt_out("exportedGate", "{\"intent\":${intent},\"request\":${request},\"config\":${config}}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+
+    let queued = wcdpt_queued(wcdpt_req_id(), "100")
+    assert wcdpt_out("verifyPrior", "{\"prior\":${queued},\"intent\":${intent},\"request\":${request},\"target\":null}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("verifyPrior", "{\"prior\":${queued},\"intent\":${intent},\"request\":${request},\"target\":{\"channel\":\"CARFINTEST\"}}") == "{\"ok\":false,\"code\":\"CHECK_TARGET_CONFLICT\",\"status\":409.0}"
+    let target_row = wcdpt_completed(wcdpt_req_id(), "{\"channel\":\"CARFINTEST\",\"replyTs\":\"100.1\"}", "null", wcdpt_note("not_requested", "0", "0"), "")
+    assert wcdpt_out("verifyPrior", "{\"prior\":${target_row},\"intent\":${intent},\"request\":${request},\"target\":{\"replyTs\":\"100.1\",\"channel\":\"CARFINTEST\"}}") == "{\"ok\":false,\"code\":\"CHECK_TARGET_CONFLICT\",\"status\":409.0}"
+    assert wcdpt_out("verifyPrior", "{\"prior\":${target_row},\"intent\":${intent},\"request\":${request},\"target\":{\"channel\":\"CARFINTEST\",\"replyTs\":\"100.1\"}}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+
+    let bad_receipt_wrong_argv: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"provenance\":\"local_operator\",\"request\":{\"requestID\":\"${wcdpt_req_id()}\",\"expectedBindingID\":\"${wcdpt_binding_id()}\",\"commitOID\":\"${wcdpt_commit()}\",\"argv\":[\"bun\",\"other\"],\"imageID\":${std.json.encode<str>(wcdpt_image())},\"timeoutMs\":1000},\"binding\":${wcdpt_binding()},\"treeOID\":${std.json.encode<str>(wcdpt_tree())},\"sourceSHA256\":${std.json.encode<str>(wcdpt_digest())},\"platform\":\"linux/amd64\",\"startedAt\":1000,\"finishedAt\":2000,\"outcome\":\"passed\",\"exitCode\":0,\"cleanupConfirmed\":true,\"freshness\":{\"before\":\"matched\",\"after\":\"matched\"},\"worktreeChanges\":\"unverified\",\"baselineChecks\":\"not_run\",\"testOrConfigChanges\":\"not_evaluated\",\"logs\":{\"stdout\":${wcdpt_log()},\"stderr\":${wcdpt_log()}}}"
+    let bad_row = wcdpt_completed_with(wcdpt_req_id(), "null", bad_receipt_wrong_argv, "null", wcdpt_note("not_requested", "0", "0"), "")
+    assert wcdpt_out("verifyPrior", "{\"prior\":${bad_row},\"intent\":${intent},\"request\":${request},\"target\":null}") == "{\"ok\":false,\"code\":\"CHECK_REQUEST_CONFLICT\",\"status\":409.0}"
+
+    assert wcdpt_out("queueEventGate", "{\"present\":true,\"eventID\":\"event\"}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("queueEventGate", "{\"present\":true,\"eventID\":\"\"}") == "{\"ok\":false,\"code\":\"CHECK_EVENT_ID_REQUIRED\",\"status\":400.0}"
+    assert wcdpt_out("queueEventGate", "{\"present\":false,\"eventID\":\"\"}") == "{\"ok\":false,\"code\":\"CHECK_EVENT_ID_REQUIRED\",\"status\":400.0}"
+    let long_id = "x".repeat(512)
+    assert wcdpt_out("queueEventGate", "{\"present\":true,\"eventID\":\"${long_id}\"}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    let too_long = "x".repeat(513)
+    assert wcdpt_out("queueEventGate", "{\"present\":true,\"eventID\":\"${too_long}\"}") == "{\"ok\":false,\"code\":\"CHECK_EVENT_ID_REQUIRED\",\"status\":400.0}"
+    let emoji = "😀".repeat(257)
+    assert wcdpt_out("queueEventGate", "{\"present\":true,\"eventID\":\"${emoji}\"}") == "{\"ok\":false,\"code\":\"CHECK_EVENT_ID_REQUIRED\",\"status\":400.0}"
+    let emoji_ok = "😀".repeat(256)
+    assert wcdpt_out("queueEventGate", "{\"present\":true,\"eventID\":\"${emoji_ok}\"}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("queueReply", "{\"requestID\":\"${wcdpt_req_id()}\",\"status\":\"queued\",\"checkTarget\":\"bound_base\"}") == "\"Check ${wcdpt_req_id()} queued. This checks the bound base commit only. Working edits and test or configuration behavior remain unverified.\""
+    assert wcdpt_out("queueReply", "{\"requestID\":\"${wcdpt_req_id()}\",\"status\":\"queued\",\"checkTarget\":null}") == "\"Check ${wcdpt_req_id()} queued. This checks the frozen committed tree only. Working edits and test or configuration behavior remain unverified.\""
+}
+
+test "workspace check dispatcher receipt gates and completion state boundaries" {
+    let intent = wcdpt_intent()
+    let receipt = wcdpt_receipt()
+    assert workspace_check_dispatcher_receipt_matches_intent_abi(std.bytes.of_str("{\"receipt\":${receipt},\"intent\":${intent}}")) == 1
+    let requested_intent = wcdpt_intent_with("requested", "null", "[\"bun\",\"test\"]", wcdpt_image(), wcdpt_commit(), "1000")
+    assert workspace_check_dispatcher_receipt_matches_intent_abi(std.bytes.of_str("{\"receipt\":${receipt},\"intent\":${requested_intent}}")) == 0
+    assert workspace_check_dispatcher_receipt_outcome_allowed_abi(std.bytes.of_str("{\"receipt\":${receipt}}")) == 1
+    let failed = wcdpt_receipt_targeted("", "failed", true, "stale", "linux/amd64", "1000", "2000", "")
+    assert workspace_check_dispatcher_receipt_outcome_allowed_abi(std.bytes.of_str("{\"receipt\":${failed}}")) == 1
+    let passed_stale = wcdpt_receipt_targeted("", "passed", true, "stale", "linux/amd64", "1000", "2000", "")
+    assert workspace_check_dispatcher_receipt_outcome_allowed_abi(std.bytes.of_str("{\"receipt\":${passed_stale}}")) == 0
+    let row = wcdpt_claimed(wcdpt_req_id(), "100")
+    assert workspace_check_dispatcher_receipt_within_attempt_abi(std.bytes.of_str("{\"receipt\":${receipt},\"row\":${row},\"platform\":\"linux/amd64\",\"now\":2000,\"timeoutMs\":1000}")) == 1
+    assert workspace_check_dispatcher_receipt_within_attempt_abi(std.bytes.of_str("{\"receipt\":${receipt},\"row\":${row},\"platform\":\"linux/arm64\",\"now\":2000,\"timeoutMs\":1000}")) == 0
+    let row_60000 = wcdpt_execution(wcdpt_req_id(), "claimed", "100", "null", wcdpt_attempt_json("61000"), "null", "null", "null", "null", "null", wcdpt_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":null,\"machinePlatform\":null")
+    let row_60001 = wcdpt_execution(wcdpt_req_id(), "claimed", "100", "null", wcdpt_attempt_json("61001"), "null", "null", "null", "null", "null", wcdpt_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":null,\"machinePlatform\":null")
+    assert workspace_check_dispatcher_receipt_within_attempt_abi(std.bytes.of_str("{\"receipt\":${receipt},\"row\":${row_60000},\"platform\":\"linux/amd64\",\"now\":2000,\"timeoutMs\":1000}")) == 1
+    assert workspace_check_dispatcher_receipt_within_attempt_abi(std.bytes.of_str("{\"receipt\":${receipt},\"row\":${row_60001},\"platform\":\"linux/amd64\",\"now\":2000,\"timeoutMs\":1000}")) == 0
+    assert workspace_check_dispatcher_receipt_within_attempt_abi(std.bytes.of_str("{\"receipt\":${receipt},\"row\":${row},\"platform\":\"linux/amd64\",\"now\":-58000,\"timeoutMs\":1000}")) == 1
+    assert workspace_check_dispatcher_receipt_within_attempt_abi(std.bytes.of_str("{\"receipt\":${receipt},\"row\":${row},\"platform\":\"linux/amd64\",\"now\":-58001,\"timeoutMs\":1000}")) == 0
+    assert workspace_check_dispatcher_receipt_within_attempt_abi(std.bytes.of_str("{\"receipt\":${receipt},\"row\":${row},\"platform\":\"linux/amd64\",\"now\":2000,\"timeoutMs\":-179000}")) == 1
+    assert workspace_check_dispatcher_receipt_within_attempt_abi(std.bytes.of_str("{\"receipt\":${receipt},\"row\":${row},\"platform\":\"linux/amd64\",\"now\":2000,\"timeoutMs\":-179001}")) == 0
+    assert workspace_check_dispatcher_completion_receipt_matches_abi(std.bytes.of_str("{\"receipt\":${receipt},\"intent\":${intent},\"row\":${row},\"platform\":\"linux/amd64\",\"now\":2000}")) == 1
+    assert workspace_check_dispatcher_completion_receipt_matches_abi(std.bytes.of_str("{\"receipt\":${receipt},\"intent\":null,\"row\":${row},\"platform\":\"linux/amd64\",\"now\":2000}")) == 0
+
+    let completed = wcdpt_completed(wcdpt_req_id(), "null", "null", wcdpt_note("not_requested", "0", "0"), "")
+    assert wcdpt_out("completionState", "{\"row\":${completed},\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}}") == "{\"action\":\"replay\",\"reschedule\":false,\"gate\":{\"ok\":true,\"code\":\"\",\"status\":0.0}}"
+    let pending = wcdpt_completed(wcdpt_req_id(), "{\"channel\":\"CARFINTEST\"}", "null", wcdpt_note("pending", "1", "50"), "")
+    assert wcdpt_out("completionState", "{\"row\":${pending},\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}}") == "{\"action\":\"replay\",\"reschedule\":true,\"gate\":{\"ok\":true,\"code\":\"\",\"status\":0.0}}"
+    assert wcdpt_out("completionState", "{\"row\":${completed},\"completionSHA256\":\"${wcdpt_digest()}\"}") == "{\"action\":\"conflict\",\"reschedule\":false,\"gate\":{\"ok\":false,\"code\":\"CHECK_COMPLETION_CONFLICT\",\"status\":409.0}}"
+    let claimed_reconciled = wcdpt_execution(wcdpt_req_id(), "claimed", "100", "null", wcdpt_attempt_json("100"), "null", "null", "null", "150", "null", wcdpt_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":null,\"machinePlatform\":null")
+    assert wcdpt_out("completionState", "{\"row\":${claimed_reconciled},\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}}") == "{\"action\":\"reconciled\",\"reschedule\":false,\"gate\":{\"ok\":false,\"code\":\"CHECK_ATTEMPT_RECONCILED\",\"status\":409.0}}"
+    assert wcdpt_out("completionState", "{\"row\":${row},\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}}") == "{\"action\":\"validate\",\"reschedule\":false,\"gate\":{\"ok\":true,\"code\":\"\",\"status\":0.0}}"
+}
+
+test "workspace check dispatcher queue source, collectors, attempt and reconcile plans" {
+    let request = wcdpt_request("")
+    let intent = wcdpt_intent()
+    let wrong_request_intent = wcdpt_intent_with("requested", "null", "[\"bun\",\"other\"]", wcdpt_image(), wcdpt_commit(), "1000")
+    assert wcdpt_out("queueSourcePlan", "{\"priorPresent\":true,\"prior\":${wrong_request_intent},\"request\":${request}}") == "{\"action\":\"conflict\",\"gate\":{\"ok\":false,\"code\":\"CHECK_REQUEST_CONFLICT\",\"status\":409.0}}"
+    assert wcdpt_out("queueSourcePlan", "{\"priorPresent\":true,\"prior\":${intent},\"request\":${request}}") == "{\"action\":\"reuse\",\"gate\":{\"ok\":true,\"code\":\"\",\"status\":0.0}}"
+    let requested = wcdpt_intent_with("requested", "null", "[\"bun\",\"--no-env-file\",\"--no-install\",\"test\"]", wcdpt_image(), wcdpt_commit(), "1000")
+    assert wcdpt_out("queueSourcePlan", "{\"priorPresent\":true,\"prior\":${requested},\"request\":${request}}") == "{\"action\":\"export\",\"gate\":{\"ok\":true,\"code\":\"\",\"status\":0.0}}"
+    assert wcdpt_out("exportResultGate", "{\"ok\":false,\"status\":409.0}") == "{\"ok\":false,\"code\":\"CHECK_EXPORT_REFUSED\",\"status\":409.0}"
+    assert wcdpt_out("collectorGate", "{\"collectorID\":\"x\",\"expectedCollectorID\":\"y\"}") == "{\"ok\":false,\"code\":\"CHECK_COLLECTOR_MISMATCH\",\"status\":403.0}"
+    assert wcdpt_out("collectorImageGate", "{\"imageID\":\"x\",\"expectedImageID\":\"x\"}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("claimIntentGate", "{\"present\":true,\"intent\":${requested}}") == "{\"ok\":false,\"code\":\"CHECK_SOURCE_UNAVAILABLE\",\"status\":503.0}"
+    assert wcdpt_out("claimIntentGate", "{\"present\":true,\"intent\":${intent}}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("exportedIntentGate", "{\"present\":false,\"intent\":null}") == "{\"ok\":false,\"code\":\"CHECK_EXPORT_UNAVAILABLE\",\"status\":503.0}"
+    assert wcdpt_out("sourcePresentGate", "{\"present\":false}") == "{\"ok\":false,\"code\":\"CHECK_SOURCE_UNAVAILABLE\",\"status\":503.0}"
+    assert workspace_check_dispatcher_claim_recoverable_abi(std.bytes.of_str("{\"code\":\"CHECK_TURN_GRANT_REVOKED\"}")) == 1
+    assert workspace_check_dispatcher_claim_recoverable_abi(std.bytes.of_str("{\"code\":\"CHECK_BASE_BINDING_STALE\"}")) == 1
+    assert workspace_check_dispatcher_claim_recoverable_abi(std.bytes.of_str("{\"code\":\"CHECK_RECEIPT_CONFLICT\"}")) == 0
+    assert wcdpt_out("turnBindingPlan", "{\"row\":${intent}}") == "{\"required\":false,\"gate\":{\"ok\":true,\"code\":\"\",\"status\":0.0}}"
+    let bound_intent = "{\"requestID\":${std.json.encode<str>(wcdpt_req_id())},\"expectedBindingID\":${std.json.encode<str>(wcdpt_binding_id())},\"commitOID\":${std.json.encode<str>(wcdpt_commit())},\"argv\":[\"bun\",\"--no-env-file\",\"--no-install\",\"test\"],\"imageID\":${std.json.encode<str>(wcdpt_image())},\"timeoutMs\":1000,\"target\":\"bound_base\",\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":${wcdpt_binding()},\"status\":\"exported\",\"checksNotRun\":true,\"createdAt\":10,\"source\":${wcdpt_source()},\"worktreeChanges\":\"unverified\"}"
+    assert wcdpt_out("turnBindingPlan", "{\"row\":${bound_intent}}") == "{\"required\":true,\"gate\":{\"ok\":false,\"code\":\"CHECK_BASE_BINDING_STALE\",\"status\":409.0}}"
+    assert wcdpt_out("turnAllowedGate", "{\"intent\":${intent},\"allowed\":[\"bun\",\"--no-env-file\",\"--no-install\",\"test\"]}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("turnAllowedGate", "{\"intent\":${intent},\"allowed\":[\"bun\",\"other\"]}") == "{\"ok\":false,\"code\":\"CHECK_TURN_GRANT_REVOKED\",\"status\":403.0}"
+    assert wcdpt_out("turnAllowedGate", "{\"intent\":${intent},\"allowed\":null}") == "{\"ok\":false,\"code\":\"CHECK_TURN_GRANT_REVOKED\",\"status\":403.0}"
+
+    let qa = wcdpt_queued("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "100")
+    let qb = wcdpt_queued("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "100")
+    let qc = wcdpt_queued("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "50")
+    let claimed_a = wcdpt_execution("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "claimed", "100", "null", wcdpt_attempt_json("100"), "null", "null", "null", "null", "null", wcdpt_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":null,\"machinePlatform\":null")
+    let rows = "[${qa},${qb},${qc},${claimed_a}]"
+    assert wcdpt_out("queuedOrder", "{\"rows\":${rows}}") == "{\"requestIDs\":[\"cccccccc-cccc-4ccc-8ccc-cccccccccccc\",\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"]}"
+    assert wcdpt_out("claimPriorIndex", "{\"rows\":${rows},\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\"}") == "{\"index\":3.0}"
+    assert wcdpt_out("claimPriorIndex", "{\"rows\":${rows},\"collectorID\":\"x\",\"claimRequestID\":\"y\"}") == "{\"index\":-1.0}"
+    assert wcdpt_out("attemptFind", "{\"rows\":${rows},\"attemptID\":\"${wcdpt_attempt()}\"}") == "{\"found\":true,\"index\":3.0,\"gate\":{\"ok\":true,\"code\":\"\",\"status\":0.0}}"
+    assert wcdpt_out("attemptFind", "{\"rows\":${rows},\"attemptID\":\"99999999-9999-4999-8999-999999999999\"}") == "{\"found\":false,\"index\":-1.0,\"gate\":{\"ok\":false,\"code\":\"CHECK_ATTEMPT_NOT_FOUND\",\"status\":404.0}}"
+    assert wcdpt_out("attemptCollectorGate", "{\"row\":${claimed_a},\"collectorID\":\"${wcdpt_collector()}\"}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("attemptCollectorGate", "{\"row\":${claimed_a},\"collectorID\":\"x\"}") == "{\"ok\":false,\"code\":\"CHECK_ATTEMPT_NOT_FOUND\",\"status\":404.0}"
+    assert wcdpt_out("attemptUnresolvedGate", "{\"rows\":[${claimed_a}]}") == "{\"ok\":false,\"code\":\"CHECK_ATTEMPT_UNRESOLVED\",\"status\":409.0}"
+    assert wcdpt_out("attemptUnresolvedGate", "{\"rows\":[${qa}]}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert workspace_check_dispatcher_candidate_matches_abi(std.bytes.of_str("{\"present\":true,\"candidate\":${intent},\"imageID\":${std.json.encode<str>(wcdpt_image())}}")) == 1
+    let twos = "2".repeat(64)
+    let other_image = "sha256:${twos}"
+    assert workspace_check_dispatcher_candidate_matches_abi(std.bytes.of_str("{\"present\":true,\"candidate\":${intent},\"imageID\":${std.json.encode<str>(other_image)}}")) == 0
+    let claimed_row = wcdpt_out("claimedRow", "{\"row\":${qa},\"attemptID\":\"${wcdpt_attempt()}\",\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\",\"claimedAt\":100}")
+    assert (cursor_string(std.json.Cursor.new(std.bytes.of_str(claimed_row)), "status") ?? "") == "claimed"
+
+    let reconcile_body = "{\"attemptID\":\"${wcdpt_attempt()}\",\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\",\"cleanupConfirmed\":true}"
+    assert workspace_check_dispatcher_reconcile_body_valid_abi(std.bytes.of_str("{\"value\":${reconcile_body},\"id\":\"${wcdpt_attempt()}\"}")) == 1
+    assert workspace_check_dispatcher_reconcile_body_valid_abi(std.bytes.of_str("{\"value\":{\"attemptID\":\"${wcdpt_attempt()}\",\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\",\"cleanupConfirmed\":false},\"id\":\"${wcdpt_attempt()}\"}")) == 0
+    assert workspace_check_dispatcher_reconcile_body_valid_abi(std.bytes.of_str("{\"value\":{\"attemptID\":\"${wcdpt_attempt()}\",\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\",\"cleanupConfirmed\":true,\"extra\":1},\"id\":\"${wcdpt_attempt()}\"}")) == 0
+    assert workspace_check_dispatcher_reconcile_body_valid_abi(std.bytes.of_str("{\"value\":{\"attemptID\":\"${wcdpt_attempt()}\",\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"bad\",\"cleanupConfirmed\":true},\"id\":\"${wcdpt_attempt()}\"}")) == 0
+    assert workspace_check_dispatcher_reconcile_body_valid_abi(std.bytes.of_str("{\"value\":[],\"id\":\"${wcdpt_attempt()}\"}")) == 0
+    assert wcdpt_out("reconcileAttemptGate", "{\"row\":${claimed_a},\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\"}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("reconcileAttemptGate", "{\"row\":${claimed_a},\"collectorID\":\"x\",\"claimRequestID\":\"${wcdpt_claim()}\"}") == "{\"ok\":false,\"code\":\"CHECK_ATTEMPT_CONFLICT\",\"status\":409.0}"
+    assert wcdpt_out("reconcileStatePlan", "{\"row\":${claimed_a}}") == "{\"gate\":{\"ok\":true,\"code\":\"\",\"status\":0.0},\"reconciled\":false,\"cleanupReconciledAt\":null}"
+    assert wcdpt_out("reconcileStatePlan", "{\"row\":${wcdpt_completed("55555555-5555-4555-8555-555555555555", "null", "null", wcdpt_note("not_requested", "0", "0"), "")}}") == "{\"gate\":{\"ok\":false,\"code\":\"CHECK_NOT_UNRESOLVED\",\"status\":409.0},\"reconciled\":false,\"cleanupReconciledAt\":null}"
+    let reconciled_row = wcdpt_out("reconciledRow", "{\"row\":${claimed_a},\"cleanupReconciledAt\":150}")
+    assert (cursor_number(std.json.Cursor.new(std.bytes.of_str(reconciled_row)), "cleanupReconciledAt") ?? 0.0) == 150.0
+}
+
+test "workspace check dispatcher completion evidence, logs, rows and notification plans" {
+    let claimed = wcdpt_claimed(wcdpt_req_id(), "100")
+    let completion = "{\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\",\"attemptID\":\"${wcdpt_attempt()}\",\"receipt\":${wcdpt_receipt()},\"logs\":{\"stdoutBase64\":\"\",\"stderrBase64\":\"\"}}"
+    assert wcdpt_out("completionAttemptGate", "{\"completion\":${completion},\"row\":${claimed},\"id\":\"${wcdpt_attempt()}\"}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    let wrong_attempt = "{\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\",\"attemptID\":\"x\",\"receipt\":${wcdpt_receipt()},\"logs\":{\"stdoutBase64\":\"\",\"stderrBase64\":\"\"}}"
+    assert wcdpt_out("completionAttemptGate", "{\"completion\":${wrong_attempt},\"row\":${claimed},\"id\":\"${wcdpt_attempt()}\"}") == "{\"ok\":false,\"code\":\"CHECK_ATTEMPT_CONFLICT\",\"status\":409.0}"
+
+    let pin_text = "{\"schemaVersion\":1,\"requestID\":${std.json.encode<str>(wcdpt_req_id())},\"status\":\"claimed\",\"queuedAt\":100.0,\"target\":null,\"attempt\":${wcdpt_attempt_json("100")},\"receipt\":null,\"completedAt\":null,\"completionSHA256\":null,\"cleanupReconciledAt\":null,\"logs\":null,\"notification\":${wcdpt_note("not_requested","0","0")},\"machineIdentitySHA256\":${std.json.encode<str>(wcdpt_machine())},\"machinePlatform\":\"linux/amd64\"}"
+    let measured = "{\"state\":\"measured\",\"startedAt\":1000,\"stoppedAt\":2000,\"machineIdentitySHA256\":${std.json.encode<str>(wcdpt_machine())},\"receiptSHA256\":${std.json.encode<str>(wcdpt_hash())}}"
+    let machine_receipt = wcdpt_receipt_targeted("", "passed", true, "matched", "linux/amd64", "1000", "2000", measured)
+    assert wcdpt_out("machineEvidenceGate", "{\"row\":${pin_text},\"receipt\":${machine_receipt}}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    let wrong_machine = "{\"state\":\"measured\",\"startedAt\":1000,\"stoppedAt\":2000,\"machineIdentitySHA256\":\"${"0".repeat(64)}\",\"receiptSHA256\":${std.json.encode<str>(wcdpt_hash())}}"
+    let wrong_receipt = wcdpt_receipt_targeted("", "passed", true, "matched", "linux/amd64", "1000", "2000", wrong_machine)
+    assert wcdpt_out("machineEvidenceGate", "{\"row\":${pin_text},\"receipt\":${wrong_receipt}}") == "{\"ok\":false,\"code\":\"CHECK_MACHINE_EVIDENCE_CONFLICT\",\"status\":409.0}"
+    assert wcdpt_out("machineEvidenceGate", "{\"row\":${claimed},\"receipt\":${wrong_receipt}}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+
+    let receipt = wcdpt_receipt()
+    assert wcdpt_out("logLengthGate", "{\"receipt\":${receipt},\"name\":\"stdout\",\"capturedBytes\":5}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("logLengthGate", "{\"receipt\":${receipt},\"name\":\"stdout\",\"capturedBytes\":4}") == "{\"ok\":false,\"code\":\"CHECK_LOG_CONFLICT\",\"status\":409.0}"
+    assert wcdpt_out("logDigestGate", "{\"receipt\":${receipt},\"name\":\"stderr\",\"sha256\":${std.json.encode<str>(wcdpt_hash())}}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("logDigestGate", "{\"receipt\":${receipt},\"name\":\"stderr\",\"sha256\":\"${wcdpt_digest()}\"}") == "{\"ok\":false,\"code\":\"CHECK_LOG_CONFLICT\",\"status\":409.0}"
+    assert wcdpt_out("logKey", "{\"id\":\"conv\",\"requestID\":\"${wcdpt_req_id()}\",\"attemptID\":\"${wcdpt_attempt()}\"}") == "\"workspaces/conv/checks/${wcdpt_req_id()}/${wcdpt_attempt()}.logs.json\""
+    assert wcdpt_out("existingLogGate", "{\"metadata\":{\"encrypted\":\"1\",\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}},\"size\":200000,\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("existingLogGate", "{\"metadata\":{\"encrypted\":\"0\",\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}},\"size\":10,\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}}") == "{\"ok\":false,\"code\":\"CHECK_LOG_UNAVAILABLE\",\"status\":503.0}"
+    assert wcdpt_out("existingLogGate", "{\"metadata\":{\"encrypted\":\"1\",\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}},\"size\":200001,\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())}}") == "{\"ok\":false,\"code\":\"CHECK_LOG_UNAVAILABLE\",\"status\":503.0}"
+    assert wcdpt_out("existingLogDigestGate", "{\"actual\":\"a\",\"expected\":\"b\"}") == "{\"ok\":false,\"code\":\"CHECK_LOG_UNAVAILABLE\",\"status\":503.0}"
+    assert wcdpt_out("encryptionGate", "{\"keyPresent\":false}") == "{\"ok\":false,\"code\":\"CHECK_ENCRYPTION_REQUIRED\",\"status\":503.0}"
+    assert wcdpt_out("encryptionGate", "{\"keyPresent\":true}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+
+    assert wcdpt_out("receiptGate", "{\"receipt\":${receipt},\"intent\":${wcdpt_intent()},\"row\":${claimed},\"platform\":\"linux/amd64\",\"now\":2000}") == "{\"ok\":true,\"code\":\"\",\"status\":0.0}"
+    assert wcdpt_out("receiptGate", "{\"receipt\":${receipt},\"intent\":null,\"row\":${claimed},\"platform\":\"linux/amd64\",\"now\":2000}") == "{\"ok\":false,\"code\":\"CHECK_RECEIPT_CONFLICT\",\"status\":409.0}"
+
+    let completed_row = wcdpt_out("completedRow", "{\"row\":${claimed},\"receipt\":${receipt},\"completedAt\":2000,\"completionSHA256\":${std.json.encode<str>(wcdpt_hash())},\"logsKey\":\"logs/check.json\",\"logsSHA256\":${std.json.encode<str>(wcdpt_hash())},\"nextAttemptAt\":3000.0}")
+    assert (cursor_string(std.json.Cursor.new(std.bytes.of_str(completed_row)), "status") ?? "") == "completed"
+    assert (cursor_string(std.json.Cursor.new(std.bytes.of_str(completed_row)), "completionSHA256") ?? "") == wcdpt_hash()
+
+    let pending = wcdpt_completed(wcdpt_req_id(), "{\"channel\":\"CARFINTEST\",\"replyTs\":\"100.1\"}", "null", wcdpt_note("pending", "2", "5000"), "")
+    let completed = wcdpt_completed(wcdpt_req_id(), "null", "null", wcdpt_note("not_requested", "0", "0"), "")
+    assert wcdpt_out("notifyRowGate", "{\"row\":${pending}}") == "{\"eligible\":true,\"nextAttemptAt\":5000.0}"
+    assert wcdpt_out("notifyRowGate", "{\"row\":${completed}}") == "{\"eligible\":false,\"nextAttemptAt\":0.0}"
+    assert workspace_check_dispatcher_notify_later_abi(std.bytes.of_str("{\"nextAttemptAt\":5000.0,\"now\":4999}")) == 1
+    assert workspace_check_dispatcher_notify_later_abi(std.bytes.of_str("{\"nextAttemptAt\":5000.0,\"now\":5000}")) == 0
+    assert wcdpt_out("notifyNextAttempt", "{\"row\":${pending},\"now\":10000}") == "{\"attempts\":3.0,\"nextAttemptAt\":30000.0}"
+    let pending6 = wcdpt_completed(wcdpt_req_id(), "{\"channel\":\"CARFINTEST\"}", "null", wcdpt_note("pending", "6", "5000"), "")
+    assert wcdpt_out("notifyNextAttempt", "{\"row\":${pending6},\"now\":10000}") == "{\"attempts\":7.0,\"nextAttemptAt\":310000.0}"
+    let pending32 = wcdpt_completed(wcdpt_req_id(), "{\"channel\":\"CARFINTEST\"}", "null", wcdpt_note("pending", "32", "5000"), "")
+    assert wcdpt_out("notifyNextAttempt", "{\"row\":${pending32},\"now\":10000}") == "{\"attempts\":32.0,\"nextAttemptAt\":310000.0}"
+    let message = wcdpt_out("notifyMessage", "{\"row\":${pending}}")
+    assert message.contains("\"eligible\":true")
+    assert message.contains("Commit ${wcdpt_commit()[0..12]}. Cleanup confirmed.")
+    assert wcdpt_out("notifyMessage", "{\"row\":${completed}}") == "{\"eligible\":false,\"text\":\"\"}"
+    let delivery = wcdpt_out("notifyDeliveryPlan", "{\"currentPresent\":true,\"current\":${pending},\"selectedCompletionSHA256\":${std.json.encode<str>(wcdpt_hash())}}")
+    assert delivery.contains("\"update\":true")
+    assert delivery.contains("\"status\":\"delivered\"")
+    assert wcdpt_out("notifyDeliveryPlan", "{\"currentPresent\":true,\"current\":${pending},\"selectedCompletionSHA256\":\"${wcdpt_digest()}\"}") == "{\"update\":false,\"row\":null}"
+    assert wcdpt_out("notifyResult", "{\"present\":true,\"earliest\":123}") == "{\"hasReschedule\":true,\"rescheduleAt\":123.0}"
+    assert wcdpt_out("notifyResult", "{\"present\":false,\"earliest\":0}") == "{\"hasReschedule\":false,\"rescheduleAt\":0.0}"
+}
+
+test "workspace check dispatcher status, pending and route plans preserve ordering and precedence" {
+    let r1 = wcdpt_queued("11111111-1111-4111-8111-111111111111", "100")
+    let r2 = wcdpt_claimed("22222222-2222-4222-8222-222222222222", "100")
+    let r3 = wcdpt_completed(wcdpt_req_id(), "null", "150", wcdpt_note("not_requested", "0", "0"), "")
+    let r4 = wcdpt_queued("44444444-4444-4444-8444-444444444444", "200")
+    let rows = "[${r1},${r2},${r3},${r4}]"
+    assert wcdpt_out("statusText", "{\"rows\":[]}") == "\"No checks have been queued for this conversation.\""
+    let status = wcdpt_out("statusText", "{\"rows\":${rows}}")
+    assert status == "\"Check 44444444-4444-4444-8444-444444444444: queued. Committed tree only; working edits unverified.\\nCheck 11111111-1111-4111-8111-111111111111: queued. Committed tree only; working edits unverified.\\nCheck 22222222-2222-4222-8222-222222222222: claimed; cleanup/attempt unresolved. Committed tree only; working edits unverified.\\nCheck 55555555-5555-4555-8555-555555555555: passed; absence observed, original result retained. Committed tree only; working edits unverified.\""
+    assert wcdpt_out("pendingIndices", "{\"rows\":${rows}}") == "{\"indices\":[0,1,3]}"
+    let item = wcdpt_out("pendingItem", "{\"conversationKey\":\"conv\",\"row\":${r2},\"intent\":${wcdpt_intent()}}")
+    assert item == "{\"conversationKey\":\"conv\",\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"imageID\":${std.json.encode<str>(wcdpt_image())},\"queuedAt\":100.0,\"status\":\"claimed\",\"attemptID\":\"${wcdpt_attempt()}\",\"collectorID\":\"${wcdpt_collector()}\",\"claimRequestID\":\"${wcdpt_claim()}\"}"
+    let queued_item = wcdpt_out("pendingItem", "{\"conversationKey\":\"conv\",\"row\":${r1},\"intent\":${wcdpt_intent()}}")
+    assert queued_item == "{\"conversationKey\":\"conv\",\"requestID\":\"11111111-1111-4111-8111-111111111111\",\"imageID\":${std.json.encode<str>(wcdpt_image())},\"queuedAt\":100.0,\"status\":\"queued\",\"attemptID\":null,\"collectorID\":null,\"claimRequestID\":null}"
+
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/pending\",\"method\":\"GET\"}") == "{\"kind\":\"pending\",\"id\":\"\",\"operation\":\"\",\"source\":false,\"status\":0.0,\"body\":\"\",\"allow\":\"\",\"code\":\"\"}"
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/claim\",\"method\":\"POST\"}").contains("\"kind\":\"claim\"")
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/pending\",\"method\":\"POST\"}").contains("\"kind\":\"not_found\"")
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/attempts/${wcdpt_attempt()}/complete\",\"method\":\"POST\"}") == "{\"kind\":\"execute\",\"id\":\"${wcdpt_attempt()}\",\"operation\":\"complete\",\"source\":false,\"status\":0.0,\"body\":\"\",\"allow\":\"\",\"code\":\"\"}"
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/attempts/${wcdpt_attempt()}/complete\",\"method\":\"GET\"}") == "{\"kind\":\"method\",\"id\":\"${wcdpt_attempt()}\",\"operation\":\"complete\",\"source\":false,\"status\":405.0,\"body\":\"method not allowed\",\"allow\":\"POST\",\"code\":\"\"}"
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/attempts/${wcdpt_attempt()}/source\",\"method\":\"POST\"}") == "{\"kind\":\"method\",\"id\":\"${wcdpt_attempt()}\",\"operation\":\"source\",\"source\":false,\"status\":405.0,\"body\":\"method not allowed\",\"allow\":\"GET\",\"code\":\"\"}"
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/attempts/${wcdpt_attempt()}/source\",\"method\":\"GET\"}") == "{\"kind\":\"execute\",\"id\":\"${wcdpt_attempt()}\",\"operation\":\"source\",\"source\":true,\"status\":0.0,\"body\":\"\",\"allow\":\"\",\"code\":\"\"}"
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/attempts/${wcdpt_attempt()}/freshness\",\"method\":\"GET\"}").contains("\"operation\":\"freshness\",\"source\":false")
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/attempts/not-a-uuid/source\",\"method\":\"GET\"}") == "{\"kind\":\"not_found\",\"id\":\"\",\"operation\":\"\",\"source\":false,\"status\":404.0,\"body\":\"\",\"allow\":\"\",\"code\":\"CHECK_ROUTE_NOT_FOUND\"}"
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/attempts/${wcdpt_attempt()}/other\",\"method\":\"GET\"}").contains("\"kind\":\"not_found\"")
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector/attempts/${wcdpt_attempt()}/source/extra\",\"method\":\"GET\"}").contains("\"kind\":\"not_found\"")
+    assert wcdpt_out("route", "{\"pathname\":\"/workspace/check-collector\",\"method\":\"GET\"}").contains("\"kind\":\"not_found\"")
+    assert wcdpt_out_route_not_found() == "{\"status\":404.0,\"cacheControl\":\"no-store\",\"body\":\"{\\\"error\\\":\\\"CHECK_ROUTE_NOT_FOUND\\\"}\"}"
+    assert wcdpt_out("collectorError", "{\"kind\":\"dispatch\",\"code\":\"CHECK_LOG_CONFLICT\",\"status\":409.0}") == "{\"status\":409.0,\"cacheControl\":\"no-store\",\"body\":\"{\\\"error\\\":\\\"Workspace check collector operation could not be completed.\\\",\\\"code\\\":\\\"CHECK_LOG_CONFLICT\\\"}\"}"
+    assert wcdpt_out("collectorError", "{\"kind\":\"client\",\"code\":\"\",\"status\":0.0}").contains("\"status\":400")
+    assert wcdpt_out("collectorError", "{\"kind\":\"unavailable\",\"code\":\"\",\"status\":0.0}").contains("\"status\":503")
+    assert wcdpt_out("collectorError", "{\"kind\":\"client\",\"code\":\"\",\"status\":0.0}").contains("CHECK_COLLECTOR_UNAVAILABLE")
+    assert workspace_check_dispatcher_completed_status_abi(std.bytes.of_str("{\"present\":true,\"row\":${r3}}")) == 1
+    assert workspace_check_dispatcher_completed_status_abi(std.bytes.of_str("{\"present\":false,\"row\":null}")) == 0
+    assert workspace_check_dispatcher_machine_pinned_abi(std.bytes.of_str("{\"row\":${wcdpt_pin_row(wcdpt_machine(), "linux/amd64")}}")) == 1
+    assert workspace_check_dispatcher_machine_pinned_abi(std.bytes.of_str("{\"row\":${r1}}")) == 0
+    assert workspace_check_dispatcher_reconcile_body_valid_abi(std.bytes.of_str("not-json")) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert workspace_check_dispatcher_status_text_abi(std.bytes.of_str("{\"rows\":[]}"), mut tiny) == -1
+}

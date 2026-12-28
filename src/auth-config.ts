@@ -6,6 +6,7 @@
  * This route answers only those booleans. It never mints OAuth state or echoes
  * a client id, redirect URI, secret or any other configuration value.
  */
+import { authPlans, secretLengthAccepted } from "./blood/api-auth-config"
 import { trustedAuthOrigins } from "./auth-origins"
 export const AUTH_CONFIG_PATH = "/api/auth/config"
 
@@ -33,32 +34,46 @@ export interface AuthConfig {
 }
 
 export function signupEnabled(env: Pick<AuthConfigEnv, "EMAIL" | "EMAIL_FROM" | "SIGNUP_ENABLED">, sender = env.EMAIL): boolean {
-  return env.SIGNUP_ENABLED !== "false" && Boolean(sender && env.EMAIL_FROM?.trim())
+  return authPlans.signup.every(step => {
+    switch (step) {
+      case "enabled": return env.SIGNUP_ENABLED !== authPlans.disabled
+      case "sender": return Boolean(sender)
+      case "from": return Boolean(env.EMAIL_FROM?.trim())
+    }
+  })
 }
 
 export function authConfigured(env: AuthConfigEnv): boolean {
-  if (!env.TENANCY || !env.APP_ORIGIN || !env.BETTER_AUTH_SECRET || env.BETTER_AUTH_SECRET.length < 32) return false
-  try {
-    trustedAuthOrigins(env)
-    return true
-  } catch {
-    return false
-  }
+  return authPlans.configured.every(step => {
+    switch (step) {
+      case "database": return Boolean(env.TENANCY)
+      case "origin": return Boolean(env.APP_ORIGIN)
+      case "secret": return Boolean(env.BETTER_AUTH_SECRET)
+      case "length": return secretLengthAccepted((env.BETTER_AUTH_SECRET as string).length)
+      case "trusted":
+        try {
+          trustedAuthOrigins(env)
+          return true
+        } catch {
+          return false
+        }
+    }
+  })
 }
 
 /** Non-secret configuration answer; presence only, never the values. */
 export function authConfig(env: AuthConfigEnv): AuthConfig {
   return {
-    slack: Boolean(env.SLACK_CLIENT_ID?.trim() && env.SLACK_REDIRECT_URI?.trim()),
-    signup: signupEnabled(env) && authConfigured(env),
+    slack: authPlans.public.slack.every(step => Boolean(
+      step === "client" ? env.SLACK_CLIENT_ID?.trim() : env.SLACK_REDIRECT_URI?.trim(),
+    )),
+    signup: authPlans.public.signup.every(step => step === "signup" ? signupEnabled(env) : authConfigured(env)),
   }
 }
 
 /** Route GET /api/auth/config, or undefined for every other path. */
 export function authConfigRoute(request: Request, env: AuthConfigEnv, url: URL): Response | undefined {
   if (url.pathname !== AUTH_CONFIG_PATH) return undefined
-  if (request.method !== "GET") {
-    return Response.json({ error: "method not allowed" }, { status: 405, headers: { allow: "GET" } })
-  }
-  return Response.json(authConfig(env), { headers: { "cache-control": "no-store" } })
+  if (request.method !== authPlans.method) return Response.json(authPlans.failure.body, authPlans.failure.init)
+  return Response.json(authConfig(env), authPlans.success)
 }

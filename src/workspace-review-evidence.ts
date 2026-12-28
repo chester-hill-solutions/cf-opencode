@@ -1,9 +1,19 @@
 import {
-  invalidPublication as invalid, PUBLICATION_COMMIT as COMMIT, PUBLICATION_PULL_URL as PULL_URL,
+  type ReviewEvidenceDelivery, type ReviewEvidenceFailureReason, type ReviewEvidenceSummary,
+  enumValue, readReviewEvidenceSummary, REVIEW_EVIDENCE_FAILURE_REASONS as FAILURES,
+} from "./workspace-review-evidence-summary"
+import { turnsBackend as backend } from "./blood/api-turns"
+import {
+  invalidPublication as invalid, PUBLICATION_COMMIT as COMMIT,
   PUBLICATION_UUID as UUID, publicationInteger as integerField, publicationString as stringField,
-  WorkspacePublicationError, type PublicationFailureReason, type PullRequest,
+  WorkspacePublicationError, type PullRequest,
 } from "./workspace-publication-contract"
 import { CHECK_OUTCOMES as OUTCOMES, parseWorkspaceCheckArgv } from "./workspace-check"
+
+export {
+  type ReviewEvidenceDelivery, type ReviewEvidenceFailureReason, type ReviewEvidenceSummary, type ReviewEvidenceState,
+  REVIEW_EVIDENCE_FAILURE_REASONS, reviewEvidenceFailureGuidance,
+} from "./workspace-review-evidence-summary"
 
 /**
  * Durable review evidence bound to one publication revision.
@@ -15,9 +25,6 @@ import { CHECK_OUTCOMES as OUTCOMES, parseWorkspaceCheckArgv } from "./workspace
  * revision.
  */
 
-export type ReviewEvidenceDelivery = "pending" | "delivered" | "failed"
-export type ReviewEvidenceState = ReviewEvidenceDelivery | "disabled"
-export type ReviewEvidenceFailureReason = PublicationFailureReason
 export type ReviewEvidenceCheckStatus = "requested" | "exported" | "queued" | "claimed" | "completed"
 export type ReviewEvidenceCheckOutcome = typeof OUTCOMES[number]
 export type ReviewEvidenceCleanup = "confirmed" | "reconciled" | "unconfirmed"
@@ -59,14 +66,6 @@ export interface ReviewEvidenceRecord {
   updatedAt: number
 }
 
-export interface ReviewEvidenceSummary {
-  state: ReviewEvidenceState
-  commit: string
-  tree: string
-  commentURL: string | null
-  reason?: ReviewEvidenceFailureReason
-}
-
 export interface ReviewEvidenceComposition {
   requestID: string
   repository: string
@@ -84,10 +83,6 @@ export interface ReviewEvidenceComposition {
 
 const STATUSES: readonly ReviewEvidenceCheckStatus[] = ["requested", "exported", "queued", "claimed", "completed"]
 const CLEANUPS: readonly ReviewEvidenceCleanup[] = ["confirmed", "reconciled", "unconfirmed"]
-const DELIVERIES: readonly ReviewEvidenceDelivery[] = ["pending", "delivered", "failed"]
-const STATES: readonly ReviewEvidenceState[] = ["pending", "delivered", "failed", "disabled"]
-export const REVIEW_EVIDENCE_FAILURE_REASONS = ["permission_denied", "rate_limited", "unavailable", "invalid_reference", "unknown"] as const
-const FAILURES: readonly ReviewEvidenceFailureReason[] = REVIEW_EVIDENCE_FAILURE_REASONS
 const MAX_CHECKS = 64
 const MAX_SHOWN_CHECKS = 20
 const MAX_BODY = 12000
@@ -96,9 +91,14 @@ const MAX_ARG_CHARS = 2048
 const MAX_ARGV_BYTES = 8192
 const UTF8 = new TextEncoder()
 
+function unwrap<T>(result: { ok: boolean; error: string; value: T }): T {
+  if (!result.ok) throw new WorkspacePublicationError("INVALID_PUBLICATION", result.error)
+  return result.value
+}
+
 /** One comment per publication request and commit; a retry updates this record. */
 export function reviewEvidenceMarker(requestID: string, commit: string): string {
-  return `<!-- aboiteau-review-evidence:${stringField(requestID, UUID)}:${stringField(commit, COMMIT)} -->`
+  return unwrap(backend.reviewEvidenceMarker({ requestID, commit }))
 }
 
 /** Canonical exact-revision marker so a republished revision updates one comment. */
@@ -117,17 +117,6 @@ function boundedString(value: unknown, max: number): string {
   const text = stringField(value)
   if (text.length > max) invalid()
   return text
-}
-
-function pullRequest(value: unknown): PullRequest {
-  const body = fields(value, ["number", "url", "draft"])
-  if (typeof body.draft !== "boolean") invalid()
-  return { number: integerField(body.number, 1), url: stringField(body.url, PULL_URL), draft: body.draft }
-}
-
-function enumValue<T extends string>(value: unknown, allowed: readonly T[]): T {
-  if (typeof value !== "string" || !(allowed as readonly string[]).includes(value)) invalid()
-  return value as T
 }
 
 function nullableEnum<T extends string>(value: unknown, allowed: readonly T[]): T | null {
@@ -175,35 +164,21 @@ function recordFields(value: unknown): { body: Record<string, unknown>; version:
   return { body, version: body.schemaVersion }
 }
 
+// Blood validates the common v1 metadata. Check rows are validated separately
+// so v2 can redact argv and represent local cancellation before persistence.
+type EvidenceMetadata = Omit<ReviewEvidenceRecord, "schemaVersion" | "failureReason" | "checks">
+
+function legacyMetadata(record: Record<string, unknown> | ReviewEvidenceRecord) {
+  return { ...record, schemaVersion: 1, checks: [], failureReason: undefined }
+}
+
 export function parseReviewEvidenceRecord(value: unknown): ReviewEvidenceRecord {
   const { body, version } = recordFields(value)
   if (!Array.isArray(body.checks) || body.checks.length > MAX_CHECKS) invalid()
-  const attempts = integerField(body.attempts, 0)
-  if (attempts > 10000) invalid()
-  const checksState = enumValue(body.checksState, ["available", "unavailable"] as const)
-  const delivery = enumValue(body.delivery, DELIVERIES)
+  const metadata = unwrap(backend.parseReviewEvidenceRecord<EvidenceMetadata>(legacyMetadata(body)))
   const failureReason = version === 1 ? null : nullableEnum(body.failureReason, FAILURES)
-  if (failureReason !== null && delivery !== "failed") invalid()
-  return {
-    schemaVersion: 2,
-    requestID: stringField(body.requestID, UUID),
-    repository: boundedString(body.repository, 512),
-    branch: boundedString(body.branch, 512),
-    baseBranch: boundedString(body.baseBranch, 512),
-    base: stringField(body.base, COMMIT),
-    commit: stringField(body.commit, COMMIT),
-    tree: stringField(body.tree, COMMIT),
-    pullRequest: pullRequest(body.pullRequest),
-    publishedAt: integerField(body.publishedAt, 0),
-    checksState,
-    checks: body.checks.map(evidenceCheck),
-    delivery,
-    failureReason,
-    commentID: body.commentID === null ? null : integerField(body.commentID, 1),
-    commentURL: body.commentURL === null ? null : stringField(body.commentURL, PULL_URL),
-    attempts,
-    updatedAt: integerField(body.updatedAt, 0),
-  }
+  if (failureReason !== null && metadata.delivery !== "failed") invalid()
+  return { ...metadata, schemaVersion: 2, checks: body.checks.map(evidenceCheck), failureReason }
 }
 
 const HIDDEN_CODE_RANGES: readonly (readonly [number, number])[] = [
@@ -302,76 +277,25 @@ function boundedReviewEvidenceArgv(argv: readonly string[]): string[] | undefine
   return bounded.length > 0 ? bounded : undefined
 }
 
-/** Compose the pending record once; parsing it keeps one validation path. */
+/** Compose a pending record from bounded, redacted check rows. */
 export function composeReviewEvidence(input: ReviewEvidenceComposition): ReviewEvidenceRecord {
   const checks: ReviewEvidenceCheck[] = []
   for (const check of input.checks.slice(0, MAX_CHECKS)) {
     const argv = boundedReviewEvidenceArgv(check.argv)
     if (argv) checks.push({ ...check, argv })
   }
-  return parseReviewEvidenceRecord({
-    schemaVersion: 2,
-    requestID: input.requestID,
-    repository: input.repository,
-    branch: input.branch,
-    baseBranch: input.baseBranch,
-    base: input.base,
-    commit: input.commit,
-    tree: input.tree,
-    pullRequest: input.pullRequest,
-    publishedAt: input.publishedAt,
-    checksState: input.checksState,
-    checks,
-    delivery: "pending",
-    failureReason: null,
-    commentID: null,
-    commentURL: null,
-    attempts: 0,
-    updatedAt: input.now,
-  })
+  const metadata = unwrap(backend.composeReviewEvidence<EvidenceMetadata>({ ...input, checks: [] }))
+  return { ...metadata, schemaVersion: 2, checks: checks.map(evidenceCheck), failureReason: null }
 }
 
 export function summarizeReviewEvidence(record: ReviewEvidenceRecord): ReviewEvidenceSummary {
-  return {
-    state: record.delivery,
-    commit: record.commit,
-    tree: record.tree,
-    commentURL: record.delivery === "delivered" ? record.commentURL : null,
-    ...(record.delivery === "failed" && record.failureReason ? { reason: record.failureReason } : {}),
-  }
-}
-
-const SUMMARY_KEYS = ["state", "commit", "tree", "commentURL"]
-const SUMMARY_OPTIONAL_KEYS = [...SUMMARY_KEYS, "reason"]
-
-function summaryFields(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
-  const record = value as Record<string, unknown>
-  if (Object.keys(record).some((key) => !SUMMARY_OPTIONAL_KEYS.includes(key))) invalid()
-  for (const key of SUMMARY_KEYS) if (!Object.hasOwn(record, key)) invalid()
-  return record
-}
-
-function summaryCommentURL(record: Record<string, unknown>, state: ReviewEvidenceState): string | null {
-  if (state === "delivered") return stringField(record.commentURL, PULL_URL)
-  if (record.commentURL !== null) invalid()
-  return null
-}
-
-function summaryReason(record: Record<string, unknown>, state: ReviewEvidenceState): ReviewEvidenceFailureReason | undefined {
-  if (!Object.hasOwn(record, "reason")) return undefined
-  if (state !== "failed") invalid()
-  return enumValue(record.reason, FAILURES)
+  const summary = unwrap(backend.summarizeReviewEvidence<ReviewEvidenceSummary>(legacyMetadata(record)))
+  if (record.delivery === "failed" && record.failureReason) summary.reason = record.failureReason
+  return summary
 }
 
 export function parseReviewEvidenceSummary(value: unknown): ReviewEvidenceSummary {
-  const record = summaryFields(value)
-  const state = enumValue(record.state, STATES)
-  const commit = stringField(record.commit, COMMIT)
-  const tree = stringField(record.tree, COMMIT)
-  const commentURL = summaryCommentURL(record, state)
-  const reason = summaryReason(record, state)
-  return { state, commit, tree, commentURL, ...(reason ? { reason } : {}) }
+  return readReviewEvidenceSummary(value, stringField)
 }
 
 export function classifyReviewEvidenceFailure(error: unknown): ReviewEvidenceFailureReason {
@@ -380,21 +304,6 @@ export function classifyReviewEvidenceFailure(error: unknown): ReviewEvidenceFai
     return error.code === "INVALID_PUBLICATION" ? "invalid_reference" : "unavailable"
   }
   return "unavailable"
-}
-
-export function reviewEvidenceFailureGuidance(reason: ReviewEvidenceFailureReason | null | undefined): string {
-  switch (reason) {
-    case "permission_denied":
-      return "GitHub refused the evidence comment. Use a code and publish token with Issues: Read and write or Pull requests: Read and write for this repository, then retry."
-    case "rate_limited":
-      return "GitHub rate limit reached. Wait before retrying the review evidence."
-    case "unavailable":
-      return "GitHub was unavailable or timed out. Retry the review evidence; the same comment is updated."
-    case "invalid_reference":
-      return "The pull request or evidence comment could not be verified. Check the pull request before retrying."
-    default:
-      return "Review evidence could not be delivered. Check the pull request and retry."
-  }
 }
 
 function neutralizeMention(value: string): string {

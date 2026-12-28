@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { Button, Field, FieldDescription, FieldLabel, Input, NativeSelect } from "@aboiteau/ui"
-import { normalizeAgentName } from "../../src/agent-name"
+import { normalizeAgentName } from "../shared/contracts/agent-name"
 import { agentApi } from "./agent-api"
 import type { Editor } from "./agent-name"
 

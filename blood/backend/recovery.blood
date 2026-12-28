@@ -1,0 +1,467 @@
+namespace aboiteau.backend
+
+// Pure recovery classification, request parsing, queue summary and snapshot
+// payload/ID from src/recovery.ts.
+//
+// ABI exports (UTF-8 JSON input, output buffer; returns bytes written):
+//   is_recovery_action(input, out) -> i32
+//     input: any JSON value; output: JSON boolean true|false
+//   recovery_request(input, out) -> i32
+//     input: any JSON value; output envelope:
+//       success {"ok":true,"code":"","message":"","value":{"action":...,"expectedSnapshotID":...}}
+//       failure {"ok":false,"code":"INVALID_RECOVERY_REQUEST",
+//                "message":"action and SHA-256 expectedSnapshotID are required","value":null}
+//   recovery_queue_summary(input, out) -> i32
+//     input: ConversationState JSON; output: {"depth":N,"head":...|null}
+//   classify_recovery(input, out) -> i32
+//     input: {"conversationID","state","live","now",("authority"),("scheduler")}
+//     output: {"kind":...,"blockers":[...],"actions":[...]}
+//   recovery_snapshot_payload(input, out) -> i32
+//     input: same as classify_recovery (now is ignored); output: exact snapshot JSON text
+//   recovery_snapshot_id(input, out) -> i32
+//     input: same as classify_recovery; output: 64-char lowercase SHA-256 hex of the payload
+//
+// classify_recovery carries the host clock in `now` (ms) because Date.now() is
+// host-dependent. Malformed UTF-8/JSON returns -2; an output buffer that is too
+// small returns -1.
+
+pub const RECOVERY_ACTIONS: [str; 4] = ["retry", "cancel_before_dispatch", "force_stop", "abandon"]
+pub const RECOVERY_REQUEST_FIELDS: [str; 2] = ["action", "expectedSnapshotID"]
+pub const INVALID_RECOVERY_REQUEST: str = "INVALID_RECOVERY_REQUEST"
+pub const RECOVERY_REQUEST_ERROR: str = "action and SHA-256 expectedSnapshotID are required"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryRequestOut {
+    action: str
+    @std.Json(rename: "expectedSnapshotID") expected_snapshot_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryRequestEnvelope {
+    ok: bool
+    code: str
+    message: str
+    value: Option<RecoveryRequestOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryQueueHeadOut {
+    id: str
+    source: str
+    @std.Json(rename: "enqueuedAt") enqueued_at: f64
+    attempts: f64
+    @std.Json(rename: "nextAttemptAt") next_attempt_at: Option<f64>
+    @std.Json(rename: "lastError") last_error: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryQueueSummaryOut {
+    depth: f64
+    head: Option<RecoveryQueueHeadOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryClassificationOut {
+    kind: str
+    blockers: Vec<str>
+    actions: Vec<str>
+}
+
+priv struct ReservationValue {
+    reservation_id: str
+    date: Option<str>
+    dispatched: bool
+}
+
+priv struct ExecutionValue {
+    session_id: str
+    started_seq: f64
+    terminal_seq: f64
+    latest_step_seq: f64
+}
+
+// ---------------------------------------------------------------------------
+// Cursor helpers
+
+priv fn cursor_kind(c: std.json.Cursor) -> std.json.Kind {
+    c.kind() ?? .Null
+}
+
+priv fn object_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    if cursor_kind(c) != .Object { return .None }
+    cursor_field(c, key)
+}
+
+pub fn cursor_text_value(c: std.json.Cursor) -> Option<str> {
+    if cursor_kind(c) != .Str { return .None }
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_bool_value(c: std.json.Cursor) -> Option<bool> {
+    if cursor_kind(c) != .Bool { return .None }
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_number_value(c: std.json.Cursor) -> Option<f64> {
+    if cursor_kind(c) != .Number { return .None }
+    cursor_as_number(c)
+}
+
+priv fn cursor_raw_text(c: std.json.Cursor) -> Option<str> {
+    let raw: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn field_truthy(c: std.json.Cursor, key: str) -> bool {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return false }
+    };
+    cursor_truthy(found)
+}
+
+priv fn field_text(c: std.json.Cursor, key: str) -> Option<str> {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    cursor_text_value(found)
+}
+
+priv fn strict_text_field_equals(c: std.json.Cursor, key: str, expected: str) -> bool {
+    match field_text(c, key) {
+        .Some(text) => text == expected,
+        .None => false
+    }
+}
+
+priv fn same_optional_text(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false
+        },
+        .None => match right {
+            .Some(_) => false,
+            .None => true
+        }
+    }
+}
+
+priv fn array_nonempty(c: std.json.Cursor) -> bool {
+    if cursor_kind(c) != .Array { return false }
+    let iter: std.json.Cursor = c
+    match (iter.next_elem() ?? .None) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn field_array_nonempty(c: std.json.Cursor, key: str) -> bool {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return false }
+    };
+    array_nonempty(found)
+}
+
+priv fn collection_nonempty(c: std.json.Cursor) -> bool {
+    match cursor_kind(c) {
+        .Array => array_nonempty(c),
+        .Object => {
+            let iter: std.json.Cursor = c
+            match (iter.next_field() ?? .None) {
+                .Some(_) => true,
+                .None => false
+            }
+        },
+        .Str => match cursor_text_value(c) {
+            .Some(text) => text.len() > 0,
+            .None => false
+        },
+        _ => false
+    }
+}
+
+priv fn field_collection_nonempty(c: std.json.Cursor, key: str) -> bool {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return false }
+    };
+    collection_nonempty(found)
+}
+
+/// Read a string or number field when present; malformed scalar types are ignored.
+priv fn field_number(c: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    cursor_number_value(found)
+}
+
+priv fn raw_or_null_field(c: std.json.Cursor, key: str) -> str {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return "null" }
+    };
+    if cursor_kind(found) == .Null { return "null" }
+    match cursor_raw_text(found) {
+        .Some(text) => text,
+        .None => "null"
+    }
+}
+
+priv fn raw_or_text_field(c: std.json.Cursor, key: str, fallback: str) -> str {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return std.json.encode<str>(fallback) }
+    };
+    if cursor_kind(found) == .Null { return std.json.encode<str>(fallback) }
+    match cursor_raw_text(found) {
+        .Some(text) => text,
+        .None => std.json.encode<str>(fallback)
+    }
+}
+
+priv fn with_member(current: str, name: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode<str>(name))
+    out.push(":")
+    out.push(value_json)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Actions and operator requests
+
+pub fn is_recovery_action_text(text: str) -> bool {
+    for action in RECOVERY_ACTIONS {
+        if text == action { return true }
+    }
+    false
+}
+
+pub fn is_recovery_action_cursor(cursor: std.json.Cursor) -> bool {
+    match cursor_text_value(cursor) {
+        .Some(text) => is_recovery_action_text(text),
+        .None => false
+    }
+}
+
+/// Parse one operator recovery request: an action and a SHA-256 snapshot.
+pub fn recovery_request_cursor(root: std.json.Cursor) -> Option<RecoveryRequestOut> {
+    if cursor_kind(root) != .Object { return .None }
+    if !cursor_only_fields(root, RECOVERY_REQUEST_FIELDS) { return .None }
+    let action = match field_text(root, "action") {
+        .Some(text) => text,
+        .None => { return .None }
+    };
+    if !is_recovery_action_text(action) { return .None }
+    let expected = match field_text(root, "expectedSnapshotID") {
+        .Some(text) => text,
+        .None => { return .None }
+    };
+    match valid_sha256_text(expected) {
+        .Some(digest) => .Some(RecoveryRequestOut { action, expected_snapshot_id: digest }),
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queue summary
+
+pub fn recovery_queue_head_cursor(head: std.json.Cursor) -> RecoveryQueueHeadOut {
+    let next_attempt: Option<f64> = match object_field(head, "nextAttemptAt") {
+        .Some(c) => cursor_number_value(c),
+        .None => .None
+    };
+    let last_error: Option<str> = match object_field(head, "lastError") {
+        .Some(c) => cursor_text_value(c),
+        .None => .None
+    };
+    RecoveryQueueHeadOut {
+        id: field_text(head, "id") ?? "",
+        source: field_text(head, "source") ?? "",
+        enqueued_at: field_number(head, "enqueuedAt") ?? 0.0,
+        attempts: field_number(head, "attempts") ?? 0.0,
+        next_attempt_at: next_attempt,
+        last_error,
+    }
+}
+
+/// Read-only queue metadata; prompt contents are never part of recovery evidence.
+pub fn recovery_queue_summary_cursor(state: std.json.Cursor) -> RecoveryQueueSummaryOut {
+    let queue = match object_field(state, "queue") {
+        .Some(c) => c,
+        .None => { return RecoveryQueueSummaryOut { depth: 0.0, head: .None } }
+    };
+    if cursor_kind(queue) != .Array {
+        return RecoveryQueueSummaryOut { depth: 0.0, head: .None }
+    }
+    let iter: std.json.Cursor = queue
+    let depth: f64 = 0.0
+    let head: Option<RecoveryQueueHeadOut> = .None
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        };
+        if depth == 0.0 && cursor_truthy(item) {
+            head = .Some(recovery_queue_head_cursor(item))
+        }
+        depth += 1.0
+    }
+    RecoveryQueueSummaryOut { depth, head }
+}
+
+/// JSON.stringify-compatible queue summary (integer numbers without a trailing .0).
+pub fn recovery_queue_head_json(head: RecoveryQueueHeadOut) -> str {
+    let out: str = "{"
+    out = with_member(out, "id", std.json.encode<str>(head.id.clone()))
+    out = with_member(out, "source", std.json.encode<str>(head.source.clone()))
+    out = with_member(out, "enqueuedAt", format_number(head.enqueued_at))
+    out = with_member(out, "attempts", format_number(head.attempts))
+    match head.next_attempt_at {
+        .Some(value) => { out = with_member(out, "nextAttemptAt", format_number(value)) },
+        .None => { out = with_member(out, "nextAttemptAt", "null") }
+    }
+    match head.last_error.clone() {
+        .Some(text) => { out = with_member(out, "lastError", std.json.encode<str>(text)) },
+        .None => { out = with_member(out, "lastError", "null") }
+    }
+    out.push("}")
+    out
+}
+
+/// JSON.stringify-compatible queue summary (integer numbers without a trailing .0).
+pub fn recovery_queue_summary_json(summary: RecoveryQueueSummaryOut) -> str {
+    let out: str = "{"
+    out = with_member(out, "depth", format_number(summary.depth))
+    let head_json: str = match summary.head.clone() {
+        .Some(head) => recovery_queue_head_json(head),
+        .None => "null"
+    };
+    out = with_member(out, "head", head_json)
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Evidence validation
+
+/// Matches /^\d{4}-\d{2}-\d{2}$/ without calendar validation.
+pub fn valid_reservation_date_text(text: str) -> bool {
+    if text.len() != 10 { return false }
+    for i in 0..10 {
+        if i == 4 || i == 7 {
+            if text.byte(i) != '-' { return false }
+        } else {
+            let c = text.byte(i)
+            if c < '0' || c > '9' { return false }
+        }
+    }
+    true
+}
+
+priv fn valid_reservation_cursor(root: std.json.Cursor) -> Option<ReservationValue> {
+    if cursor_kind(root) != .Object { return .None }
+    let reservation_id = match field_text(root, "reservationID") {
+        .Some(text) => text,
+        .None => { return .None }
+    };
+    if reservation_id.len() == 0 { return .None }
+    let dispatched = match object_field(root, "dispatched") {
+        .Some(c) => match cursor_bool_value(c) {
+            .Some(value) => value,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    };
+    let date: Option<str> = match object_field(root, "date") {
+        .Some(c) => {
+            let text = match cursor_text_value(c) {
+                .Some(v) => v,
+                .None => { return .None }
+            };
+            if !valid_reservation_date_text(text) { return .None }
+            .Some(text)
+        },
+        .None => .None
+    };
+    .Some(ReservationValue { reservation_id, date, dispatched })
+}
+
+priv fn required_nonnegative_integer(root: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match object_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    match cursor_safe_integer(found) {
+        .Some(n) => if n >= 0.0 { .Some(n) } else { .None },
+        .None => .None
+    }
+}
+
+priv fn valid_execution_cursor(root: std.json.Cursor) -> Option<ExecutionValue> {
+    if cursor_kind(root) != .Object { return .None }
+    let session_id = match field_text(root, "sessionID") {
+        .Some(text) => text,
+        .None => { return .None }
+    };
+    if session_id.len() == 0 { return .None }
+    let started = match required_nonnegative_integer(root, "startedSeq") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let terminal = match required_nonnegative_integer(root, "terminalSeq") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let latest = match required_nonnegative_integer(root, "latestStepSeq") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    .Some(ExecutionValue {
+        session_id,
+        started_seq: started,
+        terminal_seq: terminal,
+        latest_step_seq: latest,
+    })
+}
+
+priv fn required_safe_integer_field(root: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match object_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    cursor_safe_integer(found)
+}
+
+priv fn required_bool_field(root: std.json.Cursor, key: str) -> Option<bool> {
+    let found = match object_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    cursor_bool_value(found)
+}
+
+priv fn claim_valid(root: std.json.Cursor) -> bool {
+    if cursor_kind(root) != .Object { return false }
+    if !cursor_only_fields(root, ["epoch", "claimID", "until"]) { return false }
+    let epoch = match required_safe_integer_field(root, "epoch") {
+        .Some(n) => if n >= 1.0 { n } else { return false },
+        .None => { return false }
+    };
+    let _epoch = epoch
+    match field_text(root, "claimID") {
+        .Some(text) => if text.len() == 0 { return false },
+        .None => { return false }
+    };
+    match required_safe_integer_field(root, "until") {
+        .Some(until) => if until < 0.0 { return false },
+        .None => { return false }
+    };
+    true
+}

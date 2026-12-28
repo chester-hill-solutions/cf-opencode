@@ -1,0 +1,492 @@
+namespace aboiteau.backend
+
+priv fn workspace_check_logs_cursor(root: std.json.Cursor) -> Option<CheckLogsOut> {
+    let required: [str; 2] = ["stdout", "stderr"]
+    if !workspace_check_has_exact_fields(root, required, []) { return .None }
+    let stdout = match workspace_check_field(root, "stdout") {
+        .Some(v) => match workspace_check_log_cursor(v) {
+            .Some(l) => l,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let stderr = match workspace_check_field(root, "stderr") {
+        .Some(v) => match workspace_check_log_cursor(v) {
+            .Some(l) => l,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    .Some(CheckLogsOut { stdout, stderr })
+}
+
+priv fn workspace_check_freshness_cursor(root: std.json.Cursor) -> Option<CheckFreshnessOut> {
+    let required: [str; 2] = ["before", "after"]
+    if !workspace_check_has_exact_fields(root, required, []) { return .None }
+    let before = match workspace_check_field(root, "before") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if s == "matched" || s == "stale" || s == "unknown" { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let after = match workspace_check_field(root, "after") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if s == "matched" || s == "stale" || s == "unknown" { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    .Some(CheckFreshnessOut { before, after })
+}
+
+priv fn workspace_check_machine_execution_cursor(
+    root: std.json.Cursor,
+    receipt_started_at: f64,
+    receipt_finished_at: f64,
+    outcome: str,
+    freshness: CheckFreshnessOut,
+    cleanup_confirmed: bool,
+) -> Option<CheckMachineExecutionOut> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let machine_identity = match workspace_check_field(root, "machineIdentitySHA256") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_digest_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let state = match workspace_check_field(root, "state") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if state == "not_started" {
+        let required: [str; 2] = ["state", "machineIdentitySHA256"]
+        if !workspace_check_has_exact_fields(root, required, []) { return .None }
+        if outcome != "not_run" || !cleanup_confirmed || freshness.before == "matched" { return .None }
+        return .Some(CheckMachineExecutionOut {
+            state,
+            startedAt: 0.0,
+            stoppedAt: 0.0,
+            machineIdentitySHA256: machine_identity,
+            receiptSHA256: "",
+        })
+    }
+    if state != "measured" { return .None }
+    let required: [str; 5] = ["state", "startedAt", "stoppedAt", "machineIdentitySHA256", "receiptSHA256"]
+    if !workspace_check_has_exact_fields(root, required, []) { return .None }
+    let started_at = match workspace_check_field(root, "startedAt") {
+        .Some(v) => match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_SAFE_INTEGER) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let stopped_at = match workspace_check_field(root, "stoppedAt") {
+        .Some(v) => match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_SAFE_INTEGER) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if stopped_at < started_at ||
+        started_at < receipt_started_at - 1000.0 ||
+        stopped_at > receipt_finished_at + 1000.0 ||
+        !cleanup_confirmed ||
+        outcome == "not_run" ||
+        outcome == "cleanup_unknown" {
+        return .None
+    }
+    let receipt_sha = match workspace_check_field(root, "receiptSHA256") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_digest_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    .Some(CheckMachineExecutionOut {
+        state,
+        startedAt: started_at,
+        stoppedAt: stopped_at,
+        machineIdentitySHA256: machine_identity,
+        receiptSHA256: receipt_sha,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Local receipt parsing
+
+pub fn parse_workspace_check_local_receipt_cursor(root: std.json.Cursor) -> Option<CheckLocalReceiptOut> {
+    let required: [str; 18] = [
+        "schemaVersion", "mode", "provenance", "request", "binding", "treeOID", "sourceSHA256",
+        "platform", "startedAt", "finishedAt", "outcome", "exitCode", "cleanupConfirmed",
+        "freshness", "worktreeChanges", "baselineChecks", "testOrConfigChanges", "logs",
+    ]
+    let optional: [str; 1] = ["machineExecution"]
+    if !workspace_check_has_exact_fields(root, required, optional) { return .None }
+    let request = match workspace_check_field(root, "request") {
+        .Some(v) => match parse_workspace_check_request_cursor(v) {
+            .Some(r) => r,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let binding = match workspace_check_field(root, "binding") {
+        .Some(v) => match workspace_repository_parse_receipt_cursor(v) {
+            .Some(b) => b,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let schema_version = match workspace_check_field(root, "schemaVersion") {
+        .Some(v) => match cursor_as_number(v) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if schema_version != 1.0 { return .None }
+    let mode = match workspace_check_field(root, "mode") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if mode != "committed_only" { return .None }
+    let provenance = match workspace_check_field(root, "provenance") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if provenance != "local_operator" { return .None }
+    if !workspace_check_matches_binding(request, binding) { return .None }
+    let outcome = match workspace_check_field(root, "outcome") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if outcome != "passed" && outcome != "failed" && outcome != "timeout" && outcome != "cancelled" && outcome != "oom" &&
+        outcome != "collector_error" && outcome != "not_run" && outcome != "cleanup_unknown" {
+        return .None
+    }
+    let freshness = match workspace_check_field(root, "freshness") {
+        .Some(v) => match workspace_check_freshness_cursor(v) {
+            .Some(f) => f,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let started_at = match workspace_check_field(root, "startedAt") {
+        .Some(v) => match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_SAFE_INTEGER) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let finished_at = match workspace_check_field(root, "finishedAt") {
+        .Some(v) => match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_SAFE_INTEGER) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let exit_code: Option<f64> = .None
+    match workspace_check_field(root, "exitCode") {
+        .Some(v) => {
+            if (v.kind() ?? .Null) == .Null {
+                exit_code = .None
+            } else {
+                exit_code = match workspace_check_integer_value(v, WORKSPACE_CHECK_MAX_EXIT_CODE) {
+                    .Some(n) => .Some(n),
+                    .None => { return .None }
+                }
+            }
+        },
+        .None => { return .None }
+    }
+    let worktree_changes = match workspace_check_field(root, "worktreeChanges") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if worktree_changes != "unverified" { return .None }
+    let baseline_checks = match workspace_check_field(root, "baselineChecks") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if baseline_checks != "not_run" { return .None }
+    let test_or_config_changes = match workspace_check_field(root, "testOrConfigChanges") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if test_or_config_changes != "not_evaluated" { return .None }
+    let cleanup_confirmed = match workspace_check_field(root, "cleanupConfirmed") {
+        .Some(v) => match workspace_check_boolean_value(v) {
+            .Some(b) => b,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if finished_at < started_at { return .None }
+    let platform = match workspace_check_field(root, "platform") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if !workspace_check_platform_text(platform) { return .None }
+    if outcome == "passed" {
+        match exit_code {
+            .Some(code) => if code != 0.0 { return .None },
+            .None => { return .None }
+        }
+        if !cleanup_confirmed { return .None }
+    }
+    if !cleanup_confirmed && outcome != "cleanup_unknown" { return .None }
+    let tree_oid = match workspace_check_field(root, "treeOID") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_oid_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if tree_oid.len() != request.commitOID.len() { return .None }
+    let source_sha = match workspace_check_field(root, "sourceSHA256") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => if workspace_check_digest_text(s) { s } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let logs = match workspace_check_field(root, "logs") {
+        .Some(v) => match workspace_check_logs_cursor(v) {
+            .Some(l) => l,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let machine: Option<CheckMachineExecutionOut> = .None
+    match workspace_check_field(root, "machineExecution") {
+        .Some(v) => {
+            machine = match workspace_check_machine_execution_cursor(v, started_at, finished_at, outcome, freshness, cleanup_confirmed) {
+                .Some(m) => .Some(m),
+                .None => { return .None }
+            }
+        },
+        .None => {}
+    }
+    if outcome == "cancelled" && (exit_code.is_some() || freshness.before != "matched" || machine.is_some()) {
+        return .None
+    }
+    .Some(CheckLocalReceiptOut {
+        request,
+        binding,
+        treeOID: tree_oid,
+        sourceSHA256: source_sha,
+        platform,
+        startedAt: started_at,
+        finishedAt: finished_at,
+        outcome,
+        exitCode: exit_code,
+        cleanupConfirmed: cleanup_confirmed,
+        freshness,
+        logs,
+        machineExecution: machine,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Request equality
+
+pub fn workspace_check_same_requests(left: CheckRequestOut, right: CheckRequestOut) -> bool {
+    if left.requestID != right.requestID { return false }
+    if left.expectedBindingID != right.expectedBindingID { return false }
+    if left.commitOID != right.commitOID { return false }
+    if left.argv.len() != right.argv.len() { return false }
+    for i in 0..left.argv.len() {
+        if left.argv[i] != right.argv[i] { return false }
+    }
+    if left.imageID != right.imageID { return false }
+    if left.timeoutMs != right.timeoutMs { return false }
+    match left.target {
+        .Some(a) => match right.target {
+            .Some(b) => return a == b,
+            .None => return false,
+        },
+        .None => match right.target {
+            .Some(_) => return false,
+            .None => return true,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output JSON (exact key order of the TypeScript object literals)
+
+priv fn workspace_check_argv_json(argv: Vec<str>) -> str {
+    let text: str = "["
+    for i in 0..argv.len() {
+        if i > 0 { text.push(",") }
+        text.push(std.json.encode<str>(argv[i].clone()))
+    }
+    text.push("]")
+    text
+}
+
+priv fn workspace_check_request_body(request: CheckRequestOut) -> str {
+    let text: str = "\"requestID\":"
+    text.push(std.json.encode<str>(request.requestID.clone()))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(request.expectedBindingID.clone()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(request.commitOID.clone()))
+    text.push(",\"argv\":")
+    text.push(workspace_check_argv_json(request.argv))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(request.imageID.clone()))
+    text.push(",\"timeoutMs\":")
+    text.push(format_number(request.timeoutMs))
+    match request.target {
+        .Some(target) => {
+            text.push(",\"target\":")
+            text.push(std.json.encode<str>(target))
+        },
+        .None => {}
+    }
+    text
+}
+
+pub fn workspace_check_request_json(request: CheckRequestOut) -> str {
+    let text: str = "{"
+    text.push(workspace_check_request_body(request))
+    text.push("}")
+    text
+}
+
+pub fn workspace_check_intent_json(intent: CheckIntentOut) -> str {
+    let text: str = "{"
+    text.push(workspace_check_request_body(intent.request))
+    text.push(",\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":")
+    text.push(workspace_repository_binding_json(intent.binding))
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(intent.status.clone()))
+    text.push(",\"checksNotRun\":true,\"createdAt\":")
+    text.push(format_number(intent.createdAt))
+    text.push(",\"source\":")
+    match intent.source {
+        .Some(source) => {
+            text.push("{\"treeOID\":")
+            text.push(std.json.encode<str>(source.treeOID))
+            text.push(",\"sourceSHA256\":")
+            text.push(std.json.encode<str>(source.sourceSHA256))
+            text.push("}")
+        },
+        .None => text.push("null")
+    }
+    text.push(",\"worktreeChanges\":\"unverified\"}")
+    text
+}
+
+priv fn workspace_check_log_json(log: CheckLogOut) -> str {
+    let text: str = "{\"sha256\":"
+    text.push(std.json.encode<str>(log.sha256.clone()))
+    text.push(",\"bytes\":")
+    text.push(format_number(log.bytes))
+    text.push(",\"capturedBytes\":")
+    text.push(format_number(log.capturedBytes))
+    text.push(",\"truncated\":")
+    text.push(if log.truncated { "true" } else { "false" })
+    text.push("}")
+    text
+}
+
+priv fn workspace_check_freshness_json(freshness: CheckFreshnessOut) -> str {
+    let text: str = "{\"before\":"
+    text.push(std.json.encode<str>(freshness.before.clone()))
+    text.push(",\"after\":")
+    text.push(std.json.encode<str>(freshness.after.clone()))
+    text.push("}")
+    text
+}
+
+priv fn workspace_check_machine_execution_json(machine: CheckMachineExecutionOut) -> str {
+    let text: str = "{\"state\":"
+    text.push(std.json.encode<str>(machine.state.clone()))
+    if machine.state == "measured" {
+        text.push(",\"startedAt\":")
+        text.push(format_number(machine.startedAt))
+        text.push(",\"stoppedAt\":")
+        text.push(format_number(machine.stoppedAt))
+        text.push(",\"machineIdentitySHA256\":")
+        text.push(std.json.encode<str>(machine.machineIdentitySHA256.clone()))
+        text.push(",\"receiptSHA256\":")
+        text.push(std.json.encode<str>(machine.receiptSHA256.clone()))
+    } else {
+        text.push(",\"machineIdentitySHA256\":")
+        text.push(std.json.encode<str>(machine.machineIdentitySHA256.clone()))
+    }
+    text.push("}")
+    text
+}
+
+pub fn workspace_check_local_receipt_json(receipt: CheckLocalReceiptOut) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"provenance\":\"local_operator\",\"request\":"
+    text.push(workspace_check_request_json(receipt.request))
+    text.push(",\"binding\":")
+    text.push(workspace_repository_binding_json(receipt.binding))
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(receipt.treeOID.clone()))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(receipt.sourceSHA256.clone()))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(receipt.platform.clone()))
+    text.push(",\"startedAt\":")
+    text.push(format_number(receipt.startedAt))
+    text.push(",\"finishedAt\":")
+    text.push(format_number(receipt.finishedAt))
+    text.push(",\"outcome\":")
+    text.push(std.json.encode<str>(receipt.outcome.clone()))
+    text.push(",\"exitCode\":")
+    match receipt.exitCode {
+        .Some(code) => text.push(format_number(code)),
+        .None => text.push("null")
+    }
+    text.push(",\"cleanupConfirmed\":")
+    text.push(if receipt.cleanupConfirmed { "true" } else { "false" })
+    text.push(",\"freshness\":")
+    text.push(workspace_check_freshness_json(receipt.freshness))
+    text.push(",\"worktreeChanges\":\"unverified\",\"baselineChecks\":\"not_run\",\"testOrConfigChanges\":\"not_evaluated\",\"logs\":{\"stdout\":")
+    text.push(workspace_check_log_json(receipt.logs.stdout))
+    text.push(",\"stderr\":")
+    text.push(workspace_check_log_json(receipt.logs.stderr))
+    text.push("}")
+    match receipt.machineExecution {
+        .Some(machine) => {
+            text.push(",\"machineExecution\":")
+            text.push(workspace_check_machine_execution_json(machine))
+        },
+        .None => {}
+    }
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export functions wrap them)

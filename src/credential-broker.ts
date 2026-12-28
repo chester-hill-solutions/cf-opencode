@@ -16,13 +16,11 @@
 
 import type { ProviderCredentialDescriptor } from "@chester-hill-solutions/credential-catalog"
 import { createRedactor } from "@chester-hill-solutions/vault/core"
+import { credentialPolicy as policy } from "./blood/api-credential-broker.js"
 
-const REQUEST_LIMIT = 256 * 1024
-const RESPONSE_LIMIT = 64 * 1024
-const HEADER_LIMIT = 32
-const PATH_LIMIT = 2_048
-const METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"])
-const ALLOWED_HEADERS = new Set(["accept", "content-type"])
+const limits = policy.defaults
+const METHODS = new Set(limits.methods)
+const ALLOWED_HEADERS = new Set(limits.headers)
 
 export interface CredentialUseInput {
   provider: string
@@ -95,33 +93,33 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function providerOf(value: Record<string, unknown>): string {
-  if (typeof value.provider !== "string" || value.provider.length === 0 || value.provider.length > 64) {
-    throw new CredentialUseError(400, "provider is required")
+  if (typeof value.provider !== "string" || value.provider.length === 0 || value.provider.length > limits.maxProvider) {
+    throw new CredentialUseError(...limits.errors.provider)
   }
   return value.provider
 }
 
 function methodOf(value: Record<string, unknown>): string {
-  const method = typeof value.method === "string" ? value.method.toUpperCase() : "GET"
-  if (!METHODS.has(method)) throw new CredentialUseError(405, "method is not allowed")
+  const method = typeof value.method === "string" ? value.method.toUpperCase() : limits.defaultMethod
+  if (!METHODS.has(method)) throw new CredentialUseError(...limits.errors.method)
   return method
 }
 
 function pathOf(value: Record<string, unknown>): string {
-  if (typeof value.path !== "string" || !value.path.startsWith("/") || value.path.length > PATH_LIMIT) {
-    throw new CredentialUseError(400, "path must be a relative path on the provider host")
+  if (typeof value.path !== "string" || !value.path.startsWith("/") || value.path.length > limits.maxPath) {
+    throw new CredentialUseError(...limits.errors.path)
   }
   return value.path
 }
 
 function headersOf(value: unknown): Record<string, string> | undefined {
   if (value === undefined) return undefined
-  if (!record(value)) throw new CredentialUseError(400, "headers must be an object")
+  if (!record(value)) throw new CredentialUseError(...limits.errors.headers)
   const safe: Record<string, string> = {}
-  for (const [name, header] of Object.entries(value).slice(0, HEADER_LIMIT)) {
+  for (const [name, header] of Object.entries(value).slice(0, limits.maxHeaders)) {
     const lower = name.toLowerCase()
-    if (!ALLOWED_HEADERS.has(lower) || typeof header !== "string" || header.length > 1_024) {
-      throw new CredentialUseError(400, "header is not allowed")
+    if (!policy.header(ALLOWED_HEADERS.has(lower), header)) {
+      throw new CredentialUseError(...limits.errors.header)
     }
     safe[lower] = header
   }
@@ -130,14 +128,14 @@ function headersOf(value: unknown): Record<string, string> | undefined {
 
 function bodyOf(value: unknown, method: string): string | undefined {
   if (value === undefined) return undefined
-  if (typeof value !== "string") throw new CredentialUseError(400, "body must be text")
-  if (new TextEncoder().encode(value).byteLength > REQUEST_LIMIT) throw new CredentialUseError(413, "body is too large")
-  if (method === "GET" || method === "HEAD") throw new CredentialUseError(400, "GET requests cannot carry a body")
+  if (typeof value !== "string") throw new CredentialUseError(...limits.errors.body)
+  const failure = policy.body(new TextEncoder().encode(value).byteLength, method)
+  if (failure) throw new CredentialUseError(...limits.errors[failure])
   return value
 }
 
 function inputOf(value: unknown): CredentialUseInput {
-  if (!record(value)) throw new CredentialUseError(400, "request must be an object")
+  if (!record(value)) throw new CredentialUseError(...limits.errors.request)
   const provider = providerOf(value)
   const method = methodOf(value)
   const path = pathOf(value)
@@ -155,26 +153,10 @@ function inputOf(value: unknown): CredentialUseInput {
 function target(descriptor: ProviderCredentialDescriptor, path: string): URL {
   const base = new URL(`https://${descriptor.verify.host}`)
   const url = new URL(path, base)
-  if (url.origin !== base.origin || url.username || url.password) {
-    throw new CredentialUseError(400, "path must stay on the provider host")
+  if (!policy.target(url, base)) {
+    throw new CredentialUseError(...limits.errors.origin)
   }
   return url
-}
-
-/** Glob match for a pathname, with `*` matching any run of characters. */
-function pathMatches(pattern: string, pathname: string): boolean {
-  const parts = pattern.split("*")
-  if (parts.length === 1) return pathname === pattern
-  const head = parts[0] ?? ""
-  if (!pathname.startsWith(head)) return false
-  let index = head.length
-  for (const part of parts.slice(1, -1)) {
-    const found = pathname.indexOf(part, index)
-    if (found < 0) return false
-    index = found + part.length
-  }
-  const tail = parts[parts.length - 1] ?? ""
-  return pathname.length >= index + tail.length && pathname.endsWith(tail)
 }
 
 function operationAllows(
@@ -183,8 +165,8 @@ function operationAllows(
   pathname: string,
 ): boolean {
   return operations.some((operation) =>
-    (operation.method === "*" || operation.method.toUpperCase() === method) &&
-    pathMatches(operation.path, pathname))
+    (operation.method === "*" || policy.method(operation.method.toUpperCase(), method)) &&
+    policy.path(operation.path, pathname))
 }
 
 function assertOperation(
@@ -194,15 +176,15 @@ function assertOperation(
   pathname: string,
 ): void {
   if (!operationAllows(deps.operations(descriptor.id), method, pathname)) {
-    throw new CredentialUseError(403, `operation ${method} ${pathname} is not allowed for this provider`)
+    throw new CredentialUseError(limits.denied, `operation ${method} ${pathname} is not allowed for this provider`)
   }
 }
 
 function supportedAuth(descriptor: ProviderCredentialDescriptor) {
   const auth = descriptor.auth
-  if (auth.type === "oauth2") throw new CredentialUseError(501, "OAuth2 credential use is not supported yet")
+  if (policy.auth(auth.type) === "oauth2") throw new CredentialUseError(...limits.errors.oauth)
   if (auth.type !== "bearer" && auth.type !== "header") {
-    throw new CredentialUseError(501, "credential type is not supported yet")
+    throw new CredentialUseError(...limits.errors.unsupported)
   }
   return auth
 }
@@ -214,13 +196,13 @@ async function authFor(
 ): Promise<{ name: string; value: string; secret: string }> {
   const secret = await deps.read(`provider:${descriptor.id}:${auth.field}`)
   if (secret === null || secret.length === 0) {
-    throw new CredentialUseError(409, "credential is not stored")
+    throw new CredentialUseError(...limits.errors.missing)
   }
   if (auth.type === "bearer") {
     return { name: "authorization", value: `Bearer ${secret}`, secret }
   }
   const separator = auth.header.indexOf(":")
-  if (separator <= 0) throw new CredentialUseError(500, "credential descriptor is malformed")
+  if (separator <= 0) throw new CredentialUseError(...limits.errors.malformed)
   const name = auth.header.slice(0, separator).trim()
   const prefix = auth.header.slice(separator + 1).trim()
   return { name: name.toLowerCase(), value: `${prefix} ${secret}`.trim(), secret }
@@ -238,16 +220,16 @@ async function boundedBytes(response: Response, limit: number): Promise<Uint8Arr
   if (!body) return new Uint8Array()
   const chunks: Uint8Array[] = []
   let total = 0
-  const timer = setTimeout(() => { void body.cancel().catch(() => undefined) }, 10_000)
+  const timer = setTimeout(() => { void body.cancel().catch(() => undefined) }, limits.readMs)
   try {
     for await (const chunk of body) {
       total += chunk.byteLength
-      if (total > limit) throw new CredentialUseError(502, "provider response was too large")
+      if (total > limit) throw new CredentialUseError(...limits.errors.response)
       chunks.push(chunk)
     }
   } catch (error) {
     if (error instanceof CredentialUseError) throw error
-    throw new CredentialUseError(502, "provider response timed out")
+    throw new CredentialUseError(...limits.errors.timeout)
   } finally {
     clearTimeout(timer)
   }
@@ -261,26 +243,26 @@ async function boundedBytes(response: Response, limit: number): Promise<Uint8Arr
 }
 
 async function responseOf(response: Response, secret: string): Promise<CredentialUseResult> {
-  if (response.status >= 300 && response.status < 400) throw new CredentialUseError(502, "provider redirect refused")
-  const bytes = await boundedBytes(response, RESPONSE_LIMIT)
+  if (policy.redirect(response)) throw new CredentialUseError(...limits.errors.redirect)
+  const bytes = await boundedBytes(response, limits.maxResponse)
   const body = new TextDecoder().decode(bytes)
   return {
     status: response.status,
-    contentType: response.headers.get("content-type") ?? "application/octet-stream",
+    contentType: response.headers.get("content-type") ?? limits.mime,
     body: createRedactor({ known: [secret] }).redact(body),
   }
 }
 
 /** The safe audit fields, extracted even when the request itself is invalid. */
 function auditFields(value: unknown): { provider: string; method: string; path: string } {
-  if (!record(value)) return { provider: "unknown", method: "GET", path: "[invalid]" }
+  if (!record(value)) return { provider: limits.unknown, method: limits.defaultMethod, path: limits.invalid }
   const provider = typeof value.provider === "string" && value.provider.length > 0
-    ? value.provider.slice(0, 64)
-    : "unknown"
-  const method = typeof value.method === "string" ? value.method.toUpperCase().slice(0, 16) : "GET"
+    ? value.provider.slice(0, limits.maxProvider)
+    : limits.unknown
+  const method = typeof value.method === "string" ? value.method.toUpperCase().slice(0, limits.maxMethod) : limits.defaultMethod
   const raw = typeof value.path === "string" ? value.path : ""
   const pathname = raw.split("?")[0]?.split("#")[0] ?? ""
-  const path = pathname.startsWith("/") ? pathname.slice(0, PATH_LIMIT) : "[invalid]"
+  const path = pathname.startsWith("/") ? pathname.slice(0, limits.maxPath) : limits.invalid
   return { provider, method, path }
 }
 
@@ -312,7 +294,7 @@ export async function useCredential(value: unknown, deps: CredentialBrokerDeps):
   } catch (error) {
     await emitAudit(deps, value, {
       started,
-      status: error instanceof CredentialUseError ? error.status : 502,
+      status: error instanceof CredentialUseError ? error.status : limits.failure,
       outcome: "error",
     })
     throw error
@@ -322,10 +304,10 @@ export async function useCredential(value: unknown, deps: CredentialBrokerDeps):
 async function performCredentialUse(value: unknown, deps: CredentialBrokerDeps): Promise<CredentialUseResult> {
   const input = inputOf(value)
   const descriptor = descriptorFor(deps.catalog, input.provider)
-  if (!descriptor) throw new CredentialUseError(404, "provider is not supported")
+  if (!descriptor) throw new CredentialUseError(...limits.errors.unknown)
   const url = target(descriptor, input.path)
   const style = supportedAuth(descriptor)
-  assertOperation(deps, descriptor, input.method ?? "GET", url.pathname)
+  assertOperation(deps, descriptor, input.method ?? limits.defaultMethod, url.pathname)
   const auth = await authFor(descriptor, style, deps)
   let response: Response
   try {
@@ -333,11 +315,11 @@ async function performCredentialUse(value: unknown, deps: CredentialBrokerDeps):
       method: input.method,
       headers: upstreamHeaders(input, auth),
       ...(input.body !== undefined ? { body: input.body } : {}),
-      redirect: "manual",
-      signal: AbortSignal.timeout(15_000),
+      redirect: limits.redirect,
+      signal: AbortSignal.timeout(limits.fetchMs),
     })
   } catch {
-    throw new CredentialUseError(502, "provider request failed")
+    throw new CredentialUseError(...limits.errors.fetch)
   }
   return responseOf(response, auth.secret)
 }
@@ -347,8 +329,8 @@ export async function credentialUseResponse(value: unknown, deps: CredentialBrok
   try {
     return Response.json(await useCredential(value, deps), { headers: { "cache-control": "no-store" } })
   } catch (error) {
-    const status = error instanceof CredentialUseError ? error.status : 502
-    const message = error instanceof CredentialUseError ? error.message : "credential use failed"
+    const status = error instanceof CredentialUseError ? error.status : limits.failure
+    const message = error instanceof CredentialUseError ? error.message : limits.failureMessage
     return Response.json({ error: message }, { status, headers: { "cache-control": "no-store" } })
   }
 }

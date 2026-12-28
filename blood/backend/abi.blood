@@ -1,0 +1,254 @@
+namespace aboiteau.backend
+
+/// Copy UTF-8 text into the caller's output buffer. Returns the byte count,
+/// or -1 when the buffer is too small.
+pub fn write_text(text: str, mut out: [u8]) -> i32 {
+    let n = text.len()
+    if n > out.len() { return -1 }
+    for i in 0..n { out[i] = text.byte(i) }
+    n.to_i32()
+}
+
+/// Decode an exported UTF-8 byte slice into text; None for malformed input.
+pub fn read_text(input: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(input)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Decode a JSON document; None when malformed.
+pub fn read_json(input: [u8]) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_bytes<std.json.Value>(input)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Length in UTF-16 code units, matching JavaScript's String.length.
+pub fn utf16_length(text: str) -> u64 {
+    chs.encoding.utf16_len(text)
+}
+
+/// Look up a field in a JSON object cursor; absent or malformed is None.
+/// Zero heap allocations.
+pub fn cursor_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    cursor.get_field(key) ?? .None
+}
+
+/// Decode a string field from a cursor, None when absent or not a string.
+pub fn cursor_string(cursor: std.json.Cursor, key: str) -> Option<str> {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    try { .Some(found.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Decode a boolean field from a cursor.
+pub fn cursor_bool(cursor: std.json.Cursor, key: str) -> Option<bool> {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    try { .Some(found.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Decode a numeric field from a cursor.
+pub fn cursor_number(cursor: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    try { .Some(found.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Decode a cursor as a number, with malformed or non-number values as None.
+pub fn cursor_as_number(cursor: std.json.Cursor) -> Option<f64> {
+    try { .Some(cursor.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// True when the string field `key` equals `expected`, without allocating for
+/// plain (unescaped) strings. Escaped strings fall back to full decoding.
+pub fn cursor_field_equals(cursor: std.json.Cursor, key: str, expected: str) -> bool {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let raw: [u8] = try { found.as_str_raw()? } catch { std.json.Bad { .. } => { return false } }
+    if raw.len() != expected.len() { return false }
+    for i in 0..raw.len() {
+        if raw[i] == '\\' {
+            return match cursor_string(cursor, key) {
+                .Some(text) => text == expected,
+                .None => false,
+            }
+        }
+        if raw[i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+/// Look up one key in a JSON object, cloning only that value out.
+pub fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Parse a decoded JSON number the way std.json.Value.as_f64 does.
+pub fn number_as_f64(number: std.json.Number) -> Option<f64> {
+    try { .Some(std.json.decode<f64>(number.text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// JavaScript truthiness of a decoded JSON value.
+pub fn json_truthy(candidate: std.json.Value) -> bool {
+    match candidate {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => match number_as_f64(value) {
+            .Some(parsed) => parsed != 0.0,
+            .None => true,
+        },
+        .Str { value } => value.len() > 0,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+/// Numeric value 0..=15 of an ASCII hex digit of either case, or -1.
+pub fn hex_value_any_case(c: u8) -> i64 {
+    let value: u8 = std.enc.HEX_VALUES[c.to_u64()]
+    if value == 255 { -1 } else { value.to_i64() }
+}
+
+/// Numeric value 0..=15 of a lowercase ASCII hex digit, or -1.
+pub fn hex_value_lower(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
+    else { -1 }
+}
+
+/// JavaScript truthiness of the JSON value at `cursor`, without allocating.
+pub fn cursor_truthy(cursor: std.json.Cursor) -> bool {
+    match cursor.kind() ?? .Null {
+        .Null => false,
+        .Bool => cursor.as_bool() ?? false,
+        .Number => match cursor_as_number(cursor) {
+            .Some(n) => n != 0.0,
+            .None => true,
+        },
+        .Str => {
+            let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return false } }
+            raw.len() > 2
+        },
+        .Array | .Object => true,
+    }
+}
+
+/// JavaScript \\s includes more than ASCII; this covers the code points RegExp treats as whitespace.
+pub fn is_js_whitespace(c: u32) -> bool {
+    chs.encoding.is_js_whitespace(c)
+}
+
+/// Collapse runs of JavaScript whitespace to one space and trim the ends.
+pub fn collapse_text(text: str) -> str {
+    let out: str = ""
+    let pending: bool = false
+    for c in text.chars() {
+        if is_js_whitespace(c) {
+            if out.len() > 0 { pending = true }
+            continue
+        }
+        if pending {
+            out.push(" ")
+            pending = false
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+/// Byte equality between a raw JSON key slice and text.
+pub fn bytes_equal_text(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// True when every key of the JSON object cursor is in the allowed list.
+pub fn cursor_only_fields(object: std.json.Cursor, allowed: [str]) -> bool {
+    let iter: std.json.Cursor = object
+    loop {
+        let field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let known: bool = for name in allowed {
+            if bytes_equal_text(field.key_raw, name) { break true }
+        } else { false }
+        if !known { return false }
+    }
+    true
+}
+
+/// Decode a JSON document that must be a string, else None.
+pub fn json_string_value(input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let kind: std.json.Kind = try { cursor.kind()? } catch { std.json.Bad { .. } => { return .None } }
+    if kind != .Str { return .None }
+    try { .Some(cursor.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Trim JavaScript whitespace from both ends of UTF-8 text.
+pub fn trim_js(text: str) -> str {
+    chs.encoding.trim_js(text)
+}
+
+/// Append UTF-8 bytes to an output buffer; -1 when too small.
+pub fn write_bytes(bytes: [u8], mut out: [u8]) -> i32 {
+    if bytes.len() > out.len() { return -1 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_i32()
+}
+
+/// Number of members in a JSON object cursor (0 for non-objects or malformed input).
+pub fn cursor_field_count(cursor: std.json.Cursor) -> u64 {
+    let iter: std.json.Cursor = cursor
+    let count: u64 = 0
+    loop {
+        let _field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        count += 1
+    }
+    count
+}
+
+/// Decode a cursor as a JSON safe integer (|n| <= 2^53 - 1).
+pub fn cursor_safe_integer(cursor: std.json.Cursor) -> Option<f64> {
+    if (cursor.kind() ?? .Null) != .Number { return .None }
+    let parsed: Option<f64> = try { .Some(cursor.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    let value = match parsed {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if std.f64.is_finite(value) && std.f64.floor(value) == value && std.f64.abs(value) <= 9_007_199_254_740_991.0 {
+        .Some(value)
+    } else {
+        .None
+    }
+}
+
+/// ASCII word character as JavaScript \b uses it.
+pub fn is_ascii_word_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Historical execution IDs allow dashes anywhere, without UUID grouping.
+pub fn lower_hex_or_dash_36(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..36u64 {
+        let c = text.byte(i)
+        if c != '-' && !std.enc.is_lower_hex_byte(c) { return false }
+    }
+    true
+}

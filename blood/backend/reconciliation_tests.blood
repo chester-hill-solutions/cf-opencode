@@ -1,0 +1,398 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/reconciliation.blood.
+
+priv fn rct_out(kind: str, input: str) -> str {
+    let out: [u8; 262144] = [0; 262144]
+    let n: i32 = if kind == "static" { reconciliation_static_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "live" { reconciliation_live_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "build" { reconciliation_build_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "authority" { reconciliation_authority_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "review" { reconciliation_review_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "observed" { reconciliation_observed_actual_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "draftBase" { reconciliation_draft_base_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "draftBody" { reconciliation_draft_body_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyEntry" { reconciliation_apply_entry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "existing" { reconciliation_apply_existing_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retirement" { reconciliation_retirement_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "ack" { reconciliation_apply_ack_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "clearPlan" { reconciliation_clear_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "clearReply" { reconciliation_clear_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sameReview" {
+        let flag = reconciliation_same_review_abi(std.bytes.of_str(input))
+        if flag < 0 { return "REFUSED:${flag}" }
+        if flag == 1 { return "true" }
+        return "false"
+    }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn rct_sha(ch: str) -> str {
+    let out = ""
+    for _ in 0..64 { out.push(ch) }
+    out
+}
+
+priv fn rct_state() -> str {
+    r#"{"sessionID":"s1","phase":"running","budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true}}"#
+}
+
+priv fn rct_ledger() -> str {
+    "{\"conversationID\":\"c1\",\"rows\":[],\"legacyRows\":[],\"holds\":[{\"conversationID\":\"c1\",\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"kind\":\"reservation\",\"costUSD\":0.1}],\"blockers\":[],\"snapshotID\":\"${rct_sha("a")}\"}"
+}
+
+priv fn rct_central() -> str {
+    "{\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"originDate\":\"2026-12-24\",\"snapshotID\":\"${rct_sha("b")}\",\"blockers\":[],\"hold\":{\"conversationID\":\"c1\",\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"costUSD\":0.1},\"projectedDayBasis\":{\"basis\":\"historical_origin_date_attribution\",\"date\":\"2026-12-24\",\"actualUSD\":0,\"reservedUSD\":0.1,\"attributedUSD\":0.1},\"observedActualBlockers\":[],\"currentBudgetBasis\":{\"date\":\"2026-12-24\",\"actualUSD\":0,\"reservedUSD\":0.1,\"budgetUSD\":5,\"admittedUSD\":0.1,\"remainingUSD\":4.9,\"blockers\":[]}}"
+}
+
+priv fn rct_authority_input() -> str {
+    "{\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservation\":{\"reservationID\":\"r1\",\"date\":\"2026-12-24\"},\"kind\":\"observed_actual\",\"state\":${rct_state()},\"ledger\":${rct_ledger()},\"central\":${rct_central()}}"
+}
+
+priv fn rct_review_input(state: str, ledger: str, central: str) -> str {
+    "{\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservation\":{\"reservationID\":\"r1\",\"date\":\"2026-12-24\"},\"originalLedgerSnapshotID\":\"${rct_sha("a")}\",\"originalCentralSnapshotID\":\"${rct_sha("b")}\",\"reviewState\":${state},\"reviewLedger\":${ledger},\"reviewCentral\":${central}}"
+}
+
+priv fn rct_observed_input(kind: str, state: str, messages: str) -> str {
+    "{\"kind\":\"${kind}\",\"sessionID\":\"s1\",\"reservationDate\":\"1970-01-01\",\"state\":${state},\"messages\":${messages}}"
+}
+
+priv fn rct_observed_state() -> str {
+    r#"{"turnBaseline":"b0","runStartedAt":1000000}"#
+}
+
+priv fn rct_observed_messages() -> str {
+    r#"[{"id":"b0","type":"assistant","time":{"created":800,"completed":900}},{"id":"u1","type":"user","time":{"created":2000}},{"id":"a1","type":"assistant","time":{"created":3000,"completed":4000},"cost":0.0017703,"tokens":{"input":5885,"output":4}}]"#
+}
+
+priv fn rct_proof() -> str {
+    "{\"sessionID\":\"s1\",\"runtimeGeneration\":\"gen-1\",\"contextDigest\":\"${rct_sha("c")}\",\"waited\":true,\"inboxEmpty\":true,\"permissionsEmpty\":true,\"formsEmpty\":true}"
+}
+
+priv fn rct_observed_plan(usage_date: str, cost: str, input: str, output: str, assistant: bool) -> str {
+    let assistant_flag = if assistant { "true" } else { "false" }
+    let assistant_value = if assistant { "\"a1\"" } else { "null" }
+    let source = if assistant { "settled_current_turn_assistant" } else { "first_turn_context_and_timing" }
+    let limit = if assistant { "false" } else { "true" }
+    "{\"ok\":true,\"kind\":\"${if assistant { "observed_actual" } else { "acknowledged_unknown" }}\",\"usageDatePresent\":${assistant_flag},\"usageDate\":${if assistant { "\"${usage_date}\"" } else { "null" }},\"actualCostUSD\":${if assistant { cost } else { "null" }},\"input\":${if assistant { input } else { "null" }},\"output\":${if assistant { output } else { "null" }},\"assistantMessageIDPresent\":${assistant_flag},\"assistantMessageID\":${assistant_value},\"evidenceReference\":\"opencode://session/s1/${if assistant { "assistant/a1?source=settled-current-turn" } else { "quiescent-context" }}\",\"evidenceSource\":\"${source}\",\"attributionLimit\":${limit}}"
+}
+
+priv fn rct_draft_input(kind: str, observed: str) -> str {
+    "{\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"originDate\":\"2026-12-24\",\"kind\":\"${kind}\",\"observed\":${observed},\"evidenceProof\":${rct_proof()},\"evidenceDigest\":\"${rct_sha("d")}\",\"centralSnapshotID\":\"${rct_sha("b")}\",\"localSnapshotID\":\"${rct_sha("e")}\",\"centralHoldUSD\":0.1,\"projectedDayBasis\":{\"basis\":\"historical_origin_date_attribution\",\"date\":\"2026-12-24\",\"actualUSD\":0,\"reservedUSD\":0.1,\"attributedUSD\":0.1},\"currentBudgetBasis\":{\"date\":\"2026-12-24\",\"actualUSD\":0,\"reservedUSD\":0.1,\"budgetUSD\":5,\"admittedUSD\":0.1,\"remainingUSD\":4.9,\"blockers\":[]}}"
+}
+
+priv fn rct_proposal_json() -> str {
+    "{\"receiptID\":\"operator-1\",\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"originDate\":\"2026-12-24\",\"usageDate\":\"2026-12-24\",\"expectedLedgerSnapshotID\":\"${rct_sha("b")}\",\"expectedLocalSnapshotID\":\"${rct_sha("e")}\",\"quiescence\":${rct_proof()},\"quiescenceDigest\":\"${rct_sha("d")}\",\"kind\":\"observed_actual\",\"actualCostUSD\":0.0017703,\"input\":5885,\"output\":4,\"assistantMessageID\":\"a1\",\"evidenceReference\":\"opencode://session/s1/assistant/a1?source=settled-current-turn\",\"evidenceSHA256\":\"${rct_sha("c")}\",\"operator\":\"op\",\"approvalReference\":\"ap\",\"acceptUnknownRisk\":null}"
+}
+
+priv fn rct_digest() -> str {
+    rct_sha("f")
+}
+
+test "reconciliation malformed inputs are refused" {
+    assert rct_out("static", "{") == "REFUSED:-2"
+    assert rct_out("static", "[]") == "REFUSED:-2"
+    assert rct_out("static", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("static", r#"{"kind":"unknown"}"#) == "REFUSED:-2"
+    assert rct_out("live", "[]") == "REFUSED:-2"
+    assert rct_out("live", r#"{"live":[]}"#) == "REFUSED:-2"
+    assert rct_out("build", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("build", r#"{"state":null}"#) == "REFUSED:-2"
+    assert rct_out("authority", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("authority", r#"{"conversationID":"c1"}"#) == "REFUSED:-2"
+    assert rct_out("review", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("observed", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("draftBase", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("draftBody", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("draftBody", r#"{"kind":"k","receiptID":"r","draftBaseJson":"{}","tailJson":"[]"}"#) == "REFUSED:-2"
+    assert rct_out("applyEntry", "[]") == "REFUSED:-2"
+    assert rct_out("existing", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("retirement", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("ack", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("clearPlan", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("clearReply", r#"{}"#) == "REFUSED:-2"
+    assert rct_out("sameReview", r#"{}"#) == "REFUSED:-2"
+}
+
+test "reconciliation static response table" {
+    assert rct_out("static", r#"{"kind":"live_operation"}"#) == r#"{"status":409,"body":{"error":"conversation has a live local operation"}}"#
+    assert rct_out("static", r#"{"kind":"digest_mismatch"}"#) == r#"{"status":400,"body":{"error":"quiescence proof digest does not match"}}"#
+    assert rct_out("static", r#"{"kind":"authority_unavailable"}"#) == r#"{"status":503,"body":{"error":"reconciliation authority is unavailable"}}"#
+    assert rct_out("static", r#"{"kind":"preview_failed"}"#) == r#"{"status":503,"body":{"error":"reconciliation preview could not be verified","retryable":true}}"#
+    assert rct_out("static", r#"{"kind":"quiescence_unverified"}"#) == r#"{"status":409,"body":{"error":"native session quiescence could not be proved","blockers":["quiescence_unverified"]}}"#
+    assert rct_out("static", r#"{"kind":"apply_failed"}"#) == r#"{"status":503,"body":{"error":"operator reconciliation could not be completed","retryable":true}}"#
+    assert rct_out("static", r#"{"kind":"conflicting_receipt"}"#) == r#"{"status":409,"body":{"error":"a conflicting reconciliation receipt already exists"}}"#
+    assert rct_out("static", r#"{"kind":"retirement_unconfirmed"}"#) == r#"{"status":503,"body":{"error":"central receipt retirement is not confirmed"}}"#
+    assert rct_out("static", r#"{"kind":"preview_changed"}"#) == r#"{"status":409,"body":{"error":"proposal no longer matches the reviewed preview"}}"#
+    assert rct_out("static", r#"{"kind":"ack_unreadable"}"#) == r#"{"status":502,"body":{"error":"central reconciliation acknowledgement is unreadable"}}"#
+    assert rct_out("static", r#"{"kind":"ack_mismatch"}"#) == r#"{"status":502,"body":{"error":"central reconciliation receipt did not match the reviewed owner"}}"#
+    assert rct_out("static", r#"{"kind":"local_owner_changed"}"#) == r#"{"status":409,"body":{"error":"central receipt exists, but the local reservation owner has changed"}}"#
+    assert rct_out("static", r#"{"kind":"local_work_changed"}"#) == r#"{"status":409,"body":{"error":"central receipt exists, but the local owner or work changed"}}"#
+    assert rct_out("static", r#"{"kind":"snapshot_changed"}"#) == r#"{"status":409,"body":{"error":"reconciliation evidence changed while quiescence was checked","blockers":["snapshot_changed"]}}"#
+}
+
+test "reconciliation live and build gates preserve failure ordering" {
+    assert rct_out("live", r#"{"live":{"admitting":false,"pumping":false},"recoveryActive":false}"#) == r#"{"ok":true}"#
+    assert rct_out("live", r#"{"live":{"admitting":true,"pumping":false},"recoveryActive":false}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"conversation has a live local operation"}}"#
+    assert rct_out("live", r#"{"live":{"admitting":false,"pumping":true},"recoveryActive":false}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"conversation has a live local operation"}}"#
+    assert rct_out("live", r#"{"live":{"admitting":false,"pumping":false},"recoveryActive":true}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"conversation has a live local operation"}}"#
+    assert rct_out("build", "{\"state\":${rct_state()},\"live\":{\"admitting\":false,\"pumping\":false},\"recoveryActive\":true}") ==
+        "{\"ok\":true,\"reservation\":{\"reservationID\":\"r1\",\"date\":\"2026-12-24\"},\"sessionID\":\"s1\"}"
+    assert rct_out("build", "{\"state\":${rct_state()},\"live\":{\"admitting\":true,\"pumping\":true},\"recoveryActive\":false}") ==
+        r#"{"ok":false,"status":409,"body":{"error":"conversation has live or queued work"}}"#
+    assert rct_out("build", r#"{"state":{"sessionID":"s1","phase":"running","queue":[{"id":"q"}],"budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true}},"live":{"admitting":false,"pumping":false},"recoveryActive":true}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"conversation has live or queued work"}}"#
+    assert rct_out("build", r#"{"state":{"sessionID":"s1","budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":false}},"live":{"admitting":false,"pumping":false},"recoveryActive":true}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"a dispatched dated reservation and current session are required"}}"#
+    assert rct_out("build", r#"{"state":{"sessionID":"s1","budgetReservation":{"reservationID":"r1","date":"2026-02-30","dispatched":true}},"live":{"admitting":false,"pumping":false},"recoveryActive":true}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"a dispatched dated reservation and current session are required"}}"#
+    assert rct_out("build", r#"{"state":{"sessionID":"","budgetReservation":{"reservationID":"r1","date":"2024-02-29","dispatched":true}},"live":{"admitting":false,"pumping":false},"recoveryActive":true}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"a dispatched dated reservation and current session are required"}}"#
+    assert rct_out("build", r#"{"state":{"sessionID":"s1","budgetReservation":{"reservationID":"r1","date":"2024-02-29","dispatched":true}},"live":{"admitting":false,"pumping":false},"recoveryActive":true}"#) ==
+        r#"{"ok":true,"reservation":{"reservationID":"r1","date":"2024-02-29"},"sessionID":"s1"}"#
+    assert rct_out("build", r#"{"state":{},"live":{},"recoveryActive":false}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"conversation has live or queued work"}}"#
+}
+
+test "reconciliation authority gate validates ledger, snapshot, basis and ownership" {
+    let ledger = rct_ledger()
+    let central = rct_central()
+    let state = rct_state()
+    let valid = rct_authority_input()
+    assert rct_out("authority", valid) == "{\"ok\":true,\"snapshotID\":\"${rct_sha("b")}\",\"holdUSD\":0.1,\"projectedDayBasis\":{\"basis\":\"historical_origin_date_attribution\",\"date\":\"2026-12-24\",\"actualUSD\":0,\"reservedUSD\":0.1,\"attributedUSD\":0.1},\"currentBudgetBasis\":{\"date\":\"2026-12-24\",\"actualUSD\":0,\"reservedUSD\":0.1,\"budgetUSD\":5,\"admittedUSD\":0.1,\"remainingUSD\":4.9,\"blockers\":[]}}"
+    let blocked = r#"{"ok":false,"status":409,"body":{"error":"central hold ownership or accounting history is ambiguous","blockers":["central_authority_blocked"]}}"#
+    let ledger_bad = ledger.replace(r#""conversationID":"c1""#, r#""conversationID":"c2""#)
+    assert rct_out("authority", valid.replace(ledger, ledger_bad)) == blocked
+    let ledger_blocker = ledger.replace(r#""blockers":[]"#, r#""blockers":["x"]"#)
+    assert rct_out("authority", valid.replace(ledger, ledger_blocker)) == blocked
+    let ledger_legacy = ledger.replace(r#""legacyRows":[]"#, r#""legacyRows":[{}]"#)
+    assert rct_out("authority", valid.replace(ledger, ledger_legacy)) == blocked
+    let ledger_receipt = ledger.replace(r#","snapshotID":"#, r#","receipt":{},"snapshotID":"#)
+    assert rct_out("authority", valid.replace(ledger, ledger_receipt)) == blocked
+    let ledger_retire = ledger.replace(r#","snapshotID":"#, r#","retirement":{},"snapshotID":"#)
+    assert rct_out("authority", valid.replace(ledger, ledger_retire)) == blocked
+    let ledger_other_hold = ledger.replace(r#""reservationID":"r1","date":"2026-12-24","kind":"reservation""#, r#""reservationID":"r2","date":"2026-12-24","kind":"reservation""#)
+    assert rct_out("authority", valid.replace(ledger, ledger_other_hold)) == blocked
+    let ledger_two_holds = ledger.replace(r#""holds":["#, r#""holds":[{"conversationID":"c1","reservationID":"r1","date":"2026-12-24","kind":"reservation"},"#)
+    assert rct_out("authority", valid.replace(ledger, ledger_two_holds)) == blocked
+    let ledger_kind = ledger.replace(r#""kind":"reservation""#, r#""kind":"legacy-reservation""#)
+    assert rct_out("authority", valid.replace(ledger, ledger_kind)) == blocked
+
+    let snapshot_invalid = r#"{"ok":false,"status":409,"body":{"error":"central reconciliation snapshot is blocked","blockers":["central_snapshot_invalid"]}}"#
+    assert rct_out("authority", valid.replace(central, central.replace(r#""sessionID":"s1""#, r#""sessionID":"s2""#))) == snapshot_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(rct_sha("b"), rct_sha("B")))) == snapshot_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(r#""blockers":[]"#, r#""blockers":["x"]"#))) == snapshot_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(r#""hold":{"conversationID":"c1","reservationID":"r1","date":"2026-12-24","costUSD":0.1}"#, r#""hold":5"#))) == snapshot_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(r#""costUSD":0.1"#, r#""costUSD":-1"#))) == snapshot_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(r#""observedActualBlockers":[]"#, r#""observedActualBlockers":{}"#))) == snapshot_invalid
+
+    let basis_invalid = r#"{"ok":false,"status":409,"body":{"error":"central projected accounting basis is malformed","blockers":["central_basis_invalid"]}}"#
+    assert rct_out("authority", valid.replace(central, central.replace(r#""basis":"historical_origin_date_attribution""#, r#""basis":"current_day""#))) == basis_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(r#""date":"2026-12-24","actualUSD":0,"reservedUSD":0.1,"attributedUSD":0.1"#, r#""date":"2026-12-24","actualUSD":0,"reservedUSD":0.1,"attributedUSD":-0.1"#))) == basis_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(r#""observedActualBlockers":[]"#, r#""observedActualBlockers":["ok",5]"#))) == basis_invalid
+
+    let current_invalid = r#"{"ok":false,"status":409,"body":{"error":"current budget basis is malformed","blockers":["current_budget_basis_invalid"]}}"#
+    assert rct_out("authority", valid.replace(central, central.replace(r#""remainingUSD":4.9"#, r#""remainingUSD":"4.9""#))) == current_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(r#""remainingUSD":4.9,"blockers":[]"#, r#""blockers":[]"#))) == current_invalid
+    assert rct_out("authority", valid.replace(central, central.replace(r#""budgetUSD":5,"#, r#""budgetUSD":5,"blockers":["x"],"#))) == current_invalid
+
+    let observed_blockers = central.replace(r#""observedActualBlockers":[]"#, r#""observedActualBlockers":["uncorrelated_legacy_usage:2026-12-24","x"]"#)
+    assert rct_out("authority", valid.replace(central, observed_blockers)) ==
+        r#"{"ok":false,"status":409,"body":{"error":"existing usage has ambiguous session ownership","blockers":["uncorrelated_legacy_usage:2026-12-24","x"]}}"#
+    let existing = central.replace(r#","observedActualBlockers""#, r#","existingReceipt":{},"observedActualBlockers""#)
+    assert rct_out("authority", valid.replace(central, existing)) ==
+        r#"{"ok":false,"status":409,"body":{"error":"this reservation already has a reconciliation receipt"}}"#
+    let unsafe_state = r#"{"sessionID":"","phase":"running","budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true}}"#
+    assert rct_out("authority", valid.replace(state, unsafe_state)) ==
+        r#"{"ok":false,"status":409,"body":{"error":"local reservation ownership is not safe to reconcile","blockers":["dispatched_session_missing"]}}"#
+}
+
+test "reconciliation review gate detects snapshot changes and ownership changes" {
+    let state = rct_state()
+    let ledger = rct_ledger()
+    let central = rct_central()
+    let valid = rct_review_input(state, ledger, central)
+    let expected = "{\"ok\":true,\"authority\":{\"conversationID\":\"c1\",\"snapshotID\":\"${rct_sha("a")}\",\"holds\":[{\"conversationID\":\"c1\",\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"kind\":\"reservation\",\"costUSD\":0.1}],\"legacyRows\":[]}}"
+    assert rct_out("review", valid) == expected
+    let changed = r#"{"ok":false,"status":409,"body":{"error":"reconciliation evidence changed while quiescence was checked","blockers":["snapshot_changed"]}}"#
+    assert rct_out("review", rct_review_input(state, ledger, "null")) == changed
+    assert rct_out("review", rct_review_input(state, "null", central)) == changed
+    assert rct_out("review", rct_review_input(state.replace(r#""s1""#, r#""s2""#), ledger, central)) == changed
+    assert rct_out("review", rct_review_input(state.replace(r#""phase":"running""#, r#""phase":"running","queue":[{}]"#), ledger, central)) == changed
+    assert rct_out("review", rct_review_input(state.replace(r#""dispatched":true"#, r#""dispatched":false"#), ledger, central)) == changed
+    assert rct_out("review", rct_review_input(state, ledger.replace(rct_sha("a"), rct_sha("z")), central)) == changed
+    assert rct_out("review", rct_review_input(state, ledger, central.replace(rct_sha("b"), rct_sha("z")))) == changed
+    let ownership = r#"{"ok":false,"status":409,"body":{"error":"local reservation ownership changed during quiescence","blockers":["central_ownership_mismatch"]}}"#
+    assert rct_out("review", rct_review_input(state, ledger.replace(r#""reservationID":"r1","date":"2026-12-24","kind":"reservation""#, r#""reservationID":"r2","date":"2026-12-24","kind":"reservation""#), central)) == ownership
+}
+
+test "reconciliation observed actual selection and blocker ordering" {
+    let unknown = rct_out("observed", rct_observed_input("acknowledged_unknown", "{}", "null"))
+    assert unknown == r#"{"ok":true,"kind":"acknowledged_unknown","usageDatePresent":false,"usageDate":null,"actualCostUSD":null,"input":null,"output":null,"assistantMessageIDPresent":false,"assistantMessageID":null,"evidenceReference":"opencode://session/s1/quiescent-context","evidenceSource":"quiescent_session_context","attributionLimit":false}"#
+    let settled = rct_out("observed", rct_observed_input("observed_actual", rct_observed_state(), rct_observed_messages()))
+    assert settled == r#"{"ok":true,"kind":"observed_actual","usageDatePresent":true,"usageDate":"1970-01-01","actualCostUSD":0.0017703,"input":5885,"output":4,"assistantMessageIDPresent":true,"assistantMessageID":"a1","evidenceReference":"opencode://session/s1/assistant/a1?source=settled-current-turn","evidenceSource":"settled_current_turn_assistant","attributionLimit":false}"#
+    let missing = r#"{"ok":false,"status":409,"body":{"error":"a settled current-turn assistant with exact usage is unavailable","blockers":["settled_assistant_usage_missing"]}}"#
+    assert rct_out("observed", rct_observed_input("observed_actual", rct_observed_state(), "[]")) == missing
+    assert rct_out("observed", rct_observed_input("observed_actual", r#"{"turnBaseline":"nope","runStartedAt":1000000}"#, rct_observed_messages())) == missing
+    assert rct_out("observed", rct_observed_input("observed_actual", r#"{"turnBaseline":null,"runStartedAt":1000000}"#, rct_observed_messages())) == missing
+    assert rct_out("observed", rct_observed_input("observed_actual", r#"{"runStartedAt":0}"#, rct_observed_messages())) == missing
+    assert rct_out("observed", rct_observed_input("observed_actual", rct_observed_state(), r#"[{"id":"b0","type":"assistant"},{"id":"u1","type":"user"},{"id":"a1","type":"assistant","time":{"created":3000}}]"#)) == missing
+    let first_turn = rct_out("observed", rct_observed_input("observed_actual", r#"{"runStartedAt":1000000}"#, r#"[{"id":"u1","type":"user","time":{"created":2000}},{"id":"a1","type":"assistant","time":{"created":3000,"completed":4000},"cost":0,"tokens":{"input":0,"output":0}}]"#))
+    assert first_turn == r#"{"ok":true,"kind":"observed_actual","usageDatePresent":true,"usageDate":"1970-01-01","actualCostUSD":0,"input":0,"output":0,"assistantMessageIDPresent":true,"assistantMessageID":"a1","evidenceReference":"opencode://session/s1/assistant/a1?source=first-turn-context-and-timing","evidenceSource":"first_turn_context_and_timing","attributionLimit":true}"#
+    assert rct_out("observed", rct_observed_input("observed_actual", rct_observed_state(), r#"[{"id":"b0","type":"assistant","time":{"created":700,"completed":800}},{"id":"u1","type":"user","time":{"created":2000}},{"id":"a1","type":"assistant","time":{"created":3000,"completed":130000000},"cost":0.0017703,"tokens":{"input":5885,"output":4}}]"#)) ==
+        r#"{"ok":false,"status":409,"body":{"error":"cross-midnight observed usage requires a separate reviewed projection","blockers":["usage_date_differs_from_reservation_date"]}}"#
+    let incomplete = r#"{"ok":false,"status":409,"body":{"error":"terminal assistant usage fields are incomplete","blockers":["current_turn_contains_unpriced_or_auxiliary_entries","current_turn_user_boundary_ambiguous","current_turn_assistant_steps_ambiguous","current_turn_user_time_unverified","assistant_creation_time_unverified","assistant_id_missing","completed_time_missing_or_unordered","assistant_cost_missing","input_tokens_missing","output_tokens_missing"]}}"#
+    assert rct_out("observed", rct_observed_input("observed_actual", rct_observed_state(), r#"[{"id":"b0","type":"assistant","time":{"created":700,"completed":800}},{"id":"u1","type":"user","time":{"created":500}},{"id":"u2","type":"user","time":{"created":600}},{"id":"a1","type":"assistant","time":{"created":400,"completed":900}},{"id":"a2","type":"assistant","time":{"created":450,"completed":950}},{"type":"compaction"}]"#)) == incomplete
+    let ordered = r#"{"ok":false,"status":409,"body":{"error":"terminal assistant usage fields are incomplete","blockers":["current_turn_contains_unpriced_or_auxiliary_entries","current_turn_user_boundary_ambiguous","current_turn_assistant_steps_ambiguous","current_turn_user_time_unverified","assistant_creation_time_unverified","assistant_id_missing","completed_time_missing_or_unordered","assistant_cost_missing","input_tokens_missing","output_tokens_missing"]}}"#
+    assert rct_out("observed", rct_observed_input("observed_actual", rct_observed_state(), r#"[{"id":"b0","type":"assistant","time":{"created":700,"completed":800}},{"id":"u1","type":"user","time":{"created":500}},{"id":"u2","type":"user","time":{"created":600}},{"id":"a1","type":"assistant","time":{"created":400,"completed":900}},{"id":"a2","type":"assistant","time":{"created":450,"completed":950}},{"type":"compaction"}]"#)) == ordered
+    let timing = r#"{"ok":false,"status":409,"body":{"error":"terminal assistant usage fields are incomplete","blockers":["assistant_creation_time_unverified"]}}"#
+    assert rct_out("observed", rct_observed_input("observed_actual", rct_observed_state(), r#"[{"id":"b0","type":"assistant","time":{"created":700,"completed":800}},{"id":"u1","type":"user","time":{"created":2000}},{"id":"a1","type":"assistant","time":{"created":1500,"completed":2500},"cost":0,"tokens":{"input":0,"output":0}}]"#)) == timing
+    let fields_missing = r#"{"ok":false,"status":409,"body":{"error":"terminal assistant usage fields are incomplete","blockers":["assistant_id_missing","assistant_cost_missing","input_tokens_missing","output_tokens_missing"]}}"#
+    assert rct_out("observed", rct_observed_input("observed_actual", rct_observed_state(), r#"[{"id":"b0","type":"assistant","time":{"created":700,"completed":800}},{"id":"u1","type":"user","time":{"created":2000}},{"type":"assistant","time":{"created":3000,"completed":4000},"cost":-1,"tokens":{"input":"x","output":null}}]"#)) == fields_missing
+}
+
+test "reconciliation draft base and body preserve exact field order and accounting" {
+    let observed = rct_observed_plan("2026-12-24", "0.0017703", "5885", "4", true)
+    let draft_out = rct_out("draftBase", rct_draft_input("observed_actual", observed))
+    let expected_draft = "{\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"originDate\":\"2026-12-24\",\"usageDate\":\"2026-12-24\",\"expectedLedgerSnapshotID\":\"${rct_sha("b")}\",\"expectedLocalSnapshotID\":\"${rct_sha("e")}\",\"quiescence\":${rct_proof()},\"quiescenceDigest\":\"${rct_sha("d")}\",\"kind\":\"observed_actual\",\"actualCostUSD\":0.0017703,\"input\":5885,\"output\":4,\"assistantMessageID\":\"a1\",\"evidenceReference\":\"opencode://session/s1/assistant/a1?source=settled-current-turn\",\"evidenceSHA256\":\"${rct_sha("c")}\"}"
+    let evidence = r#"{"source":"settled_current_turn_assistant","assistantMessageID":"a1","usageDate":"2026-12-24"}"#
+    let accounting = "{\"originDate\":\"2026-12-24\",\"usageDate\":\"2026-12-24\",\"reservationUSD\":0.1,\"historicalOriginDateAttribution\":{\"date\":\"2026-12-24\",\"beforeUSD\":0.1,\"afterUSD\":0.0017703},\"currentBudget\":{\"date\":\"2026-12-24\",\"reportedSpendBeforeUSD\":0,\"reportedSpendAfterUSD\":0.0017703,\"reservedBeforeUSD\":0.1,\"reservedAfterUSD\":0,\"admittedBeforeUSD\":0.1,\"admittedAfterUSD\":0.0017703,\"budgetUSD\":5,\"remainingBeforeUSD\":4.9,\"remainingAfterUSD\":4.9982297},\"uncertainty\":\"Measured from the settled assistant usage fields; provider billing may differ.\",\"summary\":\"Measured actual: $0.0017703; 5885 input / 4 output tokens.\"}"
+    let expected_tail = "{\"evidence\":${evidence},\"accounting\":${accounting},\"localSnapshotID\":\"${rct_sha("e")}\",\"centralSnapshotID\":\"${rct_sha("b")}\"}"
+    assert draft_out == "{\"draftBaseJson\":${std.json.encode<str>(expected_draft)},\"tailJson\":${std.json.encode<str>(expected_tail)}}"
+    let body = rct_out("draftBody", "{\"kind\":\"observed_actual\",\"receiptID\":\"operator-1\",\"draftBaseJson\":${std.json.encode<str>(expected_draft)},\"tailJson\":${std.json.encode<str>(expected_tail)}}")
+    assert body == "{\"ok\":true,\"canApply\":true,\"kind\":\"observed_actual\",\"proposal\":{\"receiptID\":\"operator-1\",${expected_draft[1..expected_draft.len()]},${expected_tail[1..expected_tail.len()]}"
+
+    let unknown = rct_out("draftBase", rct_draft_input("acknowledged_unknown", rct_observed_plan("", "", "", "", false)))
+    let expected_unknown_draft = "{\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"originDate\":\"2026-12-24\",\"usageDate\":null,\"expectedLedgerSnapshotID\":\"${rct_sha("b")}\",\"expectedLocalSnapshotID\":\"${rct_sha("e")}\",\"quiescence\":${rct_proof()},\"quiescenceDigest\":\"${rct_sha("d")}\",\"kind\":\"acknowledged_unknown\",\"actualCostUSD\":null,\"input\":null,\"output\":null,\"evidenceReference\":\"opencode://session/s1/quiescent-context\",\"evidenceSHA256\":\"${rct_sha("c")}\"}"
+    let expected_unknown_evidence = r#"{"source":"quiescent_session_context","usageDate":null}"#
+    let expected_unknown_accounting = r#"{"originDate":"2026-12-24","usageDate":null,"reservationUSD":0.1,"historicalOriginDateAttribution":{"date":"2026-12-24","beforeUSD":0.1,"afterUSD":0},"currentBudget":{"date":"2026-12-24","reportedSpendBeforeUSD":0,"reportedSpendAfterUSD":0,"reservedBeforeUSD":0.1,"reservedAfterUSD":0,"admittedBeforeUSD":0.1,"admittedAfterUSD":0,"budgetUSD":5,"remainingBeforeUSD":4.9,"remainingAfterUSD":5},"uncertainty":"Reported spend and available headroom exclude any possible historical charge represented by this unknown amount.","summary":"Actual amount: unknown (null, not $0). Releasing the $0.1000 reservation does not establish that no historical charge occurred."}"#
+    let expected_unknown_tail = "{\"evidence\":${expected_unknown_evidence},\"accounting\":${expected_unknown_accounting},\"localSnapshotID\":\"${rct_sha("e")}\",\"centralSnapshotID\":\"${rct_sha("b")}\"}"
+    assert unknown == "{\"draftBaseJson\":${std.json.encode<str>(expected_unknown_draft)},\"tailJson\":${std.json.encode<str>(expected_unknown_tail)}}"
+}
+
+test "reconciliation draft base keeps past-day usage out of current actual spend" {
+    let observed = rct_observed_plan("2026-12-23", "0.05", "10", "2", true)
+    let input = rct_draft_input("observed_actual", observed).replace("1970-01-01", "2026-12-23")
+    let draft = rct_out("draftBase", input)
+    assert draft.contains(r#"\"reportedSpendBeforeUSD\":0,\"reportedSpendAfterUSD\":0,\"reservedBeforeUSD\":0.1,\"reservedAfterUSD\":0,\"admittedBeforeUSD\":0.1,\"admittedAfterUSD\":0,\"budgetUSD\":5,\"remainingBeforeUSD\":4.9,\"remainingAfterUSD\":5"#)
+    assert draft.contains(r#"\"historicalOriginDateAttribution\":{\"date\":\"2026-12-24\",\"beforeUSD\":0.1,\"afterUSD\":0.05}"#)
+}
+
+test "reconciliation same review compares exact fields and nulls" {
+    let observed = rct_observed_plan("2026-12-24", "0.0017703", "5885", "4", true)
+    let draft_out = rct_out("draftBase", rct_draft_input("observed_actual", observed))
+    let draft_json = observed // placeholder overwritten below
+    let _ = draft_json
+    let draft_base = draft_out.replace("{\"draftBaseJson\":", "").split("\",\"tailJson\"")[0]
+    // Unescape the JSON string via the canonical test input directly instead.
+    let simple_base = "{\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"originDate\":\"2026-12-24\",\"usageDate\":\"2026-12-24\",\"expectedLedgerSnapshotID\":\"${rct_sha("b")}\",\"expectedLocalSnapshotID\":\"${rct_sha("e")}\",\"quiescence\":${rct_proof()},\"quiescenceDigest\":\"${rct_sha("d")}\",\"kind\":\"observed_actual\",\"actualCostUSD\":0.0017703,\"input\":5885,\"output\":4,\"assistantMessageID\":\"a1\",\"evidenceReference\":\"opencode://session/s1/assistant/a1?source=settled-current-turn\",\"evidenceSHA256\":\"${rct_sha("c")}\"}"
+    let _ = draft_base
+    let proposal = rct_proposal_json()
+    assert rct_out("sameReview", "{\"draftBaseJson\":${std.json.encode<str>(simple_base)},\"receiptID\":\"operator-1\",\"proposal\":${proposal}}") == "true"
+    assert rct_out("sameReview", "{\"draftBaseJson\":${std.json.encode<str>(simple_base)},\"receiptID\":\"operator-2\",\"proposal\":${proposal}}") == "false"
+    assert rct_out("sameReview", "{\"draftBaseJson\":${std.json.encode<str>(simple_base)},\"receiptID\":\"operator-1\",\"proposal\":${proposal.replace("0.0017703","0.0017704")}}") == "false"
+    // Reordered outer proposal keys still match.
+    let reordered = "{\"acceptUnknownRisk\":null,\"approvalReference\":\"ap\",\"operator\":\"op\",\"evidenceSHA256\":\"${rct_sha("c")}\",\"evidenceReference\":\"opencode://session/s1/assistant/a1?source=settled-current-turn\",\"assistantMessageID\":\"a1\",\"output\":4,\"input\":5885,\"actualCostUSD\":0.0017703,\"kind\":\"observed_actual\",\"quiescenceDigest\":\"${rct_sha("d")}\",\"quiescence\":${rct_proof()},\"expectedLocalSnapshotID\":\"${rct_sha("e")}\",\"expectedLedgerSnapshotID\":\"${rct_sha("b")}\",\"usageDate\":\"2026-12-24\",\"originDate\":\"2026-12-24\",\"reservationID\":\"r1\",\"sessionID\":\"s1\",\"conversationID\":\"c1\",\"receiptID\":\"operator-1\"}"
+    assert rct_out("sameReview", "{\"draftBaseJson\":${std.json.encode<str>(simple_base)},\"receiptID\":\"operator-1\",\"proposal\":${reordered}}") == "true"
+    // Nested proof key order is part of JSON.stringify equality.
+    let proof_reordered = r#"{"runtimeGeneration":"gen-1","sessionID":"s1","contextDigest":"__C__","waited":true,"inboxEmpty":true,"permissionsEmpty":true,"formsEmpty":true}"#.replace("__C__", rct_sha("c"))
+    assert rct_out("sameReview", "{\"draftBaseJson\":${std.json.encode<str>(simple_base)},\"receiptID\":\"operator-1\",\"proposal\":${proposal.replace(rct_proof(), proof_reordered)}}") == "false"
+}
+
+test "reconciliation apply entry, existing receipt and retirement gates" {
+    assert rct_out("applyEntry", r#"{"conversationID":"c1","proposalConversationID":"c1"}"#) == r#"{"ok":true}"#
+    assert rct_out("applyEntry", r#"{"conversationID":"c1","proposalConversationID":"c2"}"#) ==
+        r#"{"ok":false,"status":409,"body":{"error":"conversation owner does not match this route"}}"#
+    let proposal = rct_proposal_json()
+    let central = rct_central()
+    let digest = rct_digest()
+    assert rct_out("existing", "{\"proposal\":${proposal},\"central\":${central},\"digest\":\"${digest}\"}") == r#"{"action":"none"}"#
+    let central_null = central.replace(r#","observedActualBlockers""#, r#","existingReceipt":null,"observedActualBlockers""#)
+    assert rct_out("existing", "{\"proposal\":${proposal},\"central\":${central_null},\"digest\":\"${digest}\"}") == r#"{"action":"none"}"#
+    let central_array = central.replace(r#","observedActualBlockers""#, r#","existingReceipt":[],"observedActualBlockers""#)
+    assert rct_out("existing", "{\"proposal\":${proposal},\"central\":${central_array},\"digest\":\"${digest}\"}") == r#"{"action":"none"}"#
+    let receipt = "{\"requestDigest\":\"${digest}\",\"receiptID\":\"operator-1\",\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"kind\":\"observed_actual\",\"createdAt\":123}"
+    let central_existing = central.replace(r#","observedActualBlockers""#, ",\"existingReceipt\":${receipt},\"observedActualBlockers\"")
+    assert rct_out("existing", "{\"proposal\":${proposal},\"central\":${central_existing},\"digest\":\"${digest}\"}") ==
+        "{\"action\":\"existing\",\"receipt\":${receipt}}"
+    let conflict = r#"{"action":"conflict"}"#
+    assert rct_out("existing", "{\"proposal\":${proposal},\"central\":${central_existing},\"digest\":\"${rct_sha("z")}\"}") == conflict
+    assert rct_out("existing", "{\"proposal\":${proposal.replace("operator-1","operator-2")},\"central\":${central_existing},\"digest\":\"${digest}\"}") == conflict
+    assert rct_out("existing", "{\"proposal\":${proposal.replace(r#""sessionID":"s1""#,r#""sessionID":"s2""#)},\"central\":${central_existing},\"digest\":\"${digest}\"}") == conflict
+
+    let retirement = "{\"conversationID\":\"c1\",\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"reason\":\"released\",\"released\":true,\"operatorReceiptID\":\"operator-1\",\"retiredAt\":99}"
+    let ledger = "{\"conversationID\":\"c1\",\"retirement\":${retirement}}"
+    assert rct_out("retirement", "{\"proposal\":${proposal},\"ledger\":${ledger}}") == "{\"ok\":true,\"retirement\":${retirement}}"
+    assert rct_out("retirement", "{\"proposal\":${proposal},\"ledger\":null}") == r#"{"ok":false}"#
+    assert rct_out("retirement", "{\"proposal\":${proposal},\"ledger\":{}}") == r#"{"ok":false}"#
+    assert rct_out("retirement", "{\"proposal\":${proposal},\"ledger\":{\"retirement\":${retirement.replace(r#""reason":"released""#,r#""reason":"cancelled_before_dispatch""#)}}}") == r#"{"ok":false}"#
+    assert rct_out("retirement", "{\"proposal\":${proposal},\"ledger\":{\"retirement\":${retirement.replace(r#""released":true"#,r#""released":false"#)}}}") == r#"{"ok":false}"#
+    assert rct_out("retirement", "{\"proposal\":${proposal},\"ledger\":{\"retirement\":${retirement.replace(r#""operatorReceiptID":"operator-1""#,r#""operatorReceiptID":"other""#)}}}") == r#"{"ok":false}"#
+}
+
+test "reconciliation acknowledgement plan validates HTTP and exact owner" {
+    let proposal = rct_proposal_json()
+    let digest = rct_digest()
+    let base = "{\"proposal\":${proposal},\"digest\":\"${digest}\",\"httpStatus\":409,"
+    assert rct_out("ack", "${base}\"httpOk\":false,\"result\":{\"z\":1,\"error\":\"busy\"}}") ==
+        r#"{"action":"response","status":409,"body":{"z":1,"error":"busy"}}"#
+    assert rct_out("ack", "${base}\"httpOk\":false,\"result\":null}") ==
+        r#"{"action":"response","status":409,"body":{"error":"central reconciliation rejected"}}"#
+    assert rct_out("ack", "${base}\"httpOk\":false,\"result\":[1]}") ==
+        r#"{"action":"response","status":409,"body":{"error":"central reconciliation rejected"}}"#
+    let ok_base = "{\"proposal\":${proposal},\"digest\":\"${digest}\",\"httpOk\":true,\"httpStatus\":200,"
+    let unreadable = r#"{"action":"response","status":502,"body":{"error":"central reconciliation acknowledgement is unreadable"}}"#
+    assert rct_out("ack", "${ok_base}\"result\":null}") == unreadable
+    assert rct_out("ack", "${ok_base}\"result\":{\"ok\":false}}") == unreadable
+    assert rct_out("ack", "${ok_base}\"result\":{\"ok\":true,\"receipt\":{}}}") == unreadable
+    let receipt = "{\"requestDigest\":\"${digest}\",\"receiptID\":\"operator-1\",\"conversationID\":\"c1\",\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"kind\":\"observed_actual\",\"createdAt\":123}"
+    let retirement = "{\"conversationID\":\"c1\",\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"reason\":\"released\",\"released\":true,\"operatorReceiptID\":\"operator-1\",\"retiredAt\":99}"
+    let result = "{\"ok\":true,\"replayed\":false,\"receipt\":${receipt},\"retirement\":${retirement}}"
+    assert rct_out("ack", "${ok_base}\"result\":${result}}") == "{\"action\":\"clear\",\"replayed\":false,\"receipt\":${receipt},\"retirement\":${retirement}}"
+    let replay = result.replace(r#""replayed":false"#, r#""replayed":true"#)
+    assert rct_out("ack", "${ok_base}\"result\":${replay}}") == "{\"action\":\"clear\",\"replayed\":true,\"receipt\":${receipt},\"retirement\":${retirement}}"
+    let mismatch = r#"{"action":"response","status":502,"body":{"error":"central reconciliation receipt did not match the reviewed owner"}}"#
+    assert rct_out("ack", "${ok_base}\"result\":${result.replace("\"requestDigest\":\"${digest}\"","\"requestDigest\":\"${rct_sha("z")}\"")}}") == mismatch
+    assert rct_out("ack", "${ok_base}\"result\":${result.replace(r#""operatorReceiptID":"operator-1""#,r#""operatorReceiptID":"other""#)}}") == mismatch
+    assert rct_out("ack", "${ok_base}\"result\":${result.replace(r#""released":true"#,r#""released":false"#)}}") == mismatch
+    assert rct_out("ack", "${ok_base}\"result\":${result.replace(r#""createdAt":123"#,r#""createdAt":0"#)}}") == mismatch
+    assert rct_out("ack", "${ok_base}\"result\":${result.replace(r#""createdAt":123"#,r#""createdAt":"123""#)}}") == mismatch
+}
+
+test "reconciliation clear plan and reply preserve replay and marker shape" {
+    let proposal = rct_proposal_json()
+    let receipt = "{\"receiptID\":\"operator-1\",\"reservationID\":\"r1\",\"kind\":\"observed_actual\",\"createdAt\":123,\"usageDate\":\"2026-12-24\",\"actualCostUSD\":0.0017703,\"extra\":\"ignored\"}"
+    let retirement = "{\"conversationID\":\"c1\",\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"reason\":\"released\",\"released\":true,\"operatorReceiptID\":\"operator-1\",\"retiredAt\":99}"
+    let marker = "{\"receiptID\":\"operator-1\",\"reservationID\":\"r1\",\"kind\":\"observed_actual\",\"createdAt\":123,\"usageDate\":\"2026-12-24\",\"actualCostUSD\":0.0017703}"
+    let base = "{\"proposal\":${proposal},\"receipt\":${receipt},\"retirement\":${retirement},\"replayed\":false,\"state\":"
+    let cleared_response = "{\"action\":\"response\",\"status\":200,\"body\":{\"ok\":true,\"replayed\":true,\"localCleared\":false,\"receipt\":${marker},\"retirement\":${retirement}}}"
+    let state_replay = r#"{"sessionID":"s1","operatorReconciliation":{"receiptID":"operator-1"}}"#
+    assert rct_out("clearPlan", "${base}${state_replay}}") == cleared_response
+    let state_mismatch = r#"{"sessionID":"s2","operatorReconciliation":{"receiptID":"operator-1"}}"#
+    assert rct_out("clearPlan", "${base}${state_mismatch}}") ==
+        r#"{"action":"response","status":409,"body":{"error":"central receipt exists, but the local reservation owner has changed"}}"#
+    let state_cleared = r#"{"sessionID":"s1","operatorReconciliation":{"receiptID":"other"}}"#
+    assert rct_out("clearPlan", "${base}${state_cleared}}") ==
+        r#"{"action":"response","status":409,"body":{"error":"central receipt exists, but the local reservation owner has changed"}}"#
+    let state_owned = r#"{"sessionID":"s1","budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true}}"#
+    let plan = "{\"action\":\"clear\",\"replayed\":false,\"plan\":{\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"marker\":${marker}}}"
+    assert rct_out("clearPlan", "${base}${state_owned}}") == plan
+    let replayed_owned = r#"{"sessionID":"s1","budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true}}"#
+    assert rct_out("clearPlan", "{\"proposal\":${proposal},\"receipt\":${receipt},\"retirement\":${retirement},\"replayed\":true,\"state\":${replayed_owned}}") ==
+        "{\"action\":\"clear\",\"replayed\":true,\"plan\":{\"sessionID\":\"s1\",\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"marker\":${marker}}}"
+    let reply_base = "{\"receipt\":${receipt},\"retirement\":${retirement},\"replayed\":false,"
+    assert rct_out("clearReply", "${reply_base}\"cleared\":false}") ==
+        r#"{"status":409,"body":{"error":"central receipt exists, but the local owner or work changed"}}"#
+    assert rct_out("clearReply", "${reply_base}\"cleared\":true}") ==
+        "{\"status\":200,\"body\":{\"ok\":true,\"replayed\":false,\"localCleared\":true,\"receipt\":${marker},\"retirement\":${retirement}}}"
+    assert rct_out("clearReply", "{\"receipt\":${receipt},\"retirement\":${retirement},\"replayed\":true,\"cleared\":true}") ==
+        "{\"status\":200,\"body\":{\"ok\":true,\"replayed\":true,\"localCleared\":true,\"receipt\":${marker},\"retirement\":${retirement}}}"
+    let optional_receipt = r#"{"receiptID":"r","reservationID":"q","kind":"acknowledged_unknown","createdAt":5,"usageDate":null,"actualCostUSD":null}"#
+    assert rct_out("clearReply", "{\"receipt\":${optional_receipt},\"retirement\":${retirement},\"replayed\":false,\"cleared\":true}") ==
+        "{\"status\":200,\"body\":{\"ok\":true,\"replayed\":false,\"localCleared\":true,\"receipt\":${optional_receipt},\"retirement\":${retirement}}}"
+}

@@ -17,3 +17,5 @@ export function mutateConversation<Jobs, T>(
 ): Promise<T> {
   return host.storage.transaction(storage => run({ storage, store: new ConversationStore(storage), jobs: host.jobs(storage) }))
 }
+
+export { errorMessage } from "./error-message"

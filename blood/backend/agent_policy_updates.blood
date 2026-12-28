@@ -1,0 +1,485 @@
+namespace aboiteau.backend
+
+pub fn parse_owner_policy(value: std.json.Value, bounds: Option<PolicyBoundsInput>) -> OwnerPolicyResult {
+    let limits = match bounds {
+        .Some(v) => v,
+        .None => { return ap_policy_invalid(POLICY_COMPLETE_ERROR, "", false) }
+    }
+    if !ap_value_record(value, OWNER_POLICY_KEYS) {
+        return ap_policy_invalid(POLICY_COMPLETE_ERROR, "", false)
+    }
+    let budget_candidate = ap_number_of(ap_value_property(value, "dailyBudgetUSD") ?? .Null)
+    if !ap_valid_budget(budget_candidate, limits.dailyBudgetUSD) {
+        return ap_policy_invalid(policy_budget_error(limits.dailyBudgetUSD), "dailyBudgetUSD", true)
+    }
+    let budget = match budget_candidate { .Some(v) => v, .None => 0.0 }
+
+    let count_candidate = ap_number_of(ap_value_property(value, "maxContainers") ?? .Null)
+    if !ap_valid_count(count_candidate, limits.maxContainers) {
+        return ap_policy_invalid(policy_count_error(limits.maxContainers), "maxContainers", true)
+    }
+    let count = match count_candidate { .Some(v) => v, .None => 0.0 }
+
+    let rules = ap_parse_rules(ap_value_property(value, "permissions") ?? .Null, limits)
+    if !rules.ok {
+        return ap_policy_invalid(rules.error, rules.field, rules.has_field)
+    }
+    OwnerPolicyResult {
+        ok: true,
+        error: "",
+        field: "",
+        has_field: false,
+        dailyBudgetUSD: budget,
+        maxContainers: count,
+        permissions: rules.lists,
+    }
+}
+
+pub fn encode_owner_policy_result(result: OwnerPolicyResult) -> str {
+    if !result.ok {
+        if result.has_field {
+            return "{\"ok\":false,\"error\":${std.json.encode<str>(result.error)},\"field\":${std.json.encode<str>(result.field)}}"
+        }
+        return "{\"ok\":false,\"error\":${std.json.encode<str>(result.error)}}"
+    }
+    let permissions = "{\"allow\":${ap_encode_string_list(result.permissions.allow)},\"ask\":${ap_encode_string_list(result.permissions.ask)},\"deny\":${ap_encode_string_list(result.permissions.deny)}}"
+    "{\"ok\":true,\"error\":\"\",\"value\":{\"dailyBudgetUSD\":${js_number_to_string(result.dailyBudgetUSD)},\"maxContainers\":${js_number_to_string(result.maxContainers)},\"permissions\":${permissions}}}"
+}
+
+// --- withOperatorBounds ------------------------------------------------------
+
+priv fn ap_is_number_value(value: std.json.Value) -> bool {
+    match value {
+        .Number { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn ap_string_list_property(value: std.json.Value, key: str) -> Vec<str> {
+    if !value.is_object() { return [] }
+    let found = ap_value_property(value, key) ?? .Null
+    match found {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value: text } => out.push(text.clone()),
+                    _ => {}
+                }
+            }
+            out
+        },
+        _ => []
+    }
+}
+
+priv fn ap_json_items_to_strings(items: buf<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        match items[i] {
+            .Str { value } => out.push(value.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn ap_constrain_permissions(base: std.json.Value, locks: std.json.Value) -> std.json.Value {
+    let owner_allow = ap_string_list_property(base, "allow")
+    let owner_ask = ap_string_list_property(base, "ask")
+    let owner_deny = ap_string_list_property(base, "deny")
+    let locks_allow_value = ap_value_property(locks, "allow") ?? .Null
+    let locked_allow: Option<Vec<str>> = match locks_allow_value {
+        .List { items } => .Some(ap_json_items_to_strings(items)),
+        _ => .None,
+    }
+    let locks_ask = ap_string_list_property(locks, "ask")
+    let locks_deny = ap_string_list_property(locks, "deny")
+
+    let filtered_allow: Vec<str> = []
+    match locked_allow {
+        .Some(locked) => {
+            for i in 0..owner_allow.len() {
+                if locked.contains(owner_allow[i].clone()) {
+                    filtered_allow.push(owner_allow[i].clone())
+                }
+            }
+        },
+        .None => {
+            for i in 0..owner_allow.len() {
+                filtered_allow.push(owner_allow[i].clone())
+            }
+        }
+    }
+    let effective_ask = ap_merge_lists(owner_ask, locks_ask)
+    let effective_deny = ap_merge_lists(owner_deny, locks_deny)
+
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("allow")
+    values.push(ap_strings_value(filtered_allow))
+    keys.push("ask")
+    values.push(ap_strings_value(effective_ask))
+    keys.push("deny")
+    values.push(ap_strings_value(effective_deny))
+    .Object { keys, values }
+}
+
+priv fn ap_js_truthy_option(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn ap_js_number_of_option(value: Option<std.json.Value>) -> f64 {
+    match value {
+        .Some(v) => match v {
+            .Null => 0.0,
+            .Bool { value: flag } => if flag { 1.0 } else { 0.0 },
+            .Number { value: number } => number_as_f64(number) ?? std.f64.NAN,
+            .Str { value: text } => js_number(text),
+            .List { items } => if items.len() == 0 { 0.0 }
+                else if items.len() == 1 { ap_js_number_of_option(.Some(items[0].clone())) }
+                else { std.f64.NAN },
+            .Object { .. } => std.f64.NAN,
+        },
+        .None => std.f64.NAN,
+    }
+}
+
+/// Math.min over JSON values, encoded as a JSON number (or null for NaN).
+priv fn ap_js_min(left: Option<std.json.Value>, right: Option<std.json.Value>) -> std.json.Value {
+    let a = ap_js_number_of_option(left)
+    let b = ap_js_number_of_option(right)
+    if std.f64.is_nan(a) || std.f64.is_nan(b) { return .Null }
+    let result = if a < b { a } else { b }
+    ap_number_value(result)
+}
+
+/// lowerBudget(owner, cap) = owner && cap ? Math.min(owner, cap) : owner || cap
+priv fn ap_lower_budget(owner: Option<std.json.Value>, cap: Option<std.json.Value>) -> Option<std.json.Value> {
+    let owner_truthy = ap_js_truthy_option(owner)
+    let cap_truthy = ap_js_truthy_option(cap)
+    if owner_truthy && cap_truthy {
+        return .Some(ap_js_min(owner, cap))
+    }
+    if owner_truthy { return owner.clone() }
+    cap.clone()
+}
+
+priv fn ap_coalesce_value(left: Option<std.json.Value>, right: Option<std.json.Value>) -> Option<std.json.Value> {
+    match left {
+        .Some(v) => match v.clone() {
+            .Null => right,
+            _ => .Some(v.clone()),
+        },
+        .None => right,
+    }
+}
+
+priv fn ap_property_of(value: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match value {
+        .Some(v) => ap_value_property(v, key),
+        .None => .None,
+    }
+}
+
+priv fn ap_update_policy_bounds(next: std.json.Value, previous: std.json.Value, body: std.json.Value) -> Option<std.json.Value> {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !ap_spread_value(mut keys, mut values, previous) { return .None }
+
+    let previous_permissions = ap_value_property(previous, "permissions") ?? .Null
+    let perm_keys: buf<str> = std.buf.new<str>()
+    let perm_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !ap_spread_value(mut perm_keys, mut perm_values, previous_permissions) { return .None }
+
+    let body_permissions = ap_value_property(body, "permissions") ?? .Null
+    match body_permissions {
+        .Object { keys: body_keys, .. } => {
+            let next_permissions = ap_value_property(next, "permissions") ?? .Null
+            for field in OWNER_POLICY_FIELDS {
+                if ap_keys_has(body_keys, field) {
+                    match ap_value_property(next_permissions, field) {
+                        .Some(v) => ap_set_field(mut perm_keys, mut perm_values, field, v),
+                        .None => ap_remove_field(mut perm_keys, mut perm_values, field),
+                    }
+                }
+            }
+        },
+        _ => {}
+    }
+    let permissions = std.json.Value.Object { keys: perm_keys, values: perm_values }
+    ap_set_field(mut keys, mut values, "permissions", permissions)
+
+    match ap_value_property(body, "dailyBudgetUSD") {
+        .Some(v) => if ap_is_number_value(v) {
+            match ap_value_property(next, "dailyBudgetUSD") {
+                .Some(next_value) => ap_set_field(mut keys, mut values, "dailyBudgetUSD", next_value),
+                .None => ap_remove_field(mut keys, mut values, "dailyBudgetUSD"),
+            }
+        },
+        .None => {}
+    }
+    match ap_value_property(body, "maxContainers") {
+        .Some(v) => if ap_is_number_value(v) {
+            match ap_value_property(next, "maxContainers") {
+                .Some(next_value) => ap_set_field(mut keys, mut values, "maxContainers", next_value),
+                .None => ap_remove_field(mut keys, mut values, "maxContainers"),
+            }
+        },
+        .None => {}
+    }
+    .Some(.Object { keys, values })
+}
+
+/// A change to the operator ceiling must never raise a tighter owner limit.
+/// Returns the resulting settings JSON; None only for an unrepresentable spread.
+pub fn with_operator_bounds(next: std.json.Value, current: std.json.Value, body: std.json.Value) -> Option<str> {
+    if !next.is_object() || !current.is_object() || !body.is_object() { return .None }
+    let previous = ap_value_property(current, "policyBounds") ?? .Null
+    if !json_truthy(previous) {
+        return .Some(ap_encode_js_json(next))
+    }
+    let policy_bounds = match ap_update_policy_bounds(next, previous, body) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let owner_policy = ap_value_property(current, "ownerPolicy")
+    let owner_budget = ap_property_of(owner_policy, "dailyBudgetUSD")
+    let next_budget = ap_value_property(next, "dailyBudgetUSD")
+    let budget_base = ap_coalesce_value(owner_budget, next_budget)
+    let bounds_budget = ap_value_property(policy_bounds, "dailyBudgetUSD")
+    let effective_budget = ap_lower_budget(budget_base, bounds_budget)
+
+    let owner_max = ap_property_of(owner_policy, "maxContainers")
+    let next_max = ap_value_property(next, "maxContainers")
+    let max_base = ap_coalesce_value(owner_max, next_max)
+    let bounds_max = ap_value_property(policy_bounds, "maxContainers")
+    let effective_max = ap_js_min(max_base, bounds_max)
+
+    let owner_permissions = ap_property_of(owner_policy, "permissions")
+    let next_permissions = ap_value_property(next, "permissions")
+    let permissions_base = ap_coalesce_value(owner_permissions, next_permissions) ?? .Null
+    let bounds_permissions = ap_value_property(policy_bounds, "permissions") ?? .Null
+    let effective_permissions = ap_constrain_permissions(permissions_base, bounds_permissions)
+
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !ap_spread_value(mut out_keys, mut out_values, next) { return .None }
+    ap_set_field(mut out_keys, mut out_values, "policyBounds", policy_bounds)
+    match owner_policy {
+        .Some(v) => ap_set_field(mut out_keys, mut out_values, "ownerPolicy", v),
+        .None => ap_remove_field(mut out_keys, mut out_values, "ownerPolicy"),
+    }
+    match ap_value_property(current, "internet") {
+        .Some(v) => ap_set_field(mut out_keys, mut out_values, "internet", v),
+        .None => ap_remove_field(mut out_keys, mut out_values, "internet"),
+    }
+    match ap_value_property(current, "internetBounds") {
+        .Some(v) => ap_set_field(mut out_keys, mut out_values, "internetBounds", v),
+        .None => ap_remove_field(mut out_keys, mut out_values, "internetBounds"),
+    }
+    match effective_budget {
+        .Some(v) => ap_set_field(mut out_keys, mut out_values, "dailyBudgetUSD", v),
+        .None => ap_remove_field(mut out_keys, mut out_values, "dailyBudgetUSD"),
+    }
+    ap_set_field(mut out_keys, mut out_values, "maxContainers", effective_max)
+    ap_set_field(mut out_keys, mut out_values, "permissions", effective_permissions)
+    .Some(ap_encode_js_object(out_keys, out_values))
+}
+
+// --- changedPolicy ------------------------------------------------------------
+
+priv fn ap_strict_equal(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => right.is_none(),
+        .Some(a) => match right {
+            .None => false,
+            .Some(b) => match a {
+                .Null => match b { .Null => true, _ => false },
+                .Bool { value: av } => match b { .Bool { value: bv } => av == bv, _ => false },
+                .Str { value: av } => match b { .Str { value: bv } => av == bv, _ => false },
+                .Number { value: an } => match b {
+                    .Number { value: bn } => match number_as_f64(an) {
+                        .Some(x) => match number_as_f64(bn) {
+                            .Some(y) => x == y,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                .List { .. } => false,
+                .Object { .. } => false,
+            },
+        },
+    }
+}
+
+priv fn ap_stringify_option(value: Option<std.json.Value>) -> Option<str> {
+    match value {
+        .Some(v) => .Some(ap_encode_js_json(v)),
+        .None => .None,
+    }
+}
+
+priv fn ap_optional_str_equal(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => right.is_none(),
+    }
+}
+
+pub fn changed_policy(next: std.json.Value, current: std.json.Value) -> str {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+
+    let next_budget = ap_value_property(next, "dailyBudgetUSD")
+    let current_budget = ap_value_property(current, "dailyBudgetUSD")
+    if !ap_strict_equal(current_budget, next_budget) {
+        match next_budget {
+            .Some(v) => ap_set_field(mut keys, mut values, "dailyBudgetUSD", v),
+            .None => {}
+        }
+    }
+
+    let next_max = ap_value_property(next, "maxContainers")
+    let current_max = ap_value_property(current, "maxContainers")
+    if !ap_strict_equal(current_max, next_max) {
+        match next_max {
+            .Some(v) => ap_set_field(mut keys, mut values, "maxContainers", v),
+            .None => {}
+        }
+    }
+
+    let next_permissions = ap_value_property(next, "permissions")
+    let current_permissions = ap_value_property(current, "permissions")
+    if !ap_optional_str_equal(ap_stringify_option(current_permissions), ap_stringify_option(next_permissions)) {
+        match next_permissions {
+            .Some(v) => ap_set_field(mut keys, mut values, "permissions", v),
+            .None => {}
+        }
+    }
+    ap_encode_js_object(keys, values)
+}
+
+// --- ABI exports --------------------------------------------------------------
+
+/// Internal shape check for the JSON object envelopes.
+priv fn ap_envelope_ok(input: [u8], document: std.json.Value, allowed: [str]) -> bool {
+    if !document.is_object() { return false }
+    let cursor = std.json.Cursor.new(input)
+    cursor_only_fields(cursor, allowed)
+}
+
+/// JSON {settings, stored} -> HarnessSettings JSON.
+/// -2: malformed UTF-8/JSON or invalid envelope shape.
+/// -1: output buffer too small.
+pub fn with_agent_bounds_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !ap_envelope_ok(input, document, WITH_AGENT_BOUNDS_INPUT_FIELDS) { return -2 }
+    let settings = match ap_value_property(document, "settings") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if !settings.is_object() { return -2 }
+    let stored = match ap_value_property(document, "stored") {
+        .Some(.Bool { value }) => value,
+        _ => { return -2 }
+    }
+    let text = match with_agent_bounds(settings, stored) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(text, mut out)
+}
+
+@export("with_agent_bounds")
+pub fn wasm_with_agent_bounds(input: [u8], mut out: [u8]) -> i32 {
+    with_agent_bounds_abi(input, mut out)
+}
+
+/// JSON {next, current, body} -> HarnessSettings JSON.
+/// -2: malformed UTF-8/JSON or invalid envelope shape.
+/// -1: output buffer too small.
+pub fn with_operator_bounds_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !ap_envelope_ok(input, document, WITH_OPERATOR_BOUNDS_INPUT_FIELDS) { return -2 }
+    let next = match ap_value_property(document, "next") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let current = match ap_value_property(document, "current") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let body = match ap_value_property(document, "body") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if !next.is_object() || !current.is_object() || !body.is_object() { return -2 }
+    let text = match with_operator_bounds(next, current, body) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(text, mut out)
+}
+
+@export("with_operator_bounds")
+pub fn wasm_with_operator_bounds(input: [u8], mut out: [u8]) -> i32 {
+    with_operator_bounds_abi(input, mut out)
+}
+
+/// JSON {value, bounds?} -> {ok, error, value|field} JSON.
+/// -2: malformed UTF-8/JSON, invalid envelope shape, or invalid bounds shape.
+/// -1: output buffer too small.
+pub fn parse_owner_policy_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !ap_envelope_ok(input, document, PARSE_OWNER_POLICY_INPUT_FIELDS) { return -2 }
+    let value = ap_value_property(document, "value") ?? .Null
+    let bounds: Option<PolicyBoundsInput> = match ap_value_property(document, "bounds") {
+        .Some(v) => match v {
+            .Null => .None,
+            _ => match parse_policy_bounds(v) {
+                .Some(parsed) => .Some(parsed),
+                .None => { return -2 }
+            }
+        },
+        .None => .None
+    }
+    let result = parse_owner_policy(value, bounds)
+    write_text(encode_owner_policy_result(result), mut out)
+}
+
+@export("parse_owner_policy")
+pub fn wasm_parse_owner_policy(input: [u8], mut out: [u8]) -> i32 {
+    parse_owner_policy_abi(input, mut out)
+}
+
+/// JSON {next, current} -> Partial<AgentPolicy> JSON.
+/// -2: malformed UTF-8/JSON or invalid envelope shape.
+/// -1: output buffer too small.
+pub fn changed_policy_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !ap_envelope_ok(input, document, CHANGED_POLICY_INPUT_FIELDS) { return -2 }
+    let next = match ap_value_property(document, "next") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let current = match ap_value_property(document, "current") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if !next.is_object() || !current.is_object() { return -2 }
+    write_text(changed_policy(next, current), mut out)
+}
+
+@export("changed_policy")
+pub fn wasm_changed_policy(input: [u8], mut out: [u8]) -> i32 {
+    changed_policy_abi(input, mut out)
+}

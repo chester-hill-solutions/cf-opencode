@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { handleGithubCallback, handleOnboarding } from "../src/index"
+import type { Env } from "../src/env"
 import { ACCOUNT_STATE_KEY } from "../src/conversation"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
@@ -137,5 +139,57 @@ describe("onboarding proxy compression headers", () => {
     const failed = await disconnectedStub.fetch(new Request("https://conversation/provider-status"))
     expect(failed.status).toBe(503)
     expect(await failed.json()).toMatchObject({ error: "provider status unavailable", retryable: true })
+  })
+})
+
+describe("Worker onboarding effect order", () => {
+  function recorder(calls: string[], valid = true) {
+    const SETTINGS = { getByName: () => ({
+      async fetch(input: string, init: RequestInit) {
+        calls.push(new URL(input).pathname + ":" + init.body)
+        return Response.json({ valid })
+      },
+    }) }
+    return { SETTINGS, GITHUB_CLIENT_ID: "client", GITHUB_CLIENT_SECRET: "secret" } as unknown as Env
+  }
+
+  it("reads the suffix again after a failed start method and deletes both keys in order", async () => {
+    const calls: string[] = []
+    const parts = ["api", "onboarding", "github"]
+    let reads = 0
+    Object.defineProperty(parts, "3", { get: () => ++reads === 1 ? "start" : "disconnect" })
+    const url = new URL(BASE)
+    const result = await handleOnboarding(new Request(url, { method: "POST" }), recorder(calls), url, parts)
+    expect(await result.text()).toBe('{"ok":true}')
+    expect(calls).toEqual([
+      '/secrets/delete:{"key":"github.token"}',
+      '/secrets/delete:{"key":"github.login"}',
+      "/onboarding:{}",
+    ])
+  })
+
+  it("consumes state before exchange and saves the token despite a broken profile", async () => {
+    const calls: string[] = []
+    const url = new URL(`${BASE}/callback?code=test&state=nonce`)
+    vi.stubGlobal("fetch", async (input: string) => {
+      calls.push(new URL(input).pathname)
+      return input.endsWith("/user") ? new Response("bad json") : Response.json({ access_token: "synthetic" })
+    })
+    try {
+      const invalid = await handleGithubCallback(new Request(url), recorder(calls, false), url)
+      expect(invalid.headers.get("location")).toBe(`${BASE}/onboarding/?step=github&status=invalid_state`)
+      const response = await handleGithubCallback(new Request(url), recorder(calls), url)
+      expect(response.headers.get("location")).toBe(`${BASE}/onboarding/?step=github&status=connected`)
+      expect(calls).toEqual([
+        '/oauth-state/consume:{"state":"nonce"}',
+        '/oauth-state/consume:{"state":"nonce"}',
+        "/login/oauth/access_token",
+        "/user",
+        '/secrets/put:{"key":"github.token","value":"synthetic"}',
+        expect.stringMatching(/^\/onboarding:\{"githubConnectedAt":\d+\}$/),
+      ])
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

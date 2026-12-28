@@ -1,0 +1,83 @@
+namespace aboiteau.backend
+
+priv fn branch_status_origin_abi_code(bytes: [u8]) -> i32 {
+    let out: [u8; 256] = [0; 256]
+    branch_status_origin_abi(bytes, mut out)
+}
+
+priv fn branch_status_origin_export(text: str) -> str {
+    let out: [u8; 256] = [0; 256]
+    let n = branch_status_origin_abi(std.bytes.of_str(text), mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "branch_status origin accepts canonical lowercase https origins" {
+    let valid: [str; 12] = [
+        "https://example.com",
+        "https://example.com:8443",
+        "https://a.b-c.1",
+        "https://127.0.0.1",
+        "https://example.com:0",
+        "https://a:01",
+        "https://.",
+        "https://-",
+        "https://a",
+        "https://a-b.c.d:999999999999999999999999",
+        "https://0.0.0.0:80",
+        "https://localhost",
+    ]
+    for origin in valid {
+        assert safe_work_origin(origin) == origin
+        assert branch_status_origin_export(origin) == origin
+    }
+}
+
+test "branch_status origin rejects non-canonical, partial or unsafe origins" {
+    let invalid: [str; 28] = [
+        "",
+        "https://",
+        "https:///path",
+        "http://example.com",
+        "https://example.com/",
+        "https://example.com/path",
+        "https://Example.com",
+        "https://example.com:",
+        "https://example.com:abc",
+        "https://example.com:443?x",
+        "https://example.com:443#x",
+        "https://example.com:443/path",
+        "https://example.com:443:80",
+        "https://example.com::443",
+        "https://example.com:1.5",
+        "https://exa_mple.com",
+        "https://exa mple.com",
+        " https://example.com",
+        "https://example.com ",
+        "https://example.com\n",
+        "https://example.com\r",
+        "https://example.com\r\n",
+        "https://example.com:443\n",
+        "https://exa\nmple.com",
+        "https://example.com\t",
+        "https://examé.com",
+        "HTTPS://example.com",
+        "ftp://example.com",
+    ]
+    for origin in invalid {
+        assert safe_work_origin(origin) == ""
+        assert branch_status_origin_export(origin) == ""
+    }
+}
+
+test "branch_status origin export reports ABI refusals and buffer limits" {
+    assert branch_status_origin_abi_code(std.bytes.of_str("https://example.com")) > 0
+    assert branch_status_origin_abi_code(std.bytes.of_str("not an origin")) == 0
+    assert branch_status_origin_abi_code(std.bytes.of_str("")) == 0
+    let malformed: Vec<u8> = [0xff, 0xfe]
+    assert branch_status_origin_abi_code(malformed) == -2
+    let small: [u8; 4] = [0; 4]
+    assert branch_status_origin_abi(std.bytes.of_str("https://example.com"), mut small) == -1
+    assert branch_status_origin_export("https://example.com:8443") == "https://example.com:8443"
+    assert branch_status_origin_export("https://example.com\n") == ""
+}

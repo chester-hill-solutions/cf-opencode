@@ -1,15 +1,21 @@
+import { workspaceOfflineSetupReportsBackend as backend } from "./blood/api-workspace-offline-setup-reports"
 import type { Env } from "./env"
 import { parseWorkspaceOfflineSetupReportAck } from "./workspace-offline-setup-report"
+
+const plan = backend.workspaceSetupReportForwardPlan()
 
 export async function forwardWorkspaceSetupReport(env: Env, key: string, input: {
   path: string; body: unknown; requestID: string; reportSHA256: string; mismatch: string
 }): Promise<Response> {
-  const result = await env.CONVERSATION.getByName(key).fetch(`https://conversation${input.path}`, {
-    method: "POST", headers: { "x-conversation-key": key, "content-type": "application/json" }, body: JSON.stringify(input.body),
+  const result = await env.CONVERSATION.getByName(key).fetch(`${plan.origin}${input.path}`, {
+    method: plan.method,
+    headers: { [plan.keyHeader]: key, "content-type": plan.contentType },
+    body: JSON.stringify(input.body),
   })
-  if (!result.ok) return result
+  if (!backend.workspaceSetupReportReadAck(result.ok)) return result
   const ack = parseWorkspaceOfflineSetupReportAck(await result.json())
-  const headers = { "cache-control": "no-store" }
-  if (ack.requestID !== input.requestID || ack.reportSHA256 !== input.reportSHA256) return Response.json({ error: input.mismatch }, { status: 503, headers })
-  return Response.json(ack, { headers })
+  const status = backend.workspaceSetupReportAckStatus(ack, input)
+  return Response.json(status === 200 ? ack : { error: input.mismatch }, {
+    status, headers: { "cache-control": plan.cacheControl },
+  })
 }

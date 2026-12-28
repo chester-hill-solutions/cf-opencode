@@ -1,0 +1,794 @@
+namespace aboiteau.backend
+
+// Pure check-collector policy from src/workspace-check-collector.ts.
+//
+// Collector/offline config validation, owner parsing/equality, offline and
+// host API route plans, ordered gate/response plans and acknowledgement /
+// release decisions live here. Request/Response construction, env reads,
+// stream/body reads, JSON decoding, settings/actor owner HTTP calls, clocks,
+// error classes/throw mapping and orchestration stay in TypeScript.
+
+const WCC_SEGMENT: str = "offline-setup-receipts"
+const WCC_API_PENDING: str = "/api/check-collector/pending"
+const WCC_API_CONVERSATIONS: str = "/api/check-collector/conversations/"
+const WCC_NO_STORE: str = "no-store"
+const WCC_METHOD_MESSAGE: str = "method not allowed"
+const WCC_NOT_CONFIGURED: str = "Check collector is not configured"
+const WCC_INVALID_OWNER: str = "Invalid collector owner"
+const WCC_DISPATCH_ERROR: str = "WorkspaceCheckDispatchError"
+const WCC_DISPATCH_MESSAGE: str = "Check collector metadata is invalid."
+const WCC_OPERATION_UNAVAILABLE: str = "Check collector operation is unavailable or invalid."
+const WCC_OFFLINE_FORWARD_UNAVAILABLE: str = "offline setup report is unavailable"
+const WCC_RELEASE_PENDING: str = "collector owner release is pending; retry the same completion"
+const WCC_ACK_UNAVAILABLE: str = "collector acknowledgement unavailable"
+const WCC_DISCOVERY_UNAVAILABLE: str = "check discovery unavailable"
+const WCC_OWNER_UNAVAILABLE: str = "check owner unavailable"
+const WCC_COLLECTOR_MISMATCH: str = "collector mismatch"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WccReplyOut {
+    kind: str
+    status: f64
+    body: str
+    allow: str
+    cacheControl: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WccActionOut {
+    action: str
+    reply: WccReplyOut
+}
+
+@derive(std.Json)
+pub struct WccEnvIn {
+    collectorToken: Option<str> = .None
+    apiToken: Option<str> = .None
+    mcpToken: Option<str> = .None
+    collectorID: Option<str> = .None
+    imageID: Option<str> = .None
+    setupImageID: Option<str> = .None
+    timeoutText: Option<str> = .None
+    platform: Option<str> = .None
+    machineIdentity: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WccConfigOut {
+    collectorID: str
+    imageID: str
+    timeoutMs: f64
+    platform: str
+    machineIdentitySHA256: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WccOfflineConfigOut {
+    collectorID: str
+    imageID: str
+    platform: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WccOwnerOut {
+    conversationKey: str
+    collectorID: str
+    claimRequestID: str
+    imageID: str
+    claimedAt: f64
+}
+
+@derive(std.Json)
+pub struct WccOwnerEnvelopeOut {
+    ok: bool
+    code: str
+    error: str
+    value: Option<WccOwnerOut>
+}
+
+@derive(std.Json)
+pub struct WccOwnerPairIn {
+    left: std.json.Value = .Null
+    right: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WccRouteIn {
+    pathname: str = ""
+}
+
+@derive(std.Json)
+pub struct WccRequestRouteOut {
+    kind: str
+    rawKey: str
+}
+
+@derive(std.Json)
+pub struct WccApiRouteIn {
+    pathname: str = ""
+    method: str = ""
+    cursor: str = ""
+}
+
+@derive(std.Json)
+pub struct WccApiRouteOut {
+    kind: str
+    reply: WccReplyOut
+    key: str
+    attemptID: str
+    operation: str
+    source: bool
+}
+
+@derive(std.Json)
+pub struct WccAccessIn {
+    env: WccEnvIn
+    authorization: str = ""
+}
+
+@derive(std.Json)
+pub struct WccAccessOut {
+    action: str
+    reply: WccReplyOut
+    collectorID: str
+    imageID: str
+    timeoutMs: f64
+    platform: str
+}
+
+@derive(std.Json)
+pub struct WccOfflinePlanIn {
+    env: WccEnvIn
+    authorization: str = ""
+    method: str = ""
+    rawKey: str = ""
+}
+
+@derive(std.Json)
+pub struct WccOfflinePlanOut {
+    action: str
+    reply: WccReplyOut
+    key: str
+    collectorID: str
+    imageID: str
+    platform: str
+}
+
+@derive(std.Json)
+pub struct WccOfflineReportIn {
+    present: bool = false
+    report: std.json.Value = .Null
+    collectorID: str = ""
+    imageID: str = ""
+    platform: str = ""
+}
+
+@derive(std.Json)
+pub struct WccCatchIn {
+    kind: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct WccOkGateIn {
+    ok: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct WccAcquireIn {
+    ok: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WccClaimBodyIn {
+    collectorID: str = ""
+    imageID: str = ""
+    configCollectorID: str = ""
+    configImageID: str = ""
+}
+
+@derive(std.Json)
+pub struct WccClaimBodyOut {
+    action: str
+    reply: WccReplyOut
+}
+
+@derive(std.Json)
+pub struct WccClaimOwnerIn {
+    key: str = ""
+    collectorID: str = ""
+    claimRequestID: str = ""
+    imageID: str = ""
+    stored: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WccAckIn {
+    ack: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WccCompletionIn {
+    attemptID: str = ""
+    collectorID: str = ""
+    execution: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WccCompletionOut {
+    action: str
+    reply: WccReplyOut
+    releaseRequired: bool
+}
+
+@derive(std.Json)
+pub struct WccReleaseMatchIn {
+    key: str = ""
+    execution: std.json.Value = .Null
+    owner: std.json.Value = .Null
+}
+
+// ---------------------------------------------------------------------------
+// Reply helpers
+
+priv fn wcc_no_reply() -> WccReplyOut {
+    WccReplyOut { kind: "", status: 0.0, body: "", allow: "", cacheControl: "" }
+}
+
+priv fn wcc_json_reply(status: f64, body: str) -> WccReplyOut {
+    WccReplyOut { kind: "json", status, body: body.clone(), allow: "", cacheControl: WCC_NO_STORE.clone() }
+}
+
+priv fn wcc_text_reply(status: f64, body: str, allow: str) -> WccReplyOut {
+    WccReplyOut { kind: "text", status, body: body.clone(), allow: allow.clone(), cacheControl: "" }
+}
+
+priv fn wcc_error_reply(status: f64, message: str) -> WccReplyOut {
+    wcc_json_reply(status, "{\"error\":${std.json.encode<str>(message)}}")
+}
+
+priv fn wcc_continue_plan() -> WccActionOut {
+    WccActionOut { action: "continue", reply: wcc_no_reply() }
+}
+
+priv fn wcc_reply_plan(reply: WccReplyOut) -> WccActionOut {
+    WccActionOut { action: "reply", reply: reply.clone() }
+}
+
+priv fn wcc_unauthorized_reply() -> WccReplyOut {
+    wcc_error_reply(401.0, "unauthorized")
+}
+
+priv fn wcc_method_reply(allow: str) -> WccReplyOut {
+    wcc_text_reply(405.0, WCC_METHOD_MESSAGE.clone(), allow)
+}
+
+// ---------------------------------------------------------------------------
+// Config decisions
+
+priv fn wcc_option_str_equal(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .None => match right { .None => true, .Some(_) => false },
+        .Some(a) => match right { .Some(b) => a == b, .None => false },
+    }
+}
+
+pub fn wcc_valid_collector_token(token: Option<str>, api_token: Option<str>) -> bool {
+    let text = match token {
+        .Some(value) => value.clone(),
+        .None => { return false }
+    }
+    if text.len() == 0u64 { return false }
+    if utf16_length(text) < 32u64 { return false }
+    for c in text.chars() {
+        if workspace_collector_invalid_char(c) { return false }
+    }
+    !wcc_option_str_equal(.Some(text), api_token)
+}
+
+priv fn wcc_parse_timeout(text: str) -> Option<f64> {
+    match parse_number(trim_js(text)) {
+        .Some(value) => {
+            if std.f64.is_finite(value) && std.f64.floor(value) == value &&
+                std.f64.abs(value) <= 9_007_199_254_740_991.0 {
+                .Some(value)
+            } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+pub fn wcc_collector_config(input: WccEnvIn) -> Option<WccConfigOut> {
+    if !wcc_valid_collector_token(input.collectorToken, input.apiToken) { return .None }
+    let collector_id = match input.collectorID.clone() {
+        .Some(value) => if workspace_check_uuid_text(value) { value } else { return .None },
+        .None => { return .None }
+    }
+    let image_id = match input.imageID.clone() {
+        .Some(value) => if workspace_check_image_text(value) { value } else { return .None },
+        .None => { return .None }
+    }
+    let timeout_text = match input.timeoutText.clone() {
+        .Some(value) => value,
+        .None => "120000",
+    }
+    let timeout = match wcc_parse_timeout(timeout_text) {
+        .Some(value) => if value >= 1.0 && value <= 120000.0 { value } else { return .None },
+        .None => { return .None }
+    }
+    let platform = match input.platform.clone() {
+        .Some(value) => value,
+        .None => "linux/amd64",
+    }
+    if platform != "linux/amd64" && platform != "linux/arm64" { return .None }
+    let machine = input.machineIdentity.clone()
+    match machine.clone() {
+        .Some(value) => if !workspace_check_digest_text(value) { return .None },
+        .None => {}
+    }
+    .Some(WccConfigOut {
+        collectorID: collector_id,
+        imageID: image_id,
+        timeoutMs: timeout,
+        platform,
+        machineIdentitySHA256: machine,
+    })
+}
+
+pub fn wcc_offline_config(input: WccEnvIn) -> Option<WccOfflineConfigOut> {
+    if !wcc_valid_collector_token(input.collectorToken, input.apiToken) { return .None }
+    let token = match input.collectorToken.clone() {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if wcc_option_str_equal(.Some(token.clone()), input.mcpToken) { return .None }
+    let collector_id = match input.collectorID.clone() {
+        .Some(value) => if workspace_check_uuid_text(value) { value } else { return .None },
+        .None => { return .None }
+    }
+    let image_id = match input.setupImageID.clone() {
+        .Some(value) => if workspace_check_image_text(value) { value } else { return .None },
+        .None => { return .None }
+    }
+    let platform = match input.platform.clone() {
+        .Some(value) => value,
+        .None => "linux/amd64",
+    }
+    if platform != "linux/amd64" && platform != "linux/arm64" { return .None }
+    .Some(WccOfflineConfigOut { collectorID: collector_id, imageID: image_id, platform })
+}
+
+pub fn wcc_config_envelope_json(config: Option<WccConfigOut>) -> str {
+    match config {
+        .Some(value) => {
+            let text: str = "{\"ok\":true,\"error\":\"\",\"value\":{\"collectorID\":"
+            text.push(std.json.encode<str>(value.collectorID.clone()))
+            text.push(",\"imageID\":")
+            text.push(std.json.encode<str>(value.imageID.clone()))
+            text.push(",\"timeoutMs\":")
+            text.push(format_number(value.timeoutMs))
+            text.push(",\"platform\":")
+            text.push(std.json.encode<str>(value.platform.clone()))
+            match value.machineIdentitySHA256 {
+                .Some(identity) => {
+                    text.push(",\"machineIdentitySHA256\":")
+                    text.push(std.json.encode<str>(identity))
+                }
+                .None => {}
+            }
+            text.push("}}")
+            text
+        }
+        .None => "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owner decisions
+
+priv fn wcc_same_property(left: std.json.Value, right: std.json.Value, key: str) -> bool {
+    match (json_property(left, key), json_property(right, key)) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => std.json.encode<std.json.Value>(a) == std.json.encode<std.json.Value>(b),
+        _ => false,
+    }
+}
+
+pub fn wcc_owner_matches(left: std.json.Value, right: std.json.Value) -> bool {
+    wcc_same_property(left, right, "conversationKey") &&
+        wcc_same_property(left, right, "collectorID") &&
+        wcc_same_property(left, right, "claimRequestID") &&
+        wcc_same_property(left, right, "imageID")
+}
+
+priv fn wcc_owner_failure(code: str, error: str) -> WccOwnerEnvelopeOut {
+    WccOwnerEnvelopeOut { ok: false, code: code.clone(), error: error.clone(), value: .None }
+}
+
+pub fn wcc_parse_owner_cursor(root: std.json.Cursor) -> WccOwnerEnvelopeOut {
+    if (root.kind() ?? .Null) != .Object { return wcc_owner_failure("", WCC_INVALID_OWNER.clone()) }
+    if cursor_field_count(root) != 5u64 { return wcc_owner_failure("", WCC_INVALID_OWNER.clone()) }
+    let conversation_key = match cursor_string(root, "conversationKey") {
+        .Some(value) => if workspace_check_conversation_key_text(value) { value }
+            else { return wcc_owner_failure("", WCC_INVALID_OWNER.clone()) },
+        .None => { return wcc_owner_failure("", WCC_INVALID_OWNER.clone()) }
+    }
+    let claimed_at = match cursor_field(root, "claimedAt") {
+        .Some(field) => match cursor_safe_integer(field) {
+            .Some(value) => if value >= 0.0 { value }
+                else { return wcc_owner_failure("", WCC_INVALID_OWNER.clone()) },
+            .None => { return wcc_owner_failure("", WCC_INVALID_OWNER.clone()) }
+        },
+        .None => { return wcc_owner_failure("", WCC_INVALID_OWNER.clone()) }
+    }
+    let claim = match parse_workspace_check_collector_claim_request_fields(root) {
+        .Ok(value) => value,
+        .Err(code) => return wcc_owner_failure(code, WCC_DISPATCH_MESSAGE.clone())
+    }
+    WccOwnerEnvelopeOut {
+        ok: true,
+        code: "",
+        error: "",
+        value: .Some(WccOwnerOut {
+            conversationKey: conversation_key,
+            collectorID: claim.collectorID,
+            claimRequestID: claim.claimRequestID,
+            imageID: claim.imageID,
+            claimedAt: claimed_at,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route decisions
+
+pub fn wcc_setup_key(raw: str) -> Option<str> {
+    match safe_decode_text(raw) {
+        .Some(key) => if workspace_check_conversation_key_text(key) { .Some(key) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn wcc_request_route(pathname: str) -> WccRequestRouteOut {
+    let prefix = WCC_API_CONVERSATIONS.clone()
+    if pathname.starts_with(prefix) {
+        let start = prefix.len()
+        let end = pathname.len()
+        let slash: i64 = -1
+        let i = start
+        while i < end {
+            if pathname.byte(i) == '/' { slash = i.to_i64(); break }
+            i += 1u64
+        }
+        if slash > start.to_i64() {
+            let split = slash.to_u64()
+            let raw = pathname[start..split].clone()
+            let tail = pathname[(split + 1u64)..end].clone()
+            if tail == WCC_SEGMENT {
+                return WccRequestRouteOut { kind: "offline", rawKey: raw }
+            }
+        }
+    }
+    WccRequestRouteOut { kind: "collector", rawKey: "" }
+}
+
+priv fn wcc_route_reply(reply: WccReplyOut) -> WccApiRouteOut {
+    WccApiRouteOut {
+        kind: "reply", reply: reply.clone(), key: "", attemptID: "", operation: "", source: false,
+    }
+}
+
+priv fn wcc_route_ok(kind: str, source: bool, key: str, attempt_id: str, operation: str) -> WccApiRouteOut {
+    WccApiRouteOut {
+        kind: kind.clone(), reply: wcc_no_reply(), key: key.clone(), attemptID: attempt_id.clone(), operation: operation.clone(), source,
+    }
+}
+
+priv fn wcc_route_not_found() -> WccApiRouteOut {
+    wcc_route_reply(wcc_error_reply(404.0, "not found"))
+}
+
+priv fn wcc_route_invalid_key() -> WccApiRouteOut {
+    wcc_route_reply(wcc_error_reply(400.0, "invalid conversation key"))
+}
+
+pub fn wcc_api_route(input: WccApiRouteIn) -> WccApiRouteOut {
+    if input.pathname == WCC_API_PENDING {
+        if input.method != "GET" { return wcc_route_reply(wcc_method_reply("GET")) }
+        if input.cursor.len() > 0u64 && !workspace_check_conversation_key_text(input.cursor) {
+            return wcc_route_reply(wcc_error_reply(400.0, "invalid cursor"))
+        }
+        return wcc_route_ok("pending", false, "", "", "")
+    }
+    let prefix = WCC_API_CONVERSATIONS.clone()
+    if !input.pathname.starts_with(prefix) { return wcc_route_not_found() }
+    let start = prefix.len()
+    let end = input.pathname.len()
+    let slash: i64 = -1
+    let i = start
+    while i < end {
+        if input.pathname.byte(i) == '/' { slash = i.to_i64(); break }
+        i += 1u64
+    }
+    if slash <= start.to_i64() { return wcc_route_not_found() }
+    let split = slash.to_u64()
+    let raw_key = input.pathname[start..split].clone()
+    let tail = input.pathname[(split + 1u64)..end].clone()
+    let is_claim = tail == "claim"
+    let attempt = ""
+    let operation = ""
+    if !is_claim {
+        let attempts_prefix: str = "attempts/"
+        if !tail.starts_with(attempts_prefix) { return wcc_route_not_found() }
+        let attempt_start = attempts_prefix.len()
+        let slash2: i64 = -1
+        let j = attempt_start
+        while j < tail.len() {
+            if tail.byte(j) == '/' { slash2 = j.to_i64(); break }
+            j += 1u64
+        }
+        if slash2 <= attempt_start.to_i64() { return wcc_route_not_found() }
+        let attempt_end = slash2.to_u64()
+        attempt = tail[attempt_start..attempt_end].clone()
+        operation = tail[(attempt_end + 1u64)..tail.len()].clone()
+        if operation != "source" && operation != "freshness" &&
+            operation != "complete" && operation != "reconcile" { return wcc_route_not_found() }
+        for k in 0..attempt.len() {
+            let c = attempt.byte(k)
+            let allowed = (c >= 'a' && c <= 'f') || (c >= '0' && c <= '9') || c == '-'
+            if !allowed { return wcc_route_not_found() }
+        }
+    }
+    let key = match wcc_setup_key(raw_key) {
+        .Some(value) => value,
+        .None => return wcc_route_invalid_key()
+    }
+    if is_claim {
+        if input.method != "POST" { return wcc_route_reply(wcc_method_reply("POST")) }
+        return wcc_route_ok("claim", false, key, "", "")
+    }
+    if !workspace_check_uuid_text(attempt) {
+        return wcc_route_reply(wcc_error_reply(400.0, "invalid attempt"))
+    }
+    if operation == "source" || operation == "freshness" {
+        if input.method != "GET" { return wcc_route_reply(wcc_method_reply("GET")) }
+        let is_source = operation == "source"
+        return wcc_route_ok("read", is_source, key, attempt, operation)
+    }
+    if input.method != "POST" { return wcc_route_reply(wcc_method_reply("POST")) }
+    wcc_route_ok("execute", false, key, attempt, operation)
+}
+
+// ---------------------------------------------------------------------------
+// Access, offline and gate plans
+
+pub fn wcc_access_plan(input: WccAccessIn) -> WccAccessOut {
+    let token = input.env.collectorToken.clone()
+    let config = match wcc_collector_config(input.env) {
+        .Some(value) => value,
+        .None => return WccAccessOut {
+            action: "reply",
+            reply: wcc_error_reply(503.0, WCC_OPERATION_UNAVAILABLE.clone()),
+            collectorID: "", imageID: "", timeoutMs: 0.0, platform: "",
+        }
+    }
+    let token_text = match token { .Some(value) => value, .None => { return WccAccessOut {
+        action: "reply",
+        reply: wcc_error_reply(503.0, WCC_OPERATION_UNAVAILABLE.clone()),
+        collectorID: "", imageID: "", timeoutMs: 0.0, platform: "",
+    } } }
+    if !bearer_authorized(std.bytes.of_str(input.authorization), std.bytes.of_str(token_text)) {
+        return WccAccessOut {
+            action: "reply", reply: wcc_unauthorized_reply(),
+            collectorID: "", imageID: "", timeoutMs: 0.0, platform: "",
+        }
+    }
+    WccAccessOut {
+        action: "continue",
+        reply: wcc_no_reply(),
+        collectorID: config.collectorID,
+        imageID: config.imageID,
+        timeoutMs: config.timeoutMs,
+        platform: config.platform,
+    }
+}
+
+priv fn wcc_offline_reply(reply: WccReplyOut) -> WccOfflinePlanOut {
+    WccOfflinePlanOut {
+        action: "reply", reply: reply.clone(), key: "", collectorID: "", imageID: "", platform: "",
+    }
+}
+
+pub fn wcc_offline_plan(input: WccOfflinePlanIn) -> WccOfflinePlanOut {
+    let token = input.env.collectorToken.clone()
+    let token_text = match token {
+        .Some(value) => if value.len() > 0u64 { value } else { return wcc_offline_reply(wcc_unauthorized_reply()) },
+        .None => return wcc_offline_reply(wcc_unauthorized_reply()),
+    }
+    if !bearer_authorized(std.bytes.of_str(input.authorization), std.bytes.of_str(token_text)) {
+        return wcc_offline_reply(wcc_unauthorized_reply())
+    }
+    if input.method != "POST" { return wcc_offline_reply(wcc_method_reply("POST")) }
+    let config = match wcc_offline_config(input.env) {
+        .Some(value) => value,
+        .None => return wcc_offline_reply(wcc_error_reply(503.0, "offline setup reporting is not configured")),
+    }
+    let key = match wcc_setup_key(input.rawKey) {
+        .Some(value) => value,
+        .None => return wcc_offline_reply(wcc_error_reply(400.0, "invalid conversation key")),
+    }
+    WccOfflinePlanOut {
+        action: "readReport",
+        reply: wcc_no_reply(),
+        key,
+        collectorID: config.collectorID,
+        imageID: config.imageID,
+        platform: config.platform,
+    }
+}
+
+priv fn wcc_json_text(value: std.json.Value, key: str) -> Option<str> {
+    match json_property(value, key) {
+        .Some(found) => match found {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn wcc_offline_report_plan(input: WccOfflineReportIn) -> WccActionOut {
+    if !input.present { return wcc_reply_plan(wcc_error_reply(400.0, "invalid offline setup report")) }
+    let report = input.report.clone()
+    let collector_matches = match wcc_json_text(report, "collectorID") {
+        .Some(value) => value == input.collectorID,
+        .None => false,
+    }
+    let receipt = json_property(report, "receipt") ?? .Null
+    let request = json_property(receipt, "request") ?? .Null
+    let image_matches = match wcc_json_text(request, "imageID") {
+        .Some(value) => value == input.imageID,
+        .None => false,
+    }
+    let platform_matches = match wcc_json_text(receipt, "platform") {
+        .Some(value) => value == input.platform,
+        .None => false,
+    }
+    if !collector_matches || !image_matches || !platform_matches {
+        return wcc_reply_plan(wcc_error_reply(403.0, "offline setup collector configuration mismatch"))
+    }
+    WccActionOut { action: "forward", reply: wcc_no_reply() }
+}
+
+pub fn wcc_catch_reply(input: WccCatchIn) -> WccReplyOut {
+    if input.kind == "offlineForward" {
+        return wcc_error_reply(503.0, WCC_OFFLINE_FORWARD_UNAVAILABLE.clone())
+    }
+    wcc_error_reply(503.0, WCC_OPERATION_UNAVAILABLE.clone())
+}
+
+pub fn wcc_discovery_gate(input: WccOkGateIn) -> WccActionOut {
+    if !input.ok { return wcc_reply_plan(wcc_error_reply(503.0, WCC_DISCOVERY_UNAVAILABLE.clone())) }
+    wcc_continue_plan()
+}
+
+pub fn wcc_owner_gate(input: WccOkGateIn) -> WccActionOut {
+    if !input.ok { return wcc_reply_plan(wcc_error_reply(503.0, WCC_OWNER_UNAVAILABLE.clone())) }
+    wcc_continue_plan()
+}
+
+pub fn wcc_acquire_gate(input: WccAcquireIn) -> WccActionOut {
+    if !input.ok {
+        let body: str = "{\"error\":\"collector has an unresolved global owner\",\"code\":\"CHECK_COLLECTOR_BUSY\"}"
+        return wcc_reply_plan(wcc_json_reply(input.status, body))
+    }
+    wcc_continue_plan()
+}
+
+pub fn wcc_claim_body_plan(input: WccClaimBodyIn) -> WccClaimBodyOut {
+    if input.collectorID != input.configCollectorID {
+        return WccClaimBodyOut { action: "reply", reply: wcc_error_reply(403.0, WCC_COLLECTOR_MISMATCH.clone()) }
+    }
+    if input.imageID != input.configImageID {
+        return WccClaimBodyOut { action: "lookupOwner", reply: wcc_no_reply() }
+    }
+    WccClaimBodyOut { action: "acquire", reply: wcc_no_reply() }
+}
+
+pub fn wcc_claim_stored_owner_gate(input: WccClaimOwnerIn) -> WccActionOut {
+    let stored = input.stored.clone()
+    let key_matches = match wcc_json_text(stored, "conversationKey") {
+        .Some(value) => value == input.key,
+        .None => false,
+    }
+    let collector_matches = match wcc_json_text(stored, "collectorID") {
+        .Some(value) => value == input.collectorID,
+        .None => false,
+    }
+    let claim_matches = match wcc_json_text(stored, "claimRequestID") {
+        .Some(value) => value == input.claimRequestID,
+        .None => false,
+    }
+    let image_matches = match wcc_json_text(stored, "imageID") {
+        .Some(value) => value == input.imageID,
+        .None => false,
+    }
+    if !key_matches || !collector_matches || !claim_matches || !image_matches {
+        return wcc_reply_plan(wcc_error_reply(403.0, WCC_COLLECTOR_MISMATCH.clone()))
+    }
+    wcc_continue_plan()
+}
+
+pub fn wcc_claim_release_action(input: WccAckIn) -> str {
+    let ack = input.ack.clone()
+    let is_null = match ack.clone() { .Null => true, _ => false }
+    if is_null { return "throw" }
+    match json_property(ack, "claim") {
+        .Some(value) => match value {
+            .Null => "release",
+            _ => "skip",
+        },
+        .None => "skip",
+    }
+}
+
+pub fn wcc_completion_plan(input: WccCompletionIn) -> WccCompletionOut {
+    let execution = input.execution.clone()
+    let attempt = json_property(execution, "attempt") ?? .Null
+    let attempt_id_matches = match wcc_json_text(attempt, "attemptID") {
+        .Some(value) => value == input.attemptID,
+        .None => false,
+    }
+    let collector_matches = match wcc_json_text(attempt, "collectorID") {
+        .Some(value) => value == input.collectorID,
+        .None => false,
+    }
+    if !attempt_id_matches || !collector_matches {
+        return WccCompletionOut {
+            action: "reply",
+            reply: wcc_error_reply(503.0, WCC_ACK_UNAVAILABLE.clone()),
+            releaseRequired: false,
+        }
+    }
+    let receipt = json_property(execution, "receipt") ?? .Null
+    let cleanup_confirmed = match json_property(receipt, "cleanupConfirmed") {
+        .Some(value) => match value { .Bool { value: flag } => flag, _ => false },
+        .None => false,
+    }
+    let reconciled = match json_property(execution, "cleanupReconciledAt") {
+        .Some(value) => match value { .Null => false, _ => true },
+        .None => true,
+    }
+    WccCompletionOut {
+        action: "continue",
+        reply: wcc_no_reply(),
+        releaseRequired: cleanup_confirmed || reconciled,
+    }
+}
+
+pub fn wcc_release_gate(input: WccOkGateIn) -> WccActionOut {
+    if !input.ok { return wcc_reply_plan(wcc_error_reply(503.0, WCC_RELEASE_PENDING.clone())) }
+    wcc_continue_plan()
+}
+
+pub fn wcc_release_owner_matches(input: WccReleaseMatchIn) -> bool {
+    let owner = input.owner.clone()
+    let conversation_matches = match wcc_json_text(owner, "conversationKey") {
+        .Some(value) => value == input.key,
+        .None => false,
+    }
+    let execution = input.execution.clone()
+    let attempt = json_property(execution, "attempt") ?? .Null
+    let collector_matches = match (wcc_json_text(owner, "collectorID"), wcc_json_text(attempt, "collectorID")) {
+        (.Some(left), .Some(right)) => left == right,
+        _ => false,
+    }
+    let claim_matches = match (wcc_json_text(owner, "claimRequestID"), wcc_json_text(attempt, "claimRequestID")) {
+        (.Some(left), .Some(right)) => left == right,
+        _ => false,
+    }
+    conversation_matches && collector_matches && claim_matches
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export functions wrap them)

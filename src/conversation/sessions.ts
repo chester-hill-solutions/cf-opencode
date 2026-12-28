@@ -1,3 +1,4 @@
+import { turnsBackend as backend } from "../blood/api-turns"
 import { makeClient } from "../opencode"
 import type { ConversationState, ConversationStore, SlackTarget, Transport } from "../state"
 import type { MessageInfo } from "../messages"
@@ -13,10 +14,35 @@ import { WorkspaceRevisionBlocked } from "../workspace-revision"
 
 type OpenCodeClient = ReturnType<typeof makeClient>
 type ModelRef = NonNullable<ReturnType<typeof parseModelRef>>
+type ModelPlan =
+  | { kind: "none" }
+  | { kind: "requested"; ref: string }
+  | { kind: "switch"; model: ModelRef }
+type SessionBaseline = { kind: "invalid" } | { kind: "ok"; id: string | null }
+type SessionReset = { reset: boolean; ops: Array<{ key: string; value: unknown; clear: boolean }> }
 
 function matchesRequestedModel(actual: ModelRef | undefined, requested: ModelRef): boolean {
-  return actual?.providerID === requested.providerID && actual.id === requested.id &&
-    (!requested.variant || actual.variant === requested.variant)
+  return backend.conversationSessionModelMatches({ actual: actual ?? null, requested })
+}
+
+function applySessionReset(
+  patch: Partial<ConversationState> & Record<string, unknown>,
+  reset: SessionReset,
+): void {
+  if (!reset.reset) return
+  for (const op of reset.ops) patch[op.key] = op.clear ? undefined : op.value
+}
+
+function isSessionNotFound(error: unknown, sessionID: string): boolean {
+  const candidate = error instanceof Error ? error : undefined
+  const hasSessionID = candidate !== undefined && "sessionID" in candidate
+  return backend.conversationSessionNotFound({
+    isError: candidate !== undefined,
+    name: candidate?.name ?? null,
+    hasSessionID,
+    sessionID: hasSessionID ? (candidate as Error & { sessionID?: unknown }).sessionID ?? null : null,
+    target: sessionID,
+  })
 }
 
 export interface ConversationSessionsOptions {
@@ -37,7 +63,11 @@ export async function prepareNativeSession(
 ): Promise<void> {
   await prepare()
   await leases.ensureHeld()
-  if (runtime.eventPersistence !== true || !runtime.generation || runtime.eventPersistenceGeneration !== runtime.generation) {
+  if (!backend.conversationSessionRetentionOk({
+    eventPersistence: runtime.eventPersistence ?? null,
+    generation: runtime.generation ?? null,
+    eventPersistenceGeneration: runtime.eventPersistenceGeneration ?? null,
+  })) {
     throw new AccountingPolicyError("runtime cannot retain usage events; upgrade pending")
   }
 }
@@ -104,40 +134,31 @@ export class ConversationSessions {
 
     const session = await this.options.withClient((client) => client.session.create({
       location: { directory: "/workspace" },
-      title: text.replace(/\s+/g, " ").slice(0, 80),
+      title: backend.conversationSessionTitle<string>({ text }),
     }))
     const sessionID = (session as { id?: string }).id
     if (!sessionID) throw new Error("session.create returned no id")
 
     await this.applyModel(sessionID, state, requestedModel)
-    await this.options.store.patch({
+    const replacement = backend.conversationSessionReset<SessionReset>({ sessionID: state.sessionID ?? null })
+    const patch: Partial<ConversationState> & Record<string, unknown> = {
       sessionID,
       transport,
       ...(slack ? { slack } : {}),
-      ...(state.sessionID ? {
-        pending: {},
-        permissionNotifications: undefined,
-        announcedForms: [],
-        turnBaseline: undefined,
-        lastReply: undefined,
-        lastSlackReply: undefined,
-        reportedError: undefined,
-        usage: undefined,
-        usageCursor: undefined,
-        usageTerminal: undefined,
-        usageExecution: undefined,
-        usageError: undefined,
-      } : {}),
-    })
+    }
+    applySessionReset(patch, replacement)
+    await this.options.store.patch(patch)
     return sessionID
   }
 
   private async applyModel(sessionID: string, state: ConversationState, requested?: string): Promise<void> {
     if (requested) return this.applyRequestedModel(sessionID, requested)
     const model = state.modelOverride ?? (await this.options.settings()).model
-    const configured = parseModelRef(model)
-    if (configured?.variant) return this.applyRequestedModel(sessionID, model)
-    if (configured) await this.options.withClient((client) => client.session.switchModel({ sessionID, model: configured }))
+    const plan = backend.conversationSessionModelPlan<ModelPlan>({ model })
+    if (plan.kind === "requested") return this.applyRequestedModel(sessionID, plan.ref)
+    if (plan.kind === "switch") {
+      await this.options.withClient((client) => client.session.switchModel({ sessionID, model: plan.model }))
+    }
   }
 
   private async applyRequestedModel(sessionID: string, requested: string): Promise<void> {
@@ -145,9 +166,7 @@ export class ConversationSessions {
     if (!model) throw new TurnModelUnavailable()
     await this.options.withClient(async (client) => {
       const { data } = await client.model.list({ location: { directory: "/workspace" } })
-      const listed = data.find(item => item.providerID === model.providerID && item.id === model.id)
-      if (!listed?.enabled || (listed.type && listed.type !== "chat")) throw new TurnModelUnavailable()
-      if (model.variant && !listed.variants.some(variant => variant.id === model.variant)) throw new TurnModelUnavailable()
+      if (!backend.conversationSessionModelListed({ model, models: data })) throw new TurnModelUnavailable()
       await client.session.switchModel({ sessionID, model })
       const { model: applied } = await client.session.get({ sessionID })
       if (!matchesRequestedModel(applied, model)) throw new TurnModelUnavailable()
@@ -162,8 +181,7 @@ export class ConversationSessions {
         return true
       } catch (error) {
         // Only OpenCode's declared lookup failure proves this session is gone.
-        if (error instanceof Error && error.name === "SessionNotFoundError" &&
-          "sessionID" in error && error.sessionID === sessionID) return false
+        if (isSessionNotFound(error, sessionID)) return false
         throw error
       }
     }, false)
@@ -172,11 +190,8 @@ export class ConversationSessions {
   /** Last assistant id before prompt dispatch; everything after it belongs to this turn. */
   async baseline(sessionID: string): Promise<string | undefined> {
     const messages = await this.options.withClient((client) => client.session.context({ sessionID })) as MessageInfo[]
-    if (!Array.isArray(messages)) throw new Error("session context is unreadable while establishing turn baseline")
-    for (let index = messages.length - 1; index >= 0; index--) {
-      const message = messages[index]
-      if (message?.type === "assistant" && message.id) return message.id
-    }
-    return undefined
+    const result = backend.conversationSessionBaseline<SessionBaseline>({ messages })
+    if (result.kind === "invalid") throw new Error("session context is unreadable while establishing turn baseline")
+    return result.id ?? undefined
   }
 }

@@ -1,0 +1,674 @@
+namespace aboiteau.backend
+
+// Pure validation, normalization, request planning and response projection
+// from src/github-review-source.ts.
+//
+// Canonical repository/owner/name validation, SHA and positive/nonnegative
+// safe-integer validation, snapshot/diff/repository response schema and
+// identity checks, hunk header parsing, patch hunk completeness/count checks,
+// JS JSON.stringify byte-size cap and request/response gate plans live here.
+// TypeScript keeps HTTP fetches, Headers/AbortSignal construction, bounded
+// response reading, GitHubReviewSourceError creation/throw mapping and async
+// orchestration.
+//
+// Reuses abi.blood JSON/UTF helpers, conversation_admissions.blood ordered
+// JSON helpers, workspace_repository.blood's 40/64 lowercase hex commit
+// predicate, slack_forms.blood's JS number formatting, and
+// provider_catalog_cache.blood's canonical JSON integer numbers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a wrong
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   github_review_source_constants {} -> constants
+//   github_review_source_valid_repository {repository} -> bool
+//   github_review_source_valid_snapshot_input {input} -> bool
+//   github_review_source_valid_diff_input {input} -> bool
+//   github_review_source_hunk_range {header} -> {ok,oldLines,newLines}
+//   github_review_source_validate_patch {patch,additions,deletions} -> bool
+//   github_review_source_response_gate {status,hasLocation} -> bool
+//   github_review_source_request_plan {kind,input} -> {ok:true,url,...}|{ok:false}
+//   github_review_source_parse_repository {value,input} -> {ok,value}
+//   github_review_source_parse_snapshot {value,input} -> {ok,value}
+//   github_review_source_parse_comparison {value,input} -> {ok,value}
+
+pub const GRS_ERROR_NAME: str = "GitHubReviewSourceError"
+pub const GRS_ERROR_MESSAGE: str = "GitHub review snapshot is unavailable or invalid."
+pub const GRS_MAX_RESPONSE_BYTES: u64 = 1048576u64
+pub const GRS_MAX_DIFF_BYTES: u64 = 131072u64
+pub const GRS_REQUEST_TIMEOUT_MS: f64 = 20000.0
+pub const GRS_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+pub const GRS_MAX_OWNER_LENGTH: u64 = 39u64
+pub const GRS_MAX_REPOSITORY_LENGTH: u64 = 140u64
+pub const GRS_MAX_REPO_NAME_LENGTH: u64 = 100u64
+pub const GRS_MAX_BASE_BRANCH_CHARS: u64 = 255u64
+pub const GRS_MAX_FILE_PATH_CHARS: u64 = 4096u64
+pub const GRS_MAX_FILES: u64 = 300u64
+pub const GRS_API_ORIGIN: str = "https://api.github.com"
+pub const GRS_API_ACCEPT: str = "application/vnd.github+json"
+pub const GRS_API_VERSION: str = "2022-11-28"
+pub const GRS_USER_AGENT: str = "aboiteau"
+pub const GRS_NO_NEWLINE_MARKER: str = r#"\ No newline at end of file"#
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+pub fn grs_json_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+pub fn grs_json_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+pub fn grs_json_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn grs_object() -> std.json.Value {
+    ca_empty_object()
+}
+
+priv fn grs_set(base: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    ca_set(base, key, value)
+}
+
+priv fn grs_string_field(document: std.json.Value, key: str) -> Option<str> {
+    match ca_opt_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn grs_bool_field(document: std.json.Value, key: str) -> Option<bool> {
+    match ca_opt_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn grs_object_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    match ca_opt_field(document, key) {
+        .Some(value) => if value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn grs_positive_safe_integer_value(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    parsed > 0.0 && parsed <= GRS_MAX_SAFE_INTEGER {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn grs_nonnegative_safe_integer_value(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    parsed >= 0.0 && parsed <= GRS_MAX_SAFE_INTEGER {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn grs_positive_safe_integer_field(document: std.json.Value, key: str) -> Option<f64> {
+    match ca_opt_field(document, key) {
+        .Some(value) => grs_positive_safe_integer_value(value),
+        .None => .None,
+    }
+}
+
+priv fn grs_nonnegative_safe_integer_field(document: std.json.Value, key: str) -> Option<f64> {
+    match ca_opt_field(document, key) {
+        .Some(value) => grs_nonnegative_safe_integer_value(value),
+        .None => .None,
+    }
+}
+
+priv fn grs_sha_field(document: std.json.Value, key: str) -> Option<str> {
+    match grs_string_field(document, key) {
+        .Some(text) => if grs_sha_text(text) { .Some(text) } else { .None },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JS string/number semantics
+
+priv fn grs_codepoint_length(text: str) -> u64 {
+    let count: u64 = 0u64
+    for _c in text.chars() { count += 1u64 }
+    count
+}
+
+/// SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/ (reuses the repository commit rule).
+priv fn grs_sha_text(text: str) -> bool {
+    workspace_repository_commit_text(text)
+}
+
+/// JS String(value) for RegExp.test coercion of a decoded JSON value.
+priv fn grs_js_to_string_value(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => "NaN",
+        },
+        .Str { value: text } => text.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                let item = items[i].clone()
+                match item {
+                    .Null => {},
+                    other => out.push(grs_js_to_string_value(other)),
+                }
+            }
+            out
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+/// JS String.prototype.toLowerCase() equality against an ASCII lowercase target.
+/// Only ASCII A-Z and U+212A KELVIN SIGN lowercase to ASCII code points.
+priv fn grs_lower_equals(text: str, expected: str) -> bool {
+    let index: u64 = 0u64
+    for c in text.chars() {
+        let lower: u32 = if c >= 0x41u32 && c <= 0x5Au32 {
+            c + 32u32
+        } else if c == 0x212Au32 {
+            0x6Bu32
+        } else {
+            c
+        }
+        if lower > 0x7Fu32 { return false }
+        if index >= expected.len() { return false }
+        if expected.byte(index) != lower.to_u8() { return false }
+        index += 1u64
+    }
+    index == expected.len()
+}
+
+/// JS const [, repo] = repository.split("/") -> second segment or "".
+priv fn grs_repo_segment(repository: str) -> str {
+    let first: i64 = -1
+    for i in 0..repository.len() {
+        if repository.byte(i) == '/' {
+            first = i.to_i64()
+            break
+        }
+    }
+    if first < 0 { return "" }
+    let start: u64 = first.to_u64() + 1u64
+    let end: u64 = repository.len()
+    for i in start..repository.len() {
+        if repository.byte(i) == '/' {
+            end = i
+            break
+        }
+    }
+    if start >= end { return "" }
+    repository[start..end].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Repository and input validation
+
+priv fn grs_lower_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+priv fn grs_valid_owner_text(owner: str) -> bool {
+    if owner.len() == 0u64 || owner.len() > GRS_MAX_OWNER_LENGTH { return false }
+    for i in 0..owner.len() {
+        let c = owner.byte(i)
+        if i == 0u64 || i + 1u64 == owner.len() {
+            if !grs_lower_alnum(c) { return false }
+        } else if !grs_lower_alnum(c) && c != '-' {
+            return false
+        }
+    }
+    !owner.contains("--")
+}
+
+priv fn grs_valid_repo_name_text(repo: str) -> bool {
+    if repo.len() == 0u64 || repo.len() > GRS_MAX_REPO_NAME_LENGTH { return false }
+    for i in 0..repo.len() {
+        let c = repo.byte(i)
+        let allowed = grs_lower_alnum(c) || c == '_' || c == '.' || c == '-'
+        if !allowed { return false }
+    }
+    if repo == "." || repo == ".." { return false }
+    if repo.ends_with(".") || repo.ends_with(".git") { return false }
+    true
+}
+
+pub fn github_review_source_valid_repository_value(value: std.json.Value) -> bool {
+    let repository: str = match value {
+        .Str { value: text } => text,
+        _ => { return false },
+    }
+    if utf16_length(repository) > GRS_MAX_REPOSITORY_LENGTH { return false }
+    if repository != std.text.ascii_lower_str(repository) { return false }
+    let slash: i64 = -1
+    for i in 0..repository.len() {
+        if repository.byte(i) == '/' {
+            if slash >= 0 { return false }
+            slash = i.to_i64()
+        }
+    }
+    if slash <= 0 { return false }
+    let owner_end: u64 = slash.to_u64()
+    if owner_end + 1u64 >= repository.len() { return false }
+    let owner = repository[0..owner_end].clone()
+    let repo = repository[owner_end + 1u64..repository.len()].clone()
+    grs_valid_owner_text(owner) && grs_valid_repo_name_text(repo)
+}
+
+priv fn grs_valid_repository_value(value: std.json.Value) -> bool {
+    github_review_source_valid_repository_value(value)
+}
+
+priv fn grs_valid_repository_field(document: std.json.Value) -> Option<str> {
+    match ca_opt_field(document, "repository") {
+        .Some(.Str { value }) => if github_review_source_valid_repository_value(.Str { value: value.clone() }) {
+            .Some(value)
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn grs_token_valid(document: std.json.Value) -> bool {
+    match ca_opt_field(document, "token") {
+        .None => true,
+        .Some(.Str { value }) => value.len() > 0u64,
+        _ => false,
+    }
+}
+
+priv fn grs_snapshot_input_valid_value(input: std.json.Value) -> bool {
+    if !input.is_object() { return false }
+    if grs_valid_repository_field(input).is_none() { return false }
+    match ca_opt_field(input, "pullNumber") {
+        .Some(value) => if grs_positive_safe_integer_value(value).is_none() { return false },
+        .None => { return false },
+    }
+    grs_token_valid(input)
+}
+
+pub fn github_review_source_valid_snapshot_input_value(input: std.json.Value) -> bool {
+    grs_snapshot_input_valid_value(input)
+}
+
+priv fn grs_diff_input_valid_value(input: std.json.Value) -> bool {
+    if !input.is_object() { return false }
+    if grs_valid_repository_field(input).is_none() { return false }
+    let base = match ca_opt_field(input, "baseSHA") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    let head = match ca_opt_field(input, "headSHA") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    if !grs_sha_text(grs_js_to_string_value(base)) { return false }
+    if !grs_sha_text(grs_js_to_string_value(head)) { return false }
+    grs_token_valid(input)
+}
+
+pub fn github_review_source_valid_diff_input_value(input: std.json.Value) -> bool {
+    grs_diff_input_valid_value(input)
+}
+
+// ---------------------------------------------------------------------------
+// Request and response plans
+
+pub fn github_review_source_response_gate_value(document: std.json.Value) -> bool {
+    let status = match ca_field_number(document, "status") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    let has_location = match grs_bool_field(document, "hasLocation") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    status == 200.0 && !has_location
+}
+
+pub fn github_review_source_constants_value() -> std.json.Value {
+    let out = grs_object()
+    let out = grs_set(out, "errorName", grs_json_str(GRS_ERROR_NAME))
+    let out = grs_set(out, "errorMessage", grs_json_str(GRS_ERROR_MESSAGE))
+    let out = grs_set(out, "maxResponseBytes", grs_json_num(GRS_MAX_RESPONSE_BYTES.to_f64()))
+    let out = grs_set(out, "maxDiffBytes", grs_json_num(GRS_MAX_DIFF_BYTES.to_f64()))
+    let out = grs_set(out, "requestTimeoutMs", grs_json_num(GRS_REQUEST_TIMEOUT_MS))
+    let out = grs_set(out, "maxFiles", grs_json_num(GRS_MAX_FILES.to_f64()))
+    let out = grs_set(out, "apiOrigin", grs_json_str(GRS_API_ORIGIN))
+    let out = grs_set(out, "accept", grs_json_str(GRS_API_ACCEPT))
+    let out = grs_set(out, "apiVersion", grs_json_str(GRS_API_VERSION))
+    grs_set(out, "userAgent", grs_json_str(GRS_USER_AGENT))
+}
+
+priv fn grs_plan_failure() -> std.json.Value {
+    let out = grs_object()
+    grs_set(out, "ok", grs_json_bool(false))
+}
+
+/// Shared GitHub REST GET request plan. Optional slug is emitted after ok
+/// for workflow-run plans that return the validated repository slug.
+pub fn github_review_source_get_plan_value(
+    url: str,
+    authorization: Option<str>,
+    timeout_ms: f64,
+    max_response_bytes: f64,
+    slug: Option<str>,
+) -> std.json.Value {
+    let out = grs_object()
+    let out = grs_set(out, "ok", grs_json_bool(true))
+    let out = match slug {
+        .Some(text) => grs_set(out, "slug", grs_json_str(text)),
+        .None => out,
+    }
+    let out = grs_set(out, "url", grs_json_str(url))
+    let out = grs_set(out, "method", grs_json_str("GET"))
+    let out = grs_set(out, "accept", grs_json_str(GRS_API_ACCEPT))
+    let out = grs_set(out, "apiVersion", grs_json_str(GRS_API_VERSION))
+    let out = grs_set(out, "userAgent", grs_json_str(GRS_USER_AGENT))
+    let auth_value: std.json.Value = match authorization {
+        .Some(text) => grs_json_str(text),
+        .None => std.json.Value.Null,
+    }
+    let out = grs_set(out, "authorization", auth_value)
+    let out = grs_set(out, "redirect", grs_json_str("manual"))
+    let out = grs_set(out, "timeoutMs", grs_json_num(timeout_ms))
+    grs_set(out, "maxResponseBytes", grs_json_num(max_response_bytes))
+}
+
+priv fn grs_plan_success(url: str, authorization: Option<str>) -> std.json.Value {
+    github_review_source_get_plan_value(
+        url, authorization, GRS_REQUEST_TIMEOUT_MS, GRS_MAX_RESPONSE_BYTES.to_f64(), .None,
+    )
+}
+
+/// Bearer authorization header value for a string token, or None when absent.
+pub fn github_review_source_authorization_value(document: std.json.Value) -> Option<str> {
+    grs_authorization(document)
+}
+
+/// JS String.prototype.toLowerCase() equality against an ASCII lowercase target.
+pub fn github_review_source_lower_equals_text(text: str, expected: str) -> bool {
+    grs_lower_equals(text, expected)
+}
+
+priv fn grs_authorization(document: std.json.Value) -> Option<str> {
+    match ca_opt_field(document, "token") {
+        .Some(.Str { value }) => .Some("Bearer ${value}"),
+        _ => .None,
+    }
+}
+
+pub fn github_review_source_request_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let kind = match grs_string_field(document, "kind") {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    let input = match ca_opt_field(document, "input") {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    if !input.is_object() { return .Some(grs_plan_failure()) }
+    if !grs_token_valid(input) { return .Some(grs_plan_failure()) }
+    let repository = match grs_valid_repository_field(input) {
+        .Some(value) => value,
+        .None => { return .Some(grs_plan_failure()) },
+    }
+    if kind == "repository" {
+        let url = "${GRS_API_ORIGIN}/repos/${repository}"
+        return .Some(grs_plan_success(url, grs_authorization(input)))
+    }
+    if kind == "snapshot" {
+        let pull = match ca_opt_field(input, "pullNumber") {
+            .Some(value) => match grs_positive_safe_integer_value(value) {
+                .Some(parsed) => parsed,
+                .None => { return .Some(grs_plan_failure()) },
+            },
+            .None => { return .Some(grs_plan_failure()) },
+        }
+        let url = "${GRS_API_ORIGIN}/repos/${repository}/pulls/${js_number_to_string(pull)}"
+        return .Some(grs_plan_success(url, grs_authorization(input)))
+    }
+    if kind == "diff" {
+        let base = match ca_opt_field(input, "baseSHA") {
+            .Some(value) => grs_js_to_string_value(value),
+            .None => { return .Some(grs_plan_failure()) },
+        }
+        let head = match ca_opt_field(input, "headSHA") {
+            .Some(value) => grs_js_to_string_value(value),
+            .None => { return .Some(grs_plan_failure()) },
+        }
+        if !grs_sha_text(base) || !grs_sha_text(head) { return .Some(grs_plan_failure()) }
+        let url = "${GRS_API_ORIGIN}/repos/${repository}/compare/${base}...${head}"
+        return .Some(grs_plan_success(url, grs_authorization(input)))
+    }
+    .Some(grs_plan_failure())
+}
+
+// ---------------------------------------------------------------------------
+// Parse result envelopes
+
+priv fn grs_success(value: std.json.Value) -> std.json.Value {
+    let out = grs_object()
+    let out = grs_set(out, "ok", grs_json_bool(true))
+    grs_set(out, "value", value)
+}
+
+priv fn grs_fail() -> std.json.Value {
+    let out = grs_object()
+    let out = grs_set(out, "ok", grs_json_bool(false))
+    grs_set(out, "value", .Null)
+}
+
+priv fn grs_wrapper_value(document: std.json.Value) -> std.json.Value {
+    match ca_opt_field(document, "value") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn grs_wrapper_input(document: std.json.Value) -> std.json.Value {
+    match ca_opt_field(document, "input") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Repository response projection
+
+pub fn github_review_source_parse_repository_value(document: std.json.Value) -> std.json.Value {
+    let value = grs_wrapper_value(document)
+    let input = grs_wrapper_input(document)
+    if !value.is_object() || !input.is_object() { return grs_fail() }
+    let full_name = match grs_string_field(value, "full_name") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let repository_id = match grs_positive_safe_integer_field(value, "id") {
+        .Some(parsed) => parsed,
+        .None => { return grs_fail() },
+    }
+    match ca_opt_field(value, "name") {
+        .None => {},
+        .Some(.Str { .. }) => {},
+        _ => { return grs_fail() },
+    }
+    let repository = match grs_string_field(input, "repository") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    if !grs_lower_equals(full_name, repository) { return grs_fail() }
+    let result = grs_object()
+    let result = grs_set(result, "repository", grs_json_str(repository))
+    let result = grs_set(result, "repositoryID", grs_json_num(repository_id))
+    grs_success(result)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot response projection
+
+pub fn github_review_source_parse_snapshot_value(document: std.json.Value) -> std.json.Value {
+    let value = grs_wrapper_value(document)
+    let input = grs_wrapper_input(document)
+    if !value.is_object() || !input.is_object() { return grs_fail() }
+    let number = match grs_positive_safe_integer_field(value, "number") {
+        .Some(parsed) => parsed,
+        .None => { return grs_fail() },
+    }
+    let draft = match grs_bool_field(value, "draft") {
+        .Some(flag) => flag,
+        .None => { return grs_fail() },
+    }
+    let state = match grs_string_field(value, "state") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    if state != "open" && state != "closed" { return grs_fail() }
+    let base = match grs_object_field(value, "base") {
+        .Some(found) => found,
+        .None => { return grs_fail() },
+    }
+    let base_branch = match grs_string_field(base, "ref") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let branch_chars = grs_codepoint_length(base_branch)
+    if branch_chars < 1u64 || branch_chars > GRS_MAX_BASE_BRANCH_CHARS { return grs_fail() }
+    let base_sha = match grs_sha_field(base, "sha") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let base_repo = match grs_object_field(base, "repo") {
+        .Some(found) => found,
+        .None => { return grs_fail() },
+    }
+    let full_name = match grs_string_field(base_repo, "full_name") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let repository_id = match grs_positive_safe_integer_field(base_repo, "id") {
+        .Some(parsed) => parsed,
+        .None => { return grs_fail() },
+    }
+    let repo_name: str = ""
+    let repo_name_present: bool = false
+    match ca_opt_field(base_repo, "name") {
+        .None => {},
+        .Some(.Str { value }) => {
+            repo_name = value
+            repo_name_present = true
+        },
+        _ => { return grs_fail() },
+    }
+    let head = match grs_object_field(value, "head") {
+        .Some(found) => found,
+        .None => { return grs_fail() },
+    }
+    let head_sha = match grs_sha_field(head, "sha") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let labels_items = match ca_opt_field(value, "labels") {
+        .Some(.List { items }) => items,
+        _ => { return grs_fail() },
+    }
+    let labels_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..labels_items.len() {
+        let item = labels_items[i].clone()
+        if !item.is_object() { return grs_fail() }
+        let label_name = match grs_string_field(item, "name") {
+            .Some(text) => text,
+            .None => { return grs_fail() },
+        }
+        labels_out.push(grs_json_str(label_name))
+    }
+    let users_items = match ca_opt_field(value, "requested_reviewers") {
+        .Some(.List { items }) => items,
+        _ => { return grs_fail() },
+    }
+    let users_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..users_items.len() {
+        let item = users_items[i].clone()
+        if !item.is_object() { return grs_fail() }
+        let id = match grs_positive_safe_integer_field(item, "id") {
+            .Some(parsed) => parsed,
+            .None => { return grs_fail() },
+        }
+        users_out.push(grs_json_num(id))
+    }
+    let teams_items = match ca_opt_field(value, "requested_teams") {
+        .Some(.List { items }) => items,
+        _ => { return grs_fail() },
+    }
+    let teams_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..teams_items.len() {
+        let item = teams_items[i].clone()
+        if !item.is_object() { return grs_fail() }
+        let id = match grs_positive_safe_integer_field(item, "id") {
+            .Some(parsed) => parsed,
+            .None => { return grs_fail() },
+        }
+        teams_out.push(grs_json_num(id))
+    }
+    let repository = match grs_string_field(input, "repository") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let input_pull = match ca_opt_field(input, "pullNumber") {
+        .Some(.Number { value: number_value }) => match number_as_f64(number_value) {
+            .Some(parsed) => parsed,
+            .None => { return grs_fail() },
+        },
+        _ => { return grs_fail() },
+    }
+    if number != input_pull { return grs_fail() }
+    if !grs_lower_equals(full_name, repository) { return grs_fail() }
+    if repo_name_present && !grs_lower_equals(repo_name, grs_repo_segment(repository)) {
+        return grs_fail()
+    }
+    let result = grs_object()
+    let result = grs_set(result, "repository", grs_json_str(repository))
+    let result = grs_set(result, "repositoryID", grs_json_num(repository_id))
+    let result = grs_set(result, "pullNumber", grs_json_num(number))
+    let result = grs_set(result, "headSHA", grs_json_str(head_sha))
+    let result = grs_set(result, "baseSHA", grs_json_str(base_sha))
+    let result = grs_set(result, "baseBranch", grs_json_str(base_branch))
+    let result = grs_set(result, "draft", grs_json_bool(draft))
+    let result = grs_set(result, "state", grs_json_str(state))
+    let result = grs_set(result, "labels", .List { items: labels_out })
+    let result = grs_set(result, "requestedUsers", .List { items: users_out })
+    let result = grs_set(result, "requestedTeams", .List { items: teams_out })
+    grs_success(result)
+}
+
+// ---------------------------------------------------------------------------
+// Patch hunk validation

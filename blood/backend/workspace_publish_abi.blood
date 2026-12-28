@@ -1,0 +1,405 @@
+namespace aboiteau.backend
+
+pub fn workspace_publish_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpMethodIn = try { std.json.decode_bytes<WpMethodIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpRequestPlanOut>(wp_request_plan_value(parsed.method)), mut out)
+}
+
+@export("workspace_publish_request_plan")
+pub fn wasm_workspace_publish_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_request_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpErrorPlanIn = try { std.json.decode_bytes<WpErrorPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_error_plan_value(parsed.kind, parsed.requestID, parsed.effect, parsed.blocked, parsed.restoreUnavailable)
+    write_text(std.json.encode<WpReplyOut>(result), mut out)
+}
+
+@export("workspace_publish_error_plan")
+pub fn wasm_workspace_publish_error_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_error_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_status_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpStatusReplyIn = try { std.json.decode_bytes<WpStatusReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_status_reply_value(parsed.selection, parsed.pending, parsed.publication, parsed.blocked, parsed.evidence)
+    write_text(std.json.encode<WpReplyOut>(result), mut out)
+}
+
+@export("workspace_publish_status_reply")
+pub fn wasm_workspace_publish_status_reply(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_status_reply_abi(input, mut out)
+}
+
+pub fn workspace_publish_publication_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpPublicationReplyIn = try { std.json.decode_bytes<WpPublicationReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpReplyOut>(wp_publication_reply_value(parsed.receipt, parsed.evidence)), mut out)
+}
+
+@export("workspace_publish_publication_reply")
+pub fn wasm_workspace_publish_publication_reply(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_publication_reply_abi(input, mut out)
+}
+
+pub fn workspace_publish_retained_metadata_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpMetadataIn = try { std.json.decode_bytes<WpMetadataIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wp_retained_metadata_value(parsed.key, parsed.value) { 1 } else { 0 }
+}
+
+@export("workspace_publish_retained_metadata")
+pub fn wasm_workspace_publish_retained_metadata(input: [u8]) -> i32 {
+    workspace_publish_retained_metadata_abi(input)
+}
+
+pub fn workspace_publish_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpBindingIn = try { std.json.decode_bytes<WpBindingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpBindingOut>(wp_binding_value(parsed.present, parsed.value)), mut out)
+}
+
+@export("workspace_publish_binding")
+pub fn wasm_workspace_publish_binding(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_binding_abi(input, mut out)
+}
+
+pub fn workspace_publish_same_binding_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEntryBindingIn = try { std.json.decode_bytes<WpEntryBindingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wp_same_binding_value(parsed.entry, parsed.binding) { 1 } else { 0 }
+}
+
+@export("workspace_publish_same_binding")
+pub fn wasm_workspace_publish_same_binding(input: [u8]) -> i32 {
+    workspace_publish_same_binding_abi(input)
+}
+
+pub fn workspace_publish_binding_equal_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpPairIn = try { std.json.decode_bytes<WpPairIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wp_encode_value(parsed.left) == wp_encode_value(parsed.right) { 1 } else { 0 }
+}
+
+@export("workspace_publish_binding_equal")
+pub fn wasm_workspace_publish_binding_equal(input: [u8]) -> i32 {
+    workspace_publish_binding_equal_abi(input)
+}
+
+pub fn workspace_publish_publication_access_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpAccessIn = try { std.json.decode_bytes<WpAccessIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpAccessOut>(wp_publication_access_value(parsed.idle, parsed.token)), mut out)
+}
+
+@export("workspace_publish_publication_access")
+pub fn wasm_workspace_publish_publication_access(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_publication_access_abi(input, mut out)
+}
+
+pub fn workspace_publish_selection_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpSelectionIn = try { std.json.decode_bytes<WpSelectionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_selection_plan_value(parsed.binding, parsed.head, parsed.remoteKnown, parsed.remote)
+    write_text(std.json.encode<WpSelectionOut>(result), mut out)
+}
+
+@export("workspace_publish_selection_plan")
+pub fn wasm_workspace_publish_selection_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_selection_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_review_projection_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpReviewProjectionIn = try { std.json.decode_bytes<WpReviewProjectionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_review_projection_value(parsed.saved, parsed.legacy, parsed.binding)
+    write_text(std.json.encode<WpReviewProjectionOut>(result), mut out)
+}
+
+@export("workspace_publish_review_projection")
+pub fn wasm_workspace_publish_review_projection(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_review_projection_abi(input, mut out)
+}
+
+pub fn workspace_publish_evidence_records_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpRecordsIn = try { std.json.decode_bytes<WpRecordsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpRecordsOut>(wp_evidence_records_value(parsed.saved)), mut out)
+}
+
+@export("workspace_publish_evidence_records")
+pub fn wasm_workspace_publish_evidence_records(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_evidence_records_abi(input, mut out)
+}
+
+pub fn workspace_publish_evidence_binding_matches_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEvidenceBindingIn = try { std.json.decode_bytes<WpEvidenceBindingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wp_evidence_binding_matches_value(parsed.binding, parsed.receipt) { 1 } else { 0 }
+}
+
+@export("workspace_publish_evidence_binding_matches")
+pub fn wasm_workspace_publish_evidence_binding_matches(input: [u8]) -> i32 {
+    workspace_publish_evidence_binding_matches_abi(input)
+}
+
+pub fn workspace_publish_evidence_summary_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEvidenceSummaryIn = try { std.json.decode_bytes<WpEvidenceSummaryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_evidence_summary_value(parsed.receipt, parsed.records)
+    write_text(std.json.encode<WpEvidenceSummaryOut>(result), mut out)
+}
+
+@export("workspace_publish_evidence_summary")
+pub fn wasm_workspace_publish_evidence_summary(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_evidence_summary_abi(input, mut out)
+}
+
+pub fn workspace_publish_evidence_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEvidenceSelectionIn = try { std.json.decode_bytes<WpEvidenceSelectionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_evidence_selection_value(parsed.records, parsed.receipt, parsed.revision)
+    write_text(std.json.encode<WpEvidenceSelectionOut>(result), mut out)
+}
+
+@export("workspace_publish_evidence_selection")
+pub fn wasm_workspace_publish_evidence_selection(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_evidence_selection_abi(input, mut out)
+}
+
+pub fn workspace_publish_evidence_record_match_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEvidenceRecordMatchIn = try { std.json.decode_bytes<WpEvidenceRecordMatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wp_evidence_record_matches_value(parsed.record, parsed.receipt) { 1 } else { 0 }
+}
+
+@export("workspace_publish_evidence_record_match")
+pub fn wasm_workspace_publish_evidence_record_match(input: [u8]) -> i32 {
+    workspace_publish_evidence_record_match_abi(input)
+}
+
+pub fn workspace_publish_evidence_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEvidenceCheckIn = try { std.json.decode_bytes<WpEvidenceCheckIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpEvidenceCheckOut>(wp_evidence_check_value(parsed.check)), mut out)
+}
+
+@export("workspace_publish_evidence_check")
+pub fn wasm_workspace_publish_evidence_check(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_evidence_check_abi(input, mut out)
+}
+
+pub fn workspace_publish_compose_evidence_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpComposeEvidenceIn = try { std.json.decode_bytes<WpComposeEvidenceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_compose_evidence_value(parsed.receipt, parsed.revision, parsed.retainedPresent, parsed.retained, parsed.now)
+    write_text(std.json.encode<WpEvidenceRecordPlanOut>(result), mut out)
+}
+
+@export("workspace_publish_compose_evidence")
+pub fn wasm_workspace_publish_compose_evidence(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_compose_evidence_abi(input, mut out)
+}
+
+pub fn workspace_publish_evidence_attempt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEvidenceAttemptIn = try { std.json.decode_bytes<WpEvidenceAttemptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ReviewEvidenceRecordOut>(wp_evidence_attempt_value(parsed.record, parsed.now)), mut out)
+}
+
+@export("workspace_publish_evidence_attempt")
+pub fn wasm_workspace_publish_evidence_attempt(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_evidence_attempt_abi(input, mut out)
+}
+
+pub fn workspace_publish_evidence_delivery_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEvidenceDeliveryIn = try { std.json.decode_bytes<WpEvidenceDeliveryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_evidence_delivery_value(parsed.record, parsed.delivered, parsed.commentID, parsed.commentURL, parsed.now)
+    write_text(std.json.encode<ReviewEvidenceRecordOut>(result), mut out)
+}
+
+@export("workspace_publish_evidence_delivery")
+pub fn wasm_workspace_publish_evidence_delivery(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_evidence_delivery_abi(input, mut out)
+}
+
+pub fn workspace_publish_evidence_save_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEvidenceSaveIn = try { std.json.decode_bytes<WpEvidenceSaveIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpRecordsOut>(wp_evidence_save_value(parsed.records, parsed.record)), mut out)
+}
+
+@export("workspace_publish_evidence_save")
+pub fn wasm_workspace_publish_evidence_save(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_evidence_save_abi(input, mut out)
+}
+
+pub fn workspace_publish_publish_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpPublishPlanIn = try { std.json.decode_bytes<WpPublishPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_publish_plan_value(parsed.history, parsed.binding, parsed.input, parsed.legacy)
+    write_text(std.json.encode<WpPublishPlanOut>(result), mut out)
+}
+
+@export("workspace_publish_publish_plan")
+pub fn wasm_workspace_publish_publish_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_publish_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_journal_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpJournalRecordIn = try { std.json.decode_bytes<WpJournalRecordIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpHistoryOut>(wp_journal_record_value(parsed.history, parsed.entry)), mut out)
+}
+
+@export("workspace_publish_journal_record")
+pub fn wasm_workspace_publish_journal_record(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_journal_record_abi(input, mut out)
+}
+
+pub fn workspace_publish_start_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpStartPlanIn = try { std.json.decode_bytes<WpStartPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_start_plan_value(parsed.history, parsed.binding, parsed.input)
+    write_text(std.json.encode<WpStartPlanOut>(result), mut out)
+}
+
+@export("workspace_publish_start_plan")
+pub fn wasm_workspace_publish_start_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_start_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_start_remote_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpRemotePlanIn = try { std.json.decode_bytes<WpRemotePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_start_remote_plan_value(parsed.intent, parsed.remoteKnown, parsed.remote)
+    write_text(std.json.encode<WpRemotePlanOut>(result), mut out)
+}
+
+@export("workspace_publish_start_remote_plan")
+pub fn wasm_workspace_publish_start_remote_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_start_remote_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_resume_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpResumePlanIn = try { std.json.decode_bytes<WpResumePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_resume_plan_value(parsed.prior, parsed.input)
+    write_text(std.json.encode<WpResumePlanOut>(result), mut out)
+}
+
+@export("workspace_publish_resume_plan")
+pub fn wasm_workspace_publish_resume_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_resume_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_matches_request_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpMatchesRequestIn = try { std.json.decode_bytes<WpMatchesRequestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wp_matches_request_value(parsed.saved, parsed.input) { 1 } else { 0 }
+}
+
+@export("workspace_publish_matches_request")
+pub fn wasm_workspace_publish_matches_request(input: [u8]) -> i32 {
+    workspace_publish_matches_request_abi(input)
+}
+
+pub fn workspace_publish_reconcile_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpRemotePlanIn = try { std.json.decode_bytes<WpRemotePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_reconcile_plan_value(parsed.intent, parsed.remoteKnown, parsed.remote)
+    write_text(std.json.encode<WpRemotePlanOut>(result), mut out)
+}
+
+@export("workspace_publish_reconcile_plan")
+pub fn wasm_workspace_publish_reconcile_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_reconcile_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_entry_stage_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpEntryStageIn = try { std.json.decode_bytes<WpEntryStageIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_entry_stage_value(parsed.entry, parsed.stage, parsed.effect, parsed.receipt, parsed.hasReceipt)
+    write_text(std.json.encode<WpEntryOut>(result), mut out)
+}
+
+@export("workspace_publish_entry_stage")
+pub fn wasm_workspace_publish_entry_stage(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_entry_stage_abi(input, mut out)
+}
+
+pub fn workspace_publish_control_push_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpControlPushIn = try { std.json.decode_bytes<WpControlPushIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WpKindOut>(wp_control_push_value(parsed.status, parsed.ok, parsed.commit, parsed.body)), mut out)
+}
+
+@export("workspace_publish_control_push")
+pub fn wasm_workspace_publish_control_push(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_control_push_abi(input, mut out)
+}
+
+pub fn workspace_publish_push_result_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpPushResultIn = try { std.json.decode_bytes<WpPushResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_push_result_plan_value(parsed.intent, parsed.result)
+    write_text(std.json.encode<WpPushResultOut>(result), mut out)
+}
+
+@export("workspace_publish_push_result_plan")
+pub fn wasm_workspace_publish_push_result_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_push_result_plan_abi(input, mut out)
+}
+
+pub fn workspace_publish_confirm_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpConfirmGateIn = try { std.json.decode_bytes<WpConfirmGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_confirm_gate_value(parsed.commit, parsed.remoteKnown, parsed.remote, parsed.effect)
+    write_text(std.json.encode<WpConfirmGateOut>(result), mut out)
+}
+
+@export("workspace_publish_confirm_gate")
+pub fn wasm_workspace_publish_confirm_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_confirm_gate_abi(input, mut out)
+}
+
+pub fn workspace_publish_pull_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpPullRequestIn = try { std.json.decode_bytes<WpPullRequestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_pull_request_value(parsed.binding, parsed.input, parsed.revision)
+    write_text(std.json.encode<WpPullRequestOut>(result), mut out)
+}
+
+@export("workspace_publish_pull_request")
+pub fn wasm_workspace_publish_pull_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_pull_request_abi(input, mut out)
+}
+
+pub fn workspace_publish_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpReceiptIn = try { std.json.decode_bytes<WpReceiptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_receipt_value(parsed.binding, parsed.input, parsed.revision, parsed.pullRequest, parsed.now)
+    write_text(std.json.encode<WpReceiptOut>(result), mut out)
+}
+
+@export("workspace_publish_receipt")
+pub fn wasm_workspace_publish_receipt(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_receipt_abi(input, mut out)
+}
+
+pub fn workspace_publish_journal_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WpJournalReceiptIn = try { std.json.decode_bytes<WpJournalReceiptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = wp_journal_receipt_value(parsed.saved)
+    write_text(std.json.encode<WpJournalReceiptOut>(result), mut out)
+}
+
+@export("workspace_publish_journal_receipt")
+pub fn wasm_workspace_publish_journal_receipt(input: [u8], mut out: [u8]) -> i32 {
+    workspace_publish_journal_receipt_abi(input, mut out)
+}

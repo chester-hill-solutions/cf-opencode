@@ -1,0 +1,132 @@
+namespace aboiteau.backend
+
+// Pure objective mailbox message checks from src/objective-context-message.ts.
+//
+// ABI exports:
+//   valid_objective_timeline(input, out)
+//     entry JSON -> JSON true | false
+//   objective_message_digest(input, out)
+//     {"scope": object, "input": {deliveryID, text, expiresAt}}
+//     -> lowercase hex sha256 of the canonical JSON array
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+@export("objective_payload_fits")
+pub fn objective_payload_fits(length: f64) -> bool {
+    length >= 0.0 && length <= OBJECTIVE_MAILBOX_BYTES
+}
+
+// JS snapshots strict equality in order: a failed task check skips the
+// second turnID getter. Neither the raw scope nor the payload crosses here.
+@export("objective_delivery_bound")
+pub fn objective_delivery_bound(task: i32, turn: i32, expected: i32, recomputed: i32,
+    delivered: f64, expires: f64, now: f64) -> bool {
+    task == 1 && turn == 1 && expected == 1 && recomputed == 1 &&
+        !(delivered > now || expires <= now)
+}
+
+priv fn ocm_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn ocm_time(value: std.json.Value, key: str) -> Option<f64> {
+    match ocm_field(value, key) {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+pub fn valid_objective_timeline_value(entry: std.json.Value) -> bool {
+    if !entry.is_object() { return false }
+    let accepted = match ocm_time(entry, "acceptedAt") { .Some(v) => v, .None => { return false } }
+    let expires = match ocm_time(entry, "expiresAt") { .Some(v) => v, .None => { return false } }
+    if expires <= accepted || expires - accepted > OBJECTIVE_MAILBOX_LIFETIME { return false }
+    let delivered_field = ocm_field(entry, "deliveredAt")
+    let incorporated_field = ocm_field(entry, "incorporatedAt")
+    match delivered_field {
+        .None => match incorporated_field {
+            .None => true,
+            _ => false,
+        },
+        .Some(delivered_value) => {
+            let delivered = match delivered_value {
+                .Number { value: number } => match number_as_f64(number) {
+                    .Some(v) => v,
+                    .None => { return false }
+                },
+                _ => { return false }
+            }
+            if !std.f64.is_finite(delivered) || delivered < accepted || delivered >= expires { return false }
+            match incorporated_field {
+                .None => true,
+                .Some(incorporated_value) => {
+                    let incorporated = match incorporated_value {
+                        .Number { value: number } => match number_as_f64(number) {
+                            .Some(v) => v,
+                            .None => { return false }
+                        },
+                        _ => { return false }
+                    }
+                    std.f64.is_finite(incorporated) && incorporated >= delivered && incorporated < expires
+                }
+            }
+        }
+    }
+}
+
+pub fn objective_message_digest_value(scope: std.json.Value, input: std.json.Value) -> Option<str> {
+    if !scope.is_object() || !input.is_object() { return .None }
+    let delivery_id = match ocm_field(input, "deliveryID") {
+        .Some(.Str { value }) => value.clone(),
+        _ => { return .None }
+    }
+    let text = match ocm_field(input, "text") {
+        .Some(.Str { value }) => value.clone(),
+        _ => { return .None }
+    }
+    let expires_at = match ocm_time(input, "expiresAt") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let payload = "[\"objective-mailbox-v1\",${std.json.encode<std.json.Value>(scope)},${std.json.encode<str>(delivery_id)},${js_number_to_string(expires_at)},${std.json.encode<str>(text)}]"
+    let digest = std.crypto.sha256(std.bytes.of_str(payload))
+    .Some(std.enc.hex_32(digest))
+}
+
+pub fn valid_objective_timeline_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if valid_objective_timeline_value(document) { "true" } else { "false" }, mut out)
+}
+
+priv fn ocm_digest_output(input: [u8], json: bool, mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let scope = match ocm_field(document, "scope") { .Some(v) => v, .None => { return -2 } }
+    let message = match ocm_field(document, "input") { .Some(v) => v, .None => { return -2 } }
+    let digest = match objective_message_digest_value(scope, message) { .Some(v) => v, .None => { return -2 } }
+    if json { return write_text(std.json.encode<str>(digest), mut out) }
+    write_text(digest, mut out)
+}
+
+pub fn objective_message_digest_abi(input: [u8], mut out: [u8]) -> i32 {
+    ocm_digest_output(input, false, mut out)
+}
+
+// isolatedJson wipes the entire per-call instance after decoding this result.
+@export("objective_message_digest_json")
+pub fn wasm_objective_message_digest_json(input: [u8], mut out: [u8]) -> i32 {
+    ocm_digest_output(input, true, mut out)
+}
+
+@export("valid_objective_timeline")
+pub fn wasm_valid_objective_timeline(input: [u8], mut out: [u8]) -> i32 {
+    valid_objective_timeline_abi(input, mut out)
+}
+
+@export("objective_message_digest")
+pub fn wasm_objective_message_digest(input: [u8], mut out: [u8]) -> i32 {
+    objective_message_digest_abi(input, mut out)
+}

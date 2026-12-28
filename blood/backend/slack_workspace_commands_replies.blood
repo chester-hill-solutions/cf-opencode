@@ -1,0 +1,227 @@
+namespace aboiteau.backend
+
+priv fn sw_short_commit(commit: str) -> str {
+    mrkdwn_escape(prefix_utf16_units(commit, 7))
+}
+
+priv fn sw_preview_check_line(checks: Vec<SlackPreviewCheck>, commit: str) -> str {
+    let described: Vec<str> = []
+    for i in 0..checks.len() {
+        let check = checks[i].clone()
+        if check.commit != commit { continue }
+        let argv_text = std.text.join(check.argv, " ")
+        let outcome = match check.result {
+            .Some(result) => match result.outcome {
+                .Some(text) => text,
+                .None => check.status.clone(),
+            },
+            .None => check.status.clone(),
+        }
+        described.push("${mrkdwn_escape(argv_text)}: ${mrkdwn_escape(outcome)}")
+    }
+    if described.len() == 0 { return SLACK_PREVIEW_CHECKS_NONE.clone() }
+    "Checks for this commit: ${std.text.join(described, "; ")}."
+}
+
+priv fn sw_already_published_line(slack_review: SlackPreviewWorkspaceReview, commit: str) -> Option<str> {
+    let publication_review = match slack_review.publication {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let publication = match publication_review.publication {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if publication.commit != commit { return .None }
+    let url: Option<str> = match publication.pullRequest {
+        .Some(pull) => match pull.url {
+            .Some(text) => safe_github_url_text(text),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match url {
+        .Some(safe) => .Some("This reviewed revision was already published: <${mrkdwn_escape(safe)}|draft pull request>."),
+        .None => .Some(SLACK_ALREADY_PUBLISHED_GENERIC.clone()),
+    }
+}
+
+priv fn sw_js_scalar_string(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => "0",
+        },
+        .Null => "null",
+        .List { items } => {
+            let pieces: Vec<str> = []
+            for i in 0..items.len() {
+                pieces.push(sw_js_scalar_string(items[i].clone()))
+            }
+            std.text.join(pieces, ",")
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn sw_coverage_gaps(coverage: std.json.Value) -> str {
+    let gaps: str = ""
+    match coverage {
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                if i > 0 { gaps.push("; ") }
+                gaps.push(keys[i].clone())
+                gaps.push(": ")
+                gaps.push(sw_js_scalar_string(values[i].clone()))
+            }
+        },
+        _ => {}
+    }
+    gaps
+}
+
+pub fn slack_workspace_publish_preview_reply_value(input: SlackPreviewInput) -> SlackTextOut {
+    if !input.reviewAvailable {
+        return SlackTextOut { ok: true, error: "", value: SLACK_PUBLISH_UNAVAILABLE.clone() }
+    }
+    if !input.reviewReadOk {
+        return SlackTextOut { ok: true, error: "", value: SLACK_PUBLISH_READ_FAILED.clone() }
+    }
+    let slack_review = match input.review {
+        .Some(v) => v.clone(),
+        .None => { return SlackTextOut { ok: false, error: "Reviewed revision is unavailable.", value: "" } }
+    }
+    let pending: Option<str> = match slack_review.publication {
+        .Some(v) => match v.pending {
+            .Some(pending_value) => .Some(pending_value.requestID.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match pending {
+        .Some(id) => {
+            return SlackTextOut {
+                ok: true,
+                error: "",
+                value: "Publication ${id} is pending. Use `!publish retry ${id}` to resume it.",
+            }
+        },
+        .None => {}
+    }
+    let review = slack_review.review.clone()
+    let repository = match review.repository {
+        .Some(v) => v,
+        .None => {
+            return SlackTextOut { ok: true, error: "", value: SLACK_PREVIEW_NO_REPO.clone() }
+        }
+    }
+    let head = match review.head {
+        .Some(v) => v,
+        .None => {
+            return SlackTextOut { ok: true, error: "", value: SLACK_PREVIEW_NO_HEAD.clone() }
+        }
+    }
+    match sw_already_published_line(slack_review, head.commit) {
+        .Some(reply) => return SlackTextOut { ok: true, error: "", value: reply },
+        .None => {}
+    }
+    let gaps = sw_coverage_gaps(review.coverage)
+    let base_at: str = match repository.baseCommit {
+        .Some(commit) => if commit.len() > 0 { sw_short_commit(commit) } else { "pending" },
+        .None => "pending",
+    }
+    let lines: Vec<str> = []
+    lines.push(SLACK_PREVIEW_TITLE.clone())
+    lines.push("Repository: ${mrkdwn_escape(repository.repository)}")
+    lines.push("Base branch `${mrkdwn_escape(repository.baseBranch)}` at `${base_at}`; candidate `${sw_short_commit(head.commit)}` (tree `${sw_short_commit(head.tree)}`, working branch `${mrkdwn_escape(repository.workingBranch)}`).")
+    lines.push(sw_preview_check_line(review.checks, head.commit))
+    lines.push("Verification gaps: ${gaps}.")
+    let same_base = match repository.baseCommit {
+        .Some(commit) => commit == head.commit,
+        .None => false,
+    }
+    if same_base {
+        lines.push(SLACK_PREVIEW_CANDIDATE_EQUALS_BASE.clone())
+    } else {
+        lines.push(SLACK_PREVIEW_PUBLISH_NOW.clone())
+    }
+    SlackTextOut { ok: true, error: "", value: std.text.join(lines, "\n") }
+}
+
+// ---------------------------------------------------------------------------
+// Profile response envelope
+
+pub fn slack_workspace_profile_response_value(response_ok: bool, body: std.json.Value) -> SlackProfileResponseEnvelope {
+    if !response_ok {
+        return SlackProfileResponseEnvelope {
+            ok: false, error: SLACK_PROFILE_ENVELOPE_ERROR.clone(), value: .None,
+        }
+    }
+    if !body.is_object() {
+        return SlackProfileResponseEnvelope {
+            ok: false, error: SLACK_PROFILE_ENVELOPE_ERROR.clone(), value: .None,
+        }
+    }
+    let workspace = sw_get(body, "workspace")
+    let profile_bytes: Vec<u8> = match workspace {
+        .Some(v) => std.bytes.of_str(std.json.encode<std.json.Value>(v)),
+        .None => std.bytes.of_str("null"),
+    }
+    let parsed = parse_profile_text(profile_bytes)
+    if !parsed.ok {
+        return SlackProfileResponseEnvelope {
+            ok: false, error: parsed.error, value: .None,
+        }
+    }
+    SlackProfileResponseEnvelope {
+        ok: true, error: "", value: .Some(parsed.profile),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static message lookup
+
+pub fn slack_workspace_message_text(key: str) -> SlackTextOut {
+    let value: str = if key == "commands_unavailable" { SLACK_COMMANDS_UNAVAILABLE.clone() }
+    else if key == "publish_usage" { SLACK_PUBLISH_USAGE.clone() }
+    else if key == "repo_usage" { SLACK_REPO_USAGE.clone() }
+    else if key == "carry_work" { SLACK_CARRY_WORK.clone() }
+    else if key == "workspace_usage" { SLACK_WORKSPACE_USAGE.clone() }
+    else if key == "request_id_unavailable" { SLACK_REQUEST_ID_ERROR.clone() }
+    else if key == "check_invalid" { SLACK_CHECK_INVALID.clone() }
+    else if key == "checks_invalid" { SLACK_CHECKS_INVALID.clone() }
+    else if key == "repo_conflict" { SLACK_REPO_CONFLICT.clone() }
+    else if key == "repo_unavailable" { SLACK_REPO_UNAVAILABLE.clone() }
+    else if key == "repo_unverified" { SLACK_REPO_UNVERIFIED.clone() }
+    else if key == "repo_unbound" { SLACK_REPO_UNBOUND.clone() }
+    else if key == "repo_pending" { SLACK_REPO_PENDING.clone() }
+    else if key == "publish_unavailable" { SLACK_PUBLISH_UNAVAILABLE.clone() }
+    else if key == "publish_read_failed" { SLACK_PUBLISH_READ_FAILED.clone() }
+    else if key == "publish_unconfirmed" { SLACK_PUBLISH_UNCONFIRMED.clone() }
+    else if key == "publish_status_unavailable" { SLACK_PUBLISH_STATUS_UNAVAILABLE.clone() }
+    else if key == "publish_no_retained" { SLACK_PUBLISH_NO_RETAINED.clone() }
+    else if key == "publish_pr_unverified" { SLACK_PUBLISH_PR_UNVERIFIED.clone() }
+    else if key == "profile_envelope_unavailable" { SLACK_PROFILE_ENVELOPE_ERROR.clone() }
+    else if key == "workspace_controls_unavailable" { SLACK_WORKSPACE_CONTROLS_UNAVAILABLE.clone() }
+    else if key == "workspace_name_invalid" { SLACK_WORKSPACE_NAME_INVALID.clone() }
+    else if key == "retention_preserved" { SLACK_RETENTION_PRESERVED.clone() }
+    else if key == "retention_not_confirmed" { SLACK_RETENTION_NOT_CONFIRMED.clone() }
+    else if key == "discard_identity_invalid" { SLACK_DISCARD_IDENTITY_INVALID.clone() }
+    else if key == "discard_prior_unavailable" { SLACK_DISCARD_PRIOR_UNAVAILABLE.clone() }
+    else if key == "discard_prior_complete" { SLACK_DISCARD_PRIOR_COMPLETE.clone() }
+    else if key == "discard_pending_unavailable" { SLACK_DISCARD_PENDING_UNAVAILABLE.clone() }
+    else if key == "discard_not_confirmed_persistent" { SLACK_DISCARD_NOT_CONFIRMED_PERSISTENT.clone() }
+    else if key == "discard_not_confirmed" { SLACK_DISCARD_NOT_CONFIRMED.clone() }
+    else if key == "discard_complete" { SLACK_DISCARD_COMPLETE.clone() }
+    else if key == "discard_pending" { SLACK_DISCARD_PENDING.clone() }
+    else {
+        return SlackTextOut { ok: false, error: "Unknown Slack workspace message.", value: "" }
+    }
+    SlackTextOut { ok: true, error: "", value }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

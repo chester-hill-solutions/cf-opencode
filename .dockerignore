@@ -3,6 +3,7 @@ node_modules
 .wrangler
 .github
 .board
+blood/backend/.blood
 .repl
 .env
 .env.*

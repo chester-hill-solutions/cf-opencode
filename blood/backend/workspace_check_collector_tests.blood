@@ -1,0 +1,382 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_check_collector.blood.
+
+priv fn wccpt_token() -> str { "host-only-offline-setup-token-0123456789" }
+priv fn wccpt_api() -> str { "api-token-kept-distinct-0123456789" }
+priv fn wccpt_mcp() -> str { "mcp-token-kept-distinct-0123456789" }
+priv fn wccpt_collector() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wccpt_claim() -> str { "33333333-3333-4333-8333-333333333333" }
+priv fn wccpt_attempt() -> str { "44444444-4444-4444-8444-444444444444" }
+priv fn wccpt_image() -> str { "sha256:${"1".repeat(64)}" }
+priv fn wccpt_setup_image() -> str { "sha256:${"2".repeat(64)}" }
+priv fn wccpt_machine() -> str { "f".repeat(64) }
+
+priv fn wccpt_env(token: str, api: str, collector: str, image: str, setup_image: str, timeout: str, platform: str, machine: str) -> str {
+    let text: str = "{\"collectorToken\":"
+    text.push(std.json.encode<str>(token))
+    text.push(",\"apiToken\":")
+    text.push(std.json.encode<str>(api))
+    text.push(",\"mcpToken\":")
+    text.push(std.json.encode<str>(wccpt_mcp()))
+    text.push(",\"collectorID\":")
+    text.push(std.json.encode<str>(collector))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"setupImageID\":")
+    text.push(std.json.encode<str>(setup_image))
+    text.push(",\"timeoutText\":")
+    text.push(std.json.encode<str>(timeout))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(platform))
+    if machine != "" {
+        text.push(",\"machineIdentity\":")
+        text.push(std.json.encode<str>(machine))
+    }
+    text.push("}")
+    text
+}
+
+priv fn wccpt_default_env() -> str {
+    wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())
+}
+
+priv fn wccpt_owner(conversation: str, claimed_at: str) -> str {
+    let text: str = "{\"conversationKey\":"
+    text.push(std.json.encode<str>(conversation))
+    text.push(",\"collectorID\":")
+    text.push(std.json.encode<str>(wccpt_collector()))
+    text.push(",\"claimRequestID\":")
+    text.push(std.json.encode<str>(wccpt_claim()))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(wccpt_image()))
+    text.push(",\"claimedAt\":")
+    text.push(claimed_at)
+    text.push("}")
+    text
+}
+
+priv fn wccpt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "config" { workspace_check_collector_config_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offlineConfig" { workspace_check_collector_offline_config_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parseOwner" { workspace_check_collector_parse_owner_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requestRoute" { workspace_check_collector_request_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "apiRoute" { workspace_check_collector_api_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "access" { workspace_check_collector_access_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offline" { workspace_check_collector_offline_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offlineReport" { workspace_check_collector_offline_report_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "catchReply" { workspace_check_collector_catch_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "discoveryGate" { workspace_check_collector_discovery_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "ownerGate" { workspace_check_collector_owner_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "acquireGate" { workspace_check_collector_acquire_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimBody" { workspace_check_collector_claim_body_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "storedOwner" { workspace_check_collector_claim_stored_owner_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releaseAction" { workspace_check_collector_claim_release_action_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "completion" { workspace_check_collector_completion_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releaseGate" { workspace_check_collector_release_gate_abi(std.bytes.of_str(input), mut out) }
+    else { 0 }
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "workspace check collector config validates tokens, environment bounds and optional machine pin" {
+    assert wccpt_out("config", wccpt_default_env()) ==
+        "{\"ok\":true,\"error\":\"\",\"value\":{\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_image()}\",\"timeoutMs\":1000,\"platform\":\"linux/amd64\",\"machineIdentitySHA256\":\"${wccpt_machine()}\"}}"
+    let no_machine = wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "120000", "linux/arm64", "")
+    assert wccpt_out("config", no_machine) ==
+        "{\"ok\":true,\"error\":\"\",\"value\":{\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_image()}\",\"timeoutMs\":120000,\"platform\":\"linux/arm64\"}}"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "0", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "120001", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1.5", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "0x10", "linux/amd64", wccpt_machine())).contains("\"timeoutMs\":16")
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "darwin/arm64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", "abc")) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    assert wccpt_out("config", wccpt_env("short-token", wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    let whitespace_token = "host-only offline-setup-token-0123456789"
+    assert wccpt_out("config", wccpt_env(whitespace_token, wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    let control_token = "host-only\u{7}offline-setup-token-0123456789"
+    assert wccpt_out("config", wccpt_env(control_token, wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_token(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    let uppercase_id = "22222222-2222-4222-8222-22222222222A"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), uppercase_id, wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+    let bad_image = "sha256:${"A".repeat(64)}"
+    assert wccpt_out("config", wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), bad_image, wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())) ==
+        "{\"ok\":false,\"error\":\"Check collector is not configured\",\"value\":null}"
+
+    // Defaults when timeout/platform are absent; nullable fields decode as absent.
+    let defaults = "{\"collectorToken\":\"${wccpt_token()}\",\"apiToken\":\"${wccpt_api()}\",\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_image()}\"}"
+    assert wccpt_out("config", defaults) ==
+        "{\"ok\":true,\"error\":\"\",\"value\":{\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_image()}\",\"timeoutMs\":120000,\"platform\":\"linux/amd64\"}}"
+}
+
+test "workspace check collector offline config uses an independent image pin and MCP alias exclusion" {
+    assert wccpt_out("offlineConfig", wccpt_default_env()) ==
+        "{\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_setup_image()}\",\"platform\":\"linux/amd64\"}"
+    let mcp_alias = wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine()).replace(wccpt_mcp(), wccpt_token())
+    assert wccpt_out("offlineConfig", mcp_alias) == "null"
+    let no_setup = wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), "", "1000", "linux/arm64", wccpt_machine())
+    assert wccpt_out("offlineConfig", no_setup) == "null"
+    let arm = wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "", "linux/arm64", "")
+    assert wccpt_out("offlineConfig", arm) ==
+        "{\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_setup_image()}\",\"platform\":\"linux/arm64\"}"
+    let token_api_alias = wccpt_env(wccpt_token(), wccpt_token(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())
+    assert wccpt_out("offlineConfig", token_api_alias) == "null"
+    let bad_platform = wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "", "darwin/arm64", "")
+    assert wccpt_out("offlineConfig", bad_platform) == "null"
+}
+
+test "workspace check collector owner equality and parser preserve fields, order and errors" {
+    let left = wccpt_owner("conv:1", "100")
+    let right = wccpt_owner("conv:1", "999")
+    assert workspace_check_collector_owner_matches_abi(std.bytes.of_str("{\"left\":${left},\"right\":${right}}")) == 1
+    let changed_key = wccpt_owner("conv:2", "100")
+    assert workspace_check_collector_owner_matches_abi(std.bytes.of_str("{\"left\":${left},\"right\":${changed_key}}")) == 0
+    let changed_image = left.replace(wccpt_image(), wccpt_setup_image())
+    assert workspace_check_collector_owner_matches_abi(std.bytes.of_str("{\"left\":${left},\"right\":${changed_image}}")) == 0
+    assert workspace_check_collector_owner_matches_abi(std.bytes.of_str("{\"left\":{},\"right\":{}}")) == 1
+
+    assert wccpt_out("parseOwner", left) ==
+        "{\"ok\":true,\"code\":\"\",\"error\":\"\",\"value\":{\"conversationKey\":\"conv:1\",\"collectorID\":\"${wccpt_collector()}\",\"claimRequestID\":\"${wccpt_claim()}\",\"imageID\":\"${wccpt_image()}\",\"claimedAt\":100.0}}"
+    assert wccpt_out("parseOwner", "null") == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+    assert wccpt_out("parseOwner", "[]") == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+    assert wccpt_out("parseOwner", "{}") == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+    let extra = wccpt_owner("conv:1", "100").replace("}", ",\"extra\":1}")
+    assert wccpt_out("parseOwner", extra) == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+    let bad_key = wccpt_owner("bad key", "100")
+    assert wccpt_out("parseOwner", bad_key) == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+    let negative = wccpt_owner("conv:1", "-1")
+    assert wccpt_out("parseOwner", negative) == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+    let fraction = wccpt_owner("conv:1", "1.5")
+    assert wccpt_out("parseOwner", fraction) == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+    let string_time = wccpt_owner("conv:1", "\"100\"")
+    assert wccpt_out("parseOwner", string_time) == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+    let bad_claim = wccpt_owner("conv:1", "100").replace(wccpt_claim(), "not-a-uuid")
+    assert wccpt_out("parseOwner", bad_claim) ==
+        "{\"ok\":false,\"code\":\"WorkspaceCheckDispatchError\",\"error\":\"Check collector metadata is invalid.\",\"value\":null}"
+    // The claim validation runs after owner shape validation.
+    let both_bad = bad_claim.replace("\"conv:1\"", "\"bad key\"")
+    assert wccpt_out("parseOwner", both_bad) == "{\"ok\":false,\"code\":\"\",\"error\":\"Invalid collector owner\",\"value\":null}"
+}
+
+test "workspace check collector request and API route plans preserve precedence and decoded keys" {
+    assert wccpt_out("requestRoute", "{\"pathname\":\"/api/check-collector/conversations/portable%3Afixture/offline-setup-receipts\"}") ==
+        "{\"kind\":\"offline\",\"rawKey\":\"portable%3Afixture\"}"
+    assert wccpt_out("requestRoute", "{\"pathname\":\"/api/check-collector/conversations/a/b/offline-setup-receipts\"}") ==
+        "{\"kind\":\"collector\",\"rawKey\":\"\"}"
+    assert wccpt_out("requestRoute", "{\"pathname\":\"/api/check-collector/conversations//offline-setup-receipts\"}") ==
+        "{\"kind\":\"collector\",\"rawKey\":\"\"}"
+    assert wccpt_out("requestRoute", "{\"pathname\":\"/api/check-collector/conversations/a/offline-setup-receipts/\"}") ==
+        "{\"kind\":\"collector\",\"rawKey\":\"\"}"
+    assert wccpt_out("requestRoute", "{\"pathname\":\"/api/check-collector/pending\"}") ==
+        "{\"kind\":\"collector\",\"rawKey\":\"\"}"
+
+    assert wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/pending\",\"method\":\"GET\"}").contains("\"kind\":\"pending\"")
+    assert wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/pending\",\"method\":\"GET\",\"cursor\":\"conv:1\"}").contains("\"kind\":\"pending\"")
+    let bad_cursor = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/pending\",\"method\":\"GET\",\"cursor\":\"bad cursor\"}")
+    assert bad_cursor.contains("\"kind\":\"reply\"") && bad_cursor.contains("\"status\":400.0") && bad_cursor.contains("invalid cursor")
+    let wrong_method = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/pending\",\"method\":\"POST\",\"cursor\":\"bad cursor\"}")
+    assert wrong_method.contains("\"kind\":\"reply\"") && wrong_method.contains("\"kind\":\"text\"") && wrong_method.contains("\"status\":405.0") && wrong_method.contains("\"allow\":\"GET\"")
+    let not_found = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/conv/other\",\"method\":\"GET\"}")
+    assert not_found.contains("\"kind\":\"reply\"") && not_found.contains("\"status\":404.0") && not_found.contains("not found")
+    // A literal slash cannot be part of the key capture; percent-encoded slash decodes then fails the key rule.
+    let slash_key = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/a%2Fb/claim\",\"method\":\"POST\"}")
+    assert slash_key.contains("\"status\":400.0") && slash_key.contains("invalid conversation key")
+    let bad_utf8_key = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/%FF/claim\",\"method\":\"POST\"}")
+    assert bad_utf8_key.contains("\"status\":400.0") && bad_utf8_key.contains("invalid conversation key")
+    // Key validation precedes method validation; route matching precedes key validation.
+    let key_before_method = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/bad%20key/claim\",\"method\":\"GET\"}")
+    assert key_before_method.contains("\"status\":400.0") && key_before_method.contains("invalid conversation key")
+    assert wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/bad%20key/not-a-route\",\"method\":\"GET\"}").contains("\"status\":404.0")
+    let claim_get = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/portable%3Afixture/claim\",\"method\":\"GET\"}")
+    assert claim_get.contains("\"status\":405.0") && claim_get.contains("\"allow\":\"POST\"")
+    let claim_post = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/portable%3Afixture/claim\",\"method\":\"POST\"}")
+    assert claim_post.contains("\"kind\":\"claim\"") && claim_post.contains("\"key\":\"portable:fixture\"")
+    let claim_json = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/portable%3Afixture/claim\",\"method\":\"POST\"}")
+    assert claim_json.contains("\"reply\":{\"kind\":\"\",\"status\":0.0")
+
+    let source_path = "/api/check-collector/conversations/portable%3Afixture/attempts/${wccpt_attempt()}/source"
+    let source_get = wccpt_out("apiRoute", "{\"pathname\":\"${source_path}\",\"method\":\"GET\"}")
+    assert source_get.contains("\"kind\":\"read\"") && source_get.contains("\"source\":true") && source_get.contains("\"operation\":\"source\"")
+    let source_post = wccpt_out("apiRoute", "{\"pathname\":\"${source_path}\",\"method\":\"POST\"}")
+    assert source_post.contains("\"status\":405.0") && source_post.contains("\"allow\":\"GET\"")
+    let freshness = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts/${wccpt_attempt()}/freshness\",\"method\":\"GET\"}")
+    assert freshness.contains("\"kind\":\"read\"") && freshness.contains("\"source\":false")
+    let complete_get = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts/${wccpt_attempt()}/complete\",\"method\":\"GET\"}")
+    assert complete_get.contains("\"status\":405.0") && complete_get.contains("\"allow\":\"POST\"")
+    let complete_post = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts/${wccpt_attempt()}/reconcile\",\"method\":\"POST\"}")
+    assert complete_post.contains("\"kind\":\"execute\"") && complete_post.contains("\"operation\":\"reconcile\"")
+
+    // Regex class and UUID checks are distinct: a class mismatch is not found, a class match with bad UUID is 400.
+    assert wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts/not-a-uuid/source\",\"method\":\"GET\"}").contains("\"status\":404.0")
+    assert wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts/UPPER/source\",\"method\":\"GET\"}").contains("\"status\":404.0")
+    let bad_attempt = wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts/abc/source\",\"method\":\"POST\"}")
+    assert bad_attempt.contains("\"status\":400.0") && bad_attempt.contains("invalid attempt")
+    assert wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts/${wccpt_attempt()}/source/extra\",\"method\":\"GET\"}").contains("\"status\":404.0")
+    assert wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts/${wccpt_attempt()}/other\",\"method\":\"GET\"}").contains("\"status\":404.0")
+    assert wccpt_out("apiRoute", "{\"pathname\":\"/api/check-collector/conversations/key/attempts//source\",\"method\":\"GET\"}").contains("\"status\":404.0")
+}
+
+test "workspace check collector access and offline plans preserve first-refusal ordering" {
+    let auth = "Bearer ${wccpt_token()}"
+    let bad_env = wccpt_env("", wccpt_api(), wccpt_collector(), wccpt_image(), wccpt_setup_image(), "1000", "linux/amd64", wccpt_machine())
+    let unavailable = wccpt_out("access", "{\"env\":${bad_env},\"authorization\":\"${auth}\"}")
+    assert unavailable.contains("\"action\":\"reply\"") && unavailable.contains("\"status\":503.0") && unavailable.contains("Check collector operation is unavailable or invalid.")
+    let good = wccpt_out("access", "{\"env\":${wccpt_default_env()},\"authorization\":\"${auth}\"}")
+    assert good.contains("\"action\":\"continue\"") && good.contains("\"collectorID\":\"${wccpt_collector()}\"") && good.contains("\"imageID\":\"${wccpt_image()}\"")
+    let unauthorized = wccpt_out("access", "{\"env\":${wccpt_default_env()},\"authorization\":\"Bearer wrong\"}")
+    assert unauthorized.contains("\"status\":401.0") && unauthorized.contains("unauthorized")
+    assert wccpt_out("access", "{\"env\":${bad_env},\"authorization\":\"Bearer wrong\"}").contains("\"status\":503.0")
+
+    let offline_wrong_auth = wccpt_out("offline", "{\"env\":${wccpt_default_env()},\"authorization\":\"Bearer wrong\",\"method\":\"GET\",\"rawKey\":\"bad key\"}")
+    assert offline_wrong_auth.contains("\"status\":401.0")
+    let bad_config_env = wccpt_env(wccpt_token(), wccpt_api(), wccpt_collector(), wccpt_image(), "", "1000", "linux/amd64", wccpt_machine())
+    let offline_wrong_method = wccpt_out("offline", "{\"env\":${bad_config_env},\"authorization\":\"${auth}\",\"method\":\"GET\",\"rawKey\":\"bad key\"}")
+    assert offline_wrong_method.contains("\"kind\":\"text\"") && offline_wrong_method.contains("\"status\":405.0") && offline_wrong_method.contains("\"allow\":\"POST\"")
+    let offline_unconfigured = wccpt_out("offline", "{\"env\":${bad_config_env},\"authorization\":\"${auth}\",\"method\":\"POST\",\"rawKey\":\"bad key\"}")
+    assert offline_unconfigured.contains("\"status\":503.0") && offline_unconfigured.contains("offline setup reporting is not configured")
+    let offline_bad_key = wccpt_out("offline", "{\"env\":${wccpt_default_env()},\"authorization\":\"${auth}\",\"method\":\"POST\",\"rawKey\":\"bad%20key\"}")
+    assert offline_bad_key.contains("\"status\":400.0") && offline_bad_key.contains("invalid conversation key")
+    let offline_ok = wccpt_out("offline", "{\"env\":${wccpt_default_env()},\"authorization\":\"${auth}\",\"method\":\"POST\",\"rawKey\":\"portable%3Afixture\"}")
+    assert offline_ok.contains("\"action\":\"readReport\"") && offline_ok.contains("\"key\":\"portable:fixture\"") &&
+        offline_ok.contains("\"collectorID\":\"${wccpt_collector()}\"") && offline_ok.contains("\"imageID\":\"${wccpt_setup_image()}\"") &&
+        offline_ok.contains("\"platform\":\"linux/amd64\"")
+    let offline_bad_escape = wccpt_out("offline", "{\"env\":${wccpt_default_env()},\"authorization\":\"${auth}\",\"method\":\"POST\",\"rawKey\":\"%ZZ\"}")
+    assert offline_bad_escape.contains("\"status\":400.0")
+
+    let report_mismatch = wccpt_out("offlineReport", "{\"present\":false,\"report\":null,\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_setup_image()}\",\"platform\":\"linux/amd64\"}")
+    assert report_mismatch.contains("\"status\":400.0") && report_mismatch.contains("invalid offline setup report")
+    let report = "{\"collectorID\":\"${wccpt_collector()}\",\"receipt\":{\"platform\":\"linux/amd64\",\"request\":{\"imageID\":\"${wccpt_setup_image()}\"}}}"
+    let forward = wccpt_out("offlineReport", "{\"present\":true,\"report\":${report},\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_setup_image()}\",\"platform\":\"linux/amd64\"}")
+    assert forward.contains("\"action\":\"forward\"")
+    assert wccpt_out("offlineReport", "{\"present\":true,\"report\":${report},\"collectorID\":\"wrong\",\"imageID\":\"${wccpt_setup_image()}\",\"platform\":\"linux/amd64\"}").contains("\"status\":403.0")
+    assert wccpt_out("offlineReport", "{\"present\":true,\"report\":${report},\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_image()}\",\"platform\":\"linux/amd64\"}").contains("\"status\":403.0")
+    assert wccpt_out("offlineReport", "{\"present\":true,\"report\":${report},\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_setup_image()}\",\"platform\":\"linux/arm64\"}").contains("\"status\":403.0")
+    assert wccpt_out("offlineReport", "{\"present\":true,\"report\":{\"collectorID\":\"${wccpt_collector()}\"},\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_setup_image()}\",\"platform\":\"linux/amd64\"}").contains("\"status\":403.0")
+}
+
+test "workspace check collector gates, claim and completion plans cover every branch" {
+    assert wccpt_out("discoveryGate", "{\"ok\":true}").contains("\"action\":\"continue\"")
+    let discovery = wccpt_out("discoveryGate", "{\"ok\":false}")
+    assert discovery.contains("\"status\":503.0") && discovery.contains("check discovery unavailable")
+    assert wccpt_out("ownerGate", "{\"ok\":true}").contains("\"action\":\"continue\"")
+    let owner = wccpt_out("ownerGate", "{\"ok\":false}")
+    assert owner.contains("\"status\":503.0") && owner.contains("check owner unavailable")
+    assert wccpt_out("acquireGate", "{\"ok\":true}").contains("\"action\":\"continue\"")
+    let busy = wccpt_out("acquireGate", "{\"ok\":false,\"status\":409.0}")
+    assert busy.contains("\"status\":409.0") && busy.contains("collector has an unresolved global owner") && busy.contains("CHECK_COLLECTOR_BUSY")
+
+    let collector_mismatch = wccpt_out("claimBody", "{\"collectorID\":\"a\",\"imageID\":\"${wccpt_image()}\",\"configCollectorID\":\"b\",\"configImageID\":\"${wccpt_image()}\"}")
+    assert collector_mismatch.contains("\"action\":\"reply\"") && collector_mismatch.contains("\"status\":403.0") && collector_mismatch.contains("collector mismatch")
+    let lookup = wccpt_out("claimBody", "{\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_image()}\",\"configCollectorID\":\"${wccpt_collector()}\",\"configImageID\":\"${wccpt_setup_image()}\"}")
+    assert lookup.contains("\"action\":\"lookupOwner\"")
+    let acquire = wccpt_out("claimBody", "{\"collectorID\":\"${wccpt_collector()}\",\"imageID\":\"${wccpt_image()}\",\"configCollectorID\":\"${wccpt_collector()}\",\"configImageID\":\"${wccpt_image()}\"}")
+    assert acquire.contains("\"action\":\"acquire\"")
+
+    let stored_input = "{\"key\":\"conv:1\",\"collectorID\":\"${wccpt_collector()}\",\"claimRequestID\":\"${wccpt_claim()}\",\"imageID\":\"${wccpt_image()}\",\"stored\":${wccpt_owner("conv:1", "1")}}"
+    assert wccpt_out("storedOwner", stored_input).contains("\"action\":\"continue\"")
+    let wrong_key_owner = wccpt_owner("conv:2", "1")
+    assert wccpt_out("storedOwner", "{\"key\":\"conv:1\",\"collectorID\":\"${wccpt_collector()}\",\"claimRequestID\":\"${wccpt_claim()}\",\"imageID\":\"${wccpt_image()}\",\"stored\":${wrong_key_owner}}").contains("\"status\":403.0")
+    let wrong_image_owner = wccpt_owner("conv:1", "1").replace(wccpt_image(), wccpt_setup_image())
+    assert wccpt_out("storedOwner", "{\"key\":\"conv:1\",\"collectorID\":\"${wccpt_collector()}\",\"claimRequestID\":\"${wccpt_claim()}\",\"imageID\":\"${wccpt_image()}\",\"stored\":${wrong_image_owner}}").contains("\"status\":403.0")
+    assert wccpt_out("storedOwner", "{\"key\":\"conv:1\",\"collectorID\":\"${wccpt_collector()}\",\"claimRequestID\":\"${wccpt_claim()}\",\"imageID\":\"${wccpt_image()}\",\"stored\":null}").contains("\"status\":403.0")
+
+    assert wccpt_out("releaseAction", "{\"ack\":{\"claim\":null}}") == "\"release\""
+    assert wccpt_out("releaseAction", "{\"ack\":{\"claim\":{}}}") == "\"skip\""
+    assert wccpt_out("releaseAction", "{\"ack\":{}}") == "\"skip\""
+    assert wccpt_out("releaseAction", "{\"ack\":null}") == "\"throw\""
+
+    let execution = "{\"attempt\":{\"attemptID\":\"${wccpt_attempt()}\",\"collectorID\":\"${wccpt_collector()}\",\"claimRequestID\":\"${wccpt_claim()}\"},\"receipt\":{\"cleanupConfirmed\":false},\"cleanupReconciledAt\":null}"
+    let clean = wccpt_out("completion", "{\"attemptID\":\"${wccpt_attempt()}\",\"collectorID\":\"${wccpt_collector()}\",\"execution\":${execution}}")
+    assert clean.contains("\"action\":\"continue\"") && clean.contains("\"releaseRequired\":false")
+    let confirmed = execution.replace("\"cleanupConfirmed\":false", "\"cleanupConfirmed\":true")
+    assert wccpt_out("completion", "{\"attemptID\":\"${wccpt_attempt()}\",\"collectorID\":\"${wccpt_collector()}\",\"execution\":${confirmed}}").contains("\"releaseRequired\":true")
+    let reconciled = execution.replace("\"cleanupReconciledAt\":null", "\"cleanupReconciledAt\":0")
+    assert wccpt_out("completion", "{\"attemptID\":\"${wccpt_attempt()}\",\"collectorID\":\"${wccpt_collector()}\",\"execution\":${reconciled}}").contains("\"releaseRequired\":true")
+    let no_receipt = "{\"attempt\":{\"attemptID\":\"${wccpt_attempt()}\",\"collectorID\":\"${wccpt_collector()}\"},\"receipt\":null,\"cleanupReconciledAt\":null}"
+    assert wccpt_out("completion", "{\"attemptID\":\"${wccpt_attempt()}\",\"collectorID\":\"${wccpt_collector()}\",\"execution\":${no_receipt}}").contains("\"releaseRequired\":false")
+    assert wccpt_out("completion", "{\"attemptID\":\"wrong\",\"collectorID\":\"${wccpt_collector()}\",\"execution\":${execution}}").contains("\"status\":503.0")
+    assert wccpt_out("completion", "{\"attemptID\":\"${wccpt_attempt()}\",\"collectorID\":\"wrong\",\"execution\":${execution}}").contains("collector acknowledgement unavailable")
+    assert wccpt_out("completion", "{\"attemptID\":\"${wccpt_attempt()}\",\"collectorID\":\"${wccpt_collector()}\",\"execution\":{\"attempt\":null}}").contains("collector acknowledgement unavailable")
+
+    let release = wccpt_out("releaseGate", "{\"ok\":false}")
+    assert release.contains("\"status\":503.0") && release.contains("collector owner release is pending; retry the same completion")
+    assert wccpt_out("releaseGate", "{\"ok\":true}").contains("\"action\":\"continue\"")
+
+    let owner_json = wccpt_owner("conv:1", "1")
+    let match_input = "{\"key\":\"conv:1\",\"execution\":${execution},\"owner\":${owner_json}}"
+    assert workspace_check_collector_release_owner_matches_abi(std.bytes.of_str(match_input)) == 1
+    let wrong_key_owner = wccpt_owner("conv:2", "1")
+    assert workspace_check_collector_release_owner_matches_abi(std.bytes.of_str("{\"key\":\"conv:1\",\"execution\":${execution},\"owner\":${wrong_key_owner}}")) == 0
+    let wrong_claim_owner = wccpt_owner("conv:1", "1").replace(wccpt_claim(), "other")
+    assert workspace_check_collector_release_owner_matches_abi(std.bytes.of_str("{\"key\":\"conv:1\",\"execution\":${execution},\"owner\":${wrong_claim_owner}}")) == 0
+    assert workspace_check_collector_release_owner_matches_abi(std.bytes.of_str("{\"key\":\"conv:1\",\"execution\":${execution},\"owner\":null}")) == 0
+
+    assert wccpt_out("catchReply", "{\"kind\":\"offlineForward\"}").contains("offline setup report is unavailable")
+    let operation = wccpt_out("catchReply", "{\"kind\":\"operation\"}")
+    assert operation.contains("\"status\":503.0") && operation.contains("Check collector operation is unavailable or invalid.")
+}
+
+test "workspace check collector ABI refuses malformed JSON, invalid UTF-8 and small buffers" {
+    let malformed: Vec<str> = ["{", "", "[1,", "not json"]
+    for text in malformed {
+        let out: [u8; 64] = [0; 64]
+        assert workspace_check_collector_config_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_offline_config_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_owner_matches_abi(std.bytes.of_str(text)) == -2
+        assert workspace_check_collector_parse_owner_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_request_route_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_api_route_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_access_plan_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_offline_plan_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_offline_report_plan_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_catch_reply_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_discovery_gate_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_owner_gate_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_acquire_gate_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_claim_body_plan_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_claim_stored_owner_gate_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_claim_release_action_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_completion_plan_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_release_gate_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_collector_release_owner_matches_abi(std.bytes.of_str(text)) == -2
+    }
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 64] = [0; 64]
+    assert workspace_check_collector_config_abi(bad_utf8, mut out) == -2
+    assert workspace_check_collector_parse_owner_abi(bad_utf8, mut out) == -2
+    assert workspace_check_collector_owner_matches_abi(bad_utf8) == -2
+
+    let tiny: [u8; 4] = [0; 4]
+    assert workspace_check_collector_config_abi(std.bytes.of_str(wccpt_default_env()), mut tiny) == -1
+    assert workspace_check_collector_offline_config_abi(std.bytes.of_str(wccpt_default_env()), mut tiny) == -1
+    assert workspace_check_collector_parse_owner_abi(std.bytes.of_str(wccpt_owner("conv:1", "100")), mut tiny) == -1
+    assert workspace_check_collector_request_route_abi(std.bytes.of_str("{\"pathname\":\"/api/check-collector/conversations/a/offline-setup-receipts\"}"), mut tiny) == -1
+    assert workspace_check_collector_api_route_abi(std.bytes.of_str("{\"pathname\":\"/api/check-collector/pending\",\"method\":\"GET\"}"), mut tiny) == -1
+    assert workspace_check_collector_catch_reply_abi(std.bytes.of_str("{\"kind\":\"operation\"}"), mut tiny) == -1
+}
+
+test "project setup policy rejects invalid collector and approval facts" {
+    let good = r#"{"units":32,"alias":false,"invalidChar":false,"collectorID":"33333333-3333-4333-8333-333333333333","bytes":8192}"#
+    assert workspace_setup_policy(std.bytes.of_str(good)) == 1
+    for bad in [good.replace("32,", "31,"), good.replace("false", "true"), good.replace("-4333", "-0333"), good.replace("8192", "8193"), good.replace("8192", "0")] {
+        assert workspace_setup_policy(std.bytes.of_str(bad)) == 0
+    }
+    assert workspace_collector_invalid_char(0xfeff)
+    assert workspace_collector_invalid_char(127)
+    assert !workspace_collector_invalid_char(0x200b)
+    assert workspace_setup_platform(std.bytes.of_str(r#"{"checker":"linux/amd64"}"#)) == 1
+    assert workspace_setup_platform(std.bytes.of_str(r#"{"checker":"linux/amd64","runner":""}"#)) == 0
+}

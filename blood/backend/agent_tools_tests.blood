@@ -1,0 +1,441 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/agent_tools.blood.
+
+priv fn att_value(input: str) -> std.json.Value {
+    match read_json(std.bytes.of_str(input)) {
+        .Some(value) => value,
+        .None => .Null
+    }
+}
+
+priv fn att_enc(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn att_prop(value: std.json.Value, key: str) -> std.json.Value {
+    match json_get(value, key) {
+        .Some(found) => found,
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn att_out(kind: str, input: str) -> str {
+    let out: [u8; 262144] = [0; 262144]
+    let n: i32 = if kind == "constants" { agent_tools_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "dispatch" { agent_tools_dispatch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "triage" { agent_tools_triage_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "notice" { agent_tools_triage_notice_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "commit" { agent_tools_commit_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "credential" { agent_tools_credential_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "codeChat" { agent_tools_code_chat_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "verifyFirst" { agent_tools_verify_first_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "publishResult" { agent_tools_publish_result_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn att_out_flag(kind: str, input: str) -> i32 {
+    if kind == "path" { agent_tools_path_abi(std.bytes.of_str(input)) } else { -99 }
+}
+
+priv fn att_sha(ch: str) -> str {
+    let out = ""
+    for _ in 0..40 { out.push(ch) }
+    out
+}
+
+priv fn att_triage_json(sections: str) -> str {
+    "{\"summary\":\"S\",\"priority\":\"High\",\"priorityConfidence\":\"medium\",\"priorityReason\":\"R\",\"missingInfo\":[],\"questions\":[],\"codeSections\":${sections},\"nextStep\":\"N\"}"
+}
+
+priv fn att_min_triage_json() -> str {
+    "{\"summary\":\"S\",\"priority\":null,\"priorityConfidence\":\"high\",\"priorityReason\":\"R\",\"missingInfo\":[],\"questions\":[],\"codeSections\":[],\"nextStep\":\"N\"}"
+}
+
+test "agent tools constants, paths and dispatch precedence" {
+    let constants = att_enc(agent_tools_constants_value())
+    assert constants == "{\"triagePath\":\"/agent/triage\",\"publishPath\":\"/agent/publish\",\"codeChatPath\":\"/agent/code-chat\",\"commitPath\":\"/agent/commit\",\"credentialUsePath\":\"/agent/credential-use\",\"publishHeader\":\"x-aboiteau-agent-publish\",\"publishHeaderValue\":\"1\",\"cacheControl\":\"no-store\",\"commitMaxBytes\":32768,\"credentialMaxBytes\":307200,\"commentMaxChars\":3500,\"jsonLimit\":65536,\"readTimeoutMs\":5000,\"githubTimeoutMs\":10000,\"commitTimeoutMs\":30000,\"githubApi\":\"https://api.github.com\",\"commitUrl\":\"http://container/workspace/commit\"}"
+    assert att_out("constants", "{}") == constants
+
+    assert agent_tools_path_value("/agent/triage")
+    assert agent_tools_path_value("/agent/publish")
+    assert agent_tools_path_value("/agent/code-chat")
+    assert agent_tools_path_value("/agent/commit")
+    assert agent_tools_path_value("/agent/credential-use")
+    assert !agent_tools_path_value("/agent/triage/")
+    assert !agent_tools_path_value("/api/agent/triage")
+    assert !agent_tools_path_value("/agent/other")
+    assert !agent_tools_path_value("")
+    assert att_out_flag("path", "{\"path\":\"/agent/commit\"}") == 1
+    assert att_out_flag("path", "{\"path\":\"/agent/nope\"}") == 0
+    assert att_out_flag("path", "{}") == -2
+    assert att_out_flag("path", "{") == -2
+
+    assert att_enc(agent_tools_dispatch_value("GET", "/agent/triage", true)) ==
+        "{\"action\":\"respond\",\"status\":405,\"body\":null,\"allow\":\"POST\"}"
+    assert att_enc(agent_tools_dispatch_value("POST", "/agent/triage", false)) ==
+        "{\"action\":\"respond\",\"status\":401,\"body\":{\"error\":\"unauthorized\"},\"cacheControl\":\"no-store\"}"
+    assert att_enc(agent_tools_dispatch_value("POST", "/agent/publish", true)) ==
+        "{\"action\":\"dispatch\",\"route\":\"publish\"}"
+    assert att_enc(agent_tools_dispatch_value("POST", "/agent/code-chat", true)) ==
+        "{\"action\":\"dispatch\",\"route\":\"code-chat\"}"
+    assert att_enc(agent_tools_dispatch_value("POST", "/agent/commit", true)) ==
+        "{\"action\":\"dispatch\",\"route\":\"commit\"}"
+    assert att_enc(agent_tools_dispatch_value("POST", "/agent/credential-use", true)) ==
+        "{\"action\":\"dispatch\",\"route\":\"credential-use\"}"
+    assert att_enc(agent_tools_dispatch_value("POST", "/agent/triage", true)) ==
+        "{\"action\":\"dispatch\",\"route\":\"triage\"}"
+    assert att_enc(agent_tools_dispatch_value("POST", "/agent/unknown", true)) ==
+        "{\"action\":\"dispatch\",\"route\":\"triage\"}"
+    assert att_out("dispatch", "{") == "REFUSED:-2"
+    assert att_out("dispatch", "{}") == "REFUSED:-2"
+    assert att_out("dispatch", "{\"method\":\"POST\",\"path\":\"/agent/triage\"}") == "REFUSED:-2"
+    assert att_enc(agent_tools_publish_plan_value()) ==
+        "{\"action\":\"forward\",\"headerName\":\"x-aboiteau-agent-publish\",\"headerValue\":\"1\"}"
+}
+
+test "commit, credential and code-chat request gates" {
+    assert att_enc(agent_tools_commit_plan_value(32769)) ==
+        "{\"action\":\"respond\",\"status\":413,\"body\":{\"error\":\"commit request is too large\"},\"cacheControl\":\"no-store\"}"
+    assert att_enc(agent_tools_commit_plan_value(0)) ==
+        "{\"action\":\"commit\",\"request\":{\"url\":\"http://container/workspace/commit\",\"method\":\"POST\",\"contentType\":\"application/json\",\"timeoutMs\":30000},\"jsonLimit\":65536,\"readTimeoutMs\":5000,\"missingError\":\"the commit did not answer\",\"notWarm\":{\"status\":503,\"body\":{\"error\":\"the workspace is not warm\"},\"cacheControl\":\"no-store\"}}"
+    assert att_enc(agent_tools_commit_plan_value(32768)) == att_enc(agent_tools_commit_plan_value(0))
+    assert att_out("commit", "{\"bodyBytes\":32769}") == att_enc(agent_tools_commit_plan_value(32769))
+    assert att_out("commit", "{\"bodyBytes\":false}") == "REFUSED:-2"
+
+    assert att_enc(agent_tools_credential_plan_value(false, 999999)) ==
+        "{\"action\":\"respond\",\"status\":503,\"body\":{\"error\":\"credential use is unavailable\"},\"cacheControl\":\"no-store\"}"
+    assert att_enc(agent_tools_credential_plan_value(true, 307200)) == "{\"action\":\"forward\"}"
+    assert att_enc(agent_tools_credential_plan_value(true, 307201)) ==
+        "{\"action\":\"respond\",\"status\":413,\"body\":{\"error\":\"request is too large\"},\"cacheControl\":\"no-store\"}"
+    assert att_out("credential", "{\"available\":true,\"bodyBytes\":307201}") ==
+        "{\"action\":\"respond\",\"status\":413,\"body\":{\"error\":\"request is too large\"},\"cacheControl\":\"no-store\"}"
+
+    let bad = "{\"action\":\"respond\",\"status\":400,\"body\":{\"error\":\"text must be 1-3500 printable characters\"},\"cacheControl\":\"no-store\"}"
+    assert att_enc(agent_tools_code_chat_plan_value(.Null)) == bad
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{}"))) == bad
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":5}"))) == bad
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"   \"}"))) == bad
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\" \\t\\n\\u00a0\"}"))) == bad
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"a\\u0001b\"}"))) == bad
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"a\\u007fb\"}"))) == bad
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("\"hello\""))) == bad
+    assert att_out("codeChat", "{\"input\":{\"text\":\"\"}}") == bad
+
+    let ok = att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"  hi\\n\"}")))
+    assert ok == "{\"action\":\"notify\",\"text\":\"hi\",\"delivered\":{\"action\":\"respond\",\"status\":200,\"body\":{\"posted\":true},\"cacheControl\":\"no-store\"},\"failed\":{\"action\":\"respond\",\"status\":502,\"body\":{\"error\":\"code chat delivery failed\"},\"cacheControl\":\"no-store\"}}"
+    let long_ok = "a".repeat(3500)
+    let long_bad = "a".repeat(3501)
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"${long_ok}\"}"))) == ok.replace("hi", long_ok)
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"${long_bad}\"}"))) == bad
+    let emoji_ok = "😀".repeat(1750)
+    let emoji_bad = "😀".repeat(1751)
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"${emoji_ok}\"}"))) == ok.replace("hi", emoji_ok)
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"${emoji_bad}\"}"))) == bad
+    assert att_enc(agent_tools_code_chat_plan_value(att_value("{\"text\":\"a\\tb\\nc\"}"))) == ok.replace("hi", "a\\tb\\nc")
+}
+
+test "GitHub request descriptors, tree and line-count responses" {
+    let get_plan = att_enc(agent_tools_github_request_value("GET", "https://api.github.com/user", "tok", false, .Null))
+    assert get_plan == "{\"url\":\"https://api.github.com/user\",\"method\":\"GET\",\"headers\":{\"accept\":\"application/vnd.github+json\",\"authorization\":\"Bearer tok\",\"user-agent\":\"Aboiteau-Ticket-Intake\",\"x-github-api-version\":\"2022-11-28\"},\"hasBody\":false,\"timeoutMs\":10000,\"jsonLimit\":65536,\"readTimeoutMs\":5000}"
+    let post_body = att_value("{\"query\":\"q\",\"variables\":{\"owner\":\"acme\"}}")
+    let post_plan = att_enc(agent_tools_github_request_value("POST", "https://api.github.com/graphql", "tok", true, post_body))
+    assert post_plan.contains("\"content-type\":\"application/json\"")
+    assert post_plan.contains("\"hasBody\":true")
+    assert post_plan.contains("\"body\":\"{\\\"query\\\":\\\"q\\\",\\\"variables\\\":{\\\"owner\\\":\\\"acme\\\"}}\"")
+
+    assert att_enc(agent_tools_tree_plan_value("https://github.com/acme/widget", "abc")) ==
+        "{\"url\":\"https://api.github.com/repos/acme/widget/git/trees/abc?recursive=1\"}"
+    assert att_enc(agent_tools_tree_result_value(false, .Null)) ==
+        "{\"available\":false,\"paths\":[],\"truncated\":false}"
+    assert att_enc(agent_tools_tree_result_value(true, .Null)) ==
+        "{\"available\":false,\"paths\":[],\"truncated\":false}"
+    assert att_enc(agent_tools_tree_result_value(true, att_value("{\"tree\":{}}"))) ==
+        "{\"available\":false,\"paths\":[],\"truncated\":false}"
+    assert att_enc(agent_tools_tree_result_value(true, att_value("{\"tree\":[]}"))) ==
+        "{\"available\":true,\"paths\":[],\"truncated\":false}"
+    assert att_enc(agent_tools_tree_result_value(true,
+        att_value("{\"tree\":[{\"path\":\"a\"},{\"path\":5},{\"path\":\"a\"},{\"path\":\"b\"}],\"truncated\":true}"))) ==
+        "{\"available\":true,\"paths\":[\"a\",\"b\"],\"truncated\":true}"
+    assert att_enc(agent_tools_tree_result_value(true,
+        att_value("{\"tree\":[],\"truncated\":1}"))) ==
+        "{\"available\":true,\"paths\":[],\"truncated\":false}"
+    assert att_enc(agent_tools_tree_result_value(true,
+        att_value("{\"tree\":[],\"truncated\":\"true\"}"))) ==
+        "{\"available\":true,\"paths\":[],\"truncated\":false}"
+
+    assert att_enc(agent_tools_line_count_plan_value("https://github.com/acme/widget", "abc", "app/a.ts")) ==
+        "{\"url\":\"https://api.github.com/repos/acme/widget/contents/app/a.ts?ref=abc\"}"
+    assert att_enc(agent_tools_line_count_result_value(false, .Null)) ==
+        "{\"available\":false,\"lines\":0}"
+    assert att_enc(agent_tools_line_count_result_value(true, att_value("{\"encoding\":\"base64\",\"content\":5}"))) ==
+        "{\"available\":false,\"lines\":0}"
+    assert att_enc(agent_tools_line_count_result_value(true, att_value("{\"encoding\":\"utf-8\",\"content\":\"YQ==\"}"))) ==
+        "{\"available\":false,\"lines\":0}"
+    assert att_enc(agent_tools_line_count_result_value(true, att_value("{\"encoding\":\"base64\",\"content\":\"YQ==\"}"))) ==
+        "{\"available\":true,\"lines\":1}"
+    assert att_enc(agent_tools_line_count_result_value(true, att_value("{\"encoding\":\"base64\",\"content\":\"YQpiCmMK\"}"))) ==
+        "{\"available\":true,\"lines\":4}"
+    assert att_enc(agent_tools_line_count_result_value(true, att_value("{\"encoding\":\"base64\",\"content\":\"YQpi CmMK\\n\"}"))) ==
+        "{\"available\":true,\"lines\":4}"
+    assert att_enc(agent_tools_line_count_result_value(true, att_value("{\"encoding\":\"base64\",\"content\":\"!!!!\"}"))) ==
+        "{\"available\":false,\"lines\":0}"
+    assert att_enc(agent_tools_line_count_result_value(true, att_value("{\"encoding\":\"base64\",\"content\":\"\"}"))) ==
+        "{\"available\":true,\"lines\":1}"
+}
+
+test "triage request validation, error precedence and triage projection" {
+    assert att_enc(agent_tools_triage_request_value(.Null)) == "{\"ok\":false,\"error\":\"invalid request\"}"
+    assert att_enc(agent_tools_triage_request_value(att_value("[]"))) == "{\"ok\":false,\"error\":\"invalid request\"}"
+    assert att_enc(agent_tools_triage_request_value(att_value("\"text\""))) == "{\"ok\":false,\"error\":\"invalid request\"}"
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"extra\":1}"))) == "{\"ok\":false,\"error\":\"invalid request\"}"
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":\"https://github.com/a/r\",\"issue\":1,\"triage\":{},\"extra\":true}"))) ==
+        "{\"ok\":false,\"error\":\"invalid request\"}"
+
+    let min = att_min_triage_json()
+    let required = "{\"ok\":false,\"error\":\"repository and issue are required\"}"
+    assert att_enc(agent_tools_triage_request_value(att_value("{}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"issue\":7}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":\"\",\"issue\":7}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":5,\"issue\":7}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":\"https://github.com/a/r\",\"issue\":0}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":\"https://github.com/a/r\",\"issue\":-1}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":\"https://github.com/a/r\",\"issue\":7.5}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":\"https://github.com/a/r\",\"issue\":\"7\"}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":\"https://github.com/a/r\",\"issue\":9007199254740992}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":\"https://github.com/a/r\",\"issue\":7}"))) ==
+        "{\"ok\":false,\"error\":\"issue-triage: invalid triage\"}"
+
+    let valid_min = "{\"repository\":\"https://github.com/a/r\",\"issue\":7,\"triage\":${min}}"
+    assert att_enc(agent_tools_triage_request_value(att_value(valid_min))) ==
+        "{\"ok\":true,\"error\":\"\",\"request\":{\"repository\":\"https://github.com/a/r\",\"issue\":7,\"triage\":${min}}}"
+    assert att_out("triage", "{\"value\":${valid_min}}") ==
+        "{\"ok\":true,\"error\":\"\",\"request\":{\"repository\":\"https://github.com/a/r\",\"issue\":7,\"triage\":${min}}}"
+
+    let upper_repo = "{\"repository\":\"https://GitHub.COM/Acme/Widget\",\"issue\":7,\"triage\":${min},\"ref\":\"${att_sha("A")}\"}"
+    assert att_enc(agent_tools_triage_request_value(att_value(upper_repo))) ==
+        "{\"ok\":true,\"error\":\"\",\"request\":{\"repository\":\"https://github.com/acme/widget\",\"issue\":7,\"triage\":${min},\"ref\":\"${att_sha("A")}\"}}"
+
+    let ref_error = "{\"ok\":false,\"error\":\"ref must be a full commit SHA\"}"
+    let repo = "\"https://github.com/a/r\""
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":${repo},\"issue\":7,\"ref\":\"abc\",\"triage\":${min}}"))) == ref_error
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":${repo},\"issue\":7,\"ref\":null,\"triage\":${min}}"))) == ref_error
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":${repo},\"issue\":7,\"ref\":5,\"triage\":${min}}"))) == ref_error
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":${repo},\"issue\":7,\"ref\":\"${att_sha("g")}\",\"triage\":${min}}"))) == ref_error
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":${repo},\"issue\":7,\"ref\":\"a\",\"triage\":{}}"))) == ref_error
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"issue\":7,\"ref\":\"abc\",\"triage\":{}}"))) == required
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":${repo},\"issue\":7,\"triage\":{\"summary\":\"x\",\"bad\":1}}"))) ==
+        "{\"ok\":false,\"error\":\"issue-triage: triage has an unknown key\"}"
+    assert att_enc(agent_tools_triage_request_value(att_value("{\"repository\":${repo},\"issue\":7,\"triage\":\"bad\"}"))) ==
+        "{\"ok\":false,\"error\":\"issue-triage: invalid triage\"}"
+
+    let full_sections = "[{\"path\":\"app/a.ts\",\"lines\":\"1-2\",\"why\":\"w\"},{\"path\":\"app/b.ts\",\"why\":\"x\"}]"
+    let full = att_triage_json(full_sections)
+    let raw_triage_request = "{\"repository\":${repo},\"issue\":7,\"triage\":${std.json.encode<str>(full)}}"
+    let expected_triage = "{\"summary\":\"S\",\"priority\":\"High\",\"priorityConfidence\":\"medium\",\"priorityReason\":\"R\",\"missingInfo\":[],\"questions\":[],\"codeSections\":[{\"path\":\"app/a.ts\",\"lines\":\"1-2\",\"why\":\"w\"},{\"path\":\"app/b.ts\",\"why\":\"x\"}],\"nextStep\":\"N\"}"
+    assert att_enc(agent_tools_triage_request_value(att_value(raw_triage_request))) ==
+        "{\"ok\":true,\"error\":\"\",\"request\":{\"repository\":\"https://github.com/a/r\",\"issue\":7,\"triage\":${expected_triage}}}"
+    assert att_out("triage", "{") == "REFUSED:-2"
+    assert att_out("triage", "{}") == att_enc(agent_tools_triage_request_value(.Null))
+}
+
+test "two-pass section verification plans" {
+    let triage = att_triage_json("[{\"path\":\"app/a.ts\",\"lines\":\"1-2\",\"why\":\"w\"},{\"path\":\"app/gone.ts\",\"lines\":\"1\",\"why\":\"g\"},{\"path\":\"app/b.ts\",\"lines\":\"5-9\",\"why\":\"x\"},{\"path\":\"app/c.ts\",\"why\":\"y\"}]")
+    let first_input = "{\"triage\":${triage},\"treePaths\":[\"app/a.ts\",\"app/b.ts\",\"app/c.ts\"],\"truncated\":false}"
+    let first_json = att_out("verifyFirst", first_input)
+    assert first_json.contains("\"measurePaths\":[\"app/a.ts\",\"app/b.ts\"]")
+    assert first_json.contains("\"dropped\":[{\"path\":\"app/gone.ts\",\"lines\":\"1\",\"why\":\"g\"}]")
+    assert first_json.contains("\"truncated\":false")
+    assert !first_json.contains("app/gone.ts\"]}")
+
+    let first_truncated = att_out("verifyFirst",
+        "{\"triage\":${triage},\"treePaths\":[\"app/a.ts\",\"app/b.ts\",\"app/c.ts\"],\"truncated\":true}")
+    assert first_truncated.contains("\"measurePaths\":[]")
+    assert first_truncated.contains("\"truncated\":true")
+    assert att_out("verifyFirst", "{") == "REFUSED:-2"
+    assert att_out("verifyFirst", "{\"triage\":{},\"treePaths\":[],\"truncated\":false}") == "REFUSED:-2"
+
+    let first = att_value(att_out("verifyFirst",
+        "{\"triage\":${triage},\"treePaths\":[\"app/a.ts\",\"app/b.ts\",\"app/c.ts\"],\"truncated\":false}"))
+    let first_triage = att_prop(first, "triage")
+    let first_dropped = att_prop(first, "dropped")
+    let second_input = "{\"triage\":${att_enc(first_triage)},"
+    let second_input = "${second_input}\"treePaths\":[\"app/a.ts\",\"app/b.ts\",\"app/c.ts\"],"
+    let second_input = "${second_input}\"firstDropped\":${att_enc(first_dropped)},"
+    let second_input = "${second_input}\"measured\":[{\"path\":\"app/a.ts\",\"lineCount\":3},{\"path\":\"app/b.ts\",\"lineCount\":4}],\"truncated\":false}"
+    let second = att_enc(agent_tools_verify_second_value(att_decode_second(second_input)))
+    assert second.contains("{\"path\":\"app/a.ts\",\"lines\":\"1-2\",\"why\":\"w\"}")
+    assert second.contains("{\"path\":\"app/b.ts\",\"why\":\"x\"}")
+    assert !second.contains("\"lines\":\"5-9\"")
+    assert second.contains("\"dropped\":[{\"path\":\"app/gone.ts\",\"lines\":\"1\",\"why\":\"g\"}]")
+    assert second.contains("{\"path\":\"app/c.ts\",\"why\":\"y\"}")
+
+    // The last measured entry wins for duplicate paths; a null count keeps lines.
+    let duplicate = att_enc(agent_tools_verify_second_value(att_decode_second(
+        "{\"triage\":${att_enc(first_triage)},\"treePaths\":[\"app/a.ts\",\"app/b.ts\",\"app/c.ts\"],\"firstDropped\":[],\"measured\":[{\"path\":\"app/a.ts\",\"lineCount\":2},{\"path\":\"app/a.ts\",\"lineCount\":10},{\"path\":\"app/b.ts\",\"lineCount\":null}],\"truncated\":false}")))
+    assert duplicate.contains("{\"path\":\"app/a.ts\",\"lines\":\"1-2\",\"why\":\"w\"}")
+    assert duplicate.contains("{\"path\":\"app/b.ts\",\"lines\":\"5-9\",\"why\":\"x\"}")
+    let duplicate_clear = att_enc(agent_tools_verify_second_value(att_decode_second(
+        "{\"triage\":${att_enc(first_triage)},\"treePaths\":[\"app/a.ts\",\"app/b.ts\",\"app/c.ts\"],\"firstDropped\":[],\"measured\":[{\"path\":\"app/a.ts\",\"lineCount\":10},{\"path\":\"app/a.ts\",\"lineCount\":1}],\"truncated\":false}")))
+    assert duplicate_clear.contains("{\"path\":\"app/a.ts\",\"why\":\"w\"}")
+    assert !duplicate_clear.contains("{\"path\":\"app/a.ts\",\"lines\"")
+}
+
+priv fn att_decode_second(input: str) -> AtVerifySecondIn {
+    try { std.json.decode_bytes<AtVerifySecondIn>(std.bytes.of_str(input))? } catch {
+        std.json.Bad { .. } => AtVerifySecondIn {
+            triage: TriageOut {
+                summary: "", priority: .None, priorityConfidence: "", priorityReason: "",
+                missingInfo: [], questions: [], codeSections: [], nextStep: ""
+            },
+            treePaths: [], firstDropped: [], measured: [], truncated: false
+        }
+    }
+}
+
+test "viewer, comment upsert and comment result decisions" {
+    assert att_enc(agent_tools_viewer_login_value(att_value("{\"login\":\"aboiteau-bot\"}"))) ==
+        "{\"found\":true,\"login\":\"aboiteau-bot\"}"
+    assert att_enc(agent_tools_viewer_login_value(att_value("{\"login\":\"\"}"))) ==
+        "{\"found\":true,\"login\":\"\"}"
+    assert att_enc(agent_tools_viewer_login_value(att_value("{\"login\":5}"))) ==
+        "{\"found\":false,\"login\":\"\"}"
+    assert att_enc(agent_tools_viewer_login_value(.Null)) ==
+        "{\"found\":false,\"login\":\"\"}"
+
+    let repo = "https://github.com/acme/widget"
+    let base = "{\"action\":\"post\",\"url\":\"https://api.github.com/repos/acme/widget/issues/7/comments\"}"
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot", att_value("[]"))) == base
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot", .Null)) == base
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot",
+        att_value("[{\"user\":{\"login\":\"other\"},\"id\":1,\"body\":\"${TRIAGE_MARKER}\"}]"))) == base
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot",
+        att_value("[{\"user\":{\"login\":\"bot\"},\"id\":1,\"body\":\"plain\"}]"))) == base
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot",
+        att_value("[{\"user\":{\"login\":\"bot\"},\"id\":1,\"body\":\"x ${TRIAGE_MARKER} y\"}]"))) ==
+        "{\"action\":\"patch\",\"url\":\"https://api.github.com/repos/acme/widget/issues/comments/1\"}"
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot",
+        att_value("[{\"user\":{\"login\":\"bot\"},\"id\":\"1\",\"body\":\"${TRIAGE_MARKER}\"}]"))) == base
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot",
+        att_value("[{\"user\":{\"login\":\"bot\"},\"body\":\"${TRIAGE_MARKER}\"},{\"user\":{\"login\":\"bot\"},\"id\":2,\"body\":\"${TRIAGE_MARKER}\"}]"))) == base
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot",
+        att_value("[{\"user\":{\"login\":\"bot\"},\"id\":2.5,\"body\":\"${TRIAGE_MARKER}\"}]"))) ==
+        "{\"action\":\"patch\",\"url\":\"https://api.github.com/repos/acme/widget/issues/comments/2.5\"}"
+    assert att_enc(agent_tools_comment_plan_value(repo, 7.0, "bot",
+        att_value("[null,{\"user\":{\"login\":\"bot\"},\"id\":3,\"body\":\"${TRIAGE_MARKER}\"}]"))) ==
+        "{\"action\":\"patch\",\"url\":\"https://api.github.com/repos/acme/widget/issues/comments/3\"}"
+
+    assert att_enc(agent_tools_comment_result_value(att_value("{\"html_url\":\"https://x\"}"))) ==
+        "{\"url\":\"https://x\"}"
+    assert att_enc(agent_tools_comment_result_value(att_value("{\"html_url\":\"\"}"))) ==
+        "{\"url\":\"\"}"
+    assert att_enc(agent_tools_comment_result_value(att_value("{\"html_url\":5}"))) ==
+        "{\"url\":null}"
+    assert att_enc(agent_tools_comment_result_value(.Null)) == "{\"url\":null}"
+}
+
+test "priority GraphQL plans, response selection and outcome gates" {
+    let query = r#"query ($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { id } } organization(login: $owner) { issueFields(first: 100) { nodes { ... on IssueFieldSingleSelect { id name options { id name } } } } } }"#
+    let stored_query = r#"query ($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { issueFieldValues(first: 20) { nodes { ... on IssueFieldSingleSelectValue { name field { ... on IssueFieldSingleSelect { name } } } } } } } }"#
+    let repo = "https://github.com/acme/widget"
+    let vars = "{\"owner\":\"acme\",\"name\":\"widget\",\"number\":7}"
+    assert att_enc(agent_tools_priority_ids_plan_value(repo, 7.0)) ==
+        "{\"query\":${std.json.encode<str>(query)},\"variables\":${vars}}"
+    assert att_enc(agent_tools_stored_priority_plan_value(repo, 7.0)) ==
+        "{\"query\":${std.json.encode<str>(stored_query)},\"variables\":${vars}}"
+    assert att_enc(agent_tools_priority_ids_plan_value("https://github.com/acme/widget/", 7.0)) ==
+        "{\"query\":${std.json.encode<str>(query)},\"variables\":{\"owner\":\"acme\",\"name\":\"widget\",\"number\":7}}".replace("\"widget\"", "\"widget\"")
+    assert att_enc(agent_tools_priority_ids_plan_value("https://github.com/acme/widget/extra/deep", 7.0)) ==
+        "{\"query\":${std.json.encode<str>(query)},\"variables\":{\"owner\":\"acme\",\"name\":\"widget\",\"number\":7}}"
+
+    let good = "{\"data\":{\"repository\":{\"issue\":{\"id\":\"ISSUE\"}},\"organization\":{\"issueFields\":{\"nodes\":[{\"id\":\"F0\",\"name\":\"Severity\",\"options\":[{\"id\":\"O0\",\"name\":\"High\"}]},{\"id\":\"FIELD\",\"name\":\"Priority\",\"options\":[{\"id\":\"OPT\",\"name\":\"High\"}]}]}}}}"
+    assert att_enc(agent_tools_priority_ids_result_value(att_value(good), "High")) ==
+        "{\"ok\":true,\"issueID\":\"ISSUE\",\"fieldID\":\"FIELD\",\"optionID\":\"OPT\"}"
+    assert att_enc(agent_tools_priority_ids_result_value(att_value(good), "Low")) ==
+        "{\"ok\":false,\"issueID\":\"ISSUE\",\"fieldID\":\"FIELD\",\"optionID\":\"\"}"
+    assert att_enc(agent_tools_priority_ids_result_value(att_value("{\"data\":{\"repository\":{\"issue\":{\"id\":\"ISSUE\"}}}}"), "High")) ==
+        "{\"ok\":false,\"issueID\":\"ISSUE\",\"fieldID\":\"\",\"optionID\":\"\"}"
+    assert att_enc(agent_tools_priority_ids_result_value(att_value("{\"data\":{\"repository\":{\"issue\":{\"id\":5}},\"organization\":{\"issueFields\":{\"nodes\":[]}}}}"), "High")) ==
+        "{\"ok\":false,\"issueID\":\"\",\"fieldID\":\"\",\"optionID\":\"\"}"
+    assert att_enc(agent_tools_priority_ids_result_value(att_value("{\"data\":{\"repository\":{\"issue\":{\"id\":\"ISSUE\"}},\"organization\":{\"issueFields\":{\"nodes\":[{\"id\":5,\"name\":\"Priority\",\"options\":[{\"id\":\"OPT\",\"name\":\"High\"}]},{\"id\":\"F2\",\"name\":\"Priority\",\"options\":[{\"id\":\"OPT2\",\"name\":\"High\"}]}]}}}}"), "High")) ==
+        "{\"ok\":false,\"issueID\":\"ISSUE\",\"fieldID\":\"\",\"optionID\":\"\"}"
+    assert att_enc(agent_tools_priority_ids_result_value(att_value("{\"data\":{\"repository\":{\"issue\":{\"id\":\"ISSUE\"}},\"organization\":{\"issueFields\":{\"nodes\":[{\"id\":\"FIELD\",\"name\":\"Priority\",\"options\":{}}]}}}}"), "High")) ==
+        "{\"ok\":false,\"issueID\":\"ISSUE\",\"fieldID\":\"FIELD\",\"optionID\":\"\"}"
+    assert att_enc(agent_tools_priority_ids_result_value(att_value("{\"data\":{\"repository\":{\"issue\":{\"id\":\"ISSUE\"}},\"organization\":{\"issueFields\":{\"nodes\":[{\"id\":\"FIELD\",\"name\":\"Priority\",\"options\":[{\"id\":5,\"name\":\"High\"}]}]}}}}"), "High")) ==
+        "{\"ok\":false,\"issueID\":\"ISSUE\",\"fieldID\":\"FIELD\",\"optionID\":\"\"}"
+    assert att_enc(agent_tools_priority_ids_result_value(att_value("{\"data\":{\"repository\":{\"issue\":{\"id\":\"ISSUE\"}},\"organization\":{\"issueFields\":{\"nodes\":[{\"id\":\"FIELD\",\"name\":\"priority\",\"options\":[{\"id\":\"OPT\",\"name\":\"High\"}]}]}}}}"), "High")) ==
+        "{\"ok\":true,\"issueID\":\"ISSUE\",\"fieldID\":\"FIELD\",\"optionID\":\"OPT\"}"
+
+    let stored_good = r#"{"data":{"repository":{"issue":{"issueFieldValues":{"nodes":[{"name":"Medium","field":{"name":"Severity"}},{"name":"High","field":{"name":"priority"}}]}}}}}"#
+    assert att_enc(agent_tools_stored_priority_result_value(att_value(stored_good))) ==
+        "{\"present\":true,\"priority\":\"High\"}"
+    assert att_enc(agent_tools_stored_priority_result_value(att_value(r#"{"data":{"repository":{"issue":{"issueFieldValues":{"nodes":[]}}}}}"#))) ==
+        "{\"present\":false,\"priority\":\"\"}"
+    assert att_enc(agent_tools_stored_priority_result_value(att_value(r#"{"data":{"repository":{"issue":{"issueFieldValues":{"nodes":[{"name":5,"field":{"name":"Priority"}},{"name":"High","field":{"name":"Priority"}}]}}}}}"#))) ==
+        "{\"present\":false,\"priority\":\"\"}"
+    assert att_enc(agent_tools_stored_priority_result_value(att_value("{\"data\":{}}"))) ==
+        "{\"present\":false,\"priority\":\"\"}"
+
+    assert att_enc(agent_tools_priority_start_value(.None)) ==
+        "{\"action\":\"outcome\",\"outcome\":\"unset\"}"
+    assert att_enc(agent_tools_priority_start_value(.Some(""))) ==
+        "{\"action\":\"outcome\",\"outcome\":\"unset\"}"
+    assert att_enc(agent_tools_priority_start_value(.Some("High"))) ==
+        "{\"action\":\"fetch_ids\",\"priority\":\"High\"}"
+    assert att_enc(agent_tools_priority_failure_value()) ==
+        "{\"action\":\"outcome\",\"outcome\":\"failed\",\"log\":true,\"event\":\"agent.triage.priority.unavailable\"}"
+    assert att_enc(agent_tools_priority_after_write_value(true)) ==
+        "{\"action\":\"outcome\",\"outcome\":\"suggested\"}"
+    assert att_enc(agent_tools_priority_after_write_value(false)) ==
+        "{\"action\":\"verify_stored\"}"
+    assert att_enc(agent_tools_priority_outcome_value("High", .Some("High"))) == "{\"outcome\":\"set\"}"
+    assert att_enc(agent_tools_priority_outcome_value("High", .Some("Low"))) == "{\"outcome\":\"failed\"}"
+    assert att_enc(agent_tools_priority_outcome_value("High", .None)) == "{\"outcome\":\"failed\"}"
+}
+
+test "publish gates, result projection and triage notice" {
+    let binding_error = "{\"action\":\"respond\",\"status\":409,\"body\":{\"error\":\"repository is not bound to this conversation\"},\"cacheControl\":\"no-store\"}"
+    assert att_enc(agent_tools_publish_binding_value(false, .Some("https://github.com/a/r"), "https://github.com/a/r")) == binding_error
+    assert att_enc(agent_tools_publish_binding_value(true, .Some("https://github.com/a/other"), "https://github.com/a/r")) == binding_error
+    assert att_enc(agent_tools_publish_binding_value(true, .None, "https://github.com/a/r")) == binding_error
+    assert att_enc(agent_tools_publish_binding_value(true, .Some("https://github.com/a/r"), "https://github.com/a/r")) ==
+        "{\"action\":\"continue\"}"
+    assert att_enc(agent_tools_publish_token_value(false)) ==
+        "{\"action\":\"respond\",\"status\":503,\"body\":{\"error\":\"GitHub credential is unavailable\"},\"cacheControl\":\"no-store\"}"
+    assert att_enc(agent_tools_publish_token_value(true)) == "{\"action\":\"continue\"}"
+
+    let no_base = "{\"action\":\"respond\",\"status\":409,\"body\":{\"error\":\"the workspace has no base commit\"},\"cacheControl\":\"no-store\"}"
+    assert att_enc(agent_tools_publish_ref_value(.Some(att_sha("a")), .None)) ==
+        "{\"action\":\"proceed\",\"ref\":\"${att_sha("a")}\"}"
+    assert att_enc(agent_tools_publish_ref_value(.None, .Some(att_sha("b")))) ==
+        "{\"action\":\"proceed\",\"ref\":\"${att_sha("b")}\"}"
+    assert att_enc(agent_tools_publish_ref_value(.None, .None)) == no_base
+    assert att_enc(agent_tools_publish_ref_value(.None, .Some(""))) == no_base
+    assert att_enc(agent_tools_publish_ref_value(.Some(""), .Some(att_sha("b")))) == no_base
+    assert att_enc(agent_tools_publish_tree_missing_value()) ==
+        "{\"action\":\"respond\",\"status\":502,\"body\":{\"error\":\"the cited commit is unavailable\"},\"cacheControl\":\"no-store\"}"
+
+    let comment_error = "{\"action\":\"respond\",\"status\":502,\"body\":{\"error\":\"GitHub did not accept the comment\"},\"cacheControl\":\"no-store\"}"
+    assert att_enc(agent_tools_publish_result_value(.None, "set", [], false)) == comment_error
+    assert att_enc(agent_tools_publish_result_value(.Some(""), "set", [], false)) == comment_error
+    let success = att_out("publishResult",
+        "{\"comment\":\"https://github.com/acme/widget/issues/7#issuecomment-1\",\"priority\":\"set\",\"dropped\":[\"app/gone.ts\"],\"truncated\":false}")
+    assert success == "{\"action\":\"publish\",\"status\":200,\"body\":{\"published\":true,\"comment\":\"https://github.com/acme/widget/issues/7#issuecomment-1\",\"priority\":\"set\",\"dropped\":[\"app/gone.ts\"]},\"cacheControl\":\"no-store\"}"
+    let truncated = att_enc(agent_tools_publish_result_value(.Some("u"), "suggested", ["a", "b"], true))
+    assert truncated == "{\"action\":\"publish\",\"status\":200,\"body\":{\"published\":true,\"comment\":\"u\",\"priority\":\"suggested\",\"dropped\":[\"a\",\"b\"],\"lineRanges\":\"not verified: the tree response was truncated\"},\"cacheControl\":\"no-store\"}"
+    assert att_out("publishResult", "{}") == "REFUSED:-2"
+
+    let notice = "{\"repository\":\"https://github.com/acme/widget\",\"issue\":7,\"priority\":\"High\",\"commentURL\":\"https://x/comment\",\"body\":\"Plain body\"}"
+    assert att_out("notice", notice) ==
+        "*Triage #7 — High*\n<https://github.com/acme/widget/issues/7|Issue #7> · <https://x/comment|Comment>\n\nPlain body"
+    assert att_out("notice", notice.replace("\"High\"", "null")).contains("*Triage #7 — unset*")
+    assert att_out("notice", notice.replace("\"High\"", "\"\"")).contains("*Triage #7 — *")
+    assert att_out("notice", notice.replace("Plain body", "## Heading")).ends_with("*Heading*")
+    assert att_out("notice", "{") == "REFUSED:-2"
+    assert att_out("notice", "{}") == "REFUSED:-2"
+
+    let tiny: [u8; 4] = [0; 4]
+    assert agent_tools_constants_abi(std.bytes.of_str("{}"), mut tiny) == -1
+}

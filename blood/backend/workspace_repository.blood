@@ -1,0 +1,745 @@
+namespace aboiteau.backend
+
+// Pure validation and canonicalization from src/workspace-repository.ts.
+// Classes, logging and async IO stay in TypeScript.
+//
+// ABI exports (input is UTF-8 JSON; malformed JSON or UTF-8 returns -2,
+// an output buffer that is too small returns -1):
+//   valid_base_commit(input) -> 1 (valid) | 0 (invalid)
+//   parse_workspace_repository_url(input, out) -> JSON envelope
+//   parse_workspace_branch(input, out) -> JSON envelope
+//   parse_workspace_repository_selection(input, out) -> JSON envelope
+//   parse_workspace_repository_binding(input, out) -> JSON envelope
+//   parse_workspace_repository_receipt(input, out) -> JSON envelope
+//   parse_workspace_repository_import_identity(input, out) -> JSON envelope
+//   branch_reference(input, out) -> JSON envelope
+//   same_workspace_repository_selection(input) -> 1 (true) | 0 (false)
+//
+// Envelopes:
+//   success: {"ok":true,"code":"","message":"","value":<value>}
+//   failure: {"ok":false,"code":"INVALID_WORKSPACE_REPOSITORY",
+//             "message":"Workspace repository metadata is invalid or unsupported.",
+//             "value":null}
+//
+// parse_workspace_repository_url and parse_workspace_branch take a JSON string
+// document (for example "\"https://github.com/o/r\""); any other JSON value is
+// a validation failure, matching the runtime typeof checks.
+//
+// same_workspace_repository_selection takes {"left":<value>,"right":<value>}
+// where both sides must be JSON objects; it compares only repository,
+// baseBranch, workingBranch and expectedBaseCommit with strict presence and
+// equality (absent === absent, absent != null, absent != "").
+
+pub const WORKSPACE_REPOSITORY_CODE: str = "INVALID_WORKSPACE_REPOSITORY"
+pub const WORKSPACE_REPOSITORY_MESSAGE: str = "Workspace repository metadata is invalid or unsupported."
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceRepositorySelectionOut {
+    repository: str
+    baseBranch: str
+    workingBranch: str
+    expectedBaseCommit: Option<str>
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceRepositoryBindingOut {
+    repository: str
+    baseBranch: str
+    workingBranch: str
+    expectedBaseCommit: Option<str>
+    schemaVersion: f64
+    bindingID: str
+    status: str
+    baseCommit: Option<str>
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceRepositoryImportIdentityOut {
+    schemaVersion: f64
+    bindingID: str
+    revisionID: str
+    commit: str
+    tree: str
+    snapshotSHA256: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceRepositoryBranchReferenceOut {
+    bindingID: str
+    workingBranch: str
+}
+
+// ---------------------------------------------------------------------------
+// String primitives
+
+priv fn wsr_ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn wsr_lower_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+/// commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, directly (all-zero allowed).
+pub fn workspace_repository_commit_text(text: str) -> bool {
+    if text.len() != 40u64 && text.len() != 64u64 { return false }
+    for i in 0..text.len() {
+        if !std.enc.is_lower_hex_byte(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// validBaseCommit: commit pattern AND not /^0+$/.
+pub fn workspace_repository_valid_base_commit_text(text: str) -> bool {
+    if !workspace_repository_commit_text(text) { return false }
+    for i in 0..text.len() {
+        if text.byte(i) != '0' { return true }
+    }
+    false
+}
+
+/// repository(value): canonical lowercase https://github.com/owner/name.
+/// Returns None for any validation failure.
+pub fn workspace_repository_parse_url(text: str) -> Option<str> {
+    if utf16_length(text) > 256u64 { return .None }
+    let lower = std.text.ascii_lower_str(text)
+    let prefix = "https://github.com/"
+    if !lower.starts_with(prefix) { return .None }
+    let start: u64 = prefix.len()
+    if start >= lower.len() { return .None }
+    let slash: i64 = -1
+    for i in start..lower.len() {
+        if lower.byte(i) == '/' {
+            slash = i.to_i64()
+            break
+        }
+    }
+    if slash < 0 { return .None }
+    let owner_end: u64 = slash.to_u64()
+    if owner_end <= start { return .None }
+    let owner_len: u64 = owner_end - start
+    if owner_len > 39u64 { return .None }
+    for i in start..owner_end {
+        let c: u8 = lower.byte(i)
+        if i == start || i + 1u64 == owner_end {
+            if !wsr_lower_alnum(c) { return .None }
+        } else if !wsr_lower_alnum(c) && c != '-' {
+            return .None
+        }
+    }
+    let owner: str = lower[start..owner_end].clone()
+    if owner.contains("--") { return .None }
+    let after: u64 = owner_end + 1u64
+    if after >= lower.len() { return .None }
+    let last: u64 = lower.len() - 1u64
+    let name_end: u64 = if lower.byte(last) == '/' { last } else { lower.len() }
+    if name_end <= after { return .None }
+    let raw_len: u64 = name_end - after
+    if raw_len > 104u64 { return .None }
+    for i in after..name_end {
+        let c: u8 = lower.byte(i)
+        let allowed: bool = wsr_lower_alnum(c) || c == '_' || c == '.' || c == '-'
+        if !allowed { return .None }
+    }
+    let raw_name: str = lower[after..name_end].clone()
+    let name: str = if raw_name.len() >= 4u64 && raw_name[raw_name.len() - 4u64..].clone() == ".git" {
+        raw_name[0..raw_name.len() - 4u64].clone()
+    } else {
+        raw_name.clone()
+    }
+    if name.len() == 0u64 || name == "." || name == ".." || name.len() > 100u64 ||
+        name.ends_with(".") || name.ends_with(".git") {
+        return .None
+    }
+    .Some("https://github.com/${owner}/${name}")
+}
+
+/// branch(value): valid branch grammar and ref-expression rejection.
+pub fn workspace_repository_valid_branch_text(text: str) -> bool {
+    let length = utf16_length(text)
+    if length == 0u64 || length > 200u64 { return false }
+    if !wsr_ascii_alnum(text.byte(0)) { return false }
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if !wsr_ascii_alnum(c) && c != '.' && c != '_' && c != '/' && c != '-' {
+            return false
+        }
+    }
+    let lower = std.text.ascii_lower_str(text)
+    if lower.starts_with("refs/") { return false }
+    if lower == "head" { return false }
+    if text.contains("..") { return false }
+    if text.ends_with(".") { return false }
+    let parts = text.split("/")
+    for part in parts {
+        if part.len() == 0u64 { return false }
+        if part.starts_with(".") { return false }
+        let part_lower = std.text.ascii_lower_str(part)
+        if part_lower.ends_with(".lock") { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// JSON field helpers
+
+priv fn wsr_field_present(root: std.json.Cursor, key: str) -> bool {
+    match cursor_field(root, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Exact own-field closure: root is an object; every key is allowed; when
+/// optional_expected is true the count is required + 1 if and only if
+/// expectedBaseCommit is own-present; every required key is own-present.
+pub fn workspace_repository_has_exact_fields(
+    root: std.json.Cursor,
+    required: [str],
+    allowed: [str],
+    optional_expected: bool,
+) -> bool {
+    if (root.kind() ?? .Null) != .Object { return false }
+    if !cursor_only_fields(root, allowed) { return false }
+    let pinned: bool = optional_expected && wsr_field_present(root, "expectedBaseCommit")
+    let expected_count: u64 = required.len() + (if pinned { 1u64 } else { 0u64 })
+    if cursor_field_count(root) != expected_count { return false }
+    for name in required {
+        if !wsr_field_present(root, name) { return false }
+    }
+    true
+}
+
+priv fn wsr_schema_version_one(root: std.json.Cursor) -> bool {
+    let version = match cursor_field(root, "schemaVersion") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if (version.kind() ?? .Null) != .Number { return false }
+    (cursor_as_number(version) ?? 0.0) == 1.0
+}
+
+priv fn wsr_uuid_field(root: std.json.Cursor, key: str) -> Option<str> {
+    let value = match cursor_string(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !is_publication_uuid(value) { return .None }
+    .Some(value)
+}
+
+// ---------------------------------------------------------------------------
+// Selection parsing
+
+pub fn workspace_repository_selection_from_cursor(
+    root: std.json.Cursor,
+    pinned: bool,
+) -> Option<WorkspaceRepositorySelectionOut> {
+    let repository_text = match cursor_string(root, "repository") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let repository = match workspace_repository_parse_url(repository_text) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_text = match cursor_string(root, "baseBranch") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_repository_valid_branch_text(base_text) { return .None }
+    let working_text = match cursor_string(root, "workingBranch") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_repository_valid_branch_text(working_text) { return .None }
+    let expected: Option<str> = if pinned {
+        match cursor_string(root, "expectedBaseCommit") {
+            .Some(v) => .Some(v),
+            .None => { return .None }
+        }
+    } else {
+        .None
+    }
+    if std.text.ascii_lower_str(base_text) == std.text.ascii_lower_str(working_text) {
+        return .None
+    }
+    .Some(WorkspaceRepositorySelectionOut {
+        repository,
+        baseBranch: base_text,
+        workingBranch: working_text,
+        expectedBaseCommit: expected,
+    })
+}
+
+pub fn workspace_repository_parse_selection_cursor(root: std.json.Cursor) -> Option<WorkspaceRepositorySelectionOut> {
+    let required: [str; 3] = ["repository", "baseBranch", "workingBranch"]
+    let allowed: [str; 4] = ["repository", "baseBranch", "workingBranch", "expectedBaseCommit"]
+    if !workspace_repository_has_exact_fields(root, required, allowed, true) { return .None }
+    let pinned: bool = wsr_field_present(root, "expectedBaseCommit")
+    if pinned {
+        let expected = match cursor_string(root, "expectedBaseCommit") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !workspace_repository_valid_base_commit_text(expected) { return .None }
+    }
+    workspace_repository_selection_from_cursor(root, pinned)
+}
+
+pub fn workspace_repository_parse_branch_reference_cursor(root: std.json.Cursor) -> Option<WorkspaceRepositoryBranchReferenceOut> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let binding_id = match wsr_uuid_field(root, "bindingID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let working_text = match cursor_string(root, "workingBranch") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_repository_valid_branch_text(working_text) { return .None }
+    .Some(WorkspaceRepositoryBranchReferenceOut {
+        bindingID: binding_id,
+        workingBranch: working_text,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Binding and receipt parsing
+
+pub fn workspace_repository_parse_binding_cursor(root: std.json.Cursor) -> Option<WorkspaceRepositoryBindingOut> {
+    let required: [str; 7] = [
+        "repository", "baseBranch", "workingBranch", "schemaVersion", "bindingID", "status", "baseCommit",
+    ]
+    let allowed: [str; 8] = [
+        "repository", "baseBranch", "workingBranch", "schemaVersion", "bindingID", "status", "baseCommit",
+        "expectedBaseCommit",
+    ]
+    if !workspace_repository_has_exact_fields(root, required, allowed, true) { return .None }
+    let pinned: bool = wsr_field_present(root, "expectedBaseCommit")
+    if pinned {
+        let expected = match cursor_string(root, "expectedBaseCommit") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !workspace_repository_valid_base_commit_text(expected) { return .None }
+    }
+    let selection = match workspace_repository_selection_from_cursor(root, pinned) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !wsr_schema_version_one(root) { return .None }
+    let binding_id = match wsr_uuid_field(root, "bindingID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let raw_repository = match cursor_string(root, "repository") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if raw_repository != selection.repository { return .None }
+    let status = match cursor_string(root, "status") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_commit: Option<str> = if status == "pending" {
+        let field = match cursor_field(root, "baseCommit") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if (field.kind() ?? .Null) != .Null { return .None }
+        .None
+    } else if status == "bound" {
+        let commit_text = match cursor_string(root, "baseCommit") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        // validResolution tests the commit pattern directly, not validBaseCommit:
+        // an all-zero 40/64 hex commit is accepted.
+        if !workspace_repository_commit_text(commit_text) { return .None }
+        if pinned {
+            let expected = match cursor_string(root, "expectedBaseCommit") {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if commit_text != expected { return .None }
+        }
+        .Some(commit_text)
+    } else {
+        return .None
+    }
+    .Some(WorkspaceRepositoryBindingOut {
+        repository: selection.repository,
+        baseBranch: selection.baseBranch,
+        workingBranch: selection.workingBranch,
+        expectedBaseCommit: selection.expectedBaseCommit,
+        schemaVersion: 1.0,
+        bindingID: binding_id,
+        status,
+        baseCommit: base_commit,
+    })
+}
+
+pub fn workspace_repository_parse_receipt_cursor(root: std.json.Cursor) -> Option<WorkspaceRepositoryBindingOut> {
+    let binding = match workspace_repository_parse_binding_cursor(root) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if binding.status != "bound" { return .None }
+    match binding.baseCommit {
+        .Some(_) => .Some(binding),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Import identity parsing
+
+pub fn workspace_repository_parse_import_identity_cursor(root: std.json.Cursor) -> Option<WorkspaceRepositoryImportIdentityOut> {
+    let required: [str; 6] = [
+        "schemaVersion", "bindingID", "revisionID", "commit", "tree", "snapshotSHA256",
+    ]
+    let allowed: [str; 6] = [
+        "schemaVersion", "bindingID", "revisionID", "commit", "tree", "snapshotSHA256",
+    ]
+    if !workspace_repository_has_exact_fields(root, required, allowed, false) { return .None }
+    if !wsr_schema_version_one(root) { return .None }
+    let binding_id = match wsr_uuid_field(root, "bindingID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let revision_id = match wsr_uuid_field(root, "revisionID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let commit = match cursor_string(root, "commit") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_repository_commit_text(commit) { return .None }
+    let tree = match cursor_string(root, "tree") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_repository_commit_text(tree) { return .None }
+    let snapshot = match cursor_string(root, "snapshotSHA256") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if snapshot.len() != 64u64 || !workspace_repository_commit_text(snapshot) { return .None }
+    .Some(WorkspaceRepositoryImportIdentityOut {
+        schemaVersion: 1.0,
+        bindingID: binding_id,
+        revisionID: revision_id,
+        commit,
+        tree,
+        snapshotSHA256: snapshot,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Selection equality (strict presence and equality of the four fields)
+
+priv fn wsr_strict_equal(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => match right {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(l) => match right {
+            .None => false,
+            .Some(r) => match l {
+                .Null => match r {
+                    .Null => true,
+                    _ => false,
+                },
+                .Bool { value: a } => match r {
+                    .Bool { value: b } => a == b,
+                    _ => false,
+                },
+                .Str { value: a } => match r {
+                    .Str { value: b } => a == b,
+                    _ => false,
+                },
+                .Number { value: a } => match r {
+                    .Number { value: b } => match number_as_f64(a) {
+                        .Some(x) => match number_as_f64(b) {
+                            .Some(y) => x == y,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                .List { .. } => false,
+                .Object { .. } => false,
+            },
+        },
+    }
+}
+
+pub fn workspace_repository_same_selection_values(left: std.json.Value, right: std.json.Value) -> bool {
+    let keys: [str; 4] = ["repository", "baseBranch", "workingBranch", "expectedBaseCommit"]
+    for key in keys {
+        if !wsr_strict_equal(json_property(left, key), json_property(right, key)) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding
+
+pub fn workspace_repository_failure_json() -> str {
+    "{\"ok\":false,\"code\":\"INVALID_WORKSPACE_REPOSITORY\",\"message\":\"Workspace repository metadata is invalid or unsupported.\",\"value\":null}"
+}
+
+pub fn workspace_repository_success_json(value_json: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"message\":\"\",\"value\":${value_json}}"
+}
+
+pub fn workspace_repository_selection_json(selection: WorkspaceRepositorySelectionOut) -> str {
+    let text: str = "{\"repository\":"
+    text.push(std.json.encode<str>(selection.repository.clone()))
+    text.push(",\"baseBranch\":")
+    text.push(std.json.encode<str>(selection.baseBranch.clone()))
+    text.push(",\"workingBranch\":")
+    text.push(std.json.encode<str>(selection.workingBranch.clone()))
+    match selection.expectedBaseCommit {
+        .Some(value) => {
+            text.push(",\"expectedBaseCommit\":")
+            text.push(std.json.encode<str>(value))
+        },
+        .None => {}
+    }
+    text.push("}")
+    text
+}
+
+pub fn workspace_repository_binding_json(binding: WorkspaceRepositoryBindingOut) -> str {
+    let text: str = "{\"repository\":"
+    text.push(std.json.encode<str>(binding.repository.clone()))
+    text.push(",\"baseBranch\":")
+    text.push(std.json.encode<str>(binding.baseBranch.clone()))
+    text.push(",\"workingBranch\":")
+    text.push(std.json.encode<str>(binding.workingBranch.clone()))
+    match binding.expectedBaseCommit {
+        .Some(value) => {
+            text.push(",\"expectedBaseCommit\":")
+            text.push(std.json.encode<str>(value))
+        },
+        .None => {}
+    }
+    text.push(",\"schemaVersion\":1")
+    text.push(",\"bindingID\":")
+    text.push(std.json.encode<str>(binding.bindingID.clone()))
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(binding.status.clone()))
+    text.push(",\"baseCommit\":")
+    match binding.baseCommit {
+        .Some(value) => text.push(std.json.encode<str>(value)),
+        .None => text.push("null"),
+    }
+    text.push("}")
+    text
+}
+
+pub fn workspace_repository_import_identity_json(identity: WorkspaceRepositoryImportIdentityOut) -> str {
+    let text: str = "{\"schemaVersion\":1,\"bindingID\":"
+    text.push(std.json.encode<str>(identity.bindingID.clone()))
+    text.push(",\"revisionID\":")
+    text.push(std.json.encode<str>(identity.revisionID.clone()))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(identity.commit.clone()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(identity.tree.clone()))
+    text.push(",\"snapshotSHA256\":")
+    text.push(std.json.encode<str>(identity.snapshotSHA256.clone()))
+    text.push("}")
+    text
+}
+
+pub fn workspace_repository_branch_reference_json(reference: WorkspaceRepositoryBranchReferenceOut) -> str {
+    let text: str = "{\"bindingID\":"
+    text.push(std.json.encode<str>(reference.bindingID.clone()))
+    text.push(",\"workingBranch\":")
+    text.push(std.json.encode<str>(reference.workingBranch.clone()))
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Plain ABI helpers (tests call these directly; the @export functions wrap them)
+
+pub fn workspace_repository_valid_base_commit_abi(input: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    match document {
+        .Str { value } => if workspace_repository_valid_base_commit_text(value) { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+pub fn workspace_repository_parse_url_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let result: str = match document {
+        .Str { value } => match workspace_repository_parse_url(value) {
+            .Some(canonical) => workspace_repository_success_json(std.json.encode<str>(canonical)),
+            .None => workspace_repository_failure_json(),
+        },
+        _ => workspace_repository_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_repository_parse_branch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let result: str = match document {
+        .Str { value } => if workspace_repository_valid_branch_text(value) {
+            workspace_repository_success_json(std.json.encode<str>(value))
+        } else {
+            workspace_repository_failure_json()
+        },
+        _ => workspace_repository_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_repository_parse_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: str = match workspace_repository_parse_selection_cursor(root) {
+        .Some(selection) => workspace_repository_success_json(workspace_repository_selection_json(selection)),
+        .None => workspace_repository_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_repository_parse_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: str = match workspace_repository_parse_binding_cursor(root) {
+        .Some(binding) => workspace_repository_success_json(workspace_repository_binding_json(binding)),
+        .None => workspace_repository_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_repository_parse_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: str = match workspace_repository_parse_receipt_cursor(root) {
+        .Some(receipt) => workspace_repository_success_json(workspace_repository_binding_json(receipt)),
+        .None => workspace_repository_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_repository_parse_import_identity_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: str = match workspace_repository_parse_import_identity_cursor(root) {
+        .Some(identity) => workspace_repository_success_json(workspace_repository_import_identity_json(identity)),
+        .None => workspace_repository_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_repository_branch_reference_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: str = match workspace_repository_parse_branch_reference_cursor(root) {
+        .Some(reference) => workspace_repository_success_json(workspace_repository_branch_reference_json(reference)),
+        .None => workspace_repository_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_repository_same_selection_abi(input: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let left = match json_property(document, "left") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let right = match json_property(document, "right") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if !left.is_object() || !right.is_object() { return -2 }
+    if workspace_repository_same_selection_values(left, right) { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("valid_base_commit")
+pub fn wasm_valid_base_commit(input: [u8]) -> i32 {
+    workspace_repository_valid_base_commit_abi(input)
+}
+
+@export("parse_workspace_repository_url")
+pub fn wasm_parse_workspace_repository_url(input: [u8], mut out: [u8]) -> i32 {
+    workspace_repository_parse_url_abi(input, mut out)
+}
+
+@export("parse_workspace_branch")
+pub fn wasm_parse_workspace_branch(input: [u8], mut out: [u8]) -> i32 {
+    workspace_repository_parse_branch_abi(input, mut out)
+}
+
+@export("parse_workspace_repository_selection")
+pub fn wasm_parse_workspace_repository_selection(input: [u8], mut out: [u8]) -> i32 {
+    workspace_repository_parse_selection_abi(input, mut out)
+}
+
+@export("parse_workspace_repository_binding")
+pub fn wasm_parse_workspace_repository_binding(input: [u8], mut out: [u8]) -> i32 {
+    workspace_repository_parse_binding_abi(input, mut out)
+}
+
+@export("parse_workspace_repository_receipt")
+pub fn wasm_parse_workspace_repository_receipt(input: [u8], mut out: [u8]) -> i32 {
+    workspace_repository_parse_receipt_abi(input, mut out)
+}
+
+@export("parse_workspace_repository_import_identity")
+pub fn wasm_parse_workspace_repository_import_identity(input: [u8], mut out: [u8]) -> i32 {
+    workspace_repository_parse_import_identity_abi(input, mut out)
+}
+
+@export("branch_reference")
+pub fn wasm_branch_reference(input: [u8], mut out: [u8]) -> i32 {
+    workspace_repository_branch_reference_abi(input, mut out)
+}
+
+@export("same_workspace_repository_selection")
+pub fn wasm_same_workspace_repository_selection(input: [u8]) -> i32 {
+    workspace_repository_same_selection_abi(input)
+}

@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
-import { ConversationAdmissions } from "../src/conversation/admissions"
+import { retryWork } from "../src/conversation/scheduler"
+import { newTurn } from "../src/turns"
+import { quotaRefusal } from "../src/tenancy-quota-contract"
+import type { ConversationTransactionStorage } from "../src/conversation/mutation"
+import type { KeyValueStorage } from "../src/state"
+import { ConversationAdmissions, type ConversationAdmissionsOptions } from "../src/conversation/admissions"
 import { ConversationBudgetReservations } from "../src/conversation/budget-reservations"
 import { ConversationStore, type BudgetReservation } from "../src/state"
 
@@ -63,11 +68,39 @@ interface Scheduled {
   payload?: { reason?: string }
 }
 
-function harness(runtime: { id: DurableObjectId; storage: DurableObjectStorage }, options: { failAuthority?: boolean } = {}) {
+interface StorageCounts {
+  get: number
+  put: number
+  delete: number
+  transactions: number
+}
+
+/** Counts this harness' DO storage boundary; Settings' own storage is excluded. */
+function countStorage(storage: KeyValueStorage, counts: StorageCounts): KeyValueStorage {
+  return {
+    get<T>(key: string) { counts.get++; return storage.get<T>(key) },
+    put(key, value) { counts.put++; return storage.put(key, value) },
+    delete(key) { counts.delete++; return storage.delete(key) },
+  }
+}
+
+function harness(runtime: { id: DurableObjectId; storage: DurableObjectStorage }, options: {
+  failAuthority?: boolean
+  quota?: ConversationAdmissionsOptions["quota"]
+  failWake?: boolean
+} = {}) {
   const blocked: { runID: string; reason: string }[] = []
   const scheduled: Scheduled[] = []
   const settingsCalls: string[] = []
-  const store = new ConversationStore(runtime.storage)
+  const storageCounts: StorageCounts = { get: 0, put: 0, delete: 0, transactions: 0 }
+  const storage: ConversationTransactionStorage = {
+    ...countStorage(runtime.storage, storageCounts),
+    transaction(run) {
+      storageCounts.transactions++
+      return runtime.storage.transaction(tx => run(countStorage(tx, storageCounts)))
+    },
+  }
+  const store = new ConversationStore(storage)
   const port = {
     async fetch(input: Request | string | URL, init?: RequestInit): Promise<Response> {
       const url = new URL(input instanceof Request ? input.url : input instanceof URL ? input.toString() : input)
@@ -80,7 +113,7 @@ function harness(runtime: { id: DurableObjectId; storage: DurableObjectStorage }
   }
   const budgetReservations = new ConversationBudgetReservations({
     conversationID: runtime.id.toString(),
-    storage: runtime.storage,
+    storage,
     store,
     settings: () => port,
     jobs: () => ({ cancelQueuedAdmission: async () => {}, observe: async () => {} }),
@@ -89,9 +122,10 @@ function harness(runtime: { id: DurableObjectId; storage: DurableObjectStorage }
   let prompts = 0
   const admissions = new ConversationAdmissions({
     conversationID: runtime.id.toString(),
-    storage: runtime.storage,
+    storage,
     store,
     budgetReservations,
+    quota: options.quota,
     session: { ensure: async () => "ses-attempt", baseline: async () => undefined, resumeRevision: async (id) => id },
     verifyRevision: async () => {},
     automation: {
@@ -100,14 +134,17 @@ function harness(runtime: { id: DurableObjectId; storage: DurableObjectStorage }
       blockOwned: async (ownerRunID, reason) => { blocked.push({ runID: ownerRunID, reason }) },
     },
     recovery: { active: () => false, pumping: () => false, pendingUpgrade: async () => false },
-    jobs: () => ({ schedule: async (kind, at, payload) => { scheduled.push({ kind, at, payload }) } }),
+    jobs: () => ({ schedule: async (kind, at, payload) => {
+      if (options.failWake) throw new Error("wake rejected")
+      scheduled.push({ kind, at, payload })
+    } }),
     prompt: async () => { prompts++ },
     settings: async () => ({ streaming: false }),
     delivery: { event: async () => {}, postChunked: async () => {}, count: async () => {} },
     startStream: async () => {},
     waitUntil: () => {},
   })
-  return { store, admissions, blocked, scheduled, settingsCalls, prompts: () => prompts }
+  return { store, admissions, blocked, scheduled, settingsCalls, storageCounts, prompts: () => prompts }
 }
 
 async function seedAutomationHead(store: ConversationStore, hold: BudgetReservation | undefined): Promise<void> {
@@ -129,6 +166,68 @@ async function seedAutomationHead(store: ConversationStore, hold: BudgetReservat
 describe("automation hold attempt reconciliation", () => {
   beforeEach(clearSettings)
 
+  it.each([false, true])("counts queued admission through settlement (quota retry: %s)", async retry => {
+    await runInDurableObject(stub(`cost-${retry}`), async (_instance, runtime) => {
+      let attempts = 0
+      const h = harness(runtime, { quota: { preflight: async () => {
+        attempts++
+        return retry && attempts === 1
+          ? { kind: "refused", refusal: quotaRefusal({ limit: "containers", scope: "account", used: 1, max: 1 }) }
+          : { kind: "allowed" }
+      } } })
+      const cost = (label: string, get: number, put: number, transactions: number) => {
+        expect(h.storageCounts, label).toEqual({ get, put, delete: 0, transactions })
+        Object.assign(h.storageCounts, { get: 0, put: 0, delete: 0, transactions: 0 })
+      }
+      const turn = newTurn({ digest: "cost", state: "queued", delivery: "queue" })
+      const enqueue = () => h.admissions.enqueue("cost", undefined, { turn, idempotencyKey: "cost" })
+      const receipt = await enqueue()
+      if (receipt.kind !== "enqueued") throw new Error(receipt.kind)
+      cost("enqueue", 5, 2, 1)
+      const duplicate = await enqueue()
+      expect(duplicate.kind).toBe("replayed")
+      cost("duplicate", 1, 0, 1)
+      expect(h.scheduled).toHaveLength(1)
+      const due = () => new ConversationStore(runtime.storage).updateQueueHead(receipt.id, { nextAttemptAt: 0 })
+      expect(await due()).toBe(true)
+      if (retry) {
+        expect(await h.admissions.drainQueue()).toBe(false)
+        cost("refusal", 4, 2, 1)
+        expect(h.prompts()).toBe(0)
+        expect(h.scheduled.at(-1)?.payload?.reason).toBe("queue-quota-retry")
+        const scheduler = retryWork({
+          store: h.store, current: async () => true, upgrade: async () => false, busy: () => false,
+          drain: () => h.admissions.drainQueue(), retry: async () => false,
+        })
+        expect(await scheduler.admissionRetry({ queueID: receipt.id })).toEqual({ rescheduleAt: h.scheduled.at(-1)?.at })
+        cost("early", 1, 0, 0)
+        expect(attempts).toBe(1)
+        // Move the persisted deadline into the past, outside the measured path.
+        expect(await due()).toBe(true)
+      }
+      expect(await h.admissions.drainQueue()).toBe(true)
+      expect(h.prompts()).toBe(1)
+      expect(attempts).toBe(retry ? 2 : 1)
+      await h.store.settleTurnRecord(turn.id, false)
+      cost("dispatch and settle", 13, 5, 3)
+      expect((await h.store.getTurn(turn.id))?.state).toBe("completed")
+    })
+  })
+
+  it("rolls back retry state and the turn blocker when the wake fails", async () => {
+    await runInDurableObject(stub("retry-rollback"), async (_instance, runtime) => {
+      const h = harness(runtime, { failWake: true })
+      const turn = newTurn({ digest: "rollback", state: "queued", delivery: "queue" })
+      const head = { id: "head", turnID: turn.id, source: "http", attempts: 0, text: "retry", enqueuedAt: 1 } as const
+      await h.store.patch({ phase: "admitting", queue: [head], turns: [turn] })
+      const before = await h.store.get()
+      const blocked = { code: "quota_exceeded", limit: "containers", scope: "account", used: 1, max: 1 } as const
+      await expect(h.admissions.scheduleQueuedRetry(head, 5000, { blocked }, "queue-quota-retry"))
+        .rejects.toThrow("wake rejected")
+      expect(await h.store.get()).toEqual(before)
+    })
+  })
+
   it("retires a hold whose grant acknowledgement was lost without creating a second reservation", async () => {
     const result = await runInDurableObject(stub("attempt-lost-grant"), async (_instance, runtime) => {
       const conversationID = runtime.id.toString()
@@ -136,7 +235,10 @@ describe("automation hold attempt reconciliation", () => {
       const h = harness(runtime)
       // Settings granted the hold; the local date update never landed.
       await seedAutomationHead(h.store, { reservationID: "attempt-lost-grant", dispatched: false })
+      Object.assign(h.storageCounts, { get: 0, put: 0, delete: 0, transactions: 0 })
       const drained = await h.admissions.drainQueue()
+      expect(h.storageCounts).toEqual({ get: 13, put: 5, delete: 0, transactions: 1 })
+      expect(h.prompts()).toBe(0)
       return {
         drained,
         grant,
@@ -270,13 +372,16 @@ describe("automation hold attempt reconciliation", () => {
       await h.store.patch({
         budgetReservation: { reservationID: "attempt-committed", date: grant.date, dispatched: true },
       })
+      Object.assign(h.storageCounts, { get: 0, put: 0, delete: 0, transactions: 0 })
       const reconcile = Reflect.get(h.admissions, "reconcileAutomationHold") as
         () => Promise<{ disposition: string; retained?: BudgetReservation; detail: string }>
       const attempt = await reconcile.call(h.admissions)
+      const storageCounts = { ...h.storageCounts }
       return {
         attempt,
         hold: (await h.store.get()).budgetReservation,
         releaseCalls: h.settingsCalls.filter((path) => path === "/usage/release").length,
+        storageCounts,
         ledger: await ledger(conversationID, "attempt-committed"),
       }
     })
@@ -284,5 +389,8 @@ describe("automation hold attempt reconciliation", () => {
     expect(result.hold).toMatchObject({ dispatched: true })
     expect(result.releaseCalls).toBe(0)
     expect(result.ledger.holds).toHaveLength(1)
+    // The committed fast path only reads the local hold: no mutation transaction,
+    // state write, or deletion. Settings and the durable ledger are separate DOs.
+    expect(result.storageCounts).toEqual({ get: 1, put: 0, delete: 0, transactions: 0 })
   })
 })

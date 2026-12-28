@@ -1,0 +1,84 @@
+namespace aboiteau.backend
+
+@derive(std.Json)
+pub struct ProviderAgentPlan {
+    prefix: str
+    messages: Vec<str>
+    delivery: str
+    transport: str
+    retry: str
+    startMs: u64
+    cancelMs: u64
+    readMs: u64
+    deleteMs: u64
+    stopError: str
+    turnError: str
+    questionError: str
+    observations: Vec<str>
+    reply: Vec<str>
+    finishReason: str
+}
+
+pub fn provider_agent_plan() -> ProviderAgentPlan {
+    ProviderAgentPlan {
+        prefix: "/provider-turn-",
+        messages: ["/message", "/message/replay"],
+        delivery: "queue",
+        transport: "http",
+        retry: "admission_in_progress",
+        startMs: 90000,
+        cancelMs: 10000,
+        readMs: 12000,
+        deleteMs: 30000,
+        stopError: "Stop unconfirmed",
+        turnError: "Turn unavailable",
+        questionError: "Question state unavailable",
+        observations: ["failed", "interactive", "cancelled", "pending", "questions", "reply"],
+        reply: ["sameTurn", "fits", "digest"],
+        finishReason: "stop",
+    }
+}
+
+@export("provider_agent_plan")
+pub fn wasm_provider_agent_plan(mut out: [u8]) -> i32 {
+    write_text(std.json.encode(provider_agent_plan()), mut out)
+}
+
+// Admission: accepted turn, retry, or propagate the HTTP status.
+@export("provider_agent_start")
+pub fn provider_agent_start(id: [u8], retry: i32) -> i32 {
+    if valid_workspace_access_turn_id(read_text(id) ?? "") { return 0 }
+    if retry != 0 { 1 } else { 2 }
+}
+
+// Index into observations. Only a running turn may cause a question read.
+@export("provider_agent_observe")
+pub fn provider_agent_observe(same: i32, attention: [u8], state: [u8], settlement: i32) -> i32 {
+    if same == 0 { return 0 }
+    let reason = read_text(attention) ?? ""
+    if reason == "outcome_unknown" { return 0 }
+    if reason == "approval" { return 1 }
+    match read_text(state) ?? "" {
+        "cancelled" => 2,
+        "failed" | "unknown" => 0,
+        "running" => 4,
+        "completed" if settlement == 0 => 5,
+        _ => 3,
+    }
+}
+
+@export("provider_agent_question")
+pub fn provider_agent_question(scoped: i32, same: i32) -> bool {
+    scoped == 0 || same != 0
+}
+
+// Cancellation alone accepts conflict; deletion requires ok.
+@export("provider_agent_confirm")
+pub fn provider_agent_confirm(cancel: i32, ok: i32, status: f64) -> bool {
+    ok != 0 || (cancel != 0 && status == 409.0)
+}
+
+@export("provider_agent_cancel")
+pub fn provider_agent_cancel(has_turn: i32) -> bool {
+    has_turn != 0
+}

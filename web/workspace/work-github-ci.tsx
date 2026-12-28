@@ -1,8 +1,7 @@
 import { useId, useLayoutEffect, useReducer, useRef } from "react"
 import { Button, Status } from "@aboiteau/ui"
-import {
-  workspaceGitHubCIRunURL, type WorkspaceGitHubCIObservation, type WorkspaceGitHubCIReview, type WorkspaceGitHubCIRun,
-} from "../../src/workspace-github-ci"
+import type { WorkspaceGitHubCIObservation, WorkspaceGitHubCIReview, WorkspaceGitHubCIRun } from "../../src/workspace-github-ci"
+import { workspaceGitHubCIRunURL } from "../shared/contracts/workspace-github-ci"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
 import type { WorkspaceReview } from "../../src/workspace-review"
 import { ApiError } from "../shared/api"

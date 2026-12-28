@@ -1,0 +1,254 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/budget_reservations.blood.
+
+priv fn brt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "plan" { budget_reservation_acquire_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "response" { budget_reservation_acquire_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "saved" { budget_reservation_acquire_saved_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "markPlan" { budget_reservation_mark_dispatched_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "observe" { budget_reservation_mark_dispatched_observe_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releasePlan" { budget_reservation_release_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releaseResponse" { budget_reservation_release_response_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn brt_proposed() -> str {
+    "{\"reservationID\":\"r1\",\"dispatched\":false}"
+}
+
+priv fn brt_response_body(body: str) -> str {
+    "{\"proposed\":${brt_proposed()},\"status\":200,\"ok\":true,\"unreadable\":false,\"body\":${body}}"
+}
+
+priv fn brt_release_input(body: str) -> str {
+    "{\"conversationID\":\"c1\",\"reservation\":{\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"dispatched\":false},\"ok\":true,\"unreadable\":false,\"body\":${body}}"
+}
+
+test "budget_reservations acquire plan projects dispatched holds and reserve requests" {
+    assert brt_out("plan", r#"{"conversationID":"c1","proposed":{"reservationID":"r1","dispatched":false}}"#) ==
+        r#"{"action":"reserve","request":{"conversationID":"c1","reservationID":"r1","costUSD":0.1}}"#
+    // Existing date does not change the reserve request projection.
+    assert brt_out("plan", r#"{"conversationID":"c1","proposed":{"reservationID":"r1","date":"2026-12-24","dispatched":false}}"#) ==
+        r#"{"action":"reserve","request":{"conversationID":"c1","reservationID":"r1","costUSD":0.1}}"#
+    assert brt_out("plan", r#"{"conversationID":"c1","proposed":{"reservationID":"r1","date":"2026-12-24","dispatched":true}}"#) ==
+        r#"{"action":"already-dispatched","message":"this conversation already has a dispatched reservation","reservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true}}"#
+    // Dispatched is truthy, not strict true, and the original reservation shape is preserved.
+    assert brt_out("plan", r#"{"conversationID":"c1","proposed":{"reservationID":"r1","dispatched":"yes"}}"#) ==
+        r#"{"action":"already-dispatched","message":"this conversation already has a dispatched reservation","reservation":{"reservationID":"r1","dispatched":"yes"}}"#
+    assert brt_out("plan", r#"{"conversationID":"c1","proposed":{"reservationID":"r1","dispatched":0}}"#) ==
+        r#"{"action":"reserve","request":{"conversationID":"c1","reservationID":"r1","costUSD":0.1}}"#
+    assert brt_out("plan", "{") == "REFUSED:-2"
+    assert brt_out("plan", r#"{"conversationID":"c1"}"#) == "REFUSED:-2"
+    assert brt_out("plan", r#"{"conversationID":"c1","proposed":null}"#) == "REFUSED:-2"
+    assert brt_out("plan", r#"{"conversationID":"c1","proposed":{"dispatched":false}}"#) == "REFUSED:-2"
+    assert brt_out("plan", r#"{"proposed":{"reservationID":"r1","dispatched":false}}"#) == "REFUSED:-2"
+}
+
+test "budget_reservations acquire response normalizes 429 denial amounts and message" {
+    let denied = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":429,"ok":false,"unreadable":false,"body":{"spentUSD":0,"reservedUSD":0.05,"budgetUSD":0.1}}"#)
+    assert denied == r#"{"action":"denied","clearDenied":true,"result":{"kind":"denied","message":"daily budget reached ($0.00 spent + $0.05 reserved of $0.10)","spentUSD":0,"reservedUSD":0.05,"budgetUSD":0.1}}"#
+    let rounded = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":429,"ok":false,"unreadable":false,"body":{"spentUSD":1.005,"reservedUSD":2.675,"budgetUSD":0.125}}"#)
+    assert rounded == r#"{"action":"denied","clearDenied":true,"result":{"kind":"denied","message":"daily budget reached ($1.00 spent + $2.67 reserved of $0.13)","spentUSD":1.005,"reservedUSD":2.675,"budgetUSD":0.125}}"#
+    let zeroed = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":429,"ok":false,"unreadable":false,"body":{"spentUSD":-1,"reservedUSD":"5","budgetUSD":null}}"#)
+    assert zeroed == r#"{"action":"denied","clearDenied":true,"result":{"kind":"denied","message":"daily budget reached ($0.00 spent + $0.00 reserved of $0.00)","spentUSD":0,"reservedUSD":0,"budgetUSD":0}}"#
+    let marker = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":429,"ok":false,"unreadable":false,"body":{"spentUSD":{"__aboiteauNonFiniteNumber__":true},"reservedUSD":1,"budgetUSD":2}}"#)
+    assert marker == r#"{"action":"denied","clearDenied":true,"result":{"kind":"denied","message":"daily budget reached ($0.00 spent + $1.00 reserved of $2.00)","spentUSD":0,"reservedUSD":1,"budgetUSD":2}}"#
+    let huge = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":429,"ok":false,"unreadable":false,"body":{"spentUSD":1e21,"reservedUSD":0,"budgetUSD":0}}"#)
+    assert huge == r#"{"action":"denied","clearDenied":true,"result":{"kind":"denied","message":"daily budget reached ($1e+21 spent + $0.00 reserved of $0.00)","spentUSD":1e+21,"reservedUSD":0,"budgetUSD":0}}"#
+    let empty_body = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":429,"ok":false,"unreadable":false}"#)
+    assert empty_body == r#"{"action":"denied","clearDenied":true,"result":{"kind":"denied","message":"daily budget reached ($0.00 spent + $0.00 reserved of $0.00)","spentUSD":0,"reservedUSD":0,"budgetUSD":0}}"#
+    // An unreadable body wins before the 429 branch.
+    let unreadable = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":429,"ok":false,"unreadable":true,"body":{"spentUSD":1}}"#)
+    assert unreadable == r#"{"action":"unavailable","result":{"kind":"unavailable","message":"budget authority returned an unreadable response"}}"#
+}
+
+test "budget_reservations acquire response conflict clears only legacy and retired codes" {
+    let legacy = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":409,"ok":false,"unreadable":false,"body":{"code":"legacy_usage_requires_migration","error":"legacy usage must migrate"}}"#)
+    assert legacy == r#"{"action":"conflict","clearDenied":true,"result":{"kind":"conflict","message":"legacy usage must migrate"}}"#
+    let retired = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":409,"ok":false,"unreadable":false,"body":{"code":"reservation_retired","error":"retired"}}"#)
+    assert retired == r#"{"action":"conflict","clearDenied":true,"result":{"kind":"conflict","message":"retired"}}"#
+    let other = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":409,"ok":false,"unreadable":false,"body":{"code":"owner_conflict","error":"other owner"}}"#)
+    assert other == r#"{"action":"conflict","clearDenied":false,"result":{"kind":"conflict","message":"other owner"}}"#
+    let fallback = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":409,"ok":false,"unreadable":false,"body":{"code":"legacy_usage_requires_migration","error":5}}"#)
+    assert fallback == r#"{"action":"conflict","clearDenied":true,"result":{"kind":"conflict","message":"budget reservation ownership conflict"}}"#
+    // Empty string is still a string error.
+    let empty = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":409,"ok":true,"unreadable":false,"body":{"error":""}}"#)
+    assert empty == r#"{"action":"conflict","clearDenied":false,"result":{"kind":"conflict","message":""}}"#
+    // Non-object bodies fall back.
+    let array_body = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":409,"ok":false,"unreadable":false,"body":[]}"#)
+    assert array_body == r#"{"action":"conflict","clearDenied":false,"result":{"kind":"conflict","message":"budget reservation ownership conflict"}}"#
+}
+
+test "budget_reservations acquire response maps non-ok statuses to unavailable messages" {
+    let error = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":500,"ok":false,"unreadable":false,"body":{"error":"settings down"}}"#)
+    assert error == r#"{"action":"unavailable","result":{"kind":"unavailable","message":"settings down"}}"#
+    let fallback = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":503,"ok":false,"unreadable":false,"body":{"error":null}}"#)
+    assert fallback == r#"{"action":"unavailable","result":{"kind":"unavailable","message":"budget authority returned 503"}}"#
+    let missing_body = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":404,"ok":false,"unreadable":false}"#)
+    assert missing_body == r#"{"action":"unavailable","result":{"kind":"unavailable","message":"budget authority returned 404"}}"#
+    let empty_error = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":400,"ok":false,"unreadable":false,"body":{"error":""}}"#)
+    assert empty_error == r#"{"action":"unavailable","result":{"kind":"unavailable","message":""}}"#
+    let unreadable = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":200,"ok":true,"unreadable":true}"#)
+    assert unreadable == r#"{"action":"unavailable","result":{"kind":"unavailable","message":"budget authority returned an unreadable response"}}"#
+    // Unreadable defaults to false when omitted.
+    let omitted = brt_out("response", r#"{"proposed":{"reservationID":"r1","dispatched":false},"status":500,"ok":false,"body":{"error":"x"}}"#)
+    assert omitted == r#"{"action":"unavailable","result":{"kind":"unavailable","message":"x"}}"#
+}
+
+test "budget_reservations acquire response validates grant references and date grammar" {
+    let valid = brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":"2026-12-24"}"#))
+    assert valid == r#"{"action":"save","reservationID":"r1","date":"2026-12-24"}"#
+    // The original regex checks digits and separators, not calendar validity.
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":"2026-02-30"}"#)) ==
+        r#"{"action":"save","reservationID":"r1","date":"2026-02-30"}"#
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":"0000-00-00"}"#)) ==
+        r#"{"action":"save","reservationID":"r1","date":"0000-00-00"}"#
+    let invalid = r#"{"action":"unavailable","result":{"kind":"unavailable","message":"budget authority returned an invalid reservation reference"}}"#
+    assert brt_out("response", brt_response_body(r#"{"ok":false,"reservationID":"r1","date":"2026-12-24"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"reservationID":"r1","date":"2026-12-24"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":"true","reservationID":"r1","date":"2026-12-24"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r2","date":"2026-12-24"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"date":"2026-12-24"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":null,"date":"2026-12-24"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":"2026-2-24"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":"2026-12-2"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":"2026/12/24"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":"2026-12-240"}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":20261224}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":null}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"{"ok":true,"reservationID":"r1","date":""}"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"[]"#)) == invalid
+    assert brt_out("response", brt_response_body(r#"null"#)) == invalid
+    assert brt_out("response", brt_response_body(r#""text""#)) == invalid
+    assert brt_out("response", "{") == "REFUSED:-2"
+    assert brt_out("response", r#"{"status":200,"ok":true,"body":{}}"#) == "REFUSED:-2"
+    assert brt_out("response", r#"{"proposed":{"reservationID":"r1"},"status":200,"body":{}}"#) == "REFUSED:-2"
+}
+
+test "budget_reservations acquire saved result projects grant or ownership change" {
+    assert brt_out("saved", r#"{"reservationID":"r1","date":"2026-12-24","saved":true}"#) ==
+        r#"{"kind":"granted","reservation":{"reservationID":"r1","date":"2026-12-24","dispatched":false}}"#
+    assert brt_out("saved", r#"{"reservationID":"r1","date":"2026-12-24","saved":false}"#) ==
+        r#"{"kind":"unavailable","message":"local reservation ownership changed"}"#
+    assert brt_out("saved", r#"{"reservationID":"r1","date":"2026-12-24"}"#) == "REFUSED:-2"
+    assert brt_out("saved", r#"{"reservationID":"r1","date":"2026-12-24","saved":"true"}"#) == "REFUSED:-2"
+    assert brt_out("saved", "{") == "REFUSED:-2"
+}
+
+test "budget_reservations mark dispatch requires date and plans observation" {
+    assert brt_out("markPlan", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24","dispatched":false}}"#) == r#"{"proceed":true,"date":"2026-12-24"}"#
+    assert brt_out("markPlan", r#"{"reservation":{"reservationID":"r1","date":"x","dispatched":false}}"#) == r#"{"proceed":true,"date":"x"}"#
+    assert brt_out("markPlan", r#"{"reservation":{"reservationID":"r1","dispatched":false}}"#) == r#"{"proceed":false}"#
+    assert brt_out("markPlan", r#"{"reservation":{"reservationID":"r1","date":null,"dispatched":false}}"#) == r#"{"proceed":false}"#
+    assert brt_out("markPlan", r#"{"reservation":{"reservationID":"r1","date":"","dispatched":false}}"#) == r#"{"proceed":false}"#
+    assert brt_out("markPlan", r#"{"reservation":{"reservationID":"r1","date":0,"dispatched":false}}"#) == r#"{"proceed":false}"#
+    assert brt_out("markPlan", r#"{"reservation":{"reservationID":"r1","date":false,"dispatched":false}}"#) == r#"{"proceed":false}"#
+    assert brt_out("markPlan", r#"{"reservation":null}"#) == "REFUSED:-2"
+    assert brt_out("markPlan", "{") == "REFUSED:-2"
+
+    let queued = brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24","dispatched":false},"queueID":"q1","sessionID":"ses_1","now":1000}"#)
+    assert queued == r#"{"at":3000,"hasSessionID":true,"payload":{"reservationID":"r1","reservationDate":"2026-12-24","sessionID":"ses_1","reason":"queued-prompt-dispatched"}}"#
+    let prompt = brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24","dispatched":false},"sessionID":"ses_1","now":1000}"#)
+    assert prompt == r#"{"at":3000,"hasSessionID":true,"payload":{"reservationID":"r1","reservationDate":"2026-12-24","sessionID":"ses_1","reason":"prompt-dispatched"}}"#
+    // Only truthy queueID uses the queued reason.
+    assert brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24"},"queueID":"","sessionID":"ses_1","now":1000}"#) == prompt_at_prompt("ses_1")
+    assert brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24"},"queueID":null,"sessionID":"ses_1","now":1000}"#) == prompt_at_prompt("ses_1")
+    assert brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24"},"queueID":0,"sessionID":"ses_1","now":1000}"#) == prompt_at_prompt("ses_1")
+    let absent = brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24"},"now":0}"#)
+    assert absent == r#"{"at":2000,"hasSessionID":false,"payload":{"reservationID":"r1","reservationDate":"2026-12-24","sessionID":null,"reason":"prompt-dispatched"}}"#
+    // Explicit null is a present session value.
+    let null_session = brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24"},"sessionID":null,"now":0}"#)
+    assert null_session == r#"{"at":2000,"hasSessionID":true,"payload":{"reservationID":"r1","reservationDate":"2026-12-24","sessionID":null,"reason":"prompt-dispatched"}}"#
+    let empty_session = brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24"},"sessionID":"","now":5.5}"#)
+    assert empty_session == r#"{"at":2005.5,"hasSessionID":true,"payload":{"reservationID":"r1","reservationDate":"2026-12-24","sessionID":"","reason":"prompt-dispatched"}}"#
+    assert brt_out("observe", r#"{"reservation":{"reservationID":"r1"},"now":0}"#) == "REFUSED:-2"
+    assert brt_out("observe", r#"{"reservation":{"reservationID":"r1","date":"2026-12-24"}}"#) == "REFUSED:-2"
+    assert brt_out("observe", "{") == "REFUSED:-2"
+}
+
+priv fn prompt_at_prompt(session_id: str) -> str {
+    "{\"at\":3000,\"hasSessionID\":true,\"payload\":{\"reservationID\":\"r1\",\"reservationDate\":\"2026-12-24\",\"sessionID\":\"${session_id}\",\"reason\":\"prompt-dispatched\"}}"
+}
+
+test "budget_reservations release plan requires date and matching local ownership" {
+    let current = r#"{"reservationID":"r1","date":"2026-12-24","dispatched":false}"#
+    let reservation = r#"{"reservationID":"r1","date":"2026-12-24","dispatched":false}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation},\"current\":${current}}") ==
+        r#"{"action":"release","request":{"conversationID":"c1","reservationID":"r1","date":"2026-12-24"}}"#
+    // Extra fields on the local current hold are ignored.
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation},\"current\":{\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"dispatched\":true,\"extra\":1}}") ==
+        r#"{"action":"release","request":{"conversationID":"c1","reservationID":"r1","date":"2026-12-24"}}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":{\"reservationID\":\"r1\",\"dispatched\":false},\"current\":${current}}") ==
+        r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":{\"reservationID\":\"r1\",\"date\":null},\"current\":${current}}") ==
+        r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":{\"reservationID\":\"r1\",\"date\":\"\"},\"current\":${current}}") ==
+        r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation}}") == r#"{"action":"need-current"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation},\"current\":null}") == r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation},\"current\":false}") == r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation},\"current\":\"x\"}") == r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation},\"current\":{\"reservationID\":\"r2\",\"date\":\"2026-12-24\"}}") ==
+        r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation},\"current\":{\"reservationID\":\"r1\",\"date\":\"2026-12-25\"}}") ==
+        r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\",\"reservation\":${reservation},\"current\":{\"reservationID\":\"r1\"}}") ==
+        r#"{"action":"skip"}"#
+    assert brt_out("releasePlan", "{") == "REFUSED:-2"
+    assert brt_out("releasePlan", "{\"reservation\":${reservation}}") == "REFUSED:-2"
+    assert brt_out("releasePlan", "{\"conversationID\":\"c1\"}") == "REFUSED:-2"
+}
+
+test "budget_reservations release response validates retirement and clear decision" {
+    let valid_retirement = r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":123,"date":"2026-12-24"}"#
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"released\":true,\"retirement\":${valid_retirement}}")) == r#"{"action":"clear"}"#
+    // released must be boolean, but either boolean value is accepted.
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"released\":false,\"retirement\":${valid_retirement}}")) == r#"{"action":"clear"}"#
+    // Missing retirement date is allowed; negative finite retiredAt is allowed.
+    assert brt_out("releaseResponse", brt_release_input(r#"{"ok":true,"released":true,"retirement":{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":-5}}"#)) == r#"{"action":"clear"}"#
+    // When the captured reservation has no date, a string retirement date is not compared.
+    assert brt_out("releaseResponse", r#"{"conversationID":"c1","reservation":{"reservationID":"r1","dispatched":false},"ok":true,"unreadable":false,"body":{"ok":true,"released":true,"retirement":{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":1,"date":"2020-01-01"}}}"#) == r#"{"action":"clear"}"#
+    let skip = r#"{"action":"skip"}"#
+    assert brt_out("releaseResponse", r#"{"conversationID":"c1","reservation":{"reservationID":"r1","date":"2026-12-24"},"ok":false,"unreadable":false,"body":{"ok":true,"released":true,"retirement":{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":1}}}"#) == skip
+    assert brt_out("releaseResponse", r#"{"conversationID":"c1","reservation":{"reservationID":"r1","date":"2026-12-24"},"ok":true,"unreadable":true,"body":{"ok":true,"released":true,"retirement":{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":1}}}"#) == skip
+    assert brt_out("releaseResponse", brt_release_input("null")) == skip
+    assert brt_out("releaseResponse", brt_release_input("[]")) == skip
+    assert brt_out("releaseResponse", brt_release_input("\"text\"")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":false,\"released\":true,\"retirement\":${valid_retirement}}")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"released\":true,\"retirement\":${valid_retirement}}")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":\"true\",\"released\":true,\"retirement\":${valid_retirement}}")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"retirement\":${valid_retirement}}")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"released\":\"true\",\"retirement\":${valid_retirement}}")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"released\":null,\"retirement\":${valid_retirement}}")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"released\":true}")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"released\":true,\"retirement\":null}")) == skip
+    assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"released\":true,\"retirement\":[]}")) == skip
+    let mismatches = [
+        r#"{"conversationID":"c2","reservationID":"r1","reason":"released","retiredAt":1}"#,
+        r#"{"reservationID":"r1","reason":"released","retiredAt":1}"#,
+        r#"{"conversationID":"c1","reservationID":"r2","reason":"released","retiredAt":1}"#,
+        r#"{"conversationID":"c1","reason":"released","retiredAt":1}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"cancelled_before_dispatch","retiredAt":1}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":7,"retiredAt":1}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released"}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":"1"}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":null}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":true}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":1e400}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":1,"date":null}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":1,"date":7}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":1,"date":"2026-12-25"}"#,
+        r#"{"conversationID":"c1","reservationID":"r1","reason":"released","retiredAt":1,"date":""}"#,
+    ]
+    for index in 0..mismatches.len() {
+        assert brt_out("releaseResponse", brt_release_input("{\"ok\":true,\"released\":true,\"retirement\":${mismatches[index]}}")) == skip
+    }
+    assert brt_out("releaseResponse", "{") == "REFUSED:-2"
+    assert brt_out("releaseResponse", r#"{"conversationID":"c1","reservation":{"reservationID":"r1"},"unreadable":false,"body":{}}"#) == "REFUSED:-2"
+    assert brt_out("releaseResponse", r#"{"conversationID":"c1","reservation":{"reservationID":"r1"},"ok":true}"#) == r#"{"action":"skip"}"#
+}

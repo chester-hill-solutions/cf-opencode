@@ -1,0 +1,584 @@
+namespace aboiteau.backend
+
+// Pure decision logic of src/conversation/workspace-offline-setup-reports.ts.
+//
+// Offline setup report intake validation, configuration/intent/source gates,
+// error precedence and exact reply plans live here. Storage/Durable Object
+// reads and writes, Request/Response and stream decoding, JSON.parse,
+// TextDecoder, clocks (Date.now) and orchestration stay in TypeScript.
+//
+// This module reuses workspace_offline_setup_report.blood report, evidence and
+// acknowledgement parsers, workspace_check.blood receipt/intent/request parsers
+// and request equality, workspace_repository.blood binding parsing/canonical
+// JSON and abi.blood cursor helpers instead of duplicating validation.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level struct
+// shape returns -2, a too-small output buffer returns -1; scalar predicates
+// return 1/0/-2).
+
+pub const WOR_RETAINED_ERROR: str = "Offline setup report could not be retained."
+pub const WOR_METHOD_MESSAGE: str = "method not allowed"
+pub const WOR_ALLOW_POST: str = "POST"
+pub const WOR_NO_STORE: str = "no-store"
+pub const WOR_REPORTS_DISABLED: str = "OFFLINE_SETUP_REPORTS_DISABLED"
+pub const WOR_REPORT_UNAVAILABLE: str = "OFFLINE_SETUP_REPORT_UNAVAILABLE"
+pub const WOR_INVALID_REPORT: str = "INVALID_OFFLINE_SETUP_REPORT"
+pub const WOR_CONFIG_MISMATCH: str = "OFFLINE_SETUP_REPORT_CONFIG_MISMATCH"
+pub const WOR_INTENT_MISMATCH: str = "OFFLINE_SETUP_REPORT_INTENT_MISMATCH"
+pub const WOR_CHECK_NOT_FOUND: str = "WORKSPACE_CHECK_NOT_FOUND"
+pub const WOR_TIME_SLACK_MS: f64 = 60_000.0
+pub const WOR_DURATION_SLACK_MS: f64 = 180_000.0
+
+@derive(std.Json)
+pub struct WorReplyOut {
+    kind: str
+    status: f64
+    body: str
+    allow: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WorRequestPlanIn {
+    method: str = ""
+    configPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WorRequestPlanOut {
+    action: str
+    reply: WorReplyOut
+}
+
+@derive(std.Json)
+pub struct WorErrorPlanIn {
+    kind: str = ""
+    status: f64 = 0.0
+    code: str = ""
+}
+
+@derive(std.Json)
+pub struct WorSamePinIn {
+    left: std.json.Value = .Null
+    right: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorReportTimeIn {
+    report: std.json.Value = .Null
+    createdAt: f64 = 0.0
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WorReportConfigIn {
+    report: std.json.Value = .Null
+    config: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorReportIntentIn {
+    report: std.json.Value = .Null
+    intent: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WorVerifiedSourceIn {
+    report: std.json.Value = .Null
+    expected: std.json.Value = .Null
+    source: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorSuccessPlanIn {
+    ack: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WorGateOut {
+    ok: bool
+    status: f64
+    code: str
+}
+
+@derive(std.Json)
+pub struct WorSourceDecisionOut {
+    kind: str
+}
+
+struct WorConfig {
+    collectorID: str
+    imageID: str
+    platform: str
+}
+
+struct WorReportParts {
+    collectorID: str
+    receipt: CheckLocalReceiptOut
+    setupJson: str
+}
+
+// ---------------------------------------------------------------------------
+// Reply plans
+
+priv fn wor_no_reply() -> WorReplyOut {
+    WorReplyOut { kind: "", status: 0.0, body: "", allow: "", cacheControl: "" }
+}
+
+priv fn wor_json_reply(status: f64, body: str) -> WorReplyOut {
+    WorReplyOut {
+        kind: "json",
+        status,
+        body: body.clone(),
+        allow: "",
+        cacheControl: WOR_NO_STORE.clone(),
+    }
+}
+
+priv fn wor_text_reply(status: f64, body: str, allow: str) -> WorReplyOut {
+    WorReplyOut {
+        kind: "text",
+        status,
+        body: body.clone(),
+        allow: allow.clone(),
+        cacheControl: WOR_NO_STORE.clone(),
+    }
+}
+
+pub fn wor_refused_reply(status: f64, code: str) -> WorReplyOut {
+    let body: str = "{\"error\":\"Offline setup report could not be retained.\",\"code\":"
+    body.push(std.json.encode<str>(code.clone()))
+    body.push("}")
+    wor_json_reply(status, body)
+}
+
+pub fn wor_request_plan_value(inp: WorRequestPlanIn) -> WorRequestPlanOut {
+    if inp.method != "POST" {
+        return WorRequestPlanOut {
+            action: "reply",
+            reply: wor_text_reply(405.0, WOR_METHOD_MESSAGE.clone(), WOR_ALLOW_POST.clone()),
+        }
+    }
+    if !inp.configPresent {
+        return WorRequestPlanOut {
+            action: "reply",
+            reply: wor_refused_reply(503.0, WOR_REPORTS_DISABLED.clone()),
+        }
+    }
+    WorRequestPlanOut { action: "continue", reply: wor_no_reply() }
+}
+
+pub fn wor_error_plan_value(inp: WorErrorPlanIn) -> WorReplyOut {
+    if inp.kind == "disabled" {
+        return wor_refused_reply(503.0, WOR_REPORTS_DISABLED.clone())
+    }
+    if inp.kind == "invalid_report" {
+        return wor_refused_reply(400.0, WOR_INVALID_REPORT.clone())
+    }
+    if inp.kind == "report" || inp.kind == "store" {
+        return wor_refused_reply(inp.status, inp.code)
+    }
+    wor_refused_reply(503.0, WOR_REPORT_UNAVAILABLE.clone())
+}
+
+pub fn wor_success_plan_value(ack: std.json.Value) -> WorReplyOut {
+    let encoded = std.json.encode<std.json.Value>(ack)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let result = workspace_offline_setup_parse_ack_cursor(root)
+    if !result.ok {
+        return wor_refused_reply(503.0, WOR_REPORT_UNAVAILABLE.clone())
+    }
+    wor_json_reply(200.0, result.json)
+}
+
+// ---------------------------------------------------------------------------
+// Parsed value helpers
+
+priv fn wor_config_value(value: std.json.Value) -> Option<WorConfig> {
+    if !value.is_object() { return .None }
+    let encoded = std.json.encode<std.json.Value>(value)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let collector_id = match cursor_string(root, "collectorID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let image_id = match cursor_string(root, "imageID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let platform = match cursor_string(root, "platform") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(WorConfig { collectorID: collector_id, imageID: image_id, platform })
+}
+
+priv fn wor_report_parts_cursor(root: std.json.Cursor) -> Option<WorReportParts> {
+    let parsed = workspace_offline_setup_parse_report_cursor(root)
+    if !parsed.ok { return .None }
+    let collector_id = match cursor_string(root, "collectorID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let receipt_cursor = match cursor_field(root, "receipt") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let receipt = match parse_workspace_check_local_receipt_cursor(receipt_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let setup_cursor = match cursor_field(root, "setup") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let setup_json = match workspace_offline_setup_parse_evidence(setup_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(WorReportParts {
+        collectorID: collector_id,
+        receipt,
+        setupJson: setup_json,
+    })
+}
+
+priv fn wor_report_parts_value(value: std.json.Value) -> Option<WorReportParts> {
+    if !value.is_object() { return .None }
+    let encoded = std.json.encode<std.json.Value>(value)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    wor_report_parts_cursor(root)
+}
+
+priv fn wor_intent_value(value: std.json.Value) -> Option<CheckIntentOut> {
+    if !value.is_object() { return .None }
+    let encoded = std.json.encode<std.json.Value>(value)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    parse_workspace_check_intent_cursor(root)
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Pure predicates
+
+pub fn wor_same_pin_value(left: std.json.Value, right: std.json.Value) -> bool {
+    let left_config = match wor_config_value(left) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let right_config = match wor_config_value(right) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    left_config.collectorID == right_config.collectorID &&
+        left_config.imageID == right_config.imageID &&
+        left_config.platform == right_config.platform
+}
+
+priv fn wor_valid_time_parts(parts: WorReportParts, created_at: f64, now: f64) -> bool {
+    if parts.receipt.startedAt < created_at - WOR_TIME_SLACK_MS { return false }
+    if parts.receipt.finishedAt < parts.receipt.startedAt { return false }
+    if parts.receipt.finishedAt > now + WOR_TIME_SLACK_MS { return false }
+    if parts.receipt.finishedAt - parts.receipt.startedAt >
+        parts.receipt.request.timeoutMs + WOR_DURATION_SLACK_MS { return false }
+    true
+}
+
+pub fn wor_valid_time_value(report: std.json.Value, created_at: f64, now: f64) -> bool {
+    let parts = match wor_report_parts_value(report) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    wor_valid_time_parts(parts, created_at, now)
+}
+
+priv fn wor_matches_config_parts(parts: WorReportParts, config: WorConfig) -> bool {
+    parts.collectorID == config.collectorID &&
+        parts.receipt.request.imageID == config.imageID &&
+        parts.receipt.platform == config.platform
+}
+
+pub fn wor_matches_config_value(report: std.json.Value, config_value: std.json.Value) -> bool {
+    let config = match wor_config_value(config_value) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let parts = match wor_report_parts_value(report) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    wor_matches_config_parts(parts, config)
+}
+
+priv fn wor_matches_intent_parts(parts: WorReportParts, intent: CheckIntentOut, now: f64) -> bool {
+    if intent.status != "exported" { return false }
+    let source_tree: str = ""
+    let source_sha: str = ""
+    match intent.source {
+        .Some(source) => {
+            source_tree = source.treeOID
+            source_sha = source.sourceSHA256
+        },
+        .None => { return false }
+    }
+    if !workspace_check_same_requests(parts.receipt.request, intent.request) { return false }
+    if workspace_repository_binding_json(parts.receipt.binding) !=
+        workspace_repository_binding_json(intent.binding) { return false }
+    if parts.receipt.treeOID != source_tree { return false }
+    if parts.receipt.sourceSHA256 != source_sha { return false }
+    wor_valid_time_parts(parts, intent.createdAt, now)
+}
+
+pub fn wor_matches_intent_value(report: std.json.Value, intent_value: std.json.Value, now: f64) -> bool {
+    if !json_truthy(intent_value) { return false }
+    let intent = match wor_intent_value(intent_value) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let parts = match wor_report_parts_value(report) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    wor_matches_intent_parts(parts, intent, now)
+}
+
+// Mirrors the original boolean expression's error precedence: malformed
+// source containers or missing/non-string evidence fields throw in TypeScript
+// (mapped to 503 unavailable), while ordinary mismatches return false (409).
+pub fn wor_verified_source_value(report: std.json.Value, expected: std.json.Value, source: std.json.Value) -> WorSourceDecisionOut {
+    let mismatch = WorSourceDecisionOut { kind: "mismatch" }
+    let invalid = WorSourceDecisionOut { kind: "invalid" }
+    let parts = match wor_report_parts_value(report) {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    // Accessing source.intent on null/undefined throws; non-object primitives
+    // yield undefined and therefore an ordinary mismatch.
+    if !source.is_object() {
+        return match source {
+            .Null => invalid,
+            _ => mismatch,
+        }
+    }
+    let encoded = std.json.encode<std.json.Value>(source)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let intent_cursor = match cursor_field(root, "intent") {
+        .Some(v) => v,
+        .None => { return mismatch }
+    }
+    let source_intent = match parse_workspace_check_intent_cursor(intent_cursor) {
+        .Some(v) => v,
+        .None => { return mismatch }
+    }
+    let expected_intent = match wor_intent_value(expected) {
+        .Some(v) => v,
+        .None => { return mismatch }
+    }
+    if workspace_check_intent_json(expected_intent) !=
+        workspace_check_intent_json(source_intent) { return mismatch }
+    // Reading identity.commit on null/undefined identity throws.
+    let identity_cursor = match cursor_field(root, "identity") {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    if (identity_cursor.kind() ?? .Null) == .Null { return invalid }
+    if (identity_cursor.kind() ?? .Null) != .Object { return mismatch }
+    let identity_commit = match cursor_string(identity_cursor, "commit") {
+        .Some(v) => v,
+        .None => ""
+    }
+    let identity_tree = match cursor_string(identity_cursor, "tree") {
+        .Some(v) => v,
+        .None => ""
+    }
+    let identity_snapshot = match cursor_string(identity_cursor, "snapshotSHA256") {
+        .Some(v) => v,
+        .None => ""
+    }
+    if identity_commit != expected_intent.request.commitOID { return mismatch }
+    if identity_tree != parts.receipt.treeOID { return mismatch }
+    if identity_snapshot != parts.receipt.sourceSHA256 { return mismatch }
+    // workspaceOfflineSetupEvidence rejects missing or non-string hashes.
+    let manifest_cursor = match cursor_field(root, "manifestSHA256") {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    let manifest = match workspace_check_string_value(manifest_cursor) {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    let lockfile_cursor = match cursor_field(root, "lockfileSHA256") {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    let lockfile = match workspace_check_string_value(lockfile_cursor) {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    let expected_setup = workspace_offline_setup_evidence_json(manifest, lockfile)
+    if expected_setup == parts.setupJson {
+        WorSourceDecisionOut { kind: "match" }
+    } else {
+        mismatch
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gates
+
+pub fn wor_config_gate_value(report: std.json.Value, config_value: std.json.Value) -> WorGateOut {
+    let mismatch = WorGateOut {
+        ok: false,
+        status: 403.0,
+        code: WOR_CONFIG_MISMATCH.clone(),
+    }
+    let config = match wor_config_value(config_value) {
+        .Some(v) => v,
+        .None => { return mismatch }
+    }
+    let parts = match wor_report_parts_value(report) {
+        .Some(v) => v,
+        .None => { return mismatch }
+    }
+    if !wor_matches_config_parts(parts, config) { return mismatch }
+    WorGateOut { ok: true, status: 0.0, code: "" }
+}
+
+pub fn wor_intent_gate_value(report: std.json.Value, intent_value: std.json.Value, now: f64) -> WorGateOut {
+    if !json_truthy(intent_value) {
+        return WorGateOut { ok: false, status: 404.0, code: WOR_CHECK_NOT_FOUND.clone() }
+    }
+    let mismatch = WorGateOut {
+        ok: false,
+        status: 409.0,
+        code: WOR_INTENT_MISMATCH.clone(),
+    }
+    let intent = match wor_intent_value(intent_value) {
+        .Some(v) => v,
+        .None => { return mismatch }
+    }
+    let parts = match wor_report_parts_value(report) {
+        .Some(v) => v,
+        .None => { return mismatch }
+    }
+    if !wor_matches_intent_parts(parts, intent, now) { return mismatch }
+    WorGateOut { ok: true, status: 0.0, code: "" }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers (tests call these directly; @export functions wrap them)
+
+pub fn workspace_offline_setup_reports_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorRequestPlanIn = try { std.json.decode_bytes<WorRequestPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorRequestPlanOut>(wor_request_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_offline_setup_reports_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorErrorPlanIn = try { std.json.decode_bytes<WorErrorPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorReplyOut>(wor_error_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_offline_setup_reports_same_pin_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorSamePinIn = try { std.json.decode_bytes<WorSamePinIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wor_same_pin_value(parsed.left, parsed.right) { 1 } else { 0 }
+}
+
+pub fn workspace_offline_setup_reports_valid_time_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorReportTimeIn = try { std.json.decode_bytes<WorReportTimeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wor_valid_time_value(parsed.report, parsed.createdAt, parsed.now) { 1 } else { 0 }
+}
+
+pub fn workspace_offline_setup_reports_matches_config_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorReportConfigIn = try { std.json.decode_bytes<WorReportConfigIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wor_matches_config_value(parsed.report, parsed.config) { 1 } else { 0 }
+}
+
+pub fn workspace_offline_setup_reports_matches_intent_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorReportIntentIn = try { std.json.decode_bytes<WorReportIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wor_matches_intent_value(parsed.report, parsed.intent, parsed.now) { 1 } else { 0 }
+}
+
+pub fn workspace_offline_setup_reports_config_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorReportConfigIn = try { std.json.decode_bytes<WorReportConfigIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorGateOut>(wor_config_gate_value(parsed.report, parsed.config)), mut out)
+}
+
+pub fn workspace_offline_setup_reports_intent_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorReportIntentIn = try { std.json.decode_bytes<WorReportIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorGateOut>(wor_intent_gate_value(parsed.report, parsed.intent, parsed.now)), mut out)
+}
+
+pub fn workspace_offline_setup_reports_verified_source_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorVerifiedSourceIn = try { std.json.decode_bytes<WorVerifiedSourceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorSourceDecisionOut>(wor_verified_source_value(parsed.report, parsed.expected, parsed.source)), mut out)
+}
+
+pub fn workspace_offline_setup_reports_success_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WorSuccessPlanIn = try { std.json.decode_bytes<WorSuccessPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WorReplyOut>(wor_success_plan_value(parsed.ack)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("workspace_offline_setup_reports_request_plan")
+pub fn wasm_workspace_offline_setup_reports_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_reports_request_plan_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_reports_error_plan")
+pub fn wasm_workspace_offline_setup_reports_error_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_reports_error_plan_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_reports_same_pin")
+pub fn wasm_workspace_offline_setup_reports_same_pin(input: [u8]) -> i32 {
+    workspace_offline_setup_reports_same_pin_abi(input)
+}
+
+@export("workspace_offline_setup_reports_valid_time")
+pub fn wasm_workspace_offline_setup_reports_valid_time(input: [u8]) -> i32 {
+    workspace_offline_setup_reports_valid_time_abi(input)
+}
+
+@export("workspace_offline_setup_reports_matches_config")
+pub fn wasm_workspace_offline_setup_reports_matches_config(input: [u8]) -> i32 {
+    workspace_offline_setup_reports_matches_config_abi(input)
+}
+
+@export("workspace_offline_setup_reports_matches_intent")
+pub fn wasm_workspace_offline_setup_reports_matches_intent(input: [u8]) -> i32 {
+    workspace_offline_setup_reports_matches_intent_abi(input)
+}
+
+@export("workspace_offline_setup_reports_config_gate")
+pub fn wasm_workspace_offline_setup_reports_config_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_reports_config_gate_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_reports_intent_gate")
+pub fn wasm_workspace_offline_setup_reports_intent_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_reports_intent_gate_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_reports_verified_source")
+pub fn wasm_workspace_offline_setup_reports_verified_source(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_reports_verified_source_abi(input, mut out)
+}
+
+@export("workspace_offline_setup_reports_success_plan")
+pub fn wasm_workspace_offline_setup_reports_success_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_offline_setup_reports_success_plan_abi(input, mut out)
+}

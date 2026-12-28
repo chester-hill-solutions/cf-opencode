@@ -1,0 +1,177 @@
+namespace aboiteau.backend
+
+// One JSON plan per effect boundary. Credentials, attachments and opaque event
+// fields stay on the host. Never plan a reply before the actor check runs.
+priv const SI_OK: str = r#"{"action":"respond","status":200,"body":"ok"}"#
+priv const SI_MISSING: str = r#"{"action":"respond","status":404,"body":"not found"}"#
+priv const SI_RETRY: str = r#"{"action":"respond","status":503,"body":"Slack intake is unavailable"}"#
+
+priv fn si_route(doc: std.json.Value) -> str {
+    let path = ca_field_string(doc, "path") ?? ""
+    if path == "/slack/canary-route" { return r#"{"action":"claim"}"# }
+    let kind = match path {
+        "/slack/events" => "events",
+        "/slack/interactivity" => "interactivity",
+        _ => { return SI_MISSING }
+    }
+    let lookup = if ca_truthy_field(doc, "canary") { r#"{"newThreads":"false"}"# } else { "null" }
+    "{\"action\":\"${kind}\",\"lookup\":${lookup}}"
+}
+
+priv fn si_ownership(doc: std.json.Value) -> str {
+    if !ca_truthy_field(doc, "ok") { return r#"{"error":"Canary ownership unavailable"}"# }
+    if ca_opt_field(doc, "value") is .Some(.Object { keys, values }) {
+        if keys.len() == 1 && keys[0] == "owned" {
+            if values[0] is .Bool { value } { return "{\"owned\":${ca_bool_json(value)}}" }
+        }
+    }
+    r#"{"error":"Invalid canary ownership acknowledgement"}"#
+}
+
+priv fn si_envelope(doc: std.json.Value) -> str {
+    if !ca_truthy_field(doc, "present") { return r#"{"action":"respond","status":400,"body":"invalid json"}"# }
+    if (ca_field_string(doc, "type") ?? "") == "url_verification" { return r#"{"action":"challenge"}"# }
+    if !ca_truthy_field(doc, "channel") || !ca_truthy_field(doc, "ts") || ca_truthy_field(doc, "botID") { return SI_OK }
+    if ca_truthy_field(doc, "subtype") {
+        if (ca_field_string(doc, "subtype") ?? "") != "file_share" || !ca_truthy_field(doc, "filesLength") { return SI_OK }
+    }
+    let bot = ca_field_string(doc, "bot") ?? ""
+    if bot != "" && (ca_field_string(doc, "user") ?? "") == bot { return SI_OK }
+    r#"{"action":"actor"}"#
+}
+
+priv fn si_reply(doc: std.json.Value, dm: bool) -> str {
+    let kind = ca_field_string(doc, "type") ?? ""
+    if dm || kind == "app_mention" { return "reply" }
+    if kind != "message" { return "ignore" }
+    let code = ca_field_string(doc, "codeChannel") ?? ""
+    if code != "" && (ca_field_string(doc, "channel") ?? "") == code { return "reply" }
+    if !ca_truthy_field(doc, "thread") { return "ignore" }
+    let bot = ca_field_string(doc, "bot") ?? ""
+    if bot == "" { return "reply" }
+    let mention = "<@${bot}>"
+    match ca_opt_field(doc, "text") {
+        .None | .Some(.Null) => {},
+        .Some(.Str { value }) => if value.contains(mention) { return "ignore" },
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                if items[i] is .Str { value } && value == mention { return "ignore" }
+            }
+        },
+        _ => { return "invalidText" }
+    }
+    "reply"
+}
+
+priv fn si_target(doc: std.json.Value) -> str {
+    let dm = (ca_field_string(doc, "channelType") ?? "") == "im"
+    let action = si_reply(doc, dm)
+    if action != "reply" { return "{\"action\":\"${action}\"}" }
+    let channel = mp_js_to_string(ca_opt_field(doc, "channel") ?? .Null)
+    let ts = ca_opt_field(doc, "ts") ?? .Null
+    let thread = match ca_opt_field(doc, "thread") {
+        .None | .Some(.Null) => ts.clone(),
+        .Some(value) => value,
+    }
+    let suffix = if dm { "dm" } else { mp_js_to_string(thread) }
+    let event_id = match ca_opt_field(doc, "eventID") {
+        .None | .Some(.Null) => ca_str_json("slack:${channel}:${mp_js_to_string(ts)}"),
+        .Some(value) => ca_raw_json(value),
+    }
+    let reply = if !dm && json_truthy(thread) { ",\"replyTs\":${ca_raw_json(thread)}" } else { "" }
+    let key = ca_str_json("${channel}:${suffix}")
+    "{\"action\":\"reply\",\"legacyKey\":${key},\"eventID\":${event_id}${reply}}"
+}
+
+priv fn si_tenancy(doc: std.json.Value) -> str {
+    match ca_field_string(doc, "state") ?? "" {
+        "resolved" => r#"{"action":"namespace"}"#,
+        "legacy" => if ca_truthy_field(doc, "logged") { r#"{"action":"legacy"}"# }
+            else { r#"{"action":"legacy","log":"tenancy.legacy_mode"}"# },
+        "unbound" => if (ca_field_string(doc, "mode") ?? "") == "legacy" {
+            r#"{"action":"legacy","log":"tenancy.unbound_legacy"}"#
+        } else { r#"{"action":"fail","log":"tenancy.unbound","error":"Slack channel is not bound to an agent"}"# },
+        "invalid" => r#"{"action":"fail","log":"tenancy.invalid","error":"Slack channel binding is invalid"}"#,
+        _ => r#"{"action":"fail","log":"tenancy.unavailable","error":"Tenancy database unavailable"}"#,
+    }
+}
+
+pub fn si_plan(doc: std.json.Value) -> str {
+    match ca_field_string(doc, "step") ?? "" {
+        "method" => if (ca_field_string(doc, "method") ?? "") == "POST" { r#"{"action":"configure"}"# } else { SI_MISSING },
+        "gate" => {
+            if !ca_truthy_field(doc, "configured") { return r#"{"action":"respond","status":503,"body":"slack adapter not configured"}"# }
+            r#"{"action":"verify"}"#
+        },
+        "signature" => if ca_truthy_field(doc, "valid") { r#"{"action":"route"}"# }
+            else { r#"{"action":"respond","status":401,"body":"invalid signature"}"# },
+        "route" => si_route(doc),
+        "ownership" => si_ownership(doc),
+        "canary" => {
+            if !ca_truthy_field(doc, "ok") { return r#"{"action":"forward"}"# }
+            if (ca_field_string(doc, "route") ?? "") == "canary" { return r#"{"action":"dispatch"}"# }
+            SI_OK
+        },
+        "envelope" => si_envelope(doc),
+        "reply" => {
+            let dm = (ca_field_string(doc, "channelType") ?? "") == "im"
+            ca_str_json(si_reply(doc, dm))
+        },
+        "target" => si_target(doc),
+        "tenancy" => si_tenancy(doc),
+        "access" => match ca_field_string(doc, "result") ?? "" {
+            "allowed" => r#"{"action":"persist","timeout":2500}"#,
+            "denied" => SI_OK,
+            _ => SI_RETRY,
+        },
+        "intake" => {
+            if (ca_field_number(doc, "status") ?? 0.0) == 202.0 { return r#"{"action":"read"}"# }
+            if ca_truthy_field(doc, "ok") { return SI_RETRY }
+            r#"{"action":"forward"}"#
+        },
+        "accepted" => {
+            let key = ca_field_string(doc, "key") ?? ""
+            if !is_conversation_key(key) { return SI_RETRY }
+            "{\"action\":\"accept\",\"key\":${ca_str_json(key)}}"
+        },
+        "ok" => SI_OK,
+        "retry" => SI_RETRY,
+        _ => "",
+    }
+}
+
+@export("slack_ingress_plan")
+pub fn wasm_slack_ingress_plan(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let plan = si_plan(doc)
+    if plan == "" { return -2 }
+    write_text(plan, mut out)
+}
+
+// Check the target before the host trims text: malformed text can throw.
+@export("slack_receipt_target")
+pub fn slack_receipt_target(configured: i32, channel: i32, timestamp: i32) -> bool {
+    configured == 1 && channel == 1 && timestamp == 1
+}
+
+@export("slack_receipt_message")
+pub fn slack_receipt_message(text: i32, files: i32) -> bool {
+    text == 1 || files == 1
+}
+
+@export("slack_receipt_route")
+pub fn slack_receipt_route(mention: i32, dm: i32, thread: i32) -> i32 {
+    if mention == 1 || dm == 1 { return 1 } // React directly.
+    if thread == 1 { return 2 } // Check engagement first.
+    0
+}
+
+@export("slack_receipt_engaged")
+pub fn slack_receipt_engaged(status: i32) -> bool {
+    status == 204
+}
+
+@export("slack_receipt_success")
+pub fn slack_receipt_success(http_ok: i32, ok: i32, already_reacted: i32) -> bool {
+    http_ok == 1 && (ok == 1 || already_reacted == 1)
+}

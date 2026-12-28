@@ -1,0 +1,461 @@
+namespace aboiteau.backend
+
+// Pure TurnNativeWriter state-machine decisions from
+// src/conversation/turn-native-writer.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   turn_native_writer_call_valid {"revisionID": any, "call": any} -> bool
+//   turn_native_writer_request_id_valid {"id": any} -> bool
+//   turn_native_writer_reduce_handoff {"handoff": any, "event": str}
+//     -> {"ok":true,"handoff":{collectorID,claimNonce,phase}}
+//     | {"ok":false,"error":"Invalid native writer handoff transition"}
+//   turn_native_writer_claim_decision {"row": Row, "identity": any?}
+//     -> {"ok":true,"proceed":bool}
+//     | {"ok":false,"error":"Invalid native writer handoff identity"}
+//   turn_native_writer_handoff_ready {"row": Row, "claim": any} -> bool
+//   turn_native_writer_cancellation_fenced {"row": Row, "claim": any} -> bool
+//   turn_native_writer_pinned_unresolved {"stored": any, "requestID": any,
+//     "owner": {turnID,sessionID,operationID}} -> {"ok":true,"unresolved":bool}
+//     | {"ok":false,"error":str}
+//   turn_native_writer_stopped_decision {"priorDecision": any, "allowed": bool,
+//     "outcome": str} -> JSON string
+//   turn_native_writer_observed {"row": Row, "seen": Observation}
+//     -> {"result":Result,"terminal":bool}
+
+priv fn tnw_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn tnw_string(document: std.json.Value, key: str) -> Option<str> {
+    match tnw_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn tnw_truthy(document: std.json.Value, key: str) -> bool {
+    match tnw_field(document, key) {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn tnw_same_optional_string(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => right is .None,
+    }
+}
+
+pub fn turn_native_writer_nonce_text(text: str) -> bool {
+    if text.len() < 24 || text.len() > 96 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn tnw_valid_handoff_identity(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    let collector = match tnw_string(value, "collectorID") { .Some(v) => v, .None => { return false } }
+    let nonce = match tnw_string(value, "claimNonce") { .Some(v) => v, .None => { return false } }
+    lower_hex_or_dash_36(collector) && turn_native_writer_nonce_text(nonce)
+}
+
+priv fn tnw_same_handoff(left: std.json.Value, right: std.json.Value) -> bool {
+    if !left.is_object() || !right.is_object() { return false }
+    tnw_same_optional_string(tnw_string(left, "collectorID"), tnw_string(right, "collectorID")) &&
+        tnw_same_optional_string(tnw_string(left, "claimNonce"), tnw_string(right, "claimNonce"))
+}
+
+priv fn tnw_call_id_valid(text: str) -> bool {
+    if text.len() == 0 || text.len() > 256 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '.' || c == ':' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn turn_native_writer_request_id_valid_value(document: std.json.Value) -> bool {
+    let id = match tnw_string(document, "id") { .Some(v) => v, .None => { return false } }
+    workspace_check_uuid_text(id)
+}
+
+pub fn turn_native_writer_call_valid_value(document: std.json.Value) -> bool {
+    let revision = match tnw_string(document, "revisionID") { .Some(v) => v, .None => { return false } }
+    if !workspace_check_uuid_text(revision) { return false }
+    let call = match tnw_field(document, "call") {
+        .Some(v) => if v.is_object() { v } else { return false }
+        .None => { return false }
+    }
+    let session = match tnw_string(call, "sessionID") { .Some(v) => v, .None => { return false } }
+    let message = match tnw_string(call, "messageID") { .Some(v) => v, .None => { return false } }
+    let call_id = match tnw_string(call, "callID") { .Some(v) => v, .None => { return false } }
+    tnw_call_id_valid(session) && tnw_call_id_valid(message) && tnw_call_id_valid(call_id)
+}
+
+pub fn turn_native_writer_reduce_handoff_value(document: std.json.Value) -> Option<str> {
+    let handoff = match tnw_field(document, "handoff") {
+        .Some(v) => if v.is_object() { v } else { return .Some("{\"ok\":false,\"error\":\"Invalid native writer handoff transition\"}") }
+        .None => { return .Some("{\"ok\":false,\"error\":\"Invalid native writer handoff transition\"}") }
+    }
+    let event = tnw_string(document, "event") ?? ""
+    let phase = match tnw_string(handoff, "phase") { .Some(v) => v, .None => { return .Some("{\"ok\":false,\"error\":\"Invalid native writer handoff transition\"}") } }
+    let next_phase: str = ""
+    if phase == "preparing" && event == "prepared" {
+        next_phase = "ready"
+    } else if phase == "preparing" && event == "cancelRequested" {
+        next_phase = "cancelling"
+    } else if phase == "cancelling" && event == "cancelConfirmed" {
+        next_phase = "cancelled"
+    } else {
+        return .Some("{\"ok\":false,\"error\":\"Invalid native writer handoff transition\"}")
+    }
+    let collector = tnw_string(handoff, "collectorID") ?? ""
+    let nonce = tnw_string(handoff, "claimNonce") ?? ""
+    .Some("{\"ok\":true,\"handoff\":{\"collectorID\":${std.json.encode<str>(collector)},\"claimNonce\":${std.json.encode<str>(nonce)},\"phase\":${std.json.encode<str>(next_phase)}}}")
+}
+
+pub fn turn_native_writer_claim_decision_value(document: std.json.Value) -> Option<str> {
+    let row = match tnw_field(document, "row") { .Some(v) => v, .None => { return .None } }
+    if !row.is_object() { return .None }
+    if tnw_truthy(row, "result") || tnw_truthy(row, "decision") {
+        return .Some("{\"ok\":true,\"proceed\":false}")
+    }
+    let identity = tnw_field(document, "identity") ?? .Null
+    let has_identity = json_truthy(identity)
+    if has_identity && !tnw_valid_handoff_identity(identity) {
+        return .Some("{\"ok\":false,\"error\":\"Invalid native writer handoff identity\"}")
+    }
+    let handoff = tnw_field(row, "handoff") ?? .Null
+    if json_truthy(handoff) {
+        let proceed = has_identity && tnw_same_handoff(handoff, identity) &&
+            (tnw_string(handoff, "phase") ?? "") == "preparing"
+        return .Some("{\"ok\":true,\"proceed\":${if proceed { "true" } else { "false" }}}")
+    }
+    let proceed = !tnw_truthy(row, "claimed")
+    .Some("{\"ok\":true,\"proceed\":${if proceed { "true" } else { "false" }}}")
+}
+
+pub fn turn_native_writer_handoff_ready_value(document: std.json.Value) -> bool {
+    let row = match tnw_field(document, "row") { .Some(v) => v, .None => { return false } }
+    if !row.is_object() { return false }
+    if !tnw_truthy(row, "claimed") || tnw_truthy(row, "result") { return false }
+    let handoff = match tnw_field(row, "handoff") {
+        .Some(v) => if v.is_object() { v } else { return false }
+        .None => { return false }
+    }
+    if (tnw_string(handoff, "phase") ?? "") != "ready" { return false }
+    let claim = tnw_field(document, "claim") ?? .Null
+    tnw_same_handoff(handoff, claim)
+}
+
+pub fn turn_native_writer_cancellation_fenced_value(document: std.json.Value) -> bool {
+    let row = match tnw_field(document, "row") { .Some(v) => v, .None => { return false } }
+    if !row.is_object() { return false }
+    let handoff = match tnw_field(row, "handoff") {
+        .Some(v) => if v.is_object() { v } else { return false }
+        .None => { return false }
+    }
+    if (tnw_string(handoff, "phase") ?? "") != "cancelling" { return false }
+    let claim = tnw_field(document, "claim") ?? .Null
+    tnw_same_handoff(handoff, claim)
+}
+
+priv fn tnw_pinned_job_owner(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    match tnw_string(value, "turnID") { .Some(_) => {}, .None => { return false } }
+    match tnw_string(value, "sessionID") { .Some(_) => {}, .None => { return false } }
+    match tnw_string(value, "operationID") { .Some(_) => {}, .None => { return false } }
+    true
+}
+
+priv fn tnw_pinned_result(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    match tnw_string(value, "requestID") { .Some(_) => {}, .None => { return false } }
+    match tnw_string(value, "status") { .Some(_) => {}, .None => { return false } }
+    true
+}
+
+priv fn tnw_pinned_row(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    let job = match tnw_field(value, "job") {
+        .Some(v) => if v.is_object() { v } else { return false }
+        .None => { return false }
+    }
+    match tnw_string(job, "requestID") { .Some(_) => {}, .None => { return false } }
+    let owner = match tnw_field(job, "owner") { .Some(v) => v, .None => { return false } }
+    if !tnw_pinned_job_owner(owner) { return false }
+    match tnw_field(value, "result") {
+        .None => true,
+        .Some(v) => tnw_pinned_result(v),
+    }
+}
+
+priv fn tnw_valid_result_status(status: str) -> bool {
+    status == "queued" || status == "running" || status == "unknown" ||
+        status == "published" || status == "finished" || status == "conflict"
+}
+
+pub fn turn_native_writer_pinned_unresolved_value(document: std.json.Value) -> Option<str> {
+    let stored = tnw_field(document, "stored") ?? .Null
+    let request_id = tnw_string(document, "requestID")
+    let malformed = "{\"ok\":false,\"error\":\"Native writer pinned job is malformed\"}"
+    if !tnw_pinned_row(stored) { return .Some(malformed) }
+    let job = match tnw_field(stored, "job") { .Some(v) => v, .None => { return .Some(malformed) } }
+    let job_request = tnw_string(job, "requestID")
+    if request_id is .None || !tnw_same_optional_string(job_request, request_id) {
+        return .Some(malformed)
+    }
+    let owner = tnw_field(document, "owner") ?? .Null
+    if !owner.is_object() { return .Some("{\"ok\":false,\"error\":\"Native writer pinned owner changed\"}") }
+    let job_owner = tnw_field(job, "owner") ?? .Null
+    if !tnw_same_optional_string(tnw_string(job_owner, "turnID"), tnw_string(owner, "turnID")) ||
+        !tnw_same_optional_string(tnw_string(job_owner, "sessionID"), tnw_string(owner, "sessionID")) ||
+        !tnw_same_optional_string(tnw_string(job_owner, "operationID"), tnw_string(owner, "operationID")) {
+        return .Some("{\"ok\":false,\"error\":\"Native writer pinned owner changed\"}")
+    }
+    let result_field = tnw_field(stored, "result")
+    let result = match result_field {
+        .Some(v) => v,
+        .None => { return .Some("{\"ok\":true,\"unresolved\":true}") }
+    }
+    let expected_request = request_id ?? ""
+    let result_request = tnw_string(result, "requestID") ?? ""
+    let status = tnw_string(result, "status") ?? ""
+    if result_request != expected_request || !tnw_valid_result_status(status) {
+        return .Some("{\"ok\":false,\"error\":\"Native writer pinned result is malformed\"}")
+    }
+    let unresolved = status != "published" && status != "finished" && status != "conflict"
+    .Some("{\"ok\":true,\"unresolved\":${if unresolved { "true" } else { "false" }}}")
+}
+
+pub fn turn_native_writer_stopped_decision_value(document: std.json.Value) -> Option<str> {
+    let prior = match tnw_field(document, "priorDecision") {
+        .Some(.Str { value }) => value,
+        _ => ""
+    }
+    let allowed = match tnw_field(document, "allowed") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let outcome = match tnw_field(document, "outcome") {
+        .Some(.Str { value }) => value,
+        _ => ""
+    }
+    let decision: str = if prior == "revoked" || !allowed { "revoked" }
+        else if outcome == "failed" { "failed" } else { "publish" }
+    .Some(std.json.encode<str>(decision))
+}
+
+struct TnwResultParts {
+    request_id: str
+    input_revision: str
+    status: str
+    extra: str
+}
+
+priv fn tnw_result_json(parts: TnwResultParts) -> str {
+    let base = "{\"requestID\":${std.json.encode<str>(parts.request_id)},\"inputRevision\":${std.json.encode<str>(parts.input_revision)},\"status\":${std.json.encode<str>(parts.status)}"
+    if parts.extra.len() == 0 { "${base}}" } else { "${base},${parts.extra}}" }
+}
+pub fn turn_native_writer_observed_value(document: std.json.Value) -> Option<str> {
+    let row = match tnw_field(document, "row") { .Some(v) => v, .None => { return .None } }
+    let seen = match tnw_field(document, "seen") { .Some(v) => v, .None => { return .None } }
+    if !row.is_object() { return .None }
+    if !seen.is_object() {
+        let result = tnw_result_json(TnwResultParts { request_id: "", input_revision: "", status: "unknown", extra: "" })
+        return .Some("{\"result\":${result},\"terminal\":false}")
+    }
+    let job = tnw_field(row, "job") ?? .Null
+    let request_id = tnw_string(job, "requestID") ?? ""
+    let input_revision = tnw_string(job, "inputRevision") ?? ""
+    let candidate = tnw_string(job, "candidateRevision")
+    let decision = tnw_string(row, "decision") ?? ""
+    let seen_status = tnw_string(seen, "status") ?? ""
+    if seen_status == "published" && decision == "publish" &&
+        tnw_same_optional_string(tnw_string(seen, "revisionID"), candidate) {
+        let revision = tnw_string(seen, "revisionID") ?? ""
+        let extra = "\"publishedRevision\":${std.json.encode<str>(revision)},\"nativeOutcome\":\"passed\""
+        let result = tnw_result_json(TnwResultParts { request_id, input_revision, status: "published", extra })
+        return .Some("{\"result\":${result},\"terminal\":true}")
+    }
+    if seen_status == "conflict" && decision == "publish" &&
+        tnw_same_optional_string(tnw_string(seen, "candidateRevision"), candidate) {
+        let conflict_candidate = tnw_string(seen, "candidateRevision") ?? ""
+        let extra = "\"candidateRevision\":${std.json.encode<str>(conflict_candidate)},\"nativeOutcome\":\"passed\""
+        let result = tnw_result_json(TnwResultParts { request_id, input_revision, status: "conflict", extra })
+        return .Some("{\"result\":${result},\"terminal\":true}")
+    }
+    if seen_status == "discarded" && (decision == "failed" || decision == "revoked") {
+        let native_outcome = decision
+        let extra = "\"nativeOutcome\":${std.json.encode<str>(native_outcome)}"
+        let result = tnw_result_json(TnwResultParts { request_id, input_revision, status: "finished", extra })
+        return .Some("{\"result\":${result},\"terminal\":true}")
+    }
+    let status: str = if seen_status == "running" || seen_status == "queued" { seen_status } else { "unknown" }
+    let result = tnw_result_json(TnwResultParts { request_id, input_revision, status, extra: "" })
+    .Some("{\"result\":${result},\"terminal\":false}")
+}
+
+pub fn turn_native_writer_call_valid_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if turn_native_writer_call_valid_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn turn_native_writer_request_id_valid_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if turn_native_writer_request_id_valid_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn turn_native_writer_reduce_handoff_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_native_writer_reduce_handoff_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn turn_native_writer_claim_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_native_writer_claim_decision_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn turn_native_writer_handoff_ready_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if turn_native_writer_handoff_ready_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn turn_native_writer_cancellation_fenced_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if turn_native_writer_cancellation_fenced_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn turn_native_writer_pinned_unresolved_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_native_writer_pinned_unresolved_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn turn_native_writer_stopped_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_native_writer_stopped_decision_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn turn_native_writer_observed_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_native_writer_observed_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("turn_native_writer_call_valid")
+pub fn wasm_turn_native_writer_call_valid(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_call_valid_abi(input, mut out)
+}
+
+@export("turn_native_writer_request_id_valid")
+pub fn wasm_turn_native_writer_request_id_valid(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_request_id_valid_abi(input, mut out)
+}
+
+@export("turn_native_writer_reduce_handoff")
+pub fn wasm_turn_native_writer_reduce_handoff(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_reduce_handoff_abi(input, mut out)
+}
+
+@export("turn_native_writer_claim_decision")
+pub fn wasm_turn_native_writer_claim_decision(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_claim_decision_abi(input, mut out)
+}
+
+@export("turn_native_writer_handoff_ready")
+pub fn wasm_turn_native_writer_handoff_ready(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_handoff_ready_abi(input, mut out)
+}
+
+@export("turn_native_writer_cancellation_fenced")
+pub fn wasm_turn_native_writer_cancellation_fenced(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_cancellation_fenced_abi(input, mut out)
+}
+
+@export("turn_native_writer_pinned_unresolved")
+pub fn wasm_turn_native_writer_pinned_unresolved(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_pinned_unresolved_abi(input, mut out)
+}
+
+@export("turn_native_writer_stopped_decision")
+pub fn wasm_turn_native_writer_stopped_decision(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_stopped_decision_abi(input, mut out)
+}
+
+@export("turn_native_writer_observed")
+pub fn wasm_turn_native_writer_observed(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_writer_observed_abi(input, mut out)
+}
+
+// Only the public gate name and scalar facts cross the boundary. Bits follow
+// the typed portal's tuple order; skipped reads leave their bits clear.
+@export("turn_native_writer_gate")
+pub fn wasm_turn_native_writer_gate(input: [u8], mask: i32, mut out: [u8]) -> i32 {
+    let gate = read_text(input) ?? ""
+    let message = match gate {
+        "identity" => if mask == 1 { "" } else { "Invalid native writer identity" },
+        "call" => if mask == 1 { "" } else { "Invalid native writer call" },
+        "active" => if mask == 7 { "" } else { "Native writer has no active turn" },
+        "intent" => if mask == 31 { "" } else { "Native writer intent changed" },
+        "snapshot" => if mask == 1 { "" } else { "Native writer snapshot belongs to another repository" },
+        "owner" => if mask == 15 { "" } else { "Native writer belongs to another operation" },
+        "usage" => if mask == 1 { "" } else { "Native writer usage request changed" },
+        "load" => if mask == 3 { "" } else { "Native writer job unavailable" },
+        _ => { return -2 }
+    }
+    write_text(message, mut out)
+}
+
+@export("turn_native_writer_enqueue")
+pub fn wasm_turn_native_writer_enqueue(enqueued: i32, claimed: i32) -> bool {
+    enqueued == 0 && claimed == 0
+}
+
+@export("turn_native_writer_revoke")
+pub fn wasm_turn_native_writer_revoke(claimed: i32, authorized: i32) -> bool {
+    claimed == 0 && authorized == 0
+}
+
+@export("turn_native_writer_cancel")
+pub fn wasm_turn_native_writer_cancel(preparing: i32, authorized: i32, decided: i32) -> bool {
+    preparing != 0 && authorized == 0 && decided == 0
+}
+
+@export("turn_native_writer_uncertain")
+pub fn wasm_turn_native_writer_uncertain(claimed: i32, handoff: i32, legacy: i32, stopped: i32, settling: i32) -> bool {
+    claimed != 0 && handoff == 0 && legacy == 0 && stopped == 0 && settling == 0
+}
+
+@export("turn_native_writer_accepted")
+pub fn wasm_turn_native_writer_accepted(decided: i32, publish: i32, accepted: i32) -> bool {
+    decided != 0 && publish == accepted
+}
+
+@export("turn_native_writer_denied")
+pub fn wasm_turn_native_writer_denied(denied: i32, conflict: i32) -> bool {
+    denied != 0 || conflict != 0
+}
+
+@export("turn_native_writer_pending")
+pub fn wasm_turn_native_writer_pending(queued: i32, running: i32) -> bool {
+    queued != 0 || running != 0
+}

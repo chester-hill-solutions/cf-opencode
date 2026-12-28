@@ -1,0 +1,41 @@
+namespace aboiteau.backend
+
+// Each step consumes one observation. Zero refuses recovery or preparation.
+@export("conversation_client")
+pub fn conversation_client(step: i32, yes: bool) -> i32 {
+    match step {
+        // Accounting, closing, repository conflict, repair, maintenance.
+        10 | 11 | 12 | 13 | 14 => if yes { 0 } else { step + 1 },
+        15 => if yes { 18 } else { 16 }, // recover ordinary rejections
+        16 | 17 => if yes { step + 1 } else { 0 }, // ClientError then transport
+        18 => if yes { 19 } else { 1 }, // Error: inspect message
+        19 => if yes { 0 } else { 1 }, // slow cold start vs count failure
+        20 | 21 => if yes { step + 1 } else { 0 }, // borrowed, same port
+        22 => if yes { 2 } else { 0 }, // same generation: invalidate
+        23 => if yes { 3 } else { 0 }, // recycle: stop after invalidation
+        24 => if yes { 4 } else { 0 }, // confirmed stop: release
+
+        30 => if yes { 31 } else { 0 }, // identity before maintenance
+        31 => if yes { 5 } else { 32 },
+        32 => if yes { 6 } else { 33 }, // active repair owns preparation
+        33 => if yes { 7 } else { 6 }, // pending repair blocks
+        34 => if yes { 8 } else { 9 }, // sample again after readiness
+
+        40 => if yes { 41 } else { 0 }, // bound container
+        41 => if yes { 6 } else { 42 }, // absent binding: select image
+        42 => if yes { 43 } else { 0 }, // evented only
+
+        // Idle, queue, reservation, settlement, shared activity check,
+        // then results of all three concurrent probes in launch order.
+        50 => if yes { 51 } else { 54 },
+        51 | 52 | 55 | 56 | 57 => if yes { 54 } else { step + 1 },
+        53 => if yes { 54 } else { 55 },
+        58 => if yes { 54 } else { 59 },
+        _ => 0,
+    }
+}
+
+@export("conversation_client_recycle")
+pub fn conversation_client_recycle(failures: f64) -> bool {
+    failures >= 2.0
+}

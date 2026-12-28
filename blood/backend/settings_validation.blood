@@ -1,0 +1,78 @@
+namespace aboiteau.backend
+
+// Only static patterns and field names cross the boundary. JS applies the
+// patterns to UTF-16 strings and preserves the original values for storage.
+priv const SETTINGS_VALIDATION: str = r#"{
+  "status":400,"conflict":409,"ok":true,
+  "cursor":"^[A-Za-z0-9:.\\\\_-]{1,256}$","prefix":"conversation:","limit":10,
+  "oauthPrefix":"oauth:","owner":"checkCollectorOwner","settings":"settings",
+  "digest":"^[a-f0-9]{64}$",
+  "snapshot":["conversationID","sessionID","reservationID"],
+  "cutover":["conversationID","cutoverID","sessionID","expectedSnapshotID","throughSeq"],
+  "cancel":["conversationID","reservationID","expectedSnapshotID"],
+  "put":["version","updatedAt"],"onboarding":["onboarding","updatedAt"],"increment":1,
+  "errors":{
+    "state":"state is required","cursor":"invalid cursor","owner":"invalid owner","busy":"collector owner unresolved",
+    "json":"valid JSON is required","cutoverObject":"cutover request must be a JSON object",
+    "cancelObject":"cancellation request must be a JSON object",
+    "cutover":"conversationID, cutoverID, sessionID, SHA-256 expectedSnapshotID, and safe nonnegative throughSeq are required",
+    "cancel":"conversationID, reservationID, and SHA-256 expectedSnapshotID are required",
+    "snapshot":"conversationID, sessionID, and reservationID are required",
+    "proof":"quiescenceDigest does not match the supplied proof",
+    "putSecret":"key and value are required","deleteSecret":"key is required"
+  }
+}"#
+
+@export("settings_validation")
+priv fn wasm_settings_validation(mut out: [u8]) -> i32 {
+    write_text(SETTINGS_VALIDATION, mut out)
+}
+
+@export("settings_id")
+priv fn wasm_settings_id(units: f64, nonblank: bool) -> bool {
+    nonblank && units <= 256.0
+}
+
+// 0 acknowledge, 1 install, 2 return incumbent, 3 conflict, 4 release.
+// A stale completion must never delete another attempt's slot.
+@export("settings_owner")
+priv fn wasm_settings_owner(acquire: bool, occupied: bool, matches: bool) -> i32 {
+    if !acquire { return if occupied && matches { 4 } else { 0 } }
+    if !occupied { return 1 }
+    if matches { 2 } else { 3 }
+}
+
+@export("settings_secret")
+priv fn wasm_settings_secret(put: bool, key: bool, text: bool) -> bool {
+    key && (!put || text)
+}
+
+@export("settings_combined_rules")
+priv fn wasm_settings_combined_rules(count: f64) -> bool {
+    count > max_permission_patterns_value()
+}
+
+@export("settings_rules_error")
+priv fn wasm_settings_rules_error(mut out: [u8]) -> i32 {
+    write_text("Combined rules exceed ${MAX_PERMISSION_PATTERNS} patterns per list", mut out)
+}
+
+@export("settings_sequence")
+priv fn wasm_settings_sequence(safe: bool, negative: bool) -> bool {
+    safe && !negative
+}
+
+// Parse failure returns the parser's own message before any proof is hashed.
+@export("settings_reconcile")
+priv fn wasm_settings_reconcile(parsed: bool, verified: bool) -> i32 {
+    if !parsed { return 0 }
+    if verified { 2 } else { 1 }
+}
+
+// Only presence crosses the ABI. A consume effect always removes the row
+// before sampling the clock, including missing and malformed expirations.
+@export("settings_oauth_effect")
+priv fn wasm_settings_oauth_effect(consume: bool, present: bool) -> i32 {
+    if !present { return 0 }
+    if consume { 2 } else { 1 }
+}

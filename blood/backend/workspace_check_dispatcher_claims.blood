@@ -1,0 +1,484 @@
+namespace aboiteau.backend
+
+pub fn workspace_check_dispatcher_verify_prior_execution_value(input: WcdVerifyPriorIn) -> WcdGateOut {
+    let prior_target = match json_property(input.prior, "target") { .Some(value) => value, .None => std.json.Value.Null }
+    if std.json.encode<std.json.Value>(prior_target) != std.json.encode<std.json.Value>(input.target) {
+        return wcdp_gate_fail("CHECK_TARGET_CONFLICT", 409.0)
+    }
+    let prior = match wcdp_parse_execution(input.prior) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0) }
+    let intent = match wcdp_parse_intent(input.intent) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0) }
+    let request = match wcdp_parse_request(input.request) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0) }
+    match prior.receipt {
+        .Some(receipt) => {
+            if !workspace_check_same_requests(receipt.request, request) {
+                return wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0)
+            }
+            if receipt.binding.bindingID != intent.binding.bindingID {
+                return wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0)
+            }
+            let source = match intent.source { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0) }
+            if receipt.treeOID != source.treeOID {
+                return wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0)
+            }
+            if receipt.sourceSHA256 != source.sourceSHA256 {
+                return wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0)
+            }
+        },
+        .None => {}
+    }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_receipt_matches_intent_value(input: WcdReceiptIntentIn) -> bool {
+    let receipt = match wcdp_parse_receipt(input.receipt) { .Some(value) => value, .None => return false }
+    let intent = match wcdp_parse_intent(input.intent) { .Some(value) => value, .None => return false }
+    wcdp_receipt_matches_intent_struct(receipt, intent)
+}
+
+pub fn workspace_check_dispatcher_receipt_within_attempt_value(input: WcdReceiptAttemptIn) -> bool {
+    let receipt = match wcdp_parse_receipt(input.receipt) { .Some(value) => value, .None => return false }
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return false }
+    wcdp_receipt_within_attempt_struct(receipt, row, input.platform, input.now, input.timeoutMs)
+}
+
+pub fn workspace_check_dispatcher_receipt_outcome_allowed_value(receipt_doc: std.json.Value) -> bool {
+    let receipt = match wcdp_parse_receipt(receipt_doc) { .Some(value) => value, .None => return false }
+    wcdp_receipt_outcome_allowed_struct(receipt)
+}
+
+pub fn workspace_check_dispatcher_completion_receipt_matches_value(input: WcdCompletionReceiptIn) -> bool {
+    let receipt = match wcdp_parse_receipt(input.receipt) { .Some(value) => value, .None => return false }
+    let intent = match wcdp_parse_intent(input.intent) { .Some(value) => value, .None => return false }
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return false }
+    wcdp_completion_receipt_matches_struct(receipt, intent, row, input.platform, input.now)
+}
+
+pub fn workspace_check_dispatcher_request_id_value(hash: str) -> str {
+    let text: str = wcdp_slice_bytes(hash, 0u64, 8u64)
+    text.push("-")
+    text.push(wcdp_slice_bytes(hash, 8u64, 12u64))
+    text.push("-4")
+    text.push(wcdp_slice_bytes(hash, 13u64, 16u64))
+    text.push("-8")
+    text.push(wcdp_slice_bytes(hash, 17u64, 20u64))
+    text.push("-")
+    text.push(wcdp_slice_bytes(hash, 20u64, 32u64))
+    text
+}
+
+pub fn workspace_check_dispatcher_reconcile_body_valid_value(input: WcdReconcileBodyIn) -> bool {
+    wcdp_reconcile_body_valid(input.value, input.id)
+}
+
+pub fn workspace_check_dispatcher_turn_binding_plan_value(intent_doc: std.json.Value) -> WcdBindingPlanOut {
+    let target = match wcdp_text(intent_doc, "target") { .Some(value) => value, .None => "" }
+    if target == "bound_base" {
+        return WcdBindingPlanOut { required: true, gate: wcdp_gate_fail("CHECK_BASE_BINDING_STALE", 409.0) }
+    }
+    WcdBindingPlanOut { required: false, gate: wcdp_gate_ok() }
+}
+
+pub fn workspace_check_dispatcher_turn_allowed_gate_value(intent_doc: std.json.Value, allowed_doc: std.json.Value) -> WcdGateOut {
+    let request = match wcdp_parse_request(intent_doc) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_TURN_GRANT_REVOKED", 403.0) }
+    let allowed: Vec<str> = match allowed_doc {
+        .List { items } => {
+            let parsed: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value: text } => parsed.push(text.clone()),
+                    _ => { return wcdp_gate_fail("CHECK_TURN_GRANT_REVOKED", 403.0) }
+                }
+            }
+            parsed
+        },
+        _ => { return wcdp_gate_fail("CHECK_TURN_GRANT_REVOKED", 403.0) }
+    }
+    if allowed.len() != request.argv.len() { return wcdp_gate_fail("CHECK_TURN_GRANT_REVOKED", 403.0) }
+    for i in 0..allowed.len() {
+        if allowed[i] != request.argv[i] { return wcdp_gate_fail("CHECK_TURN_GRANT_REVOKED", 403.0) }
+    }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_claim_intent_gate_value(input: WcdIntentGateIn) -> WcdGateOut {
+    if !input.present { return wcdp_gate_fail("CHECK_SOURCE_UNAVAILABLE", 503.0) }
+    let status = match wcdp_text(input.intent, "status") { .Some(value) => value, .None => "" }
+    if status != "exported" { return wcdp_gate_fail("CHECK_SOURCE_UNAVAILABLE", 503.0) }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_exported_intent_gate_value(input: WcdIntentGateIn) -> WcdGateOut {
+    if !input.present { return wcdp_gate_fail("CHECK_EXPORT_UNAVAILABLE", 503.0) }
+    let status = match wcdp_text(input.intent, "status") { .Some(value) => value, .None => "" }
+    if status != "exported" { return wcdp_gate_fail("CHECK_EXPORT_UNAVAILABLE", 503.0) }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_source_present_gate_value(present: bool) -> WcdGateOut {
+    if present { wcdp_gate_ok() } else { wcdp_gate_fail("CHECK_SOURCE_UNAVAILABLE", 503.0) }
+}
+
+pub fn workspace_check_dispatcher_claim_recoverable_value(code: str) -> bool {
+    code == "CHECK_TURN_GRANT_REVOKED" || code == "CHECK_BASE_BINDING_STALE"
+}
+
+pub fn workspace_check_dispatcher_queue_event_gate_value(input: WcdQueueEventIn) -> WcdGateOut {
+    if !input.present || input.eventID.len() == 0u64 || utf16_length(input.eventID) > 512u64 {
+        return wcdp_gate_fail("CHECK_EVENT_ID_REQUIRED", 400.0)
+    }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_queue_reply_value(input: WcdQueueReplyIn) -> str {
+    let scope = match input.checkTarget {
+        .Some(target) => if target == "bound_base" { "the bound base commit" } else { "the frozen committed tree" },
+        .None => "the frozen committed tree",
+    }
+    let text: str = "Check "
+    text.push(input.requestID)
+    text.push(" ")
+    text.push(input.status)
+    text.push(". This checks ")
+    text.push(scope)
+    text.push(" only. Working edits and test or configuration behavior remain unverified.")
+    text
+}
+
+pub fn workspace_check_dispatcher_queue_source_plan_value(input: WcdQueueSourceIn) -> WcdQueueSourceOut {
+    if input.priorPresent {
+        let prior_request = match wcdp_parse_request(input.prior) { .Some(value) => value, .None => return WcdQueueSourceOut { action: "conflict", gate: wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0) } }
+        let request = match wcdp_parse_request(input.request) { .Some(value) => value, .None => return WcdQueueSourceOut { action: "conflict", gate: wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0) } }
+        if !workspace_check_same_requests(prior_request, request) {
+            return WcdQueueSourceOut { action: "conflict", gate: wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0) }
+        }
+        let status = match wcdp_text(input.prior, "status") { .Some(value) => value, .None => "" }
+        if status == "exported" {
+            return WcdQueueSourceOut { action: "reuse", gate: wcdp_gate_ok() }
+        }
+    }
+    WcdQueueSourceOut { action: "export", gate: wcdp_gate_ok() }
+}
+
+pub fn workspace_check_dispatcher_export_result_gate_value(input: WcdExportResultIn) -> WcdGateOut {
+    if input.ok { return wcdp_gate_ok() }
+    wcdp_gate_fail("CHECK_EXPORT_REFUSED", input.status)
+}
+
+pub fn workspace_check_dispatcher_exported_gate_value(input: WcdExportMatchIn) -> WcdGateOut {
+    if wcdp_matches_exported_request_value(input.intent, input.request, input.config) { return wcdp_gate_ok() }
+    wcdp_gate_fail("CHECK_REQUEST_CONFLICT", 409.0)
+}
+
+pub fn workspace_check_dispatcher_collector_gate_value(input: WcdCollectorGateIn) -> WcdGateOut {
+    if input.collectorID == input.expectedCollectorID { return wcdp_gate_ok() }
+    wcdp_gate_fail("CHECK_COLLECTOR_MISMATCH", 403.0)
+}
+
+pub fn workspace_check_dispatcher_collector_image_gate_value(input: WcdImageGateIn) -> WcdGateOut {
+    if input.imageID == input.expectedImageID { return wcdp_gate_ok() }
+    wcdp_gate_fail("CHECK_COLLECTOR_MISMATCH", 403.0)
+}
+
+pub fn workspace_check_dispatcher_attempt_unresolved_gate_value(rows: Vec<std.json.Value>) -> WcdGateOut {
+    if wcdp_any_unresolved_rows(rows) { return wcdp_gate_fail("CHECK_ATTEMPT_UNRESOLVED", 409.0) }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_notify_next_attempt_value(input: WcdNotifyAttemptIn) -> WcdNotifyAttemptOut {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return WcdNotifyAttemptOut { attempts: 0.0, nextAttemptAt: input.now } }
+    let attempts = row.notification.attempts
+    let next_attempts = if attempts < 32.0 { attempts + 1.0 } else { 32.0 }
+    let exponent = if attempts < 6.0 { attempts } else { 6.0 }
+    let base: f64 = 5000.0
+    let step: f64 = 0.0
+    while step < exponent {
+        base *= 2.0
+        step += 1.0
+    }
+    let delay = if base > 300_000.0 { 300_000.0 } else { base }
+    WcdNotifyAttemptOut { attempts: next_attempts, nextAttemptAt: input.now + delay }
+}
+
+pub fn workspace_check_dispatcher_notify_row_gate_value(input: WcdRowIn) -> WcdNotifyRowOut {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return WcdNotifyRowOut { eligible: false, nextAttemptAt: 0.0 } }
+    if row.notification.status != "pending" { return WcdNotifyRowOut { eligible: false, nextAttemptAt: row.notification.nextAttemptAt } }
+    let has_target = match row.target { .Some(_) => true, .None => false }
+    let has_receipt = match row.receipt { .Some(_) => true, .None => false }
+    if !has_target || !has_receipt { return WcdNotifyRowOut { eligible: false, nextAttemptAt: row.notification.nextAttemptAt } }
+    WcdNotifyRowOut { eligible: true, nextAttemptAt: row.notification.nextAttemptAt }
+}
+
+pub fn workspace_check_dispatcher_notify_later_value(input: WcdNotifyLaterIn) -> bool {
+    input.nextAttemptAt > input.now
+}
+
+pub fn workspace_check_dispatcher_notify_message_value(input: WcdRowIn) -> WcdNotifyMessageOut {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return WcdNotifyMessageOut { eligible: false, text: "" } }
+    let has_target = match row.target { .Some(_) => true, .None => false }
+    let has_receipt = match row.receipt { .Some(_) => true, .None => false }
+    if !has_target || !has_receipt { return WcdNotifyMessageOut { eligible: false, text: "" } }
+    WcdNotifyMessageOut { eligible: true, text: wcdp_notification_message(row) }
+}
+
+pub fn workspace_check_dispatcher_notify_delivery_plan_value(input: WcdNotifyDeliveryIn) -> WcdNotifyDeliveryOut {
+    if !input.currentPresent { return WcdNotifyDeliveryOut { update: false, row: .Null } }
+    let current = match wcdp_parse_execution(input.current) { .Some(value) => value, .None => return WcdNotifyDeliveryOut { update: false, row: .Null } }
+    if !wcdp_option_text_equal(current.completionSHA256, input.selectedCompletionSHA256) {
+        return WcdNotifyDeliveryOut { update: false, row: .Null }
+    }
+    if current.notification.status != "pending" { return WcdNotifyDeliveryOut { update: false, row: .Null } }
+    let encoded = parse_workspace_check_execution_json(wcdp_delivered_execution(move current))
+    let row_value = try { std.json.decode<std.json.Value>(encoded)? } catch { std.json.Bad { .. } => .Null }
+    WcdNotifyDeliveryOut { update: true, row: row_value }
+}
+
+pub fn workspace_check_dispatcher_notify_result_value(input: WcdNotifyResultIn) -> WcdNotifyResultOut {
+    WcdNotifyResultOut { hasReschedule: input.present, rescheduleAt: input.earliest }
+}
+
+pub fn workspace_check_dispatcher_claim_prior_index_value(rows: Vec<std.json.Value>, collector_id: str, claim_request_id: str) -> f64 {
+    for i in 0..rows.len() {
+        let row = match wcdp_parse_execution(rows[i].clone()) { .Some(value) => value, .None => continue }
+        match row.attempt {
+            .Some(attempt) => {
+                if attempt.collectorID == collector_id && attempt.claimRequestID == claim_request_id {
+                    return i.to_f64()
+                }
+            },
+            .None => {}
+        }
+    }
+    -1.0
+}
+
+pub fn workspace_check_dispatcher_queued_order_value(rows: Vec<std.json.Value>) -> Vec<str> {
+    let ids: Vec<str> = []
+    let queued: Vec<f64> = []
+    for i in 0..rows.len() {
+        let row = match wcdp_parse_execution(rows[i].clone()) { .Some(value) => value, .None => continue }
+        if wcdp_execution_status(row) != "queued" { continue }
+        ids.push(row.requestID)
+        queued.push(row.queuedAt)
+    }
+    let order: Vec<u64> = []
+    for i in 0..ids.len() { order.push(i) }
+    let i: u64 = 1u64
+    while i < order.len() {
+        let current = order[i]
+        let current_time = queued[current]
+        let j = i
+        while j > 0u64 && current_time < queued[order[j - 1u64]] {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = current
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    for k in 0..order.len() { out.push(ids[order[k]].clone()) }
+    out
+}
+
+pub fn workspace_check_dispatcher_candidate_matches_value(input: WcdCandidateIn) -> bool {
+    if !input.present { return false }
+    let request = match wcdp_parse_request(input.candidate) { .Some(value) => value, .None => return false }
+    request.imageID == input.imageID
+}
+
+pub fn workspace_check_dispatcher_attempt_find_value(input: WcdAttemptLookupIn) -> WcdAttemptFindOut {
+    wcdp_attempt_find(input.rows, input.attemptID)
+}
+
+pub fn workspace_check_dispatcher_attempt_collector_gate_value(input: WcdAttemptCollectorIn) -> WcdGateOut {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_ATTEMPT_NOT_FOUND", 404.0) }
+    match row.attempt {
+        .Some(attempt) => if attempt.collectorID == input.collectorID { wcdp_gate_ok() } else { wcdp_gate_fail("CHECK_ATTEMPT_NOT_FOUND", 404.0) },
+        .None => wcdp_gate_fail("CHECK_ATTEMPT_NOT_FOUND", 404.0),
+    }
+}
+
+pub fn workspace_check_dispatcher_completion_attempt_gate_value(input: WcdCompletionAttemptIn) -> WcdGateOut {
+    let completion = match wcdp_parse_completion(input.completion) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_ATTEMPT_CONFLICT", 409.0) }
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_ATTEMPT_CONFLICT", 409.0) }
+    let attempt = match row.attempt { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_ATTEMPT_CONFLICT", 409.0) }
+    if completion.attemptID != input.id || completion.collectorID != attempt.collectorID || completion.claimRequestID != attempt.claimRequestID {
+        return wcdp_gate_fail("CHECK_ATTEMPT_CONFLICT", 409.0)
+    }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_completion_state_value(input: WcdCompletionStateIn) -> WcdCompletionStateOut {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return WcdCompletionStateOut { action: "conflict", reschedule: false, gate: wcdp_gate_fail("CHECK_COMPLETION_CONFLICT", 409.0) } }
+    if wcdp_execution_status(row) == "completed" {
+        let matches = match row.completionSHA256 { .Some(value) => value == input.completionSHA256, .None => false }
+        if !matches {
+            return WcdCompletionStateOut { action: "conflict", reschedule: false, gate: wcdp_gate_fail("CHECK_COMPLETION_CONFLICT", 409.0) }
+        }
+        let reschedule = row.notification.status == "pending"
+        return WcdCompletionStateOut { action: "replay", reschedule, gate: wcdp_gate_ok() }
+    }
+    if row.cleanupReconciledAt.is_some() {
+        return WcdCompletionStateOut { action: "reconciled", reschedule: false, gate: wcdp_gate_fail("CHECK_ATTEMPT_RECONCILED", 409.0) }
+    }
+    WcdCompletionStateOut { action: "validate", reschedule: false, gate: wcdp_gate_ok() }
+}
+
+pub fn workspace_check_dispatcher_receipt_gate_value(input: WcdReceiptGateIn) -> WcdGateOut {
+    let receipt = match wcdp_parse_receipt(input.receipt) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_RECEIPT_CONFLICT", 409.0) }
+    let intent = match wcdp_parse_intent(input.intent) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_RECEIPT_CONFLICT", 409.0) }
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_RECEIPT_CONFLICT", 409.0) }
+    if !wcdp_completion_receipt_matches_struct(receipt, intent, row, input.platform, input.now) {
+        return wcdp_gate_fail("CHECK_RECEIPT_CONFLICT", 409.0)
+    }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_machine_evidence_gate_value(input: WcdMachineEvidenceIn) -> WcdGateOut {
+    let receipt = match wcdp_parse_receipt(input.receipt) { .Some(value) => value, .None => return wcdp_gate_ok() }
+    let evidence = match receipt.machineExecution { .Some(value) => value, .None => return wcdp_gate_ok() }
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return wcdp_gate_ok() }
+    let row_id = match row.machineIdentitySHA256 { .Some(value) => value, .None => "" }
+    let row_platform = match row.machinePlatform { .Some(value) => value, .None => "" }
+    if row_id.len() == 0u64 && row_platform.len() == 0u64 { return wcdp_gate_ok() }
+    if row_id.len() == 0u64 || row_platform.len() == 0u64 || evidence.machineIdentitySHA256 != row_id || receipt.platform != row_platform {
+        return wcdp_gate_fail("CHECK_MACHINE_EVIDENCE_CONFLICT", 409.0)
+    }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_log_length_gate_value(input: WcdLogBytesIn) -> WcdGateOut {
+    let receipt = match wcdp_parse_receipt(input.receipt) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_LOG_CONFLICT", 409.0) }
+    let log = if input.name == "stdout" { receipt.logs.stdout } else if input.name == "stderr" { receipt.logs.stderr } else { return wcdp_gate_fail("CHECK_LOG_CONFLICT", 409.0) }
+    if input.capturedBytes != log.capturedBytes { return wcdp_gate_fail("CHECK_LOG_CONFLICT", 409.0) }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_log_digest_gate_value(input: WcdLogDigestIn) -> WcdGateOut {
+    let receipt = match wcdp_parse_receipt(input.receipt) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_LOG_CONFLICT", 409.0) }
+    let log = if input.name == "stdout" { receipt.logs.stdout } else if input.name == "stderr" { receipt.logs.stderr } else { return wcdp_gate_fail("CHECK_LOG_CONFLICT", 409.0) }
+    if input.sha256 != log.sha256 { return wcdp_gate_fail("CHECK_LOG_CONFLICT", 409.0) }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_log_key_value(input: WcdLogKeyIn) -> str {
+    let text: str = "workspaces/"
+    text.push(input.id)
+    text.push("/checks/")
+    text.push(input.requestID)
+    text.push("/")
+    text.push(input.attemptID)
+    text.push(".logs.json")
+    text
+}
+
+pub fn workspace_check_dispatcher_existing_log_gate_value(input: WcdExistingLogIn) -> WcdGateOut {
+    let encrypted = match wcdp_text(input.metadata, "encrypted") { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_LOG_UNAVAILABLE", 503.0) }
+    if encrypted != "1" { return wcdp_gate_fail("CHECK_LOG_UNAVAILABLE", 503.0) }
+    let recorded = match wcdp_text(input.metadata, "completionSHA256") { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_LOG_UNAVAILABLE", 503.0) }
+    if recorded != input.completionSHA256 { return wcdp_gate_fail("CHECK_LOG_UNAVAILABLE", 503.0) }
+    if input.size > 200_000.0 { return wcdp_gate_fail("CHECK_LOG_UNAVAILABLE", 503.0) }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_existing_log_digest_gate_value(input: WcdDigestGateIn) -> WcdGateOut {
+    if input.actual != input.expected { return wcdp_gate_fail("CHECK_LOG_UNAVAILABLE", 503.0) }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_encryption_gate_value(input: WcdKeyPresentIn) -> WcdGateOut {
+    if input.keyPresent { return wcdp_gate_ok() }
+    wcdp_gate_fail("CHECK_ENCRYPTION_REQUIRED", 503.0)
+}
+
+pub fn workspace_check_dispatcher_claimed_row_value(input: WcdClaimedRowIn) -> str {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return "null" }
+    let attempt = WorkspaceCheckAttemptOut {
+        attemptID: input.attemptID.clone(),
+        collectorID: input.collectorID.clone(),
+        claimRequestID: input.claimRequestID.clone(),
+        claimedAt: input.claimedAt,
+    }
+    parse_workspace_check_execution_json(wcdp_claimed_execution(move row, move attempt))
+}
+
+pub fn workspace_check_dispatcher_completed_row_value(input: WcdCompletedRowIn) -> str {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return "null" }
+    let receipt = match wcdp_parse_receipt(input.receipt) { .Some(value) => value, .None => return "null" }
+    let logs = WorkspaceCheckLogsOut { key: input.logsKey.clone(), sha256: input.logsSHA256.clone() }
+    parse_workspace_check_execution_json(wcdp_completed_execution(move row, move receipt, move logs, input.completionSHA256, input.completedAt, input.nextAttemptAt))
+}
+
+pub fn workspace_check_dispatcher_reconciled_row_value(input: WcdReconciledRowIn) -> str {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return "null" }
+    parse_workspace_check_execution_json(wcdp_reconciled_execution(move row, input.cleanupReconciledAt))
+}
+
+pub fn workspace_check_dispatcher_route_value(input: WcdRouteIn) -> WcdRouteOut {
+    wcdp_route_value(input.pathname, input.method)
+}
+
+pub fn workspace_check_dispatcher_route_not_found_reply_value() -> WcdReplyOut {
+    WcdReplyOut { status: 404.0, cacheControl: WCDP_NO_STORE.clone(), body: "{\"error\":\"CHECK_ROUTE_NOT_FOUND\"}" }
+}
+
+pub fn workspace_check_dispatcher_collector_error_value(input: WcdCollectorErrorIn) -> WcdReplyOut {
+    let status = if input.kind == "dispatch" {
+        input.status
+    } else if input.kind == "client" {
+        400.0
+    } else {
+        503.0
+    }
+    let code = if input.kind == "dispatch" { input.code } else { WCDP_COLLECTOR_UNAVAILABLE.clone() }
+    let body: str = "{\"error\":"
+    body.push(std.json.encode<str>(WCDP_COLLECTOR_ERROR.clone()))
+    body.push(",\"code\":")
+    body.push(std.json.encode<str>(code))
+    body.push("}")
+    WcdReplyOut { status, cacheControl: WCDP_NO_STORE.clone(), body }
+}
+
+pub fn workspace_check_dispatcher_completed_status_value(input: WcdBoolRowIn) -> bool {
+    if !input.present { return false }
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return false }
+    wcdp_execution_status(row) == "completed"
+}
+
+pub fn workspace_check_dispatcher_machine_pinned_value(input: WcdRowIn) -> bool {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return false }
+    let has_id = match row.machineIdentitySHA256 {
+        .Some(value) => value.len() > 0u64,
+        .None => false,
+    }
+    let has_platform = match row.machinePlatform {
+        .Some(value) => value.len() > 0u64,
+        .None => false,
+    }
+    has_id && has_platform
+}
+
+pub fn workspace_check_dispatcher_reconcile_attempt_gate_value(input: WcdReconcileAttemptIn) -> WcdGateOut {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_ATTEMPT_CONFLICT", 409.0) }
+    let attempt = match row.attempt { .Some(value) => value, .None => return wcdp_gate_fail("CHECK_ATTEMPT_CONFLICT", 409.0) }
+    if attempt.collectorID != input.collectorID || attempt.claimRequestID != input.claimRequestID {
+        return wcdp_gate_fail("CHECK_ATTEMPT_CONFLICT", 409.0)
+    }
+    wcdp_gate_ok()
+}
+
+pub fn workspace_check_dispatcher_reconcile_state_plan_value(row_doc: std.json.Value) -> WcdReconcileStateOut {
+    let row = match wcdp_parse_execution(row_doc) { .Some(value) => value, .None => return WcdReconcileStateOut { gate: wcdp_gate_fail("CHECK_ATTEMPT_CONFLICT", 409.0), reconciled: false, cleanupReconciledAt: .None } }
+    let is_unresolved = wcdp_unresolved_struct(row)
+    let is_null = match row.cleanupReconciledAt { .Some(_) => false, .None => true }
+    if !is_unresolved && is_null {
+        return WcdReconcileStateOut { gate: wcdp_gate_fail("CHECK_NOT_UNRESOLVED", 409.0), reconciled: false, cleanupReconciledAt: row.cleanupReconciledAt }
+    }
+    WcdReconcileStateOut {
+        gate: wcdp_gate_ok(),
+        reconciled: !is_null,
+        cleanupReconciledAt: row.cleanupReconciledAt,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (plain names so Blood tests call them directly; @export wraps)

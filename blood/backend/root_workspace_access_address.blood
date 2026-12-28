@@ -1,0 +1,562 @@
+namespace aboiteau.backend
+
+priv fn war_punycode_decode(payload: str) -> Option<Vec<u32>> {
+    if payload.len() == 0 { return .None }
+    let delimiter: i64 = -1
+    for i in 0..payload.len() {
+        if payload.byte(i) == '-' { delimiter = i.to_i64() }
+    }
+    let out: Vec<u32> = []
+    let encoded_start: u64 = 0
+    if delimiter >= 0 {
+        let d = delimiter.to_u64()
+        for i in 0..d {
+            let b = payload.byte(i)
+            if b >= 0x80 { return .None }
+            out.push(b.to_u32())
+        }
+        encoded_start = d + 1
+    }
+    let n: u64 = 0x80
+    let i: u64 = 0
+    let bias: u64 = 72
+    let idx: u64 = encoded_start
+    while idx < payload.len() {
+        let oldi = i
+        let w: u64 = 1
+        let k: u64 = 36
+        loop {
+            if idx >= payload.len() { return .None }
+            let b = payload.byte(idx)
+            idx += 1
+            let digit = match war_punycode_digit_value(b) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if digit > 0xFFFF_FFFFu64 || w > 0xFFFF_FFFFu64 { return .None }
+            i += digit * w
+            if i > 0xFFFF_FFFFu64 { return .None }
+            let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+            if digit < t { break }
+            w *= (36 - t)
+            k += 36
+        }
+        let total = out.len() + 1
+        bias = war_punycode_adapt(i - oldi, total, oldi == 0)
+        n += i / total
+        i = i % total
+        if n > 0x10FFFFu64 || (n >= 0xD800u64 && n <= 0xDFFFu64) { return .None }
+        try { out.insert(i, n.to_u32())? } catch { std.NotFound { .. } => { return .None } }
+    }
+    .Some(out)
+}
+
+priv fn war_punycode_valid(payload: str) -> bool {
+    let decoded = match war_punycode_decode(payload) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if decoded.len() == 0 { return false }
+    let text: str = ""
+    for i in 0..decoded.len() {
+        let cp = decoded[i]
+        if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return false }
+        text.push_scalar(cp)
+    }
+    match war_punycode_encode(text) {
+        .Some(encoded) => encoded == payload,
+        .None => false
+    }
+}
+
+priv fn war_percent_decode_host(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2 >= raw.len() { return .None }
+            let hi = hex_value_any_case(raw.byte(i + 1))
+            let lo = hex_value_any_case(raw.byte(i + 2))
+            if hi < 0 || lo < 0 { return .None }
+            out.push_byte((hi * 16 + lo).to_u8())
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn war_ipv4_number(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let radix: u64 = 10
+    let start: u64 = 0
+    if text.len() >= 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        radix = 16
+        start = 2
+        if start == text.len() { return .Some(0) }
+    } else if text.len() > 1 && text.byte(0) == '0' {
+        radix = 8
+        start = 1
+    }
+    let value: u64 = 0
+    for i in start..text.len() {
+        let b = text.byte(i)
+        let digit: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
+        else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i64() }
+        else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i64() }
+        else { -1 }
+        if digit < 0 || digit.to_u64() >= radix { return .None }
+        let d = digit.to_u64()
+        if value > (0xFFFF_FFFFu64 - d) / radix { return .Some(0x1_0000_0000u64) }
+        value = value * radix + d
+    }
+    .Some(value)
+}
+
+priv fn war_ipv4_parse(parts: Vec<str>, count: u64) -> Option<str> {
+    if count == 0 || count > 4 { return .None }
+    let numbers: Vec<u64> = []
+    for i in 0..count {
+        let n = match war_ipv4_number(parts[i]) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if i + 1 < count && n > 255 { return .None }
+        numbers.push(n)
+    }
+    let last = numbers[count - 1]
+    let limit: u64 = 1
+    for _ in 0..(5 - count) { limit *= 256 }
+    if last >= limit { return .None }
+    let value: u64 = last
+    for i in 0..(count - 1) {
+        let shift = 8 * (3 - i)
+        value += numbers[i] << shift
+    }
+    let a = (value >> 24) & 255
+    let b = (value >> 16) & 255
+    let c = (value >> 8) & 255
+    let d = value & 255
+    let out: str = ""
+    std.text.push_u64(mut out, a)
+    out.push(".")
+    std.text.push_u64(mut out, b)
+    out.push(".")
+    std.text.push_u64(mut out, c)
+    out.push(".")
+    std.text.push_u64(mut out, d)
+    .Some(out)
+}
+
+priv fn war_forbidden_host_byte(b: u8) -> bool {
+    if b <= 0x20 || b >= 0x7F { return true }
+    b == 35 || b == 47 || b == 58 || b == 60 || b == 62 || b == 63 || b == 64 || b == 91 || b == 92 || b == 93 || b == 94 || b == 124 || b == 37
+}
+
+priv fn war_domain_to_ascii(input: str) -> Option<str> {
+    let mapped: str = ""
+    for c in input.chars() {
+        let cp = c
+        if cp == 0x3002u32 || cp == 0xFF0Eu32 || cp == 0xFF61u32 {
+            mapped.push(".")
+        } else if cp == 0x3000u32 {
+            mapped.push(" ")
+        } else if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+            mapped.push_scalar(cp - 0xFF01u32 + 0x21u32)
+        } else if cp == 0x200Bu32 || cp == 0xFEFFu32 {
+            // UTS46 ignored code points.
+        } else {
+            mapped.push_scalar(cp)
+        }
+    }
+    let lowered = wts_js_lowercase(mapped)
+    let labels = war_split_preserve(lowered, '.')
+    let out: str = ""
+    for i in 0..labels.len() {
+        if i > 0 { out.push(".") }
+        let label = labels[i]
+        if label.len() == 0 { continue }
+        if war_is_ascii(label) {
+            if label.starts_with("xn--") {
+                if !war_punycode_valid(label[4..label.len()]) { return .None }
+            }
+            out.push(label)
+        } else {
+            let encoded = match war_punycode_encode(label) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            out.push("xn--")
+            out.push(encoded)
+        }
+    }
+    if out.len() == 0 { return .None }
+    for i in 0..out.len() {
+        if war_forbidden_host_byte(out.byte(i)) { return .None }
+    }
+    let parts = war_split_preserve(out, '.')
+    let n_orig = parts.len()
+    let trailing_empty = n_orig > 1 && parts[n_orig - 1].len() == 0
+    let count = if trailing_empty { n_orig - 1 } else { n_orig }
+    if count == 0 { return .None }
+    let last_label = parts[count - 1]
+    match war_ipv4_number(last_label) {
+        .None => .Some(out),
+        .Some(_) => war_ipv4_parse(parts, count)
+    }
+}
+
+priv fn war_parse_ipv6_serialize(text: str) -> Option<str> {
+    if text.len() == 0 { return .None }
+    let pieces: [u16; 8] = [0; 8]
+    let piece_index: u64 = 0
+    let compress: i64 = -1
+    let pointer: u64 = 0
+    if text.byte(0) == ':' {
+        if text.len() < 2 || text.byte(1) != ':' { return .None }
+        pointer = 2
+        piece_index = 1
+        compress = 1
+    }
+    while pointer < text.len() {
+        if piece_index == 8 { return .None }
+        if text.byte(pointer) == ':' {
+            if compress >= 0 { return .None }
+            pointer += 1
+            piece_index += 1
+            compress = piece_index.to_i64()
+            continue
+        }
+        let value: u64 = 0
+        let length: u64 = 0
+        while length < 4 && pointer < text.len() {
+            let b = text.byte(pointer)
+            let d: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i64() }
+            else { -1 }
+            if d < 0 { break }
+            value = value * 16 + d.to_u64()
+            pointer += 1
+            length += 1
+        }
+        if pointer < text.len() && text.byte(pointer) == '.' {
+            if length == 0 { return .None }
+            pointer -= length
+            if piece_index > 6 { return .None }
+            let numbers_seen: u64 = 0
+            while pointer < text.len() {
+                let ipv4_piece: i64 = -1
+                if numbers_seen > 0 {
+                    if text.byte(pointer) == '.' && numbers_seen < 4 {
+                        pointer += 1
+                    } else {
+                        return .None
+                    }
+                }
+                if pointer >= text.len() || text.byte(pointer) < '0' || text.byte(pointer) > '9' { return .None }
+                while pointer < text.len() && text.byte(pointer) >= '0' && text.byte(pointer) <= '9' {
+                    let d = (text.byte(pointer) - '0').to_i64()
+                    let next = if ipv4_piece < 0 { d } else { ipv4_piece * 10 + d }
+                    if next > 255 { return .None }
+                    ipv4_piece = next
+                    pointer += 1
+                }
+                let piece_value = ipv4_piece.to_u64()
+                if numbers_seen == 0 {
+                    pieces[piece_index] = (piece_value * 256).to_u16()
+                } else if numbers_seen == 1 {
+                    pieces[piece_index] = (pieces[piece_index].to_u64() + piece_value).to_u16()
+                    piece_index += 1
+                } else if numbers_seen == 2 {
+                    pieces[piece_index] = (piece_value * 256).to_u16()
+                } else {
+                    pieces[piece_index] = (pieces[piece_index].to_u64() + piece_value).to_u16()
+                    piece_index += 1
+                }
+                numbers_seen += 1
+            }
+            if numbers_seen != 4 { return .None }
+            break
+        } else if pointer < text.len() && text.byte(pointer) == ':' {
+            pointer += 1
+            if pointer == text.len() { return .None }
+        } else if pointer < text.len() {
+            return .None
+        }
+        pieces[piece_index] = value.to_u16()
+        piece_index += 1
+    }
+    if compress >= 0 {
+        let c = compress.to_u64()
+        let swaps: u64 = piece_index - c
+        let mut_index: u64 = 7
+        let mut_swaps = swaps
+        while mut_index != 0 && mut_swaps > 0 {
+            let other = c + mut_swaps - 1
+            let tmp = pieces[mut_index]
+            pieces[mut_index] = pieces[other]
+            pieces[other] = tmp
+            mut_index -= 1
+            mut_swaps -= 1
+        }
+    } else if piece_index != 8 {
+        return .None
+    }
+    let best_start: i64 = -1
+    let best_len: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        if pieces[i] == 0 {
+            let start = i
+            let run: u64 = 0
+            while i < 8 && pieces[i] == 0 { i += 1; run += 1 }
+            if run > best_len && run > 1 {
+                best_start = start.to_i64()
+                best_len = run
+            }
+        } else {
+            i += 1
+        }
+    }
+    let out: str = ""
+    let pos: u64 = 0
+    while pos < 8 {
+        if best_start >= 0 && pos == best_start.to_u64() {
+            out.push("::")
+            pos += best_len
+            continue
+        }
+        if pos > 0 && !out.ends_with(":") { out.push(":") }
+        let value = pieces[pos].to_u64()
+        if value == 0 {
+            out.push("0")
+        } else {
+            let mut_val: u64 = value
+            let digits: str = ""
+            while mut_val > 0 {
+                let d = mut_val & 15
+                let ch = if d < 10 { (48 + d).to_u8() } else { (97 + d - 10).to_u8() }
+                digits.push_scalar(ch.to_u32())
+                mut_val >>= 4
+            }
+            let n = digits.len()
+            for k in 0..n {
+                out.push_scalar(digits.byte(n - 1 - k).to_u32())
+            }
+        }
+        pos += 1
+    }
+    .Some(out)
+}
+
+priv fn war_parse_port(raw: str, present: bool) -> Option<i64> {
+    if !present || raw.len() == 0 { return .Some(-1) }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 { return .None }
+    }
+    if value == 443 { return .Some(-1) }
+    .Some(value.to_i64())
+}
+
+priv fn war_parse_hostport(raw: str) -> Option<WarHostPort> {
+    if raw.len() == 0 { return .None }
+    if raw.byte(0) == '[' {
+        let close: i64 = -1
+        for i in 1..raw.len() {
+            if raw.byte(i) == ']' { close = i.to_i64(); break }
+        }
+        if close < 0 { return .None }
+        let c = close.to_u64()
+        let inner = raw[1..c]
+        let serialized = match war_parse_ipv6_serialize(inner) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let port: i64 = -1
+        if c + 1 < raw.len() {
+            if raw.byte(c + 1) != ':' { return .None }
+            let parsed = match war_parse_port(raw[c + 2..raw.len()], true) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            port = parsed
+        }
+        return .Some(WarHostPort { host: "[${serialized}]", port })
+    }
+    let host_raw = raw
+    let port_raw = ""
+    let port_present: bool = false
+    let colon: i64 = -1
+    for i in 0..raw.len() {
+        if raw.byte(i) == ':' { colon = i.to_i64(); break }
+    }
+    if colon >= 0 {
+        let ci = colon.to_u64()
+        host_raw = raw[0..ci]
+        port_raw = raw[ci + 1..raw.len()]
+        port_present = true
+    }
+    if host_raw.len() == 0 { return .None }
+    let decoded = match war_percent_decode_host(host_raw) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let host = match war_domain_to_ascii(decoded) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let port = match war_parse_port(port_raw, port_present) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(WarHostPort { host, port })
+}
+
+priv fn war_path_needs_encoding(b: u8) -> bool {
+    // WHATWG path percent-encode set (query set + ?, ^, `, {, }).
+    if b <= 0x20 || b >= 0x7F { return true }
+    b == 34 || b == 60 || b == 62 || b == 63 || b == 94 || b == 96 || b == 123 || b == 125
+}
+
+priv fn war_encode_path_segment(segment: str) -> str {
+    let out: str = ""
+    let digits: str = "0123456789ABCDEF"
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if war_path_needs_encoding(b) {
+            out.push("%")
+            out.push_scalar(digits.byte((b >> 4).to_u64()).to_u32())
+            out.push_scalar(digits.byte((b & 15).to_u64()).to_u32())
+        } else {
+            out.push_scalar(b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn war_parse_path(text: str, start: u64, path_end: u64) -> str {
+    let raw_start = start
+    if raw_start >= path_end { return "/" }
+    let first = text.byte(raw_start)
+    if first == '/' || first == 92 { raw_start += 1 }
+    let raw_bytes = std.bytes.Bytes.with_capacity(path_end - raw_start)
+    let i = raw_start
+    while i < path_end {
+        let b = text.byte(i)
+        if b == 92 { raw_bytes.push_byte(47) } else { raw_bytes.push_byte(b) }
+        i += 1
+    }
+    let raw = try { raw_bytes.to_str()? } catch { std.Malformed { .. } => { return "/" } }
+    let segments = war_split_preserve(raw, '/')
+    let out_segments: Vec<str> = []
+    for si in 0..segments.len() {
+        let segment = segments[si]
+        let is_last = si + 1 == segments.len()
+        let lower = war_ascii_lower(segment)
+        let single = lower == "." || lower == "%2e"
+        let double = lower == ".." || lower == ".%2e" || lower == "%2e." || lower == "%2e%2e"
+        if single {
+            if is_last { out_segments.push("") }
+        } else if double {
+            if out_segments.len() > 0 { out_segments.truncate(out_segments.len() - 1) }
+            if is_last { out_segments.push("") }
+        } else {
+            out_segments.push(war_encode_path_segment(segment))
+        }
+    }
+    let out: str = "/"
+    for i in 0..out_segments.len() {
+        if i > 0 { out.push("/") }
+        out.push(out_segments[i])
+    }
+    out
+}
+
+priv fn war_parse_url(input: str) -> Option<WarUrl> {
+    let text = war_url_preprocess(input)
+    if text.len() < 6 { return .None }
+    let scheme: str = "https"
+    for i in 0..5 {
+        let b = text.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b - 'A' + 'a' } else { b }
+        if lower != scheme.byte(i) { return .None }
+    }
+    if text.byte(5) != ':' { return .None }
+    let pos: u64 = 6
+    while pos < text.len() && (text.byte(pos) == '/' || text.byte(pos) == 92) { pos += 1 }
+    let auth_start = pos
+    while pos < text.len() {
+        let b = text.byte(pos)
+        if b == '/' || b == 92 || b == '?' || b == '#' { break }
+        pos += 1
+    }
+    let auth_end = pos
+    if auth_end == auth_start { return .None }
+    let authority = text[auth_start..auth_end]
+    let last_at: i64 = -1
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' { last_at = i.to_i64() }
+    }
+    let hostport: str = ""
+    let has_credentials: bool = false
+    if last_at >= 0 {
+        let at = last_at.to_u64()
+        let userinfo = authority[0..at]
+        let colon: i64 = -1
+        for i in 0..userinfo.len() {
+            if userinfo.byte(i) == ':' { colon = i.to_i64(); break }
+        }
+        if colon >= 0 {
+            let ci = colon.to_u64()
+            has_credentials = ci > 0 || (userinfo.len() > ci + 1)
+        } else {
+            has_credentials = userinfo.len() > 0
+        }
+        hostport = authority[at + 1..authority.len()]
+    } else {
+        hostport = authority
+    }
+    let hp = match war_parse_hostport(hostport) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_origin: str = "https://${hp.host}"
+    let origin: str = if hp.port >= 0 {
+        "${base_origin}:${js_number_to_string(hp.port.to_f64())}"
+    } else {
+        base_origin
+    }
+    let hash_at: i64 = -1
+    let query_at: i64 = -1
+    let mut_i = auth_end
+    while mut_i < text.len() {
+        let b = text.byte(mut_i)
+        if b == '#' && hash_at < 0 {
+            hash_at = mut_i.to_i64()
+        } else if b == '?' && query_at < 0 && hash_at < 0 {
+            query_at = mut_i.to_i64()
+        }
+        mut_i += 1
+    }
+    let mut_path_end = text.len()
+    if hash_at >= 0 && hash_at.to_u64() < mut_path_end { mut_path_end = hash_at.to_u64() }
+    if query_at >= 0 && query_at.to_u64() < mut_path_end { mut_path_end = query_at.to_u64() }
+    let pathname = if auth_end < mut_path_end {
+        war_parse_path(text, auth_end, mut_path_end)
+    } else {
+        "/"
+    }
+    let hash_nonempty = if hash_at >= 0 { hash_at.to_u64() + 1 < text.len() } else { false }
+    .Some(WarUrl { origin, pathname, has_credentials, hash_nonempty })
+}
+
+// ---------------------------------------------------------------------------
+// Catalog parsing (zod-equivalent)

@@ -9,6 +9,8 @@
  * Operators can require a managed attachment during startup.
  */
 
+import type { Stats } from "node:fs"
+import { attachment } from "./blood/api-browser-attachment.js"
 import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
@@ -64,13 +66,16 @@ export type BrowserDiscovery = Readonly<{
 type Environment = Record<string, string | undefined>
 
 export function browserAttachmentConfig(env: Environment): BrowserAttachmentConfig | BrowserAttachmentDisabled {
-  if (env.CRAB_BROWSER_ENABLED !== "1") return { enabled: false, reason: "disabled" }
-  const mcp = requireMcp(env)
-  if (!mcp && env.CRAB_BROWSER_REQUIRED === "1") throw new Error("CRAB_BROWSER_MCP is required")
+  const enabled = env.CRAB_BROWSER_ENABLED === "1"
+  const mcp = enabled ? requireMcp(env) : undefined
+  const required = enabled && env.CRAB_BROWSER_REQUIRED === "1"
+  const action = attachment.start(enabled, Boolean(mcp), required)
+  if (action === "disabled") return { enabled: false, reason: "disabled" }
+  if (action === "required") throw new Error("CRAB_BROWSER_MCP is required")
   if (!mcp) return { enabled: false, reason: "CRAB_BROWSER_MCP is not set" }
   return {
     enabled: true,
-    required: env.CRAB_BROWSER_REQUIRED === "1",
+    required,
     mode: parseMode(env),
     mcp,
     ...parseEndpoint(env),
@@ -86,8 +91,8 @@ export function browserMcpCommand(env: Environment): string[] | undefined {
   if (!mcp) return
   const endpoint = parseEndpoint(env)
   return endpoint.transport === "support-dir"
-    ? [mcp, "--support-dir", endpoint.supportDir]
-    : [mcp, "--tcp", endpoint.tcp, "--token-file", endpoint.tokenFile]
+    ? [mcp, attachment.plans.supportFlag, endpoint.supportDir]
+    : [mcp, attachment.plans.tcpFlag, endpoint.tcp, attachment.plans.tokenFlag, endpoint.tokenFile]
 }
 
 /** Only the four attachment values cross into the OpenCode process. */
@@ -113,9 +118,7 @@ export function clearBrowserAttachmentEnv(env: Environment): void {
 export function readBrowserDiscovery(supportDir: string): BrowserDiscovery {
   const root = resolve(supportDir)
   const record = discoveryRecord(join(root, BROWSER_DISCOVERY_FILE))
-  requireProtocol(record)
-  const pid = discoveryPid(record.pid)
-  const socket = discoverySocket(root, record.socket, pid)
+  const { pid, socket } = validateDiscovery(root, record)
   return Object.freeze({
     protocolVersion: BROWSER_PROTOCOL_VERSION,
     scope: BROWSER_SCOPE,
@@ -131,13 +134,13 @@ export function waitForBrowserDiscovery(
   timeoutMs = 15_000,
   intervalMs = 100,
 ): Promise<BrowserDiscovery> {
-  const deadline = Date.now() + Math.max(0, timeoutMs)
+  const deadline = Date.now() + attachment.timeout(+timeoutMs)
   const attempt = async (): Promise<BrowserDiscovery> => {
     try {
       return readBrowserDiscovery(supportDir)
     } catch (error) {
-      if (Date.now() >= deadline) throw error
-      await new Promise((done) => setTimeout(done, Math.max(10, intervalMs)))
+      if (!attachment.retry(Date.now(), deadline)) throw error
+      await new Promise((done) => setTimeout(done, attachment.delay(+intervalMs)))
       return attempt()
     }
   }
@@ -147,29 +150,28 @@ export function waitForBrowserDiscovery(
 function requireMcp(env: Environment): string | undefined {
   const mcp = env.CRAB_BROWSER_MCP?.trim()
   if (!mcp) return
-  if (!isAbsolute(mcp)) throw new Error("CRAB_BROWSER_MCP must be an absolute path")
-  requireExecutable(mcp, "CRAB_BROWSER_MCP")
+  checkPath(mcp, "CRAB_BROWSER_MCP", "mcp")
   return mcp
 }
 
 function parseMode(env: Environment): BrowserMode {
-  const value = env.CRAB_BROWSER_MODE?.trim() || "headless"
-  if (value === "headless" || value === "headed") return value
+  const value = env.CRAB_BROWSER_MODE?.trim()
+  const mode = attachment.mode(!value, value === "headless", value === "headed")
+  if (mode) return mode
   throw new Error("CRAB_BROWSER_MODE must be headless or headed")
 }
 
 function parseEndpoint(env: Environment): BrowserEndpoint {
   const supportDir = env.CRAB_BROWSER_SUPPORT_DIR?.trim()
   const tcp = env.CRAB_BROWSER_TCP?.trim()
-  if (supportDir && tcp) throw new Error("Set exactly one of CRAB_BROWSER_SUPPORT_DIR or CRAB_BROWSER_TCP")
-  if (supportDir) return parseSupportDir(supportDir)
-  if (!tcp) throw new Error("Set exactly one of CRAB_BROWSER_SUPPORT_DIR or CRAB_BROWSER_TCP")
+  const transport = attachment.transport(Boolean(supportDir), Boolean(tcp))
+  if (transport === "support-dir" && supportDir) return parseSupportDir(supportDir)
+  if (transport !== "tcp" || !tcp) throw new Error("Set exactly one of CRAB_BROWSER_SUPPORT_DIR or CRAB_BROWSER_TCP")
   return parseTcp(tcp, env)
 }
 
 function parseSupportDir(value: string): BrowserEndpoint {
-  if (!isAbsolute(value)) throw new Error("CRAB_BROWSER_SUPPORT_DIR must be an absolute path")
-  requireDirectory(value, "CRAB_BROWSER_SUPPORT_DIR")
+  checkPath(value, "CRAB_BROWSER_SUPPORT_DIR", "support")
   return { transport: "support-dir", supportDir: resolve(value) }
 }
 
@@ -177,8 +179,7 @@ function parseTcp(tcp: string, env: Environment): BrowserEndpoint {
   requireHostPort(tcp, "CRAB_BROWSER_TCP")
   const tokenFile = env.CRAB_BROWSER_TOKEN_FILE?.trim()
   if (!tokenFile) throw new Error("CRAB_BROWSER_TOKEN_FILE is required with CRAB_BROWSER_TCP")
-  if (!isAbsolute(tokenFile)) throw new Error("CRAB_BROWSER_TOKEN_FILE must be an absolute path")
-  requireTokenFile(tokenFile)
+  checkPath(tokenFile, "CRAB_BROWSER_TOKEN_FILE", "token")
   return { transport: "tcp", tcp, tokenFile: resolve(tokenFile) }
 }
 
@@ -201,50 +202,64 @@ function discoveryRecord(path: string): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
-function requireProtocol(record: Record<string, unknown>): void {
-  if (record.protocol_version !== BROWSER_PROTOCOL_VERSION) {
-    throw new Error("browser discovery protocol version is unsupported")
-  }
-  if (record.scope !== BROWSER_SCOPE) throw new Error("browser discovery scope is not headless-agent-browser")
-}
-
 // The browser container publishes its mount path. crab-mcp first tries the
 // original path, so accept a remap only if that path is absent here.
 function mountedSocket(root: string, value: string, pid: number): string {
   const tail = `run-${pid}/read.sock`
-  if (value !== `/data/${tail}` || existsSync(value)) return resolve(value)
-  return join(root, tail)
+  const matches = value === `/data/${tail}`
+  return attachment.remap(matches, matches && existsSync(value)) ? join(root, tail) : resolve(value)
 }
 
 function insideSupport(root: string, path: string) {
   const inside = relative(root, path)
-  if (!inside || inside.startsWith("..") || isAbsolute(inside)) {
+  if (!attachment.inside(!inside, inside.startsWith(".."), isAbsolute(inside))) {
     throw new Error("browser discovery socket is outside the support directory")
   }
 }
 
-function discoverySocket(root: string, value: unknown, pid: number): string {
-  if (typeof value !== "string" || !isAbsolute(value)) {
-    throw new Error("browser discovery socket must be an absolute path")
+function validateDiscovery(root: string, record: Record<string, unknown>) {
+  let pid = 0
+  let socket = ""
+  let stat: Stats | undefined
+  const effects = {
+    version() {
+      if (record.protocol_version !== BROWSER_PROTOCOL_VERSION) throw new Error("browser discovery protocol version is unsupported")
+    },
+    scope() {
+      if (record.scope !== BROWSER_SCOPE) throw new Error("browser discovery scope is not headless-agent-browser")
+    },
+    pid() {
+      const value = record.pid
+      if (typeof value !== "number" || !attachment.pid(value)) throw new Error("browser discovery pid is invalid")
+      pid = value
+    },
+    absolute() {
+      const value = record.socket
+      if (typeof value !== "string" || !isAbsolute(value)) throw new Error("browser discovery socket must be an absolute path")
+      socket = value
+    },
+    mount() {
+      socket = mountedSocket(root, socket, pid)
+    },
+    inside() {
+      insideSupport(root, socket)
+    },
+    stat() {
+      try {
+        stat = lstatSync(socket)
+      } catch {
+        throw new Error("browser discovery socket does not exist")
+      }
+    },
+    socket() {
+      if (!stat?.isSocket() || stat.isSymbolicLink()) throw new Error("browser discovery socket is not a Unix socket")
+    },
+    canonical() {
+      insideSupport(realpathSync(root), join(realpathSync(dirname(socket)), basename(socket)))
+    },
   }
-  const socket = mountedSocket(root, value, pid)
-  insideSupport(root, socket)
-  let stat
-  try {
-    stat = lstatSync(socket)
-  } catch {
-    throw new Error("browser discovery socket does not exist")
-  }
-  if (!stat.isSocket() || stat.isSymbolicLink()) throw new Error("browser discovery socket is not a Unix socket")
-  insideSupport(realpathSync(root), join(realpathSync(dirname(socket)), basename(socket)))
-  return socket
-}
-
-function discoveryPid(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
-    throw new Error("browser discovery pid is invalid")
-  }
-  return value
+  for (const check of attachment.plans.discovery) effects[check]()
+  return { pid, socket }
 }
 
 function requireStat(path: string, name: string) {
@@ -255,31 +270,41 @@ function requireStat(path: string, name: string) {
   }
 }
 
-function requireExecutable(path: string, name: string): void {
-  const stat = requireStat(path, name)
-  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`${name} is not a regular file: ${path}`)
-  try {
-    accessSync(path, constants.X_OK)
-  } catch {
-    throw new Error(`${name} is not executable: ${path}`)
+function checkPath(path: string, name: string, kind: "mcp" | "support" | "token"): void {
+  let stat: Stats | undefined
+  const effects = {
+    absolute() {
+      if (!isAbsolute(path)) throw new Error(`${name} must be an absolute path`)
+    },
+    stat() {
+      stat = requireStat(path, name)
+    },
+    file() {
+      if (!stat?.isFile() || stat.isSymbolicLink()) {
+        throw new Error(`${name} is not a regular file${kind === "token" ? "" : `: ${path}`}`)
+      }
+    },
+    execute() {
+      try {
+        accessSync(path, constants.X_OK)
+      } catch {
+        throw new Error(`${name} is not executable: ${path}`)
+      }
+    },
+    directory() {
+      if (!stat?.isDirectory() || stat.isSymbolicLink()) throw new Error(`${name} is not a directory: ${path}`)
+    },
+    private() {
+      if (!stat || !attachment.privateFile(stat.mode)) throw new Error(`${name} must not be accessible by group or others`)
+    },
   }
-}
-
-function requireDirectory(path: string, name: string): void {
-  const stat = requireStat(path, name)
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`${name} is not a directory: ${path}`)
-}
-
-function requireTokenFile(path: string): void {
-  const stat = requireStat(path, "CRAB_BROWSER_TOKEN_FILE")
-  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("CRAB_BROWSER_TOKEN_FILE is not a regular file")
-  if ((stat.mode & 0o077) !== 0) throw new Error("CRAB_BROWSER_TOKEN_FILE must not be accessible by group or others")
+  for (const check of attachment.plans[kind]) effects[check]()
 }
 
 function requireHostPort(value: string, name: string): void {
   const separator = value.lastIndexOf(":")
   const port = separator > 0 ? Number(value.slice(separator + 1)) : Number.NaN
-  if (separator <= 0 || !Number.isInteger(port) || port < 1 || port > 65_535 || /\s/.test(value)) {
+  if (!attachment.tcp(separator, port, /\s/.test(value))) {
     throw new Error(`${name} must be host:port`)
   }
 }

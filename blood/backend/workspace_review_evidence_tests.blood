@@ -1,0 +1,457 @@
+namespace aboiteau.backend
+
+// Tests for blood/backend/workspace_review_evidence.blood (src/workspace-review-evidence.ts).
+
+priv fn wre_request_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wre_check_request_id() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wre_base() -> str { "a".repeat(40) }
+priv fn wre_commit() -> str { "b".repeat(40) }
+priv fn wre_tree() -> str { "c".repeat(40) }
+priv fn wre_repository() -> str { "https://github.com/chester-hill-solutions/callcaster" }
+priv fn wre_invalid() -> str { "Publication metadata is invalid." }
+
+priv fn review_evidence_empty_record_for_test() -> ReviewEvidenceRecordOut {
+    ReviewEvidenceRecordOut {
+        schemaVersion: 1.0, requestID: "", repository: "", branch: "", baseBranch: "",
+        base: "", commit: "", tree: "",
+        pullRequest: ReviewEvidencePullRequestOut { number: 0.0, url: "", draft: false },
+        publishedAt: 0.0, checksState: "", checks: [], delivery: "", commentID: .None,
+        commentURL: .None, attempts: 0.0, updatedAt: 0.0,
+    }
+}
+
+priv fn wre_check_full(
+    request_id: str,
+    argv_json: str,
+    status: str,
+    outcome_json: str,
+    exit_json: str,
+    finished_json: str,
+    provenance_json: str,
+    cleanup_json: str,
+) -> str {
+    r#"{"requestID":__ID__,"argv":__ARGV__,"status":__STATUS__,"outcome":__OUTCOME__,"exitCode":__EXIT__,"finishedAt":__FINISHED__,"provenance":__PROV__,"cleanup":__CLEANUP__}"#
+        .replace("__ID__", std.json.encode<str>(request_id))
+        .replace("__ARGV__", argv_json)
+        .replace("__STATUS__", std.json.encode<str>(status))
+        .replace("__OUTCOME__", outcome_json)
+        .replace("__EXIT__", exit_json)
+        .replace("__FINISHED__", finished_json)
+        .replace("__PROV__", provenance_json)
+        .replace("__CLEANUP__", cleanup_json)
+}
+
+priv fn wre_check() -> str {
+    wre_check_full(
+        wre_check_request_id(), r#"["bun","test","test/example.test.ts"]"#, "completed",
+        r#""passed""#, "0", "1700000001000", r#""local_operator""#, r#""confirmed""#)
+}
+
+priv fn wre_pull() -> str {
+    let url = "${wre_repository()}/pull/5"
+    r#"{"number":5,"url":__URL__,"draft":true}"#.replace("__URL__", std.json.encode<str>(url))
+}
+
+priv fn wre_record_full(
+    schema_json: str,
+    request_id_json: str,
+    repository_json: str,
+    branch_json: str,
+    base_branch_json: str,
+    base_json: str,
+    commit_json: str,
+    tree_json: str,
+    pull_json: str,
+    published_json: str,
+    checks_state_json: str,
+    checks_json: str,
+    delivery_json: str,
+    comment_id_json: str,
+    comment_url_json: str,
+    attempts_json: str,
+    updated_json: str,
+) -> str {
+    r#"{"schemaVersion":__VERSION__,"requestID":__RID__,"repository":__REPO__,"branch":__BRANCH__,"baseBranch":__BASEBRANCH__,"base":__BASE__,"commit":__COMMIT__,"tree":__TREE__,"pullRequest":__PULL__,"publishedAt":__PUBLISHED__,"checksState":__CHECKS_STATE__,"checks":__CHECKS__,"delivery":__DELIVERY__,"commentID":__COMMENT_ID__,"commentURL":__COMMENT_URL__,"attempts":__ATTEMPTS__,"updatedAt":__UPDATED__}"#
+        .replace("__VERSION__", schema_json)
+        .replace("__RID__", request_id_json)
+        .replace("__REPO__", repository_json)
+        .replace("__BRANCH__", branch_json)
+        .replace("__BASEBRANCH__", base_branch_json)
+        .replace("__BASE__", base_json)
+        .replace("__COMMIT__", commit_json)
+        .replace("__TREE__", tree_json)
+        .replace("__PULL__", pull_json)
+        .replace("__PUBLISHED__", published_json)
+        .replace("__CHECKS_STATE__", checks_state_json)
+        .replace("__CHECKS__", checks_json)
+        .replace("__DELIVERY__", delivery_json)
+        .replace("__COMMENT_ID__", comment_id_json)
+        .replace("__COMMENT_URL__", comment_url_json)
+        .replace("__ATTEMPTS__", attempts_json)
+        .replace("__UPDATED__", updated_json)
+}
+
+priv fn wre_record() -> str {
+    wre_record_full(
+        "1", std.json.encode<str>(wre_request_id()), std.json.encode<str>(wre_repository()),
+        std.json.encode<str>("aboiteau/task"), std.json.encode<str>("master"),
+        std.json.encode<str>(wre_base()), std.json.encode<str>(wre_commit()),
+        std.json.encode<str>(wre_tree()), wre_pull(), "1700000000000",
+        r#""available""#, "[${wre_check()}]", r#""pending""#, "null", "null", "0",
+        "1700000000000")
+}
+
+priv fn wre_record_with_checks(checks_json: str) -> str {
+    wre_record_full(
+        "1", std.json.encode<str>(wre_request_id()), std.json.encode<str>(wre_repository()),
+        std.json.encode<str>("aboiteau/task"), std.json.encode<str>("master"),
+        std.json.encode<str>(wre_base()), std.json.encode<str>(wre_commit()),
+        std.json.encode<str>(wre_tree()), wre_pull(), "1700000000000",
+        r#""available""#, checks_json, r#""pending""#, "null", "null", "0",
+        "1700000000000")
+}
+
+priv fn wre_record_with_repository(repository: str) -> str {
+    wre_record_full(
+        "1", std.json.encode<str>(wre_request_id()), std.json.encode<str>(repository),
+        std.json.encode<str>("aboiteau/task"), std.json.encode<str>("master"),
+        std.json.encode<str>(wre_base()), std.json.encode<str>(wre_commit()),
+        std.json.encode<str>(wre_tree()), wre_pull(), "1700000000000",
+        r#""available""#, "[${wre_check()}]", r#""pending""#, "null", "null", "0",
+        "1700000000000")
+}
+
+priv fn wre_composition_checks(checks_json: str) -> str {
+    r#"{"requestID":__RID__,"repository":__REPO__,"branch":__BRANCH__,"baseBranch":__BASEBRANCH__,"base":__BASE__,"commit":__COMMIT__,"tree":__TREE__,"pullRequest":__PULL__,"publishedAt":1700000000000,"checksState":"available","checks":__CHECKS__,"now":1700000000001}"#
+        .replace("__RID__", std.json.encode<str>(wre_request_id()))
+        .replace("__REPO__", std.json.encode<str>(wre_repository()))
+        .replace("__BRANCH__", std.json.encode<str>("aboiteau/task"))
+        .replace("__BASEBRANCH__", std.json.encode<str>("master"))
+        .replace("__BASE__", std.json.encode<str>(wre_base()))
+        .replace("__COMMIT__", std.json.encode<str>(wre_commit()))
+        .replace("__TREE__", std.json.encode<str>(wre_tree()))
+        .replace("__PULL__", wre_pull())
+        .replace("__CHECKS__", checks_json)
+}
+
+priv fn wre_composition() -> str {
+    wre_composition_checks("[${wre_check()}]")
+}
+
+priv fn wre_parse(text: str) -> Option<ReviewEvidenceRecordOut> {
+    review_evidence_parse_record_cursor(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+priv fn wre_compose(text: str) -> Option<ReviewEvidenceRecordOut> {
+    review_evidence_compose_record_cursor(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+priv fn wre_argv(text: str) -> Option<Vec<str>> {
+    review_evidence_parse_argv_cursor(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+priv fn wre_returned_text(out: [u8], n: i32) -> str {
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wre_marker_abi_text(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = review_evidence_marker_abi(std.bytes.of_str(input), mut out)
+    return wre_returned_text(out, n)
+}
+
+priv fn wre_parse_abi_text(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = parse_review_evidence_record_abi(std.bytes.of_str(input), mut out)
+    return wre_returned_text(out, n)
+}
+
+priv fn wre_compose_abi_text(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = compose_review_evidence_abi(std.bytes.of_str(input), mut out)
+    return wre_returned_text(out, n)
+}
+
+priv fn wre_summary_abi_text(input: str) -> str {
+    let out: [u8; 8192] = [0; 8192]
+    let n = summarize_review_evidence_abi(std.bytes.of_str(input), mut out)
+    return wre_returned_text(out, n)
+}
+
+priv fn wre_format_abi_text(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = format_review_evidence_comment_abi(std.bytes.of_str(input), mut out)
+    return wre_returned_text(out, n)
+}
+
+priv fn wre_many_checks(count: u64) -> str {
+    let out: str = "["
+    for i in 0..count {
+        if i > 0 { out.push(",") }
+        out.push(wre_check_full(
+            wre_check_request_id(), r#"["bun","test","case-__I__"]"#.replace("__I__", format_number(i.to_f64())), "completed",
+            r#""passed""#, "0", "1700000001000", r#""local_operator""#, r#""confirmed""#))
+    }
+    out.push("]")
+    out
+}
+
+test "review evidence marker binds publication request and commit" {
+    let expected = "<!-- aboiteau-review-evidence:${wre_request_id()}:${wre_commit()} -->"
+    assert review_evidence_marker_text(wre_request_id(), wre_commit()) == .Some(expected.clone())
+    let commit64 = "d".repeat(64)
+    assert review_evidence_marker_text(wre_request_id(), commit64) == .Some("<!-- aboiteau-review-evidence:${wre_request_id()}:${commit64} -->")
+
+    let bad_request_ids: [str; 6] = [
+        "not-a-uuid",
+        "11111111-1111-4111-8111-11111111111A",
+        "11111111-1111-0111-8111-111111111111",
+        "11111111-1111-4111-7111-111111111111",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ",
+        "",
+    ]
+    for bad in bad_request_ids {
+        assert review_evidence_marker_text(bad, wre_commit()) == .None
+    }
+    let bad_commits: [str; 8] = [
+        "short",
+        "a".repeat(39),
+        "a".repeat(41),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(40),
+        "g".repeat(40),
+        "${"a".repeat(40)} ",
+    ]
+    for bad in bad_commits {
+        assert review_evidence_marker_text(wre_request_id(), bad) == .None
+    }
+
+    let input = r#"{"requestID":__RID__,"commit":__COMMIT__}"#
+        .replace("__RID__", std.json.encode<str>(wre_request_id()))
+        .replace("__COMMIT__", std.json.encode<str>(wre_commit()))
+    let exact = r#"{"ok":true,"error":"","value":"__MARKER__"}"#.replace("__MARKER__", expected)
+    assert wre_marker_abi_text(input) == exact
+    let failure = r#"{"ok":false,"error":"Publication metadata is invalid.","value":""}"#
+    assert wre_marker_abi_text(r#"{"requestID":"not-a-uuid","commit":"__COMMIT__"}"#.replace("__COMMIT__", wre_commit())) == failure
+    assert wre_marker_abi_text(r#"{"requestID":"__RID__","commit":"short"}"#.replace("__RID__", wre_request_id())) == failure
+    assert wre_marker_abi_text(r#"{"requestID":"__RID__"}"#.replace("__RID__", wre_request_id())) == failure
+    assert wre_marker_abi_text(r#"{"requestID":"__RID__","commit":"__COMMIT__","extra":true}"#
+        .replace("__RID__", wre_request_id()).replace("__COMMIT__", wre_commit())) == failure
+    assert wre_marker_abi_text(r#"{"requestID":null,"commit":"__COMMIT__"}"#.replace("__COMMIT__", wre_commit())) == failure
+    assert wre_marker_abi_text(r#"{"requestID":"__RID__","commit":null}"#.replace("__RID__", wre_request_id())) == failure
+    assert wre_marker_abi_text("[]") == failure
+    assert wre_marker_abi_text("null") == failure
+    assert wre_marker_abi_text(r#""text""#) == failure
+
+    let small: [u8; 64] = [0; 64]
+    assert review_evidence_marker_abi(std.bytes.of_str("{"), mut small) == -2
+    assert review_evidence_marker_abi(std.bytes.of_str(""), mut small) == -2
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    assert review_evidence_marker_abi(bad_utf8, mut small) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert review_evidence_marker_abi(std.bytes.of_str(input), mut tiny) == -1
+}
+
+test "review evidence record round-trips and rejects malformed retained records" {
+    let composed = match wre_compose(wre_composition()) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert composed.schemaVersion == 1.0
+    assert composed.requestID == wre_request_id()
+    assert composed.repository == wre_repository()
+    assert composed.branch == "aboiteau/task"
+    assert composed.baseBranch == "master"
+    assert composed.base == wre_base()
+    assert composed.commit == wre_commit()
+    assert composed.tree == wre_tree()
+    assert composed.pullRequest.number == 5.0
+    assert composed.pullRequest.url == "${wre_repository()}/pull/5"
+    assert composed.pullRequest.draft
+    assert composed.publishedAt == 1700000000000.0
+    assert composed.checksState == "available"
+    assert composed.checks.len() == 1
+    assert composed.checks[0].requestID == wre_check_request_id()
+    assert composed.checks[0].argv.len() == 3
+    assert composed.checks[0].status == "completed"
+    assert composed.checks[0].outcome == .Some("passed")
+    assert composed.checks[0].exitCode == .Some(0.0)
+    assert composed.checks[0].finishedAt == .Some(1700000001000.0)
+    assert composed.checks[0].provenance == .Some("local_operator")
+    assert composed.checks[0].cleanup == .Some("confirmed")
+    assert composed.delivery == "pending"
+    assert composed.commentID == .None
+    assert composed.commentURL == .None
+    assert composed.attempts == 0.0
+    assert composed.updatedAt == 1700000000001.0
+
+    let encoded = std.json.encode<ReviewEvidenceRecordOut>(composed)
+    let reparsed = match wre_parse(encoded) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert std.json.encode<ReviewEvidenceRecordOut>(reparsed) == encoded
+    assert std.json.encode<ReviewEvidenceRecordOut>(composed) ==
+        r#"{"schemaVersion":1.0,"requestID":"__RID__","repository":"__REPO__","branch":"aboiteau/task","baseBranch":"master","base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__","pullRequest":{"number":5.0,"url":"__REPO__/pull/5","draft":true},"publishedAt":1700000000000.0,"checksState":"available","checks":[{"requestID":"__CHECK_ID__","argv":["bun","test","test/example.test.ts"],"status":"completed","outcome":"passed","exitCode":0.0,"finishedAt":1700000001000.0,"provenance":"local_operator","cleanup":"confirmed"}],"delivery":"pending","commentID":null,"commentURL":null,"attempts":0.0,"updatedAt":1700000000001.0}"#
+            .replace("__RID__", wre_request_id()).replace("__REPO__", wre_repository())
+            .replace("__BASE__", wre_base()).replace("__COMMIT__", wre_commit())
+            .replace("__TREE__", wre_tree()).replace("__CHECK_ID__", wre_check_request_id())
+
+    let record = wre_record()
+    let bad: Vec<str> = [
+        record.replace(r#""tree":"__TREE__""#.replace("__TREE__", wre_tree()), r#""tree_removed":"x""#),
+        record.replace(r#"}"#, r#","extra":true}"#),
+        record.replace(r#""delivery":"pending""#, r#""delivery":"done""#),
+        record.replace(r#""checksState":"available""#, r#""checksState":"partial""#),
+        record.replace(r#""commentURL":null"#, r#""commentURL":"http://example.com/comment""#),
+        record.replace(r#""commentURL":null"#, r#""commentURL":"""#),
+        record.replace(r#""commentID":null"#, r#""commentID":0"#),
+        record.replace(r#""commentID":null"#, r#""commentID":1.5"#),
+        record.replace(r#""commentID":null"#, r#""commentID":"41""#),
+        record.replace(r#""attempts":0"#, r#""attempts":10001"#),
+        record.replace(r#""attempts":0"#, r#""attempts":-1"#),
+        record.replace(r#""attempts":0"#, r#""attempts":1.5"#),
+        record.replace(r#""attempts":0"#, r#""attempts":"0""#),
+        record.replace(r#""schemaVersion":1"#, r#""schemaVersion":2"#),
+        record.replace(r#""schemaVersion":1"#, r#""schemaVersion":"1""#),
+        record.replace(r#""schemaVersion":1"#, r#""schemaVersion":null"#),
+        record.replace(r#""schemaVersion":1"#, r#""schemaVersion":true"#),
+        record.replace(wre_request_id(), "not-a-uuid"),
+        record.replace(r#""base":"__BASE__""#.replace("__BASE__", wre_base()), r#""base":"short""#),
+        record.replace(r#""commit":"__COMMIT__""#.replace("__COMMIT__", wre_commit()), r#""commit":"__UPPER__""#.replace("__UPPER__", "A".repeat(40))),
+        record.replace(r#""tree":"__TREE__""#.replace("__TREE__", wre_tree()), r#""tree":"__SHORT__""#.replace("__SHORT__", "c".repeat(63))),
+        record.replace(r#""publishedAt":1700000000000"#, r#""publishedAt":-1"#),
+        record.replace(r#""publishedAt":1700000000000"#, r#""publishedAt":1.5"#),
+        record.replace(r#""publishedAt":1700000000000"#, r#""publishedAt":null"#),
+        record.replace(r#""publishedAt":1700000000000"#, r#""publishedAt":9007199254740992"#),
+        record.replace(r#""updatedAt":1700000000000"#, r#""updatedAt":-1"#),
+        record.replace(r#""updatedAt":1700000000000"#, r#""updatedAt":1.5"#),
+        record.replace(r#""updatedAt":1700000000000"#, r#""updatedAt":null"#),
+        record.replace(r#""checks":[__CHECK__]"#.replace("__CHECK__", wre_check()), r#""checks":null"#),
+        record.replace(r#""checks":[__CHECK__]"#.replace("__CHECK__", wre_check()), r#""checks":{}"#),
+        record.replace(r#""checks":[__CHECK__]"#.replace("__CHECK__", wre_check()), r#""checks":"none""#),
+        record.replace(r#""pullRequest":{"number":5,"url":"__URL__","draft":true}"#.replace("__URL__", "${wre_repository()}/pull/5"), r#""pullRequest":null"#),
+        record.replace(r#""pullRequest":{"number":5,"url":"__URL__","draft":true}"#.replace("__URL__", "${wre_repository()}/pull/5"), r#""pullRequest":[]"#),
+        record.replace(r#""draft":true"#, r#""draft":false,"extra":true"#),
+        record.replace(r#""draft":true"#, r#""draft":"true""#),
+        record.replace(r#""number":5"#, r#""number":0"#),
+        record.replace(r#""number":5"#, r#""number":1.5"#),
+        record.replace(r#""url":"__URL__""#.replace("__URL__", "${wre_repository()}/pull/5"), r#""url":"http://example.com/pull/5""#),
+        record.replace(r#""url":"__URL__""#.replace("__URL__", "${wre_repository()}/pull/5"), r#""url":__URL__"#.replace("__URL__", std.json.encode<str>("https://github.com/a\u{00a0}b"))),
+        record.replace(r#""url":"__URL__""#.replace("__URL__", "${wre_repository()}/pull/5"), r#""url":__URL__"#.replace("__URL__", std.json.encode<str>("https://github.com/a\u{2003}b"))),
+        record.replace(r#""commentURL":null"#, r#""commentURL":__URL__"#.replace("__URL__", std.json.encode<str>("https://github.com/a\u{00a0}b"))),
+        record.replace(r#""outcome":"passed""#, r#""outcome":"green""#),
+        record.replace(r#""outcome":"passed""#, r#""outcome":"passed","extra":true"#),
+        record.replace(r#""argv":["bun","test","test/example.test.ts"]"#, r#""argv":[]"#),
+        record.replace(r#""argv":["bun","test","test/example.test.ts"]"#, r#""argv":null"#),
+        record.replace(r#""argv":["bun","test","test/example.test.ts"]"#, r#""argv":["-bun"]"#),
+        record.replace(r#""argv":["bun","test","test/example.test.ts"]"#, r#""argv":[""]"#),
+        record.replace(r#""status":"completed""#, r#""status":"done""#),
+        record.replace(r#""exitCode":0"#, r#""exitCode":2147483648"#),
+        record.replace(r#""exitCode":0"#, r#""exitCode":-2147483649"#),
+        record.replace(r#""exitCode":0"#, r#""exitCode":1.5"#),
+        record.replace(r#""finishedAt":1700000001000"#, r#""finishedAt":-1"#),
+        record.replace(r#""finishedAt":1700000001000"#, r#""finishedAt":9007199254740992"#),
+        record.replace(r#""provenance":"local_operator""#, r#""provenance":"__LONG__""#.replace("__LONG__", "p".repeat(65))),
+        record.replace(r#""provenance":"local_operator""#, r#""provenance":1"#),
+        record.replace(r#""cleanup":"confirmed""#, r#""cleanup":"done""#),
+        record.replace(r#""requestID":"__CHECK_ID__""#.replace("__CHECK_ID__", wre_check_request_id()), r#""requestID":"short""#),
+        record.replace(r#""requestID":"__CHECK_ID__""#.replace("__CHECK_ID__", wre_check_request_id()), r#""requestID":"__RID__","unused":1"#.replace("__RID__", wre_request_id())),
+        r#"null"#,
+        r#"[]"#,
+        r#"true"#,
+        r#"1"#,
+        r#""text""#,
+        "{}",
+    ]
+    for value in bad {
+        assert wre_parse(value) == .None
+    }
+
+    let many65 = wre_record_with_checks(wre_many_checks(65))
+    assert wre_parse(many65) == .None
+    let many64 = wre_record_with_checks(wre_many_checks(64))
+    assert wre_parse(many64) is .Some
+}
+
+test "review evidence record accepts explicit nulls, valid bounds and 64-char commits" {
+    let with_null_check = wre_record_with_checks("[__CHECK__]".replace("__CHECK__",
+        wre_check_full(wre_check_request_id(), r#"["bun"]"#, "queued", "null", "null", "null", "null", "null")))
+    let parsed = match wre_parse(with_null_check) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert parsed.checks.len() == 1
+    assert parsed.checks[0].outcome == .None
+    assert parsed.checks[0].exitCode == .None
+    assert parsed.checks[0].finishedAt == .None
+    assert parsed.checks[0].provenance == .None
+    assert parsed.checks[0].cleanup == .None
+
+    let base64 = "d".repeat(64)
+    let commit64 = "e".repeat(64)
+    let tree64 = "f".repeat(64)
+    let long_record = wre_record_full(
+        "1", std.json.encode<str>(wre_request_id()), std.json.encode<str>(wre_repository()),
+        std.json.encode<str>(""), std.json.encode<str>(""),
+        std.json.encode<str>(base64), std.json.encode<str>(commit64),
+        std.json.encode<str>(tree64), wre_pull(), "0",
+        r#""unavailable""#, "[]", r#""delivered""#, "41",
+        std.json.encode<str>("${wre_repository()}/issues/5#issuecomment-41"), "10000",
+        "9007199254740991")
+    let long = match wre_parse(long_record) {
+        .Some(v) => v,
+        .None => { assert false; review_evidence_empty_record_for_test() }
+    };
+    assert long.base == base64 && long.commit == commit64 && long.tree == tree64
+    assert long.branch == "" && long.baseBranch == ""
+    assert long.checksState == "unavailable"
+    assert long.checks.len() == 0
+    assert long.delivery == "delivered"
+    assert long.commentID == .Some(41.0)
+    assert long.commentURL == .Some("${wre_repository()}/issues/5#issuecomment-41")
+    assert long.attempts == 10000.0
+    assert long.publishedAt == 0.0 && long.updatedAt == 9007199254740991.0
+
+    let empty_checks = wre_record_with_checks("[]")
+    assert wre_parse(empty_checks) is .Some
+
+    let min_exit = wre_record_with_checks("[__CHECK__]".replace("__CHECK__",
+        wre_check_full(wre_check_request_id(), r#"["bun"]"#, "completed", r#""timeout""#, "-2147483648", "0", r#""""#, r#""reconciled""#)))
+    let min_parsed = match wre_parse(min_exit) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    assert min_parsed.checks[0].exitCode == .Some(-2147483648.0)
+    assert min_parsed.checks[0].provenance == .Some("")
+    assert min_parsed.checks[0].cleanup == .Some("reconciled")
+    let max_exit = wre_record_with_checks("[__CHECK__]".replace("__CHECK__",
+        wre_check_full(wre_check_request_id(), r#"["bun"]"#, "completed", r#""oom""#, "2147483647", "9007199254740991", r#""custom""#, r#""unconfirmed""#)))
+    let max_parsed = match wre_parse(max_exit) { .Some(v) => v, .None => { assert false; review_evidence_empty_record_for_test() } };
+    assert max_parsed.checks[0].exitCode == .Some(2147483647.0)
+    assert max_parsed.checks[0].finishedAt == .Some(9007199254740991.0)
+
+    // Bounds are measured in UTF-16 code units.
+    let repo512 = "x".repeat(512)
+    assert wre_parse(wre_record_with_repository(repo512)) is .Some
+    assert wre_parse(wre_record_with_repository("x".repeat(513))) == .None
+    let repo_emoji = "😀".repeat(256)
+    assert utf16_length(repo_emoji) == 512
+    assert wre_parse(wre_record_with_repository(repo_emoji)) is .Some
+    assert wre_parse(wre_record_with_repository("😀".repeat(257))) == .None
+
+    let prov64 = "p".repeat(64)
+    assert wre_parse(wre_record_with_checks("[__CHECK__]".replace("__CHECK__",
+        wre_check_full(wre_check_request_id(), r#"["bun"]"#, "completed", "null", "null", "null",
+            std.json.encode<str>(prov64), "null")))) is .Some
+    assert wre_parse(wre_record_with_checks("[__CHECK__]".replace("__CHECK__",
+        wre_check_full(wre_check_request_id(), r#"["bun"]"#, "completed", "null", "null", "null",
+            std.json.encode<str>("p".repeat(65)), "null")))) == .None
+    let prov_emoji = "😀".repeat(32)
+    assert utf16_length(prov_emoji) == 64
+    assert wre_parse(wre_record_with_checks("[__CHECK__]".replace("__CHECK__",
+        wre_check_full(wre_check_request_id(), r#"["bun"]"#, "completed", "null", "null", "null",
+            std.json.encode<str>(prov_emoji), "null")))) is .Some
+    assert wre_parse(wre_record_with_checks("[__CHECK__]".replace("__CHECK__",
+        wre_check_full(wre_check_request_id(), r#"["bun"]"#, "completed", "null", "null", "null",
+            std.json.encode<str>("😀".repeat(33)), "null")))) == .None
+}

@@ -1,0 +1,610 @@
+namespace aboiteau.backend
+
+// Pure provider credential repair policy from src/conversation/provider-repair.ts.
+//
+// Validation and canonicalization (record/metadata, stable JSON, key credential,
+// request repair), selection/source matching, preview payload composition,
+// eligibility/checkpoint/history/capsule/capture gates, activation/fingerprint
+// checks and exact reply/plan projections live here. TypeScript retains
+// Durable Object/storage/transactions, OpenCode/R2/checkpoint I/O, encryption,
+// SHA-256 hashing, clocks (Date.now), error classes/throw mapping, Response
+// construction and async orchestration. Reuses conversation_admissions.blood
+// JSON/object helpers, slack_forms.blood JS number formatting, objective_evidence
+// UTF-16 ordering, control_plane JS string coercion and abi.blood JSON/UTF-16
+// helpers.
+//
+// Decision functions return {"ok":true,"value":...} or
+// {"ok":false,"code":str,"status":number} so TypeScript can throw
+// ProviderRepairError with the exact code/status. Direct plan/reply/constants
+// projections return plain JSON. Malformed JSON or wrapper shape returns -2;
+// an output buffer too small returns -1.
+
+pub const PR_PREFIX: str = "providerCredentialRepair:"
+pub const PR_PENDING: str = "providerCredentialRepairPending"
+pub const PR_LATEST: str = "providerCredentialRepairLatest"
+pub const PR_BUNDLE_KIND: str = "provider-credential-repair"
+pub const PR_RESPONSE_ERROR: str = "Provider credential repair was refused or remains pending. No history was reset."
+const PR_REPAIR_ERROR_METADATA: str = "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+const PR_REPAIR_ERROR_KEY: str = "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+const PR_REPAIR_ERROR_INVALID: str = "INVALID_PROVIDER_REPAIR"
+const PR_REPAIR_ERROR_STATE: str = "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+const PR_REPAIR_ERROR_BUSY: str = "PROVIDER_REPAIR_WORKSPACE_BUSY"
+const PR_REPAIR_ERROR_SELECTION: str = "PROVIDER_REPAIR_SELECTION_UNSUPPORTED"
+const PR_REPAIR_ERROR_SOURCE_UNAVAILABLE: str = "PROVIDER_REPAIR_SOURCE_UNAVAILABLE"
+const PR_REPAIR_ERROR_SOURCE_CHANGED: str = "PROVIDER_REPAIR_SOURCE_CHANGED"
+const PR_REPAIR_ERROR_BUNDLE: str = "PROVIDER_REPAIR_BUNDLE_UNAVAILABLE"
+const PR_REPAIR_ERROR_CHECKPOINT_PENDING: str = "PROVIDER_REPAIR_CHECKPOINT_PENDING"
+const PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED: str = "PROVIDER_REPAIR_CHECKPOINT_UNVERIFIED"
+const PR_REPAIR_ERROR_RESTORED: str = "PROVIDER_REPAIR_RESTORED_CREDENTIAL_MISMATCH"
+const PR_REPAIR_ERROR_REQUEST_CONFLICT: str = "PROVIDER_REPAIR_REQUEST_CONFLICT"
+const PR_REPAIR_ERROR_PENDING: str = "PROVIDER_REPAIR_PENDING"
+const PR_REPAIR_ERROR_RUNTIME_NOT_WARM: str = "PROVIDER_REPAIR_RUNTIME_NOT_WARM"
+const PR_REPAIR_ERROR_STREAM_UNRESOLVED: str = "PROVIDER_REPAIR_STREAM_UNRESOLVED"
+const PR_REPAIR_ERROR_ENCRYPTION_REQUIRED: str = "PROVIDER_REPAIR_ENCRYPTION_REQUIRED"
+const PR_REPAIR_ERROR_PREVIEW_CHANGED: str = "PROVIDER_REPAIR_PREVIEW_CHANGED"
+const PR_REPAIR_ERROR_PENDING_OR_LIMIT: str = "PROVIDER_REPAIR_PENDING_OR_LIMIT"
+const PR_REPAIR_ERROR_HISTORY_CHANGED: str = "PROVIDER_REPAIR_HISTORY_CHANGED"
+const PR_REPAIR_ERROR_LOCAL_CREDENTIAL_CHANGED: str = "PROVIDER_REPAIR_LOCAL_CREDENTIAL_CHANGED"
+const PR_REPAIR_ERROR_DESTINATION_CONFLICT: str = "PROVIDER_REPAIR_DESTINATION_CONFLICT"
+const PR_REPAIR_ERROR_ACTIVATION_UNVERIFIED: str = "PROVIDER_REPAIR_ACTIVATION_UNVERIFIED"
+const PR_REPAIR_ERROR_PENDING_CHANGED: str = "PROVIDER_REPAIR_PENDING_CHANGED"
+const PR_REPAIR_ERROR_UNAVAILABLE: str = "PROVIDER_REPAIR_UNAVAILABLE"
+const PR_MAX_SOURCE_ENTRIES: u64 = 128
+const PR_MAX_KEY_LABEL: u64 = 256
+const PR_MAX_KEY_BYTES: u64 = 8192
+const PR_MAX_KEY_JSON: u64 = 16384
+const PR_MAX_CAPSULE_BYTES: f64 = 32768.0
+const PR_MAX_REPAIRS: f64 = 20.0
+const PR_SAFE_INTEGER_MAX: f64 = 9_007_199_254_740_991.0
+
+// ---------------------------------------------------------------------------
+// Value / envelope helpers
+
+priv fn prr_bool(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn prr_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn prr_num(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn prr_empty_object() -> std.json.Value {
+    ca_empty_object()
+}
+
+priv fn prr_ok(value: std.json.Value) -> std.json.Value {
+    let result = prr_empty_object()
+    result = ca_set(result, "ok", prr_bool(true))
+    ca_set(result, "value", value)
+}
+
+priv fn prr_fail(code: str, status: f64) -> std.json.Value {
+    let result = prr_empty_object()
+    result = ca_set(result, "ok", prr_bool(false))
+    result = ca_set(result, "code", prr_str(code))
+    ca_set(result, "status", prr_num(status))
+}
+
+priv fn prr_envelope_ok(result: std.json.Value) -> bool {
+    match json_get(result, "ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn prr_envelope_value(result: std.json.Value) -> std.json.Value {
+    match json_get(result, "value") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+priv fn prr_wrapper(input: [u8]) -> Option<std.json.Value> {
+    ca_input_object(input)
+}
+
+priv fn prr_field_wrapper(document: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(document, key) {
+        .Some(value) => value,
+        .None => .Null,
+    }
+}
+
+priv fn prr_spread(base: std.json.Value, source: std.json.Value) -> std.json.Value {
+    let result = base.clone()
+    match source {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                result = ca_set(result, keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Canonical stable JSON (JavaScript JSON.stringify with sorted object keys)
+
+priv fn prr_hex_digit(nibble: u32) -> u32 {
+    if nibble < 10u32 { 48u32 + nibble } else { 97u32 + (nibble - 10u32) }
+}
+
+priv fn prr_u_escape(code: u32) -> str {
+    let out: str = ""
+    out.push_scalar(92u32)
+    out.push_scalar(117u32)
+    out.push_scalar(prr_hex_digit((code >> 12u32) & 15u32))
+    out.push_scalar(prr_hex_digit((code >> 8u32) & 15u32))
+    out.push_scalar(prr_hex_digit((code >> 4u32) & 15u32))
+    out.push_scalar(prr_hex_digit(code & 15u32))
+    out
+}
+
+priv fn prr_json_quote(text: str) -> str {
+    let out: str = ""
+    out.push_scalar(34u32)
+    for c in text.chars() {
+        if c == 34u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(34u32)
+        } else if c == 92u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(92u32)
+        } else if c == 8u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(98u32)
+        } else if c == 9u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(116u32)
+        } else if c == 10u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(110u32)
+        } else if c == 12u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(102u32)
+        } else if c == 13u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(114u32)
+        } else if c < 32u32 {
+            out.push(prr_u_escape(c))
+        } else if c >= 0xD800u32 && c <= 0xDFFFu32 {
+            out.push(prr_u_escape(c))
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push_scalar(34u32)
+    out
+}
+
+priv fn prr_marker_unsupported(candidate: std.json.Value) -> bool {
+    match candidate {
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 { return false }
+            let marker = keys[0] == "__aboiteauNonFiniteNumber__" || keys[0] == "__aboiteauUndefined__"
+            if !marker { return false }
+            match values[0] {
+                .Bool { value } => value,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn prr_object_lookup(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == key {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn prr_stable_value(value: std.json.Value, depth: u64) -> Option<str> {
+    if depth > 16u64 { return .None }
+    match value {
+        .Null => .Some("null"),
+        .Bool { value: flag } => .Some(if flag { "true" } else { "false" }),
+        .Number { value: number } => {
+            let parsed = match number_as_f64(number) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if !std.f64.is_finite(parsed) { return .None }
+            .Some(js_number_to_string(parsed))
+        },
+        .Str { value: text } => .Some(prr_json_quote(text)),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                match prr_stable_value(items[i].clone(), depth + 1u64) {
+                    .Some(text) => out.push(text),
+                    .None => { return .None }
+                }
+            }
+            out.push("]")
+            .Some(out)
+        },
+        .Object { keys, values } => {
+            if prr_marker_unsupported(.Object { keys: keys.clone(), values: values.clone() }) {
+                return .None
+            }
+            let sorted: Vec<str> = []
+            for i in 0..keys.len() { sorted.push(keys[i].clone()) }
+            sorted.sort_by { left, right => objective_evidence_compare(left, right) }
+            let out: str = "{"
+            for i in 0..sorted.len() {
+                if i > 0u64 { out.push(",") }
+                let key = sorted[i].clone()
+                out.push(prr_json_quote(key))
+                out.push(":")
+                let found = match prr_object_lookup(keys, values, key) {
+                    .Some(v) => v,
+                    .None => { return .None }
+                }
+                match prr_stable_value(found, depth + 1u64) {
+                    .Some(text) => out.push(text),
+                    .None => { return .None }
+                }
+            }
+            out.push("}")
+            .Some(out)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format validators
+
+priv fn prr_hex_lower(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+priv fn prr_uuid(text: str) -> bool {
+    if text.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let c = text.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if c != '-' { return false }
+            continue
+        }
+        if i == 14u64 {
+            if c < '1' || c > '8' { return false }
+            continue
+        }
+        if i == 19u64 {
+            if c != '8' && c != '9' && c != 'a' && c != 'b' { return false }
+            continue
+        }
+        if !prr_hex_lower(c) { return false }
+    }
+    true
+}
+
+priv fn prr_sha(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        if !prr_hex_lower(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn prr_cid(text: str) -> bool {
+    if text.len() < 1u64 || text.len() > 160u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn prr_key_text(text: str) -> bool {
+    if text.len() < 1u64 || text.len() > PR_MAX_KEY_BYTES { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 0x21u8 || c > 0x7Eu8 { return false }
+    }
+    true
+}
+
+priv fn prr_safe_integer(candidate: std.json.Value) -> Option<f64> {
+    match candidate {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    std.f64.abs(parsed) <= PR_SAFE_INTEGER_MAX {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation decisions
+
+pub fn provider_repair_stable_value(value: std.json.Value) -> std.json.Value {
+    match prr_stable_value(value, 0u64) {
+        .Some(text) => prr_ok(prr_str(text)),
+        .None => prr_fail(PR_REPAIR_ERROR_METADATA, 503.0),
+    }
+}
+
+pub fn provider_repair_key_credential_value(value: std.json.Value) -> std.json.Value {
+    if !value.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    let raw = value
+    let key = match ca_opt_field(raw, "value") {
+        .Some(found) => found,
+        .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    if !key.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    let id = match ca_field_string(raw, "id") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    if !prr_cid(id) { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    match ca_field_string(raw, "integrationID") {
+        .Some(v) => if v != "opencode" { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) },
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    let label = match ca_field_string(raw, "label") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    if utf16_length(label) > PR_MAX_KEY_LABEL { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    match ca_opt_field(raw, "active") {
+        .Some(.Bool { value: flag }) => { let _ = flag },
+        _ => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    match ca_field_string(key, "type") {
+        .Some(v) => if v != "key" { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) },
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    let key_text = match ca_field_string(key, "key") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    if !prr_key_text(key_text) { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    match key {
+        .Object { keys, values } => {
+            let _ = values
+            for i in 0..keys.len() {
+                let name = keys[i]
+                if name != "type" && name != "key" && name != "metadata" {
+                    return prr_fail(PR_REPAIR_ERROR_KEY, 409.0)
+                }
+            }
+        },
+        _ => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    let canonical = match prr_stable_value(key, 0u64) {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    if utf16_length(canonical) > PR_MAX_KEY_JSON { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    prr_ok(raw)
+}
+
+priv fn prr_request_fields(raw: std.json.Value) -> std.json.Value {
+    let request_id = match ca_field_string(raw, "requestID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_uuid(request_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let preview_id = match ca_field_string(raw, "previewID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_sha(preview_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let source_id = match ca_field_string(raw, "sourceCredentialID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_cid(source_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let expected_id = match ca_field_string(raw, "expectedCurrentCredentialID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_cid(expected_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let out = prr_empty_object()
+    out = ca_set(out, "requestID", prr_str(request_id))
+    out = ca_set(out, "previewID", prr_str(preview_id))
+    out = ca_set(out, "sourceCredentialID", prr_str(source_id))
+    out = ca_set(out, "expectedCurrentCredentialID", prr_str(expected_id))
+    prr_ok(out)
+}
+
+pub fn provider_repair_parse_request_value(value: std.json.Value) -> std.json.Value {
+    if !value.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    let keys = match value {
+        .Object { keys, .. } => keys,
+        _ => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    if keys.len() != 4u64 { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let seen_request: bool = false
+    let seen_preview: bool = false
+    let seen_source: bool = false
+    let seen_expected: bool = false
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if name == "requestID" {
+            if seen_request { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+            seen_request = true
+        } else if name == "previewID" {
+            if seen_preview { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+            seen_preview = true
+        } else if name == "sourceCredentialID" {
+            if seen_source { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+            seen_source = true
+        } else if name == "expectedCurrentCredentialID" {
+            if seen_expected { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+            seen_expected = true
+        } else {
+            return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0)
+        }
+    }
+    if !seen_request || !seen_preview || !seen_source || !seen_expected {
+        return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0)
+    }
+    prr_request_fields(value)
+}
+
+pub fn provider_repair_parse_repair_value(value: std.json.Value) -> std.json.Value {
+    if !value.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    let request_result = prr_request_fields(value)
+    if !prr_envelope_ok(request_result) { return request_result }
+    let raw = value
+    let schema_ok = match ca_opt_field(raw, "schemaVersion") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed == 1.0,
+            .None => false,
+        },
+        _ => false,
+    }
+    if !schema_ok { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    let status = match ca_field_string(raw, "status") {
+        .Some(v) => if v == "pending" || v == "complete" { v } else { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) },
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let created_at = match ca_opt_field(raw, "createdAt") {
+        .Some(field) => match prr_safe_integer(field) {
+            .Some(v) => v,
+            .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+        },
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let source_fingerprint = match ca_field_string(raw, "sourceFingerprint") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    if !prr_sha(source_fingerprint) { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    let previous_fingerprint = match ca_field_string(raw, "previousFingerprint") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    if !prr_sha(previous_fingerprint) { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    let session_field = match ca_opt_field(raw, "sessionID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let session_value = match session_field {
+        .Null => std.json.Value.Null,
+        .Str { value: text } => prr_str(text),
+        _ => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let binding_field = match ca_opt_field(raw, "repositoryBindingID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let binding_value: std.json.Value = match binding_field {
+        .Null => std.json.Value.Null,
+        .Str { value: text } => prr_str(text),
+        _ => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let completed_at = match ca_opt_field(raw, "completedAt") {
+        .Some(v) => {
+            if status == "pending" {
+                match v {
+                    .Null => std.json.Value.Null,
+                    _ => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+                }
+            } else {
+                match prr_safe_integer(v) {
+                    .Some(parsed) => prr_num(parsed),
+                    .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+                }
+            }
+        },
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let request = prr_envelope_value(request_result)
+    let request_id = match ca_field_string(request, "requestID") { .Some(v) => v, .None => "" }
+    let preview_id = match ca_field_string(request, "previewID") { .Some(v) => v, .None => "" }
+    let source_id = match ca_field_string(request, "sourceCredentialID") { .Some(v) => v, .None => "" }
+    let expected_id = match ca_field_string(request, "expectedCurrentCredentialID") { .Some(v) => v, .None => "" }
+    let out = prr_empty_object()
+    out = ca_set(out, "requestID", prr_str(request_id))
+    out = ca_set(out, "previewID", prr_str(preview_id))
+    out = ca_set(out, "sourceCredentialID", prr_str(source_id))
+    out = ca_set(out, "expectedCurrentCredentialID", prr_str(expected_id))
+    out = ca_set(out, "schemaVersion", prr_num(1.0))
+    out = ca_set(out, "status", prr_str(status))
+    out = ca_set(out, "createdAt", prr_num(created_at))
+    out = ca_set(out, "completedAt", completed_at)
+    out = ca_set(out, "sourceFingerprint", prr_str(source_fingerprint))
+    out = ca_set(out, "previousFingerprint", prr_str(previous_fingerprint))
+    out = ca_set(out, "sessionID", session_value)
+    out = ca_set(out, "repositoryBindingID", binding_value)
+    prr_ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Selection / source / prior matching
+
+pub fn provider_repair_selected_value(document: std.json.Value) -> std.json.Value {
+    let credentials = prr_field_wrapper(document, "credentials")
+    let integration = prr_field_wrapper(document, "integration")
+    if !integration.is_object() { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    let data = match ca_opt_field(integration, "data") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    if !data.is_object() { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    let connections = match ca_opt_field(data, "connections") {
+        .Some(.List { items }) => items,
+        _ => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    if connections.len() == 0u64 { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    let connection = connections[0].clone()
+    if !json_truthy(connection) { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    if !connection.is_object() { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    match ca_field_string(connection, "type") {
+        .Some(v) => if v != "credential" { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) },
+        .None => { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    }
+    let entries = match credentials {
+        .List { items } => items,
+        _ => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    let matches: u64 = 0
+    let selected: Option<std.json.Value> = .None
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        match entry {
+            .Null => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) },
+            .Object { .. } => {
+                let id_matches = ca_strict_option_eq(ca_opt_field(connection, "id"), ca_opt_field(entry, "id"))
+                let integration_matches = match ca_field_string(entry, "integrationID") {
+                    .Some(v) => v == "opencode",
+                    .None => false,
+                }
+                if id_matches && integration_matches && ca_truthy_field(entry, "active") {
+                    matches += 1u64
+                    if matches == 1u64 { selected = .Some(entry) }
+                }
+            },
+            _ => {}
+        }
+    }
+    if matches != 1u64 { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    let matched = match selected {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    }
+    provider_repair_key_credential_value(matched)
+}

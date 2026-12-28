@@ -1,0 +1,200 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/conversation_runtime.blood.
+
+priv fn crrt_out(kind: str, input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { conversation_runtime_constants_abi(data, mut out) }
+    else if kind == "confirmedStopped" { conversation_runtime_confirmed_stopped_abi(data, mut out) }
+    else if kind == "inactivity" { conversation_runtime_inactivity_plan_abi(data, mut out) }
+    else if kind == "statePlan" { conversation_runtime_state_plan_abi(data, mut out) }
+    else if kind == "recordProof" { conversation_runtime_record_proof_abi(data, mut out) }
+    else if kind == "markVerified" { conversation_runtime_mark_verified_abi(data, mut out) }
+    else if kind == "stopDecision" { conversation_runtime_stop_decision_abi(data, mut out) }
+    else if kind == "stopSuccess" { conversation_runtime_stop_success_plan_abi(data, mut out) }
+    else if kind == "stopFailure" { conversation_runtime_stop_failure_plan_abi(data, mut out) }
+    else if kind == "startPlan" { conversation_runtime_start_plan_abi(data, mut out) }
+    else if kind == "startSuccess" { conversation_runtime_start_success_plan_abi(data, mut out) }
+    else if kind == "startFailure" { conversation_runtime_start_failure_plan_abi(data, mut out) }
+    else if kind == "portMode" { conversation_runtime_port_mode_abi(data, mut out) }
+    else if kind == "portPlan" { conversation_runtime_port_plan_abi(data, mut out) }
+    else if kind == "networkPlan" { conversation_runtime_network_plan_abi(data, mut out) }
+    else if kind == "authHeader" { conversation_runtime_authorization_header_abi(data, mut out) }
+    else if kind == "warmToken" { conversation_runtime_warm_token_gate_abi(data, mut out) }
+    else if kind == "warmContainer" { conversation_runtime_warm_container_gate_abi(data, mut out) }
+    else if kind == "rawEntry" { conversation_runtime_raw_port_entry_abi(data, mut out) }
+    else if kind == "readyPlan" { conversation_runtime_ready_plan_abi(data, mut out) }
+    else if kind == "snapshotFallback" { conversation_runtime_snapshot_fallback_plan_abi(data, mut out) }
+    else if kind == "notReadyError" { conversation_runtime_not_ready_error_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "conversation runtime constants expose ports, inactivity, health and spans" {
+    assert crrt_out("constants", "{}") ==
+        r#"{"opencodePort":4000,"controlPort":4001,"inactivityTimeoutMs":600000,"healthUrl":"http://container/health","healthTimeoutMs":2000,"healthDelayMs":200,"snapshotReadyAttempts":90,"imageReadyAttempts":300,"startSpan":"container.start","stopSpan":"container.stop"}"#
+}
+
+test "confirmed stopped precedence prefers absent container false and stopped binding true" {
+    assert crrt_out("confirmedStopped", r#"{"containerPresent":false,"runningFalse":true,"stopConfirmed":true}"#) == "false"
+    assert crrt_out("confirmedStopped", r#"{"containerPresent":false,"runningFalse":false,"stopConfirmed":true}"#) == "false"
+    assert crrt_out("confirmedStopped", r#"{"containerPresent":true,"runningFalse":false,"stopConfirmed":true}"#) == "true"
+    assert crrt_out("confirmedStopped", r#"{"containerPresent":true,"runningFalse":true,"stopConfirmed":false}"#) == "true"
+    assert crrt_out("confirmedStopped", r#"{"containerPresent":true,"runningFalse":true,"stopConfirmed":true}"#) == "true"
+    assert crrt_out("confirmedStopped", r#"{"containerPresent":true}"#) == "false"
+}
+
+test "inactivity plan applies once with the ten-minute timeout" {
+    assert crrt_out("inactivity", r#"{"inactivitySet":false}"#) == r#"{"apply":true,"timeoutMs":600000.0}"#
+    assert crrt_out("inactivity", r#"{"inactivitySet":true}"#) == r#"{"apply":false,"timeoutMs":600000.0}"#
+    assert crrt_out("inactivity", "{}") == r#"{"apply":true,"timeoutMs":600000.0}"#
+}
+
+test "state transition plans pause, invalidate and reset the exact fields" {
+    assert crrt_out("statePlan", r#"{"action":"pause"}"#) ==
+        r#"{"ready":false,"clearApiPort":true,"clearGeneration":false,"clearEventPersistence":false,"clearEventPersistenceGeneration":false,"clearInactivity":false}"#
+    assert crrt_out("statePlan", r#"{"action":"invalidate"}"#) ==
+        r#"{"ready":false,"clearApiPort":true,"clearGeneration":true,"clearEventPersistence":true,"clearEventPersistenceGeneration":true,"clearInactivity":false}"#
+    assert crrt_out("statePlan", r#"{"action":"reset"}"#) ==
+        r#"{"ready":false,"clearApiPort":true,"clearGeneration":true,"clearEventPersistence":true,"clearEventPersistenceGeneration":true,"clearInactivity":true}"#
+    for input in [r#"{"action":""}"#, r#"{"action":"unknown"}"#, r#"{"action":null}"#, "{}"] {
+        assert crrt_out("statePlan", input) == "REFUSED:-2"
+    }
+}
+
+test "proof and verified state keep event persistence generation tied to generation" {
+    assert crrt_out("recordProof", r#"{"generation":"gen-1","eventPersistence":true}"#) ==
+        r#"{"generation":"gen-1","eventPersistence":true,"eventPersistenceGeneration":"gen-1"}"#
+    assert crrt_out("recordProof", r#"{"generation":"","eventPersistence":false}"#) ==
+        r#"{"generation":"","eventPersistence":false,"eventPersistenceGeneration":""}"#
+    assert crrt_out("markVerified", r#"{"generation":"gen-2","eventPersistence":false}"#) ==
+        r#"{"stopConfirmed":false,"generation":"gen-2","eventPersistence":false,"eventPersistenceGeneration":"gen-2","ready":true}"#
+}
+
+test "stop decision distinguishes absent, stopped and running containers" {
+    assert crrt_out("stopDecision", r#"{"containerPresent":false,"runningIsFalse":false}"#) ==
+        r#"{"action":"reset","callBeforeStop":false,"destroy":false,"resetAfterStop":true,"confirmStopped":false}"#
+    assert crrt_out("stopDecision", r#"{"containerPresent":false,"runningIsFalse":true}"#) ==
+        r#"{"action":"reset","callBeforeStop":false,"destroy":false,"resetAfterStop":true,"confirmStopped":false}"#
+    assert crrt_out("stopDecision", r#"{"containerPresent":true,"runningIsFalse":true}"#) ==
+        r#"{"action":"stop","callBeforeStop":true,"destroy":false,"resetAfterStop":true,"confirmStopped":true}"#
+    assert crrt_out("stopDecision", r#"{"containerPresent":true,"runningIsFalse":false}"#) ==
+        r#"{"action":"destroy","callBeforeStop":true,"destroy":true,"resetAfterStop":true,"confirmStopped":true}"#
+}
+
+test "stop success and failure plans keep exact lifecycle fields" {
+    assert crrt_out("stopSuccess", "{}") ==
+        r#"{"confirmStopped":true,"resetAfterStop":true,"observation":"container.stopped","spanAttribute":"container.stop.result","spanValue":"stopped","event":"container.stopped","result":"stopped","reasonCodePresent":false,"reasonCode":""}"#
+    assert crrt_out("stopFailure", "{}") ==
+        r#"{"confirmStopped":false,"resetAfterStop":false,"observation":"container.stop.failed","spanAttribute":"container.stop.result","spanValue":"failed","event":"container.stop.failed","result":"failed","reasonCodePresent":true,"reasonCode":"destroy_failed"}"#
+}
+
+test "start plans select snapshot attempts, stale fallback and image fallback" {
+    assert crrt_out("startPlan", r#"{"hasSnapshot":false}"#) ==
+        r#"{"span":"container.start","trySnapshot":false,"snapshotOptions":{"clearImage":true,"snapshotField":"containerSnapshot"},"snapshotStale":{"observation":"snapshotStale","spanAttribute":"container.snapshot_stale","spanValue":true,"clearSnapshot":true,"reloadOptions":true}}"#
+    assert crrt_out("startPlan", r#"{"hasSnapshot":true}"#) ==
+        r#"{"span":"container.start","trySnapshot":true,"snapshotOptions":{"clearImage":true,"snapshotField":"containerSnapshot"},"snapshotStale":{"observation":"snapshotStale","spanAttribute":"container.snapshot_stale","spanValue":true,"clearSnapshot":true,"reloadOptions":true}}"#
+    assert crrt_out("startSuccess", r#"{"mode":"snapshot"}"#) ==
+        r#"{"startMode":"snapshot","stopConfirmed":false,"applyInactivity":true,"spanAttributes":[{"key":"container.start_mode","value":"snapshot"},{"key":"container.start.result","value":"started"}],"logEvents":["snapshot.restored"],"preObservations":["snapshot.restored"],"startedObservation":"container.started","lifecycle":{"event":"container.started","result":"succeeded","reasonCodePresent":true,"reasonCode":"snapshot"},"returnValue":true}"#
+    assert crrt_out("startSuccess", r#"{"mode":"image"}"#) ==
+        r#"{"startMode":"image","stopConfirmed":false,"applyInactivity":true,"spanAttributes":[{"key":"container.start_mode","value":"image"},{"key":"container.start.result","value":"started"}],"logEvents":[],"preObservations":[],"startedObservation":"container.started","lifecycle":{"event":"container.started","result":"succeeded","reasonCodePresent":true,"reasonCode":"image"},"returnValue":false}"#
+    assert crrt_out("startFailure", "{}") ==
+        r#"{"observation":"container.start.failed","lifecycle":{"event":"container.start.failed","result":"failed","reasonCodePresent":true,"reasonCode":"start_failed"}}"#
+    for input in [r#"{"mode":""}"#, r#"{"mode":"other"}"#, "{}", r#"{"mode":null}"#] {
+        assert crrt_out("startSuccess", input) == "REFUSED:-2"
+    }
+}
+
+test "port mode and plan choose transport, control proxy and authorization" {
+    assert crrt_out("portMode", r#"{"number":4000}"#) == r#"{"requiresTransportCheck":true}"#
+    assert crrt_out("portMode", r#"{"number":4001}"#) == r#"{"requiresTransportCheck":false}"#
+    assert crrt_out("portMode", r#"{"number":0}"#) == r#"{"requiresTransportCheck":false}"#
+    assert crrt_out("portPlan", r#"{"number":4000,"hasTransport":true}"#) ==
+        r#"{"mode":"raw","port":4000.0,"authorize":false}"#
+    assert crrt_out("portPlan", r#"{"number":4000,"hasTransport":false}"#) ==
+        r#"{"mode":"opencode_control","port":4001.0,"authorize":true}"#
+    assert crrt_out("portPlan", r#"{"number":4001,"hasTransport":true}"#) ==
+        r#"{"mode":"raw","port":4001.0,"authorize":true}"#
+    assert crrt_out("portPlan", r#"{"number":4001,"hasTransport":false}"#) ==
+        r#"{"mode":"raw","port":4001.0,"authorize":true}"#
+    assert crrt_out("portPlan", r#"{"number":5000,"hasTransport":false}"#) ==
+        r#"{"mode":"raw","port":5000.0,"authorize":false}"#
+    assert crrt_out("portPlan", r#"{"number":4000.5,"hasTransport":true}"#) ==
+        r#"{"mode":"raw","port":4000.5,"authorize":false}"#
+}
+
+test "network plan prefers transport and preserves proxy fetch field order" {
+    assert crrt_out("networkPlan", r#"{"hasTransport":true,"containerURL":"https://x.test","port":4001}"#) ==
+        r#"{"kind":"transport","port":4001.0,"rewriteHost":false,"rewritePort":false,"fetchInitFields":[]}"#
+    assert crrt_out("networkPlan", r#"{"hasTransport":false,"containerURL":"https://x.test","port":4001}"#) ==
+        r#"{"kind":"container_url","port":4001.0,"rewriteHost":true,"rewritePort":true,"fetchInitFields":["method","headers","body","signal","redirect"]}"#
+    assert crrt_out("networkPlan", r#"{"hasTransport":false,"containerURL":"","port":4001}"#) ==
+        r#"{"kind":"none","port":4001.0,"rewriteHost":false,"rewritePort":false,"fetchInitFields":[]}"#
+    assert crrt_out("networkPlan", "{}") ==
+        r#"{"kind":"none","port":0.0,"rewriteHost":false,"rewritePort":false,"fetchInitFields":[]}"#
+}
+
+test "authorization, warm gates and raw entry keep exact errors and ports" {
+    assert crrt_out("authHeader", r#"{"token":""}"#) ==
+        r#"{"name":"authorization","value":"Bearer "}"#
+    assert crrt_out("authHeader", r#"{"token":"tok_123"}"#) ==
+        r#"{"name":"authorization","value":"Bearer tok_123"}"#
+    let special = "a\"b\n"
+    let special_input = "{\"token\":${std.json.encode<str>(special)}}"
+    assert crrt_out("authHeader", special_input) ==
+        "{\"name\":\"authorization\",\"value\":${std.json.encode<str>("Bearer ${special}")}}"
+
+    assert crrt_out("warmToken", r#"{"token":""}"#) ==
+        r#"{"ok":false,"error":"warm control authorization unavailable"}"#
+    assert crrt_out("warmToken", r#"{"token":" "}"#) == r#"{"ok":true,"error":""}"#
+    assert crrt_out("warmToken", "{}") ==
+        r#"{"ok":false,"error":"warm control authorization unavailable"}"#
+
+    assert crrt_out("warmContainer", r#"{"containerPresent":true,"containerRunning":true}"#) ==
+        r#"{"ok":true,"error":"","port":4001.0}"#
+    assert crrt_out("warmContainer", r#"{"containerPresent":true,"containerRunning":false}"#) ==
+        r#"{"ok":false,"error":"warm runtime unavailable","port":4001.0}"#
+    assert crrt_out("warmContainer", r#"{"containerPresent":false,"containerRunning":true}"#) ==
+        r#"{"ok":false,"error":"warm runtime unavailable","port":4001.0}"#
+
+    assert crrt_out("rawEntry", r#"{"containerPresent":false,"containerRunning":true}"#) ==
+        r#"{"ok":false,"error":"no container bound","startContainer":false}"#
+    assert crrt_out("rawEntry", r#"{"containerPresent":true,"containerRunning":true}"#) ==
+        r#"{"ok":true,"error":"","startContainer":false}"#
+    assert crrt_out("rawEntry", r#"{"containerPresent":true,"containerRunning":false}"#) ==
+        r#"{"ok":true,"error":"","startContainer":true}"#
+}
+
+test "ready plans, snapshot fallback and not-ready error pin retry limits" {
+    assert crrt_out("readyPlan", r#"{"usedSnapshot":false}"#) ==
+        r#"{"attempts":300.0,"snapshotFallback":false,"fallbackAttempts":300.0,"timeoutMs":2000.0,"delayMs":200.0,"url":"http://container/health"}"#
+    assert crrt_out("readyPlan", r#"{"usedSnapshot":true}"#) ==
+        r#"{"attempts":90.0,"snapshotFallback":true,"fallbackAttempts":300.0,"timeoutMs":2000.0,"delayMs":200.0,"url":"http://container/health"}"#
+    assert crrt_out("snapshotFallback", "{}") ==
+        r#"{"observation":"snapshotStale","clearSnapshot":true,"stop":true,"stopUnconfirmedError":"snapshot container stop was not confirmed","startupStart":true}"#
+    assert crrt_out("notReadyError", r#"{"number":4000}"#) ==
+        r#""container port 4000 did not become ready""#
+    assert crrt_out("notReadyError", r#"{"number":4001.5}"#) ==
+        r#""container port 4001.5 did not become ready""#
+}
+
+test "conversation runtime ABI refuses malformed JSON, invalid UTF-8 and small buffers" {
+    let out: [u8; 64] = [0; 64]
+    for text in ["{", "", "[1,", "\"unterminated"] {
+        for kind in ["constants", "confirmedStopped", "inactivity", "statePlan", "recordProof",
+            "markVerified", "stopDecision", "stopSuccess", "stopFailure", "startPlan",
+            "startSuccess", "startFailure", "portMode", "portPlan", "networkPlan", "authHeader",
+            "warmToken", "warmContainer", "rawEntry", "readyPlan", "snapshotFallback", "notReadyError"] {
+            assert crrt_out(kind, text) == "REFUSED:-2"
+        }
+    }
+    let bad_utf8: [u8; 2] = [0xff, 0xfe]
+    assert conversation_runtime_confirmed_stopped_abi(bad_utf8, mut out) == -2
+    assert conversation_runtime_port_mode_abi(bad_utf8, mut out) == -2
+    let tiny: [u8; 1] = [0; 1]
+    assert conversation_runtime_constants_abi(std.bytes.of_str("{}"), mut tiny) == -1
+    assert conversation_runtime_confirmed_stopped_abi(std.bytes.of_str(r#"{"containerPresent":true}"#), mut tiny) == -1
+    assert conversation_runtime_ready_plan_abi(std.bytes.of_str(r#"{"usedSnapshot":false}"#), mut tiny) == -1
+}

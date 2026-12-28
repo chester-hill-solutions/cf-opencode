@@ -1,0 +1,309 @@
+namespace aboiteau.backend
+
+pub fn checkpoints_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(checkpoints_constants_value(), mut out)
+}
+
+pub fn checkpoints_prefix_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpPrefixIn = try { std.json.decode_bytes<CpPrefixIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_prefix_value(parsed), mut out)
+}
+
+pub fn checkpoints_archive_keys_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpArchiveKeysIn = try { std.json.decode_bytes<CpArchiveKeysIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_archive_keys_value(parsed), mut out)
+}
+
+pub fn checkpoints_archive_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpArchivePlanIn = try { std.json.decode_bytes<CpArchivePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_archive_plan_value(parsed), mut out)
+}
+
+pub fn checkpoints_source_quiescent_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: CpStateIn = try { std.json.decode_bytes<CpStateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if checkpoints_source_quiescent_value(parsed) { 1 } else { 0 }
+}
+
+pub fn checkpoints_crypto_key_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpCryptoKeyGateIn = try { std.json.decode_bytes<CpCryptoKeyGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_crypto_key_gate_value(parsed), mut out)
+}
+
+pub fn checkpoints_latest_mode_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpStateIn = try { std.json.decode_bytes<CpStateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_latest_mode_value(parsed), mut out)
+}
+
+pub fn checkpoints_latest_missing_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpLatestMissingIn = try { std.json.decode_bytes<CpLatestMissingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_latest_missing_value(parsed), mut out)
+}
+
+pub fn checkpoints_latest_recorded_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpLatestRecordedIn = try { std.json.decode_bytes<CpLatestRecordedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_latest_recorded_value(parsed), mut out)
+}
+
+pub fn checkpoints_legacy_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpLegacySelectionIn = try { std.json.decode_bytes<CpLegacySelectionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_legacy_selection_value(parsed), mut out)
+}
+
+pub fn checkpoints_split_verify_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpSplitVerifyIn = try { std.json.decode_bytes<CpSplitVerifyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_split_verify_start_value(parsed), mut out)
+}
+
+pub fn checkpoints_split_object_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpSplitObjectIn = try { std.json.decode_bytes<CpSplitObjectIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_split_object_value(parsed), mut out)
+}
+
+pub fn checkpoints_split_chunk_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpSplitChunkIn = try { std.json.decode_bytes<CpSplitChunkIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_split_chunk_value(parsed), mut out)
+}
+
+pub fn checkpoints_split_end_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpSplitEndIn = try { std.json.decode_bytes<CpSplitEndIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_split_end_value(parsed), mut out)
+}
+
+pub fn checkpoints_prune_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpPrunePlanIn = try { std.json.decode_bytes<CpPrunePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_prune_plan_value(parsed), mut out)
+}
+
+pub fn checkpoints_upload_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpUploadGateIn = try { std.json.decode_bytes<CpUploadGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_upload_gate_value(parsed), mut out)
+}
+
+pub fn checkpoints_archive_metadata_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpArchiveMetadataIn = try { std.json.decode_bytes<CpArchiveMetadataIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_archive_metadata_value(parsed), mut out)
+}
+
+pub fn checkpoints_upload_head_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpUploadHeadIn = try { std.json.decode_bytes<CpUploadHeadIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_upload_head_value(parsed), mut out)
+}
+
+pub fn checkpoints_require_part_lookup_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpRequirePartLookupIn = try { std.json.decode_bytes<CpRequirePartLookupIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_require_part_lookup_value(parsed), mut out)
+}
+
+pub fn checkpoints_require_part_miss_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpRequirePartMissIn = try { std.json.decode_bytes<CpRequirePartMissIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_require_part_miss_value(parsed), mut out)
+}
+
+pub fn checkpoints_legacy_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpLegacyResponseIn = try { std.json.decode_bytes<CpLegacyResponseIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_legacy_response_value(parsed), mut out)
+}
+
+pub fn checkpoints_legacy_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpLegacyPatchIn = try { std.json.decode_bytes<CpLegacyPatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_legacy_patch_value(parsed), mut out)
+}
+
+pub fn checkpoints_state_part_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpStatePartIn = try { std.json.decode_bytes<CpStatePartIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_state_part_value(parsed), mut out)
+}
+
+pub fn checkpoints_workspace_part_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpWorkspacePartIn = try { std.json.decode_bytes<CpWorkspacePartIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_workspace_part_value(parsed), mut out)
+}
+
+pub fn checkpoints_archive_mode_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpArchiveModeIn = try { std.json.decode_bytes<CpArchiveModeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_archive_mode_value(parsed), mut out)
+}
+
+pub fn checkpoints_archive_skipped_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: CpArchiveSkippedIn = try { std.json.decode_bytes<CpArchiveSkippedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if checkpoints_archive_skipped_value(parsed) { 1 } else { 0 }
+}
+
+pub fn checkpoints_publish_split_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpPublishSplitIn = try { std.json.decode_bytes<CpPublishSplitIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_publish_split_value(parsed), mut out)
+}
+
+pub fn checkpoints_retry_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpRetryGateIn = try { std.json.decode_bytes<CpRetryGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_retry_gate_value(parsed), mut out)
+}
+
+pub fn checkpoints_retry_abandon_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpRetryAttemptsIn = try { std.json.decode_bytes<CpRetryAttemptsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_retry_abandon_value(parsed), mut out)
+}
+
+pub fn checkpoints_retry_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpRetryResultIn = try { std.json.decode_bytes<CpRetryResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_retry_result_value(parsed), mut out)
+}
+
+pub fn checkpoints_capture_success_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpCaptureSuccessIn = try { std.json.decode_bytes<CpCaptureSuccessIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_capture_success_plan_value(parsed), mut out)
+}
+
+pub fn checkpoints_capture_success_telemetry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpCaptureSuccessTelemetryIn = try { std.json.decode_bytes<CpCaptureSuccessTelemetryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_capture_success_telemetry_value(parsed), mut out)
+}
+
+pub fn checkpoints_capture_failure_intro_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(checkpoints_capture_failure_intro_value(), mut out)
+}
+
+pub fn checkpoints_capture_failure_telemetry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpCaptureFailureTelemetryIn = try { std.json.decode_bytes<CpCaptureFailureTelemetryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_capture_failure_telemetry_value(parsed), mut out)
+}
+
+pub fn checkpoints_retry_timing_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpRetryTimingIn = try { std.json.decode_bytes<CpRetryTimingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_retry_timing_value(parsed), mut out)
+}
+
+pub fn checkpoints_capture_failure_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: CpCaptureFailurePatchIn = try { std.json.decode_bytes<CpCaptureFailurePatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(checkpoints_capture_failure_patch_value(parsed), mut out)
+}
+
+pub fn checkpoints_decrypt_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: CpDecryptGateIn = try { std.json.decode_bytes<CpDecryptGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if checkpoints_decrypt_gate_value(parsed) { 1 } else { 0 }
+}
+
+@export("checkpoints_constants")
+pub fn wasm_checkpoints_constants(input: [u8], mut out: [u8]) -> i32 { checkpoints_constants_abi(input, mut out) }
+
+@export("checkpoints_prefix")
+pub fn wasm_checkpoints_prefix(input: [u8], mut out: [u8]) -> i32 { checkpoints_prefix_abi(input, mut out) }
+
+@export("checkpoints_archive_keys")
+pub fn wasm_checkpoints_archive_keys(input: [u8], mut out: [u8]) -> i32 { checkpoints_archive_keys_abi(input, mut out) }
+
+@export("checkpoints_archive_plan")
+pub fn wasm_checkpoints_archive_plan(input: [u8], mut out: [u8]) -> i32 { checkpoints_archive_plan_abi(input, mut out) }
+
+@export("checkpoints_source_quiescent")
+pub fn wasm_checkpoints_source_quiescent(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    checkpoints_source_quiescent_abi(input, mut out) == 1
+}
+
+@export("checkpoints_crypto_key_gate")
+pub fn wasm_checkpoints_crypto_key_gate(input: [u8], mut out: [u8]) -> i32 { checkpoints_crypto_key_gate_abi(input, mut out) }
+
+@export("checkpoints_latest_mode")
+pub fn wasm_checkpoints_latest_mode(input: [u8], mut out: [u8]) -> i32 { checkpoints_latest_mode_abi(input, mut out) }
+
+@export("checkpoints_latest_missing")
+pub fn wasm_checkpoints_latest_missing(input: [u8], mut out: [u8]) -> i32 { checkpoints_latest_missing_abi(input, mut out) }
+
+@export("checkpoints_latest_recorded")
+pub fn wasm_checkpoints_latest_recorded(input: [u8], mut out: [u8]) -> i32 { checkpoints_latest_recorded_abi(input, mut out) }
+
+@export("checkpoints_legacy_selection")
+pub fn wasm_checkpoints_legacy_selection(input: [u8], mut out: [u8]) -> i32 { checkpoints_legacy_selection_abi(input, mut out) }
+
+@export("checkpoints_split_verify_start")
+pub fn wasm_checkpoints_split_verify_start(input: [u8], mut out: [u8]) -> i32 { checkpoints_split_verify_start_abi(input, mut out) }
+
+@export("checkpoints_split_object")
+pub fn wasm_checkpoints_split_object(input: [u8], mut out: [u8]) -> i32 { checkpoints_split_object_abi(input, mut out) }
+
+@export("checkpoints_split_chunk")
+pub fn wasm_checkpoints_split_chunk(input: [u8], mut out: [u8]) -> i32 { checkpoints_split_chunk_abi(input, mut out) }
+
+@export("checkpoints_split_end")
+pub fn wasm_checkpoints_split_end(input: [u8], mut out: [u8]) -> i32 { checkpoints_split_end_abi(input, mut out) }
+
+@export("checkpoints_prune_plan")
+pub fn wasm_checkpoints_prune_plan(input: [u8], mut out: [u8]) -> i32 { checkpoints_prune_plan_abi(input, mut out) }
+
+@export("checkpoints_upload_gate")
+pub fn wasm_checkpoints_upload_gate(input: [u8], mut out: [u8]) -> i32 { checkpoints_upload_gate_abi(input, mut out) }
+
+@export("checkpoints_archive_metadata")
+pub fn wasm_checkpoints_archive_metadata(input: [u8], mut out: [u8]) -> i32 { checkpoints_archive_metadata_abi(input, mut out) }
+
+@export("checkpoints_upload_head")
+pub fn wasm_checkpoints_upload_head(input: [u8], mut out: [u8]) -> i32 { checkpoints_upload_head_abi(input, mut out) }
+
+@export("checkpoints_require_part_lookup")
+pub fn wasm_checkpoints_require_part_lookup(input: [u8], mut out: [u8]) -> i32 { checkpoints_require_part_lookup_abi(input, mut out) }
+
+@export("checkpoints_require_part_miss")
+pub fn wasm_checkpoints_require_part_miss(input: [u8], mut out: [u8]) -> i32 { checkpoints_require_part_miss_abi(input, mut out) }
+
+@export("checkpoints_legacy_response")
+pub fn wasm_checkpoints_legacy_response(input: [u8], mut out: [u8]) -> i32 { checkpoints_legacy_response_abi(input, mut out) }
+
+@export("checkpoints_legacy_patch")
+pub fn wasm_checkpoints_legacy_patch(input: [u8], mut out: [u8]) -> i32 { checkpoints_legacy_patch_abi(input, mut out) }
+
+@export("checkpoints_state_part")
+pub fn wasm_checkpoints_state_part(input: [u8], mut out: [u8]) -> i32 { checkpoints_state_part_abi(input, mut out) }
+
+@export("checkpoints_workspace_part")
+pub fn wasm_checkpoints_workspace_part(input: [u8], mut out: [u8]) -> i32 { checkpoints_workspace_part_abi(input, mut out) }
+
+@export("checkpoints_archive_mode")
+pub fn wasm_checkpoints_archive_mode(input: [u8], mut out: [u8]) -> i32 { checkpoints_archive_mode_abi(input, mut out) }
+
+@export("checkpoints_archive_skipped")
+pub fn wasm_checkpoints_archive_skipped(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    checkpoints_archive_skipped_abi(input, mut out) == 1
+}
+
+@export("checkpoints_publish_split")
+pub fn wasm_checkpoints_publish_split(input: [u8], mut out: [u8]) -> i32 { checkpoints_publish_split_abi(input, mut out) }
+
+@export("checkpoints_retry_gate")
+pub fn wasm_checkpoints_retry_gate(input: [u8], mut out: [u8]) -> i32 { checkpoints_retry_gate_abi(input, mut out) }
+
+@export("checkpoints_retry_abandon")
+pub fn wasm_checkpoints_retry_abandon(input: [u8], mut out: [u8]) -> i32 { checkpoints_retry_abandon_abi(input, mut out) }
+
+@export("checkpoints_retry_result")
+pub fn wasm_checkpoints_retry_result(input: [u8], mut out: [u8]) -> i32 { checkpoints_retry_result_abi(input, mut out) }
+
+@export("checkpoints_capture_success_plan")
+pub fn wasm_checkpoints_capture_success_plan(input: [u8], mut out: [u8]) -> i32 { checkpoints_capture_success_plan_abi(input, mut out) }
+
+@export("checkpoints_capture_success_telemetry")
+pub fn wasm_checkpoints_capture_success_telemetry(input: [u8], mut out: [u8]) -> i32 { checkpoints_capture_success_telemetry_abi(input, mut out) }
+
+@export("checkpoints_capture_failure_intro")
+pub fn wasm_checkpoints_capture_failure_intro(input: [u8], mut out: [u8]) -> i32 { checkpoints_capture_failure_intro_abi(input, mut out) }
+
+@export("checkpoints_capture_failure_telemetry")
+pub fn wasm_checkpoints_capture_failure_telemetry(input: [u8], mut out: [u8]) -> i32 { checkpoints_capture_failure_telemetry_abi(input, mut out) }
+
+@export("checkpoints_retry_timing")
+pub fn wasm_checkpoints_retry_timing(input: [u8], mut out: [u8]) -> i32 { checkpoints_retry_timing_abi(input, mut out) }
+
+@export("checkpoints_capture_failure_patch")
+pub fn wasm_checkpoints_capture_failure_patch(input: [u8], mut out: [u8]) -> i32 { checkpoints_capture_failure_patch_abi(input, mut out) }
+
+@export("checkpoints_decrypt_gate")
+pub fn wasm_checkpoints_decrypt_gate(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    checkpoints_decrypt_gate_abi(input, mut out) == 1
+}

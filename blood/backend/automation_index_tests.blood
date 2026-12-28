@@ -1,0 +1,33 @@
+namespace aboiteau.backend
+
+priv fn index_result(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = automation_index_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "invalid"
+}
+
+test "automation index checks ownership and archives only namespaced keys" {
+    assert index_result(r#"{"op":"source","key":"tenant:t:agent:a:x"}"#) == "true"
+    assert index_result(r#"{"op":"source","key":"tenant:t:agent:a:"}"#) == "false"
+    assert index_result(r#"{"op":"source","key":"tenant:t:agent:ab:x","agent":{"tenantID":"t","agentID":"a"}}"#) == "false"
+    assert index_result(r#"{"op":"source","key":"bad key","agent":{}}"#) == "false"
+    assert index_result(r#"{"op":"source","key":"valid","agent":{}}"#) == "refused"
+    assert index_result(r#"{"op":"preserve","current":["legacy","tenant:t:agent:a:x","bad key"]}"#) == r#"["automation-legacy-source:tenant:t:agent:a:x"]"#
+}
+
+test "automation index pages in JS key order with provisional overlap" {
+    assert index_result(r#"{"op":"page","current":["\ue000","🍁"]}"#) == r#"{"sources":["🍁",""],"provisional":[],"nextCursor":null}"#
+    assert index_result(r#"{"op":"page","current":["b","a"],"candidates":["b","c"]}"#) == r#"{"sources":["a","b","c"],"provisional":[],"nextCursor":null}"#
+    assert index_result(r#"{"op":"page","started":true,"current":["e","b","f","g","h","i","j","k","l"],"candidates":["b","d","c","a","m"]}"#) ==
+        r#"{"sources":["a","b","c","d","e","f","g","h","i","j","k","l"],"provisional":["b","d","c","a"],"nextCursor":"l"}"#
+}
+
+test "automation index route and legacy scan gates" {
+    assert index_result(r#"{"op":"route","method":"GET","prefix":""}"#) == r#""invalid""#
+    assert index_result(r#"{"op":"route","method":"GET","prefix":"t"}"#) == r#""read""#
+    assert index_result(r#"{"op":"route","method":"DELETE"}"#) == r#""delete""#
+    assert index_result(r#"{"op":"route","method":"POST"}"#) == r#""pin""#
+    assert index_result(r#"{"op":"scan","started":true}"#) == r#"{"namespace":"automation-legacy-source:","archive":false}"#
+    assert index_result(r#"{"op":"scan"}"#) == r#"{"namespace":"conversation:","archive":true}"#
+}

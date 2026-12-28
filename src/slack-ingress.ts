@@ -1,3 +1,4 @@
+import { slackIngressBackend as backend } from "./blood/api-slack-ingress"
 import { slackAccess } from "./slack-access"
 import { parseInteractionBody, verifySlackSignature, type SlackEventEnvelope } from "./adapters/slack"
 import type { SlackEventRequest } from "./conversation"
@@ -8,15 +9,16 @@ import { handleSlackCanaryRoute } from "./slack-canary"
 import { handleSlackInteraction } from "./slack-interactivity"
 import { acknowledgeSlackReceipt } from "./slack-receipt"
 import { conversationKey, resolveChannelAgent } from "./tenancy"
-import { conversationStub, KEY_PATTERN, settingsDo } from "./worker-routes"
 import { SLACK_APPROVAL_HEADERS } from "./conversation/approval-context"
+import { conversationStub, settingsDo } from "./worker-routes"
 import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 import { handleWorkspaceAccessAction, isWorkspaceAccessAction } from "./workspace-access-ingress"
 
 type Event = NonNullable<SlackEventEnvelope["event"]>
 
-const notFound = () => new Response("not found", { status: 404 })
-const ok = () => new Response("ok")
+const plan = backend.slackIngressPlan
+const respond = ({ status, body }: { status: number; body: string }) => new Response(body, { status })
+const ok = () => respond(plan("ok"))
 
 /**
  * Slack ingress: signature, canary routing, actor admission, then dispatch to the
@@ -32,17 +34,30 @@ export async function handleSlackIngress(
   ctx: ExecutionContext,
   url: URL,
 ): Promise<Response> {
-  if (request.method !== "POST") return notFound()
-  if (!env.SLACK_SIGNING_SECRET) return new Response("slack adapter not configured", { status: 503 })
+  const method = plan("method", { method: request.method })
+  if (method.action === "respond") return respond(method)
+  const gate = plan("gate", { configured: Boolean(env.SLACK_SIGNING_SECRET) })
+  if (gate.action === "respond") return respond(gate)
   const body = await request.text()
-  if (!await signedBySlack(request, env.SLACK_SIGNING_SECRET, body)) {
-    return new Response("invalid signature", { status: 401 })
+  const valid = await signedBySlack(request, env.SLACK_SIGNING_SECRET ?? "", body)
+  const signature = plan("signature", { valid })
+  if (signature.action === "respond") return respond(signature)
+  return dispatchSigned(body, env, ctx, url)
+}
+
+async function dispatchSigned(body: string, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  const route = plan("route", { path: url.pathname, canary: Boolean(env.SLACK_CANARY_CHANNEL) })
+  if (route.action === "respond") return respond(route)
+  if (route.action === "claim") return routeCanary(env, body, url.searchParams.get("kind"), env.SLACK_CANARY_NEW_THREADS)
+  if (route.lookup) {
+    const decision = await routeCanary(env, body, route.action, route.lookup.newThreads)
+    const routeName = decision.ok ? (await decision.json<{ route: string }>()).route : undefined
+    const next = plan("canary", { ok: decision.ok, route: routeName })
+    if (next.action === "forward") return decision
+    if (next.action === "respond") return respond(next)
   }
-  const canary = await routeCanary(env, url, body)
-  if (canary) return canary
-  if (url.pathname === "/slack/events") return handleEventCallback(body, env, ctx, url)
-  if (url.pathname === "/slack/interactivity") return handleInteraction(body, env, ctx)
-  return notFound()
+  if (route.action === "events") return handleEventCallback(body, env, ctx, url)
+  return handleInteraction(body, env, ctx)
 }
 
 function signedBySlack(request: Request, secret: string, body: string): Promise<boolean> {
@@ -56,20 +71,14 @@ function signedBySlack(request: Request, secret: string, body: string): Promise<
 
 /** A canary-claimed thread answers before the ordinary dispatch: the delegation
  * cannot act outside a thread it previously claimed. */
-async function routeCanary(env: Env, url: URL, body: string): Promise<Response | undefined> {
-  const canaryRoute = (kind: string | null, claim: boolean) => handleSlackCanaryRoute(body, kind, {
+function routeCanary(env: Env, body: string, kind: string | null, newThreads?: string) {
+  return handleSlackCanaryRoute(body, kind, {
     channel: env.SLACK_CANARY_CHANNEL,
-    newThreads: claim ? env.SLACK_CANARY_NEW_THREADS : "false",
+    newThreads,
     startTS: env.SLACK_CANARY_START_TS,
     botUserID: env.SLACK_BOT_USER_ID,
     ownership: (action, channel, threadTs) => canaryOwnership(env, action, channel, threadTs),
   })
-  if (url.pathname === "/slack/canary-route") return canaryRoute(url.searchParams.get("kind"), true)
-  if (!env.SLACK_CANARY_CHANNEL) return undefined
-  if (!["/slack/events", "/slack/interactivity"].includes(url.pathname)) return undefined
-  const decision = await canaryRoute(url.pathname === "/slack/events" ? "events" : "interactivity", false)
-  if (!decision.ok) return decision
-  return (await decision.json() as { route: string }).route === "canary" ? undefined : ok()
 }
 
 /** The Settings Durable Object owns canary membership; its answer is authoritative. */
@@ -80,13 +89,9 @@ async function canaryOwnership(
   threadTs: string,
 ): Promise<boolean> {
   const response = await settingsDo(env, "/slack/canary-thread", { action, channel, threadTs })
-  if (!response.ok) throw new Error("Canary ownership unavailable")
-  const result: unknown = await response.json()
-  if (!result || typeof result !== "object" || Array.isArray(result) ||
-    Object.keys(result).length !== 1 || typeof (result as { owned?: unknown }).owned !== "boolean") {
-    throw new Error("Invalid canary ownership acknowledgement")
-  }
-  return (result as { owned: boolean }).owned
+  const next = plan("ownership", { ok: response.ok, value: response.ok ? await response.json() : undefined })
+  if ("error" in next) throw new Error(next.error)
+  return next.owned
 }
 
 function parseEnvelope(body: string): SlackEventEnvelope | undefined {
@@ -97,41 +102,22 @@ function parseEnvelope(body: string): SlackEventEnvelope | undefined {
   }
 }
 
-/** Self, bot and edit/delete events never start work; the actor rule decides the rest. */
-function admitted(env: Env, payload: SlackEventEnvelope, event: Event): boolean {
-  const isFileShare = event.subtype === "file_share" && Boolean(event.files?.length)
-  if (event.bot_id || (event.subtype && !isFileShare)) return false
-  if (env.SLACK_BOT_USER_ID && event.user === env.SLACK_BOT_USER_ID) return false
-  return admitSlackActor(env, event, payload.team_id)
-}
-
-/**
- * A DM, a mention, the configured code channel, or a thread message that is not
- * already a mention of the bot. `CODE_CHAT_CHANNEL` is the one channel where a
- * plain message is work, because automations and operators talk there directly.
- */
-export function wantsReply(event: Event, env: Env): boolean {
-  if (event.channel_type === "im" || event.type === "app_mention") return true
-  if (event.type !== "message") return false
-  if (env.CODE_CHAT_CHANNEL && event.channel === env.CODE_CHAT_CHANNEL) return true
-  if (!event.thread_ts) return false
-  return !(env.SLACK_BOT_USER_ID && event.text?.includes(`<@${env.SLACK_BOT_USER_ID}>`))
-}
-
-interface ThreadTarget {
-  replyTs?: string
-  legacyKey: string
-}
-
-/** Only a DM, a mention, or a thread the bot is already engaged in becomes work. */
-function threadTarget(event: Event, env: Env): ThreadTarget | undefined {
-  if (!event.channel || !wantsReply(event, env)) return undefined
-  const isDm = event.channel_type === "im"
-  const replyTs = isDm ? undefined : event.thread_ts ?? event.ts
+function replyFacts(event: Event, env: Env) {
   return {
-    ...(replyTs ? { replyTs } : {}),
-    legacyKey: isDm ? `${event.channel}:dm` : `${event.channel}:${event.thread_ts ?? event.ts}`,
+    type: event.type, channel: event.channel, channelType: event.channel_type, thread: event.thread_ts,
+    text: event.text, bot: env.SLACK_BOT_USER_ID, codeChannel: env.CODE_CHAT_CHANNEL,
   }
+}
+
+// Preserve the runtime's native TypeError for a malformed signed event.
+function invalidText(event: Event, env: Env) {
+  event.text?.includes(`<@${env.SLACK_BOT_USER_ID}>`)
+}
+
+export function wantsReply(event: Event, env: Env): boolean {
+  const action = plan("reply", replyFacts(event, env))
+  if (action === "invalidText") invalidText(event, env)
+  return action === "reply"
 }
 
 /**
@@ -141,39 +127,40 @@ function threadTarget(event: Event, env: Env): ThreadTarget | undefined {
  */
 async function resolveConversationKey(env: Env, teamId: string | undefined, channel: string, legacyKey: string): Promise<string> {
   const resolution = await resolveChannelAgent(env, teamId, channel)
-  switch (resolution.state) {
-    case "resolved":
-      return conversationKey(resolution.agent, legacyKey)
-    case "unbound":
-      logEvent("tenancy.unbound", { channel })
-      throw new Error("Slack channel is not bound to an agent")
-    case "invalid":
-      logEvent("tenancy.invalid", { channel })
-      throw new Error("Slack channel binding is invalid")
-    case "unavailable":
-      logEvent("tenancy.unavailable", { channel })
-      throw resolution.cause instanceof Error ? resolution.cause : new Error("Tenancy database unavailable")
+  const next = plan("tenancy", { state: resolution.state, mode: "strict" })
+  if (next.action === "namespace" && resolution.state === "resolved") return conversationKey(resolution.agent, legacyKey)
+  if (next.action === "fail") {
+    logEvent(next.log, { channel })
+    if (resolution.state === "unavailable" && resolution.cause instanceof Error) throw resolution.cause
+    throw new Error(next.error)
   }
+  throw new Error("Unexpected tenancy resolution")
 }
 
 async function handleEventCallback(body: string, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
   const payload = parseEnvelope(body)
-  if (!payload) return new Response("invalid json", { status: 400 })
-  if (payload.type === "url_verification") return Response.json({ challenge: payload.challenge })
-  const event = payload.event
-  if (!event?.channel || !event.ts) return ok()
-  if (!admitted(env, payload, event)) return ok()
-  const target = threadTarget(event, env)
-  if (!target) return ok()
+  const event = payload?.event ?? {}
+  const next = plan("envelope", {
+    present: Boolean(payload), type: payload?.type, channel: event.channel, ts: event.ts,
+    botID: event.bot_id, user: event.user, bot: env.SLACK_BOT_USER_ID,
+    subtype: event.subtype, filesLength: event.files?.length,
+  })
+  if (next.action === "respond") return respond(next)
+  if (next.action === "challenge") return Response.json({ challenge: payload?.challenge })
+  return dispatchEvent(env, ctx, url, { event, teamID: payload?.team_id, eventID: payload?.event_id })
+}
+
+async function dispatchEvent(env: Env, ctx: ExecutionContext, url: URL, { event, teamID, eventID }: SlackEventRequest) {
+  if (!admitSlackActor(env, event, teamID)) return ok()
+  const target = plan("target", { ...replyFacts(event, env), ts: event.ts, eventID })
+  if (target.action === "invalidText") invalidText(event, env)
+  if (target.action !== "reply") return ok()
 
   const dispatch: SlackEventRequest = {
-    appUrl: url.origin,
-    eventID: payload.event_id ?? `slack:${event.channel}:${event.ts}`,
-    replyTs: target.replyTs,
-    event,
+    appUrl: url.origin, eventID: target.eventID, replyTs: target.replyTs, event,
   }
   const accepted = await persistSlackEvent(env, {
-    legacyKey: target.legacyKey, teamID: payload.team_id, channel: event.channel,
+    legacyKey: target.legacyKey, teamID, channel: event.channel ?? "",
   }, dispatch)
   if (accepted instanceof Response) return accepted
   ctx.waitUntil(acknowledgeSlackReceipt(env, accepted, event))
@@ -190,21 +177,20 @@ async function persistSlackEvent(
   try {
     const key = await resolveConversationKey(env, teamID, channel, legacyKey)
     const result = await slackAccess(env, { ...dispatch.event, team: teamID }, key, "intake")
-    if (result !== "allowed") return result === "denied" ? ok() : intakeUnavailable()
+    const access = plan("access", { result })
+    if (access.action === "respond") return respond(access)
     const response = await slackIntakeStub(env, key).fetch(`https://settings${SLACK_INTAKE_PATH}`, {
-      method: "POST", body: JSON.stringify({ key, teamID, dispatch }), signal: AbortSignal.timeout(2_500),
+      method: "POST", body: JSON.stringify({ key, teamID, dispatch }), signal: AbortSignal.timeout(access.timeout),
     })
-    if (response.status !== 202) return response.ok ? intakeUnavailable() : response
-    const accepted = await response.json() as { key?: unknown } | null
-    if (typeof accepted?.key === "string" && KEY_PATTERN.test(accepted.key)) return accepted.key
+    const intake = plan("intake", { status: response.status, ok: response.ok })
+    if (intake.action === "forward") return response
+    if (intake.action === "respond") return respond(intake)
+    const accepted = await response.json<{ key?: unknown } | null>()
+    const receipt = plan("accepted", { key: accepted?.key })
+    return receipt.action === "accept" ? receipt.key : respond(receipt)
   } catch {
-    return intakeUnavailable()
+    return respond(plan("retry"))
   }
-  return intakeUnavailable()
-}
-
-function intakeUnavailable() {
-  return new Response("Slack intake is unavailable", { status: 503 })
 }
 
 /** Slack needs an acknowledgement in three seconds: authorization, application and
@@ -218,8 +204,7 @@ function handleInteraction(body: string, env: Env, ctx: ExecutionContext): Respo
   ctx.waitUntil(handleSlackInteraction(payload, {
     env,
     dispatch: (key, path, value) => conversationStub(env, key).fetch(`https://conversation${path}`, {
-      method: "POST", body: JSON.stringify(value),
-      headers: SLACK_APPROVAL_HEADERS,
+      method: "POST", body: JSON.stringify(value), headers: SLACK_APPROVAL_HEADERS,
     }),
   }))
   return ok()

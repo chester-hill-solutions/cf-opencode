@@ -1,0 +1,29 @@
+namespace aboiteau.backend
+
+test "auth configuration gates on the original UTF-16 length boundary" {
+    assert !auth_config_length(31.0)
+    assert auth_config_length(32.0)
+    assert auth_config_length(33.0)
+}
+
+test "auth config plans keep lazy read order and deny other methods" {
+    let small: [u8; 8] = [0; 8]
+    assert auth_config_plans(mut small) == -1
+    let out: [u8; 1024] = [0; 1024]
+    let n = auth_config_plans(mut out)
+    assert n > 0
+    let text = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    assert text.contains(r#""signup":["enabled","sender","from"]"#)
+    assert text.contains(r#""configured":["database","origin","secret","length","trusted"]"#)
+    assert text.contains(r#""status":405,"headers":{"allow":"GET"}"#)
+}
+
+test "insecure development opt-in only applies to HTTP loopback names" {
+    for host in ["localhost", "127.0.0.1", "[::1]", "::1"] {
+        assert auth_local_origin(true, std.bytes.of_str(host))
+        assert !auth_local_origin(false, std.bytes.of_str(host))
+    }
+    for host in ["localhost.", "localhost.example", "127.0.0.2", "0.0.0.0", ""] {
+        assert !auth_local_origin(true, std.bytes.of_str(host))
+    }
+}

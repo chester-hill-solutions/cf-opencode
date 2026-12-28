@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../src/automation-schedule"
+import { occurrenceCursor, parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../src/automation-schedule"
 
 function rule(overrides: Partial<DailyScheduleRule> = {}): DailyScheduleRule {
   return {
@@ -183,4 +183,106 @@ describe("five-field cron planner", () => {
     expect(catchUp.due).toMatchObject({ dueAt: instant("2026-01-15T14:45:00Z"), disposition: "catch-up" })
     expect(planDailySchedule(schedule, { now: later, processedThrough: "2026-01-15T09:45" }).due).toBeNull()
   })
+})
+
+test("validates timezone, cron, evaluation and cursor in order before pausing", () => {
+  const paused = rule({ schemaVersion: 2, scheduleEnabled: false })
+  const invalid = { now: -1, processedThrough: "2026-02-29" }
+  expect(() => planDailySchedule({ ...paused, cron: "!", timeZone: "Mars/Test" }, invalid))
+    .toThrow("Invalid daily schedule time zone")
+  expect(() => planDailySchedule({ ...paused, cron: "!" }, invalid)).toThrow("Invalid five-field cron expression")
+  expect(() => planDailySchedule(paused, invalid)).toThrow("Invalid schedule evaluation time")
+  expect(() => planDailySchedule(paused, { ...invalid, now: 0 })).toThrow("Invalid processed schedule date")
+})
+
+test("an edit between folds cannot activate the second copy of a consumed minute", () => {
+  const schedule = rule({ localTime: "01:30", effectiveAt: instant("2026-11-01T06:00Z") })
+  const plan = planDailySchedule(schedule, { now: instant("2026-11-01T06:45Z") })
+  expect(plan).toEqual({ next: { localDate: "2026-11-02", dueAt: instant("2026-11-02T06:30Z") }, due: null })
+})
+
+test("the final UTC minute runs once and its cron cursor exhausts the calendar", () => {
+  const schedule = rule({ schemaVersion: 2, cron: "* * * * *", timeZone: "UTC" })
+  const now = instant("9999-12-31T23:59:59.999Z")
+  const plan = planDailySchedule(schedule, { now })
+  expect(plan).toEqual({ next: null, due: { localDate: "9999-12-31", dueAt: now - 59999, disposition: "due" } })
+  expect(planDailySchedule(schedule, { now, processedThrough: "9999-12-31T23:59" })).toEqual({ next: null, due: null })
+})
+
+test("daily rule retains UTF-16 strings, explicit undefined, negative zero and schema key order", () => {
+  const input = rule({ task: " \ud800 ", ruleID: "\u0085\udfff", effectiveAt: -0, revision: Number.MAX_SAFE_INTEGER })
+  const parsed = parseDailyScheduleRule({ ...input, cron: undefined, scheduleEnabled: undefined, missedRunPolicy: undefined })
+  expect(Object.keys(parsed)).toEqual(["schemaVersion", "cron", "scheduleEnabled", ...Object.keys(input).slice(1)])
+  expect(parsed.task).toBe(input.task)
+  expect(parsed.ruleID).toBe(input.ruleID)
+  expect(parsed.effectiveAt).toBe(-0)
+  expect(parsed.missedRunPolicy).toBe("skip")
+  expect(Object.hasOwn(parseDailyScheduleRule(input), "cron")).toBe(false)
+  const version2 = rule({ schemaVersion: 2 })
+  expect(() => parseDailyScheduleRule({ ...version2, cron: "😀".repeat(160) })).toThrow("Invalid five-field cron expression")
+  expect(() => parseDailyScheduleRule({ ...version2, cron: "😀".repeat(160) + "x" })).toThrow("Invalid daily schedule rule")
+})
+
+test("daily rule reads declared getters once in order even after an invalid field", () => {
+  const seen: string[] = []
+  const input = Object.create(rule({ revision: 0 }))
+  Object.defineProperties(input, {
+    timeZone: { get() { seen.push("zone"); return "UTC" } },
+    cron: { get() { seen.push("cron"); return undefined } },
+    missedRunPolicy: { get() { throw new Error("policy getter") } },
+  })
+  expect(() => parseDailyScheduleRule(input)).toThrow("policy getter")
+  expect(seen).toEqual(["cron", "zone"])
+  const inherited = Object.create(rule({ schemaVersion: 2, scheduleEnabled: false }))
+  expect(parseDailyScheduleRule(inherited)).toEqual(rule({ schemaVersion: 2, scheduleEnabled: false }))
+  Object.defineProperty(inherited, "extra", { enumerable: true, get() { throw new Error("extra getter") } })
+  expect(() => parseDailyScheduleRule(Object.create(inherited))).toThrow("Invalid daily schedule rule")
+})
+
+test("daily validation rejects unsafe primitives without invoking serialization or coercion", () => {
+  const secret = { toJSON() { throw new Error("secret") }, valueOf() { throw new Error("secret") } }
+  for (const patch of [
+    { revision: secret }, { revision: 2 ** 53 }, { revision: 1.5 }, { effectiveAt: 253402300800000 },
+    { task: secret }, { task: "\ufeff" }, { ruleID: "a\u007f" }, { ruleID: "\u00a0a" }, { enabled: 1 },
+    { missedRunPolicy: null }, { scheduleEnabled: null }, { cron: 1n }, { ["__proto__"]: secret },
+  ]) expect(() => parseDailyScheduleRule({ ...rule(), ...patch })).toThrow("Invalid daily schedule rule")
+  const paused = rule({ enabled: false })
+  for (const now of [NaN, Infinity, 0.5, 253402300800000]) {
+    expect(() => planDailySchedule(paused, { now })).toThrow("Invalid schedule evaluation time")
+  }
+})
+
+test("cursor projection reads only the chosen fields and preserves native failures", () => {
+  const seen: string[] = []
+  const occurrence = {
+    get localDate() { seen.push("date"); return "unchanged" },
+    get dueAt() { seen.push("instant"); return instant("2026-11-01T06:30:59Z") },
+  }
+  const input = {
+    get cron() { seen.push("cron"); return "* * * * *" },
+    get timeZone() { seen.push("zone"); return "America/Toronto" },
+  }
+  expect(occurrenceCursor({ cron: null, get timeZone(): string { throw Error() } }, occurrence)).toBe("unchanged")
+  expect(occurrenceCursor(input, occurrence)).toBe("2026-11-01T01:30")
+  expect(seen).toEqual(["date", "cron", "zone", "instant"])
+  expect(() => occurrenceCursor({ cron: "*", timeZone: "Mars/Test" }, occurrence)).toThrow(RangeError)
+  expect(seen).toEqual(["date", "cron", "zone", "instant"])
+  expect(() => occurrenceCursor(input, { localDate: "", dueAt: NaN })).toThrow(RangeError)
+})
+
+test("processed cursor keeps native coercions and ISO round trips before pause", () => {
+  const paused = rule({ enabled: false })
+  const plan = (processedThrough: unknown) => planDailySchedule(paused, { now: 0, processedThrough: processedThrough as string })
+  for (const value of ["0000-02-29", "2000-02-29T23:59"]) expect(plan(value)).toEqual({ next: null, due: null })
+  for (const value of ["1900-02-29", "2000-02-29T24:00", "2000-02-29T23:59Z", "2000-02-29\n", "２０００-02-29"]) {
+    expect(() => plan(value)).toThrow("Invalid processed schedule date")
+  }
+  expect(() => plan(Symbol())).toThrow(TypeError)
+  const seen: string[] = []
+  const cursor = {
+    [Symbol.toPrimitive](hint: string) { seen.push(hint); return "2000-02-29T12:00" },
+    get length() { seen.push("length"); return 16 },
+  }
+  expect(() => plan(cursor)).toThrow("Invalid processed schedule date")
+  expect(seen).toEqual(["string", "length", "default", "length"])
 })

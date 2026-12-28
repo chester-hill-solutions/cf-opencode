@@ -1,3 +1,4 @@
+import { baseBackend as backend } from "../blood/api-base"
 import { ClientError } from "@opencode/client"
 import type { ConversationEvent } from "../events"
 import { logEvent } from "../log"
@@ -17,8 +18,9 @@ import { jobFailureReason } from "./scheduler"
  * provider may have billed the dispatch, so the spend is not measured here; an
  * operator retires a retained reservation explicitly.
  */
-export const MISSING_SESSION_FAILED = "the runtime no longer knows this session, so the turn cannot be observed"
-export const MISSING_SESSION_RETAINED = "runtime no longer knows this session; reservation retained for operator reconciliation"
+const MISSING_SESSION_MESSAGES = backend.recoveryMissingSessionConstants<{ failed: string; retained: string }>({})
+export const MISSING_SESSION_FAILED = MISSING_SESSION_MESSAGES.failed as "the runtime no longer knows this session, so the turn cannot be observed"
+export const MISSING_SESSION_RETAINED = MISSING_SESSION_MESSAGES.retained as "runtime no longer knows this session; reservation retained for operator reconciliation"
 export const MISSING_SESSION_UNVERIFIED = "Cannot verify ownership of the missing session. Operator review required."
 
 export interface PollRuntime {
@@ -163,7 +165,8 @@ export async function settleMissingSession(
   const result = await (ports.native ? ports.exclusive(close) : close())
   if (!result) return true
   const { closed, current, stopped, released } = result
-  await ports.count(released ? "turn.session_missing" : "turn.session_missing.runtime_retained").catch(() => undefined)
+  const report = backend.recoveryMissingSessionReport<{ counter: string }>({ stopped, released })
+  await ports.count(report.counter).catch(() => undefined)
   const reservationRetained = observed.budgetReservation?.dispatched === true
   logEvent("session.missing", {
     conversationID: ports.conversationID,

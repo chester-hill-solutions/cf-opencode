@@ -18,6 +18,7 @@
  * the conversion is the part worth testing, not the constructor that calls it.
  */
 import type { VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
+import { vaultRecordsBackend as backend } from "./blood/api-vault-records"
 import { logEvent } from "./log"
 
 const LEGACY_PREFIX = "vault:"
@@ -38,7 +39,7 @@ export interface VaultMigration {
 
 /** The keys that predate the package swap. */
 export function staleVaultKeys(keys: Iterable<string>): string[] {
-  return [...keys].filter((key) => !key.startsWith(NEW_FORMAT_PREFIX))
+  return [...keys].filter((key) => backend.vaultStale(key.startsWith(NEW_FORMAT_PREFIX)))
 }
 
 /**
@@ -50,11 +51,8 @@ export function staleVaultKeys(keys: Iterable<string>): string[] {
  */
 export function assertNoStaleVaultRecords(keys: Iterable<string>): void {
   const stale = staleVaultKeys(keys)
-  if (stale.length === 0) return
-  throw new Error(
-    `Found ${stale.length} vault record(s) that predate the package swap; sample key: ${stale[0]}. ` +
-      "Delete them or re-enter the credential.",
-  )
+  const error = backend.vaultGuard(stale)
+  if (error) throw new Error(error)
 }
 
 /** Split `vault:<workspaceId>:<key>`, keeping any colons in the secret key. */
@@ -62,14 +60,8 @@ function legacyIdentity(key: string): [workspaceId: string, secretKey: string] |
   if (!key.startsWith(LEGACY_PREFIX)) return undefined
   const rest = key.slice(LEGACY_PREFIX.length)
   const separator = rest.indexOf(":")
-  if (separator <= 0 || separator === rest.length - 1) return undefined
+  if (!backend.vaultIdentity(separator, rest.length)) return undefined
   return [rest.slice(0, separator), rest.slice(separator + 1)]
-}
-
-function storedISO(record: LegacyRecord | string | undefined, field: "createdAt" | "updatedAt", fallback: string): string {
-  if (typeof record !== "object" || record === null) return fallback
-  const value = record[field]
-  return typeof value === "string" && value.length > 0 ? value : fallback
 }
 
 /**
@@ -80,7 +72,7 @@ function storedISO(record: LegacyRecord | string | undefined, field: "createdAt"
  */
 export async function prepareVaultRecords(storage: VaultKeyValueStorage): Promise<void> {
   const migration = await migrateLegacyVaultRecords(storage)
-  if (migration.migrated > 0 || migration.skipped.length > 0) {
+  if (backend.vaultReport(migration.migrated, migration.skipped.length)) {
     logEvent("vault.records.migrated", { migrated: migration.migrated, skipped: migration.skipped.length })
   }
   const records = await storage.list({ prefix: LEGACY_PREFIX })
@@ -100,7 +92,7 @@ export async function migrateLegacyVaultRecords(storage: VaultKeyValueStorage): 
   // read-then-write stays ordered inside migrateOne.
   const outcomes = await Promise.all(
     [...entries]
-      .filter(([legacyKey]) => !legacyKey.startsWith(NEW_FORMAT_PREFIX))
+      .filter(([legacyKey]) => backend.vaultStale(legacyKey.startsWith(NEW_FORMAT_PREFIX)))
       .map(([legacyKey, stored]) => migrateOne(storage, legacyKey, stored)),
   )
   const migration: VaultMigration = { migrated: 0, skipped: [] }
@@ -119,19 +111,17 @@ async function migrateOne(
 ): Promise<"migrated" | string> {
   const identity = legacyIdentity(legacyKey)
   const ciphertext = typeof stored === "string" ? stored : stored?.value
-  if (!identity || typeof ciphertext !== "string" || ciphertext.length === 0) return legacyKey
+  if (!backend.vaultRead(identity !== undefined, ciphertext) || !identity) return legacyKey
   const [workspaceID, secretKey] = identity
   const target = JSON.stringify([LEGACY_PREFIX, workspaceID, secretKey])
   const existing = await storage.get<unknown>(target)
-  if (existing === undefined) {
+  if (backend.vaultAfterRead(existing === undefined) === "put-delete") {
     const now = new Date().toISOString()
+    const record = typeof stored === "object" ? stored : undefined
     await storage.put(target, {
       key: secretKey,
       encryptedValue: ciphertext,
-      createdAt: storedISO(stored, "createdAt", now),
-      updatedAt: storedISO(stored, "updatedAt", now),
-      lastUsedAt: null,
-      expiresAt: null,
+      ...backend.vaultProjection(record?.createdAt, record?.updatedAt, now),
     })
   }
   await storage.delete(legacyKey)

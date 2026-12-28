@@ -1,0 +1,500 @@
+namespace aboiteau.backend
+
+// Pure Slack command policy from src/slack-commands.ts.
+//
+// Command routing, argument/option validation, runtime gates, model/session
+// selection, status/queue/problem/source-recovery rendering, memory command
+// parsing/rendering, form command decisions and exact reply strings live here.
+// Slack/OpenCode calls, Request/Response, clocks, working-directory reads,
+// error classes/throw mapping and async orchestration stay in TypeScript.
+//
+// ABI exports use UTF-8 JSON in / UTF-8 output. Malformed JSON or a wrong
+// top-level shape returns -2; a too-small output buffer returns -1.
+
+pub const SLCMD_SESSION_DIRECTORY: str = "/workspace"
+pub const SLCMD_SESSION_LIMIT: f64 = 10.0
+
+const SLCMD_SETUP_GUIDANCE: str = " Run `!setup` to check provider connections and model access."
+const SLCMD_RUNTIME_REQUIRED_SUFFIX: str = "This conversation keeps its state, queue and commands without one. Send a message that starts code work, then run the command again."
+const SLCMD_WORKSPACE_UNAVAILABLE: str = "Workspace control unavailable."
+const SLCMD_WORKSPACE_FAILED: str = "Workspace control could not be completed. Use `!workspace`, `!repo` or `!checks` to inspect retained state before retrying."
+const SLCMD_MEMORY_UNAVAILABLE: str = "Memory is unavailable here."
+const SLCMD_RETENTION_UNAVAILABLE: str = "Workspace retention status is unavailable; inspect `!workspace` before making changes."
+const SLCMD_WORKSPACE_GENERAL: str = "Workspace: general; a repository is optional."
+const SLCMD_WORKSPACE_ROOT_UNAVAILABLE: str = "Root repository status is unavailable; inspect it with `!repo`."
+const SLCMD_SESSION_COLD_NOTE: str = "Session title and pending questions live in the code runtime; they are not shown while it is cold."
+const SLCMD_SESSION_STOPPED_NOTE: str = "The runtime stopped before its session details could be read; `!status` is still answering from saved state."
+const SLCMD_MODEL_UNAVAILABLE: str = "⚠️ The enabled model catalogue is unavailable. Try `!model` again when OpenCode is ready. Run `!setup` to check provider connections and model access."
+const SLCMD_MODELS_NONE: str = "⚠️ No enabled chat models are available, so I can't validate a model switch yet. Run `!setup` to check provider connections and model access."
+const SLCMD_MODEL_BAD_REF: str = "Model refs look like `provider/model` or `provider/model#variant` — run `!model` to list them."
+
+const SLCMD_HELP_TEXT: str = "*OpenCode commands*\n• Mention me to start a session; mention me in a thread to engage it before its follow-up replies. DMs are one continuous session.\n• `!help` — show commands\n• `!status` — show this conversation's session and pending work\n• Messages without a command queue while a turn is active.\n• `!model` — list enabled models; `!model provider/model#variant` switches this conversation\n• `!sessions` — list recent sessions; `!session 2` or an id switches to one\n• `!answer` — show the waiting question; `!answer <value>` answers it\n• `!cancel` — dismiss the waiting question\n• `!steer <text>` — add guidance to the active turn\n• `!stop` — interrupt the active turn and keep queued follow-ups. When idle, clear the queue\n• `!stop <text>` — interrupt and use the text as the follow-up message\n• `!new` — start a fresh session\n• `!leave` — detach this thread; in DMs, use `!new` for a fresh session\n• `!usage` — show usage information\n• `!remember <text>` — keep a note about you; `!remember team <text>` keeps it for everyone\n• `!memory` — list what is remembered; `!forget [team] <n>` removes one entry\n• Workspace first — durable projects, scripts, analysis, documents and prototypes may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote.\n• `!workspace` — show retention and name; persistent is the default\n• `!workspace persistent [name]` / `!workspace disposable [name]` — name or change retention in place; files and session are preserved\n• `!workspace discard` — explicitly discard a disposable workspace. Disposable work keeps recovery checkpoints until then; finish/idle never auto-discards it.\n• A repository is optional. If requested, use a public checkout in a new subfolder and carry over chosen files, preserving originals and checking conflicts.\n• `!repo [GitHub URL base working]` — inspect this workspace, or register an optional root repository before work starts\n• `!check` / `!check [\"bun\",\"test\",...]` — request isolated checks on a registered root's committed snapshot; nested agent checkouts are not eligible\n• `!check --base` — request an isolated check on the recorded base commit in the configured check channel. An optional JSON argv can follow `--base`.\n• `!checks` — inspect this thread's check requests and results\n• `!review` — summarize the exact repository revision, checks and retained publication in this thread\n• `!publish` — see how to publish a reviewed revision as a draft pull request or resume a pending request\n• `!setup` / `!connect` — open account setup\n• Images — one PNG or JPEG up to 5 MiB; the selected model must support images. If the bot is busy, resend when it is ready."
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlcmdTextIn {
+    text: str = ""
+}
+
+@derive(std.Json)
+pub struct SlcmdNameIn {
+    name: str
+}
+
+@derive(std.Json)
+pub struct SlcmdErrorReplyIn {
+    name: str
+    message: str
+}
+
+@derive(std.Json)
+pub struct SlcmdRouteOut {
+    handler: str
+    reply: str
+}
+
+@derive(std.Json)
+pub struct SlcmdSetupReplyIn {
+    raw: str
+}
+
+@derive(std.Json)
+pub struct SlcmdNewPlanIn {
+    sessionID: std.json.Value
+    warm: bool
+}
+
+@derive(std.Json)
+pub struct SlcmdSteerPlanIn {
+    args: str
+    warm: bool
+}
+
+@derive(std.Json)
+pub struct SlcmdStopPlanIn {
+    args: str
+}
+
+@derive(std.Json)
+pub struct SlcmdWorkspaceReplyIn {
+    failed: bool
+    reply: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdPreferredModelIn {
+    modelOverride: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdModelColdReplyIn {
+    model: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdModelsPlanIn {
+    failed: bool
+    models: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdModelsPlanOut {
+    ok: bool
+    reply: str
+    models: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdActiveModelIn {
+    sessionID: std.json.Value
+    session: std.json.Value
+    modelOverride: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdModelViewIn {
+    models: std.json.Value
+    args: str
+    current: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdSessionsGateIn {
+    warm: bool
+    args: str
+}
+
+@derive(std.Json)
+pub struct SlcmdSessionArgIn {
+    args: str
+}
+
+@derive(std.Json)
+pub struct SlcmdSessionsPrepareIn {
+    sessions: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdSessionsPrepareOut {
+    sessions: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdSessionTargetIn {
+    arg: str
+    choiceKind: str
+    choiceIndex: f64
+    choiceMessage: str
+    sessions: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdSessionRecheckIn {
+    arg: str
+    targetID: str
+    session: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdStatusPanelIn {
+    state: std.json.Value
+    warm: bool
+    model: std.json.Value
+    retention: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdStatusPanelOut {
+    action: str
+    text: str
+    lines: Vec<str>
+    sessionID: str
+}
+
+@derive(std.Json)
+pub struct SlcmdStatusDescribeIn {
+    lines: Vec<str>
+    sessionID: str
+    session: std.json.Value
+    forms: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdRememberPlanIn {
+    args: str
+}
+
+@derive(std.Json)
+pub struct SlcmdRememberResultIn {
+    scope: str
+    ok: bool
+    entryText: std.json.Value
+    error: str
+}
+
+@derive(std.Json)
+pub struct SlcmdForgetPlanIn {
+    args: str
+}
+
+@derive(std.Json)
+pub struct SlcmdForgetResultIn {
+    ok: bool
+    entryText: std.json.Value
+    error: str
+}
+
+@derive(std.Json)
+pub struct SlcmdMemoryRenderIn {
+    team: std.json.Value
+    user: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdFormPrecheckIn {
+    sessionID: std.json.Value
+    warm: bool
+}
+
+@derive(std.Json)
+pub struct SlcmdFormPlanIn {
+    name: str
+    args: str
+    forms: std.json.Value
+}
+
+@derive(std.Json)
+pub struct SlcmdFormPlanOut {
+    action: str
+    formID: str
+    reply: str
+    answer: std.json.Value
+}
+
+// Internal scalar/plan structs
+
+struct SlcmdActionReplyOut {
+    action: str
+    reply: str
+}
+
+struct SlcmdPreferredModelOut {
+    useDefault: bool
+    model: str
+}
+
+struct SlcmdActiveModelOut {
+    source: str
+    model: str
+}
+
+struct SlcmdModelViewOut {
+    action: str
+    ref: str
+    reply: str
+}
+
+struct SlcmdModelRef {
+    providerID: str
+    id: str
+    variant: Option<str>
+}
+
+@derive(std.Json)
+struct SlcmdStopPlanOut {
+    hasFollowUp: bool
+    followUp: str
+}
+
+@derive(std.Json)
+struct SlcmdSteerPlanOut {
+    action: str
+    guidance: str
+    reply: str
+}
+
+@derive(std.Json)
+struct SlcmdSessionTargetJson {
+    action: str
+    arg: str
+    targetID: str
+    lookupID: str
+    reply: str
+}
+
+@derive(std.Json)
+struct SlcmdSessionRecheckJson {
+    ok: bool
+    selectedID: str
+    reply: str
+}
+
+@derive(std.Json)
+struct SlcmdRememberPlanJson {
+    action: str
+    scope: str
+    text: str
+    reply: str
+}
+
+@derive(std.Json)
+struct SlcmdForgetPlanJson {
+    valid: bool
+    scope: str
+    index: f64
+    reply: str
+}
+
+@derive(std.Json)
+struct SlcmdPreferredModelJson {
+    useDefault: bool
+    model: str
+}
+
+@derive(std.Json)
+struct SlcmdActiveModelJson {
+    source: str
+    model: str
+}
+
+@derive(std.Json)
+struct SlcmdModelViewJson {
+    action: str
+    ref: str
+    reply: str
+}
+
+@derive(std.Json)
+struct SlcmdActionReplyJson {
+    action: str
+    reply: str
+}
+
+// ---------------------------------------------------------------------------
+// JSON/text helpers
+
+priv fn slcmd_field(value: std.json.Value, key: str) -> std.json.Value {
+    match json_get(value, key) {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+priv fn slcmd_has_field(value: std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn slcmd_str_field(value: std.json.Value, key: str) -> str {
+    match slcmd_field(value, key) {
+        .Str { value: text } => text,
+        _ => "",
+    }
+}
+
+priv fn slcmd_opt_str_field(value: std.json.Value, key: str) -> Option<str> {
+    match slcmd_field(value, key) {
+        .Str { value: text } => .Some(text),
+        _ => .None,
+    }
+}
+
+priv fn slcmd_opt_bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    match slcmd_field(value, key) {
+        .Bool { value: flag } => .Some(flag),
+        _ => .None,
+    }
+}
+
+priv fn slcmd_number_value(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn slcmd_number_field_or(value: std.json.Value, key: str, fallback: f64) -> f64 {
+    match slcmd_number_value(slcmd_field(value, key)) {
+        .Some(parsed) => parsed,
+        .None => fallback,
+    }
+}
+
+priv fn slcmd_str_or_undefined(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        _ => "undefined",
+    }
+}
+
+priv fn slcmd_list(value: std.json.Value) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    match value {
+        .List { items: source } => {
+            for i in 0..source.len() { items.push(source[i].clone()) }
+        },
+        _ => {}
+    }
+    items
+}
+
+priv fn slcmd_list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let buffer: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { buffer.push(items[i].clone()) }
+    .List { items: buffer }
+}
+
+priv fn slcmd_is_truthy_field(value: std.json.Value, key: str) -> bool {
+    json_truthy(slcmd_field(value, key))
+}
+
+priv fn slcmd_bool_field(value: std.json.Value, key: str) -> bool {
+    match slcmd_field(value, key) {
+        .Bool { value: flag } => flag,
+        _ => false,
+    }
+}
+
+priv fn slcmd_ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn slcmd_starts_with_folded(text: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > text.len() { return false }
+    for i in 0..needle.len() {
+        if slcmd_ascii_lower_byte(text.byte(pos + i)) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn slcmd_contains_any(text: str, needles: [str]) -> bool {
+    for needle in needles {
+        if text.contains(needle) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Slack text and closing markup
+
+pub fn slcmd_bounded_slack_text(text: str, limit: u64) -> str {
+    let escaped = mrkdwn_escape(prefix_utf16_units(text, limit))
+    let out: str = ""
+    for c in escaped.chars() {
+        if c == 96 { out.push("ˋ") }
+        else if c == '*' { out.push("＊") }
+        else if c == '_' { out.push("＿") }
+        else if c == '~' { out.push("～") }
+        else if c == '|' { out.push("｜") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Command route
+
+pub fn slcmd_route(name: str) -> SlcmdRouteOut {
+    if name == "help" { return SlcmdRouteOut { handler: "help", reply: "" } }
+    if name == "setup" || name == "connect" { return SlcmdRouteOut { handler: "setup", reply: "" } }
+    if name == "usage" { return SlcmdRouteOut { handler: "usage", reply: "" } }
+    if name == "new" { return SlcmdRouteOut { handler: "new", reply: "" } }
+    if name == "leave" { return SlcmdRouteOut { handler: "leave", reply: "" } }
+    if name == "steer" { return SlcmdRouteOut { handler: "steer", reply: "" } }
+    if name == "stop" { return SlcmdRouteOut { handler: "stop", reply: "" } }
+    if name == "model" { return SlcmdRouteOut { handler: "model", reply: "" } }
+    if name == "sessions" || name == "session" { return SlcmdRouteOut { handler: "sessions", reply: "" } }
+    if name == "status" { return SlcmdRouteOut { handler: "status", reply: "" } }
+    if name == "answer" { return SlcmdRouteOut { handler: "answer", reply: "" } }
+    if name == "cancel" { return SlcmdRouteOut { handler: "cancel", reply: "" } }
+    if name == "remember" { return SlcmdRouteOut { handler: "remember", reply: "" } }
+    if name == "memory" { return SlcmdRouteOut { handler: "memory", reply: "" } }
+    if name == "forget" { return SlcmdRouteOut { handler: "forget", reply: "" } }
+    if name == "workspace" || name == "repo" || name == "check" || name == "checks" || name == "publish" {
+        return SlcmdRouteOut { handler: "workspace", reply: "" }
+    }
+    if name == "review" { return SlcmdRouteOut { handler: "review", reply: "" } }
+    SlcmdRouteOut {
+        handler: "",
+        reply: "I don't know `!${name}`. Try `!help` to see the available commands.",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Setup link normalisation
+
+// The host supplies WHATWG serialization or the original relative location.
+priv fn slcmd_before_query_or_hash(raw: str) -> str {
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '?' || c == '#' { return raw[0..i].clone() }
+    }
+    raw.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Model references and catalogue

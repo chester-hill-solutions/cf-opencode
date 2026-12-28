@@ -1,0 +1,345 @@
+namespace aboiteau.backend
+
+pub fn workspace_file_tool_names_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<WftToolNamesOut>(workspace_tool_names_value()), mut out)
+}
+
+@export("workspace_file_tool_names")
+pub fn wasm_workspace_file_tool_names(mut out: [u8]) -> i32 {
+    workspace_file_tool_names_abi(mut out)
+}
+
+pub fn workspace_file_plugin_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftGateIn = try { std.json.decode_bytes<WftGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftGateOut>(workspace_file_plugin_gate_value(parsed)), mut out)
+}
+
+@export("workspace_file_plugin_gate")
+pub fn wasm_workspace_file_plugin_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_plugin_gate_abi(input, mut out)
+}
+
+pub fn workspace_file_granted_paths_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftPathsValueIn = try { std.json.decode_bytes<WftPathsValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftGrantedPathsOut>(workspace_file_granted_paths_value(parsed)), mut out)
+}
+
+@export("workspace_file_granted_paths")
+pub fn wasm_workspace_file_granted_paths(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_granted_paths_abi(input, mut out)
+}
+
+pub fn workspace_file_bounded_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftBoundedIdIn = try { std.json.decode_bytes<WftBoundedIdIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftBoundedIdOut>(workspace_file_bounded_id_value(parsed)), mut out)
+}
+
+@export("workspace_file_bounded_id")
+pub fn wasm_workspace_file_bounded_id(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_bounded_id_abi(input, mut out)
+}
+
+pub fn workspace_file_checked_revision_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftBoundedIdIn = try { std.json.decode_bytes<WftBoundedIdIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftBoundedIdOut>(workspace_file_checked_revision_value(parsed.value, parsed.label)), mut out)
+}
+
+@export("workspace_file_checked_revision")
+pub fn wasm_workspace_file_checked_revision(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_checked_revision_abi(input, mut out)
+}
+
+pub fn workspace_file_read_input_abi(input: [u8], paths: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    match read_json(paths) { .Some(_) => {}, .None => { return -2 } }
+    let parsed_paths: Vec<str> = try { std.json.decode_bytes<Vec<str>>(paths)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftReadInputOut>(workspace_file_read_input_value(document, parsed_paths)), mut out)
+}
+
+@export("workspace_file_read_input")
+pub fn wasm_workspace_file_read_input(input: [u8], paths: [u8], mut out: [u8]) -> i32 {
+    workspace_file_read_input_abi(input, paths, mut out)
+}
+
+pub fn workspace_file_read_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftReadResultIn = try { std.json.decode_bytes<WftReadResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftContentPlanOut>(workspace_file_read_result_value(parsed)), mut out)
+}
+
+@export("workspace_file_read_result")
+pub fn wasm_workspace_file_read_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_read_result_abi(input, mut out)
+}
+
+pub fn workspace_file_head_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<WftHeadInputOut>(workspace_file_head_input_value(document)), mut out)
+}
+
+@export("workspace_file_head_input")
+pub fn wasm_workspace_file_head_input(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_head_input_abi(input, mut out)
+}
+
+pub fn workspace_file_head_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftResultValueIn = try { std.json.decode_bytes<WftResultValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftContentPlanOut>(workspace_file_head_result_value(parsed.result)), mut out)
+}
+
+@export("workspace_file_head_result")
+pub fn wasm_workspace_file_head_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_head_result_abi(input, mut out)
+}
+
+pub fn workspace_file_edit_input_abi(input: [u8], paths: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    match read_json(paths) { .Some(_) => {}, .None => { return -2 } }
+    let parsed_paths: Vec<str> = try { std.json.decode_bytes<Vec<str>>(paths)? } catch { std.json.Bad { .. } => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let plan = workspace_file_edit_input_value(root, parsed_paths)
+    write_text(std.json.encode<WftEditInputOut>(plan), mut out)
+}
+
+@export("workspace_file_edit_input")
+pub fn wasm_workspace_file_edit_input(input: [u8], paths: [u8], mut out: [u8]) -> i32 {
+    workspace_file_edit_input_abi(input, paths, mut out)
+}
+
+pub fn workspace_file_canonical_edit_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_file_canonical_from_value(document), mut out)
+}
+
+@export("workspace_file_canonical_edit_input")
+pub fn wasm_workspace_file_canonical_edit_input(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_canonical_edit_input_abi(input, mut out)
+}
+
+pub fn workspace_file_edit_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftEditRequestIn = try { std.json.decode_bytes<WftEditRequestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftRequestPlanOut>(workspace_file_edit_request_value(parsed)), mut out)
+}
+
+@export("workspace_file_edit_request")
+pub fn wasm_workspace_file_edit_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_edit_request_abi(input, mut out)
+}
+
+pub fn workspace_file_proposed_intent_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftProposedIntentIn = try { std.json.decode_bytes<WftProposedIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftIntentProposedOut>(workspace_file_proposed_intent_value(parsed)), mut out)
+}
+
+@export("workspace_file_proposed_intent")
+pub fn wasm_workspace_file_proposed_intent(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_proposed_intent_abi(input, mut out)
+}
+
+pub fn workspace_file_claim_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftClaimIn = try { std.json.decode_bytes<WftClaimIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftClaimPlanOut>(workspace_file_claim_plan_value(parsed)), mut out)
+}
+
+@export("workspace_file_claim_plan")
+pub fn wasm_workspace_file_claim_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_claim_plan_abi(input, mut out)
+}
+
+pub fn workspace_file_save_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftSaveIn = try { std.json.decode_bytes<WftSaveIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftSavePlanOut>(workspace_file_save_plan_value(parsed)), mut out)
+}
+
+@export("workspace_file_save_plan")
+pub fn wasm_workspace_file_save_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_save_plan_abi(input, mut out)
+}
+
+pub fn workspace_file_edit_handle_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftHandleKeyIn = try { std.json.decode_bytes<WftHandleKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_file_handle_key_value(parsed), mut out)
+}
+
+@export("workspace_file_edit_handle_key")
+pub fn wasm_workspace_file_edit_handle_key(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_edit_handle_key_abi(input, mut out)
+}
+
+pub fn workspace_file_tool_ledger_material_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftLedgerMaterialIn = try { std.json.decode_bytes<WftLedgerMaterialIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_file_ledger_material_value(parsed), mut out)
+}
+
+@export("workspace_file_tool_ledger_material")
+pub fn wasm_workspace_file_tool_ledger_material(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_tool_ledger_material_abi(input, mut out)
+}
+
+pub fn workspace_file_same_intent_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftValueIntentIn = try { std.json.decode_bytes<WftValueIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_file_same_intent_flag(parsed) { 1 } else { 0 }
+}
+
+@export("workspace_file_same_intent")
+pub fn wasm_workspace_file_same_intent(input: [u8]) -> i32 {
+    workspace_file_same_intent_abi(input)
+}
+
+pub fn workspace_file_validate_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftValidateIn = try { std.json.decode_bytes<WftValidateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let plan = workspace_file_validate_result_value(parsed.value, parsed.intent, parsed.inspection)
+    write_text(std.json.encode<WftResultPlanOut>(plan), mut out)
+}
+
+@export("workspace_file_validate_result")
+pub fn wasm_workspace_file_validate_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_validate_result_abi(input, mut out)
+}
+
+pub fn workspace_file_edit_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftValueIntentIn = try { std.json.decode_bytes<WftValueIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let plan = workspace_file_edit_response_value(parsed.value, parsed.intent)
+    write_text(std.json.encode<WftResultPlanOut>(plan), mut out)
+}
+
+@export("workspace_file_edit_response")
+pub fn wasm_workspace_file_edit_response(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_edit_response_abi(input, mut out)
+}
+
+pub fn workspace_file_inspect_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftInspectPlanIn = try { std.json.decode_bytes<WftInspectPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftRequestPlanOut>(workspace_file_inspect_plan_value(parsed)), mut out)
+}
+
+@export("workspace_file_inspect_plan")
+pub fn wasm_workspace_file_inspect_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_inspect_plan_abi(input, mut out)
+}
+
+pub fn workspace_file_inspect_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftValueIntentIn = try { std.json.decode_bytes<WftValueIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let plan = workspace_file_inspect_result_value(parsed.value, parsed.intent)
+    write_text(std.json.encode<WftResultPlanOut>(plan), mut out)
+}
+
+@export("workspace_file_inspect_result")
+pub fn wasm_workspace_file_inspect_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_inspect_result_abi(input, mut out)
+}
+
+pub fn workspace_file_unknown_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftUnknownIn = try { std.json.decode_bytes<WftUnknownIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let plan = workspace_file_unknown_result_plan_value(parsed)
+    write_text(std.json.encode<WftResultPlanOut>(plan), mut out)
+}
+
+@export("workspace_file_unknown_result")
+pub fn wasm_workspace_file_unknown_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_unknown_result_abi(input, mut out)
+}
+
+pub fn workspace_file_result_terminal_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftTerminalIn = try { std.json.decode_bytes<WftTerminalIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_file_result_terminal_flag(parsed) { 1 } else { 0 }
+}
+
+@export("workspace_file_result_terminal")
+pub fn wasm_workspace_file_result_terminal(input: [u8]) -> i32 {
+    workspace_file_result_terminal_abi(input)
+}
+
+pub fn workspace_file_observe_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<WftBoundedIdOut>(workspace_file_observe_input_value(document)), mut out)
+}
+
+@export("workspace_file_observe_input")
+pub fn wasm_workspace_file_observe_input(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_observe_input_abi(input, mut out)
+}
+
+pub fn workspace_file_receipt_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftReceiptKeyIn = try { std.json.decode_bytes<WftReceiptKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftGateOut>(workspace_file_receipt_key_value(parsed)), mut out)
+}
+
+@export("workspace_file_receipt_key")
+pub fn wasm_workspace_file_receipt_key(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_receipt_key_abi(input, mut out)
+}
+
+pub fn workspace_file_receipt_intent_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftReceiptIntentIn = try { std.json.decode_bytes<WftReceiptIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftGateOut>(workspace_file_receipt_intent_value(parsed)), mut out)
+}
+
+@export("workspace_file_receipt_intent")
+pub fn wasm_workspace_file_receipt_intent(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_receipt_intent_abi(input, mut out)
+}
+
+pub fn workspace_file_post_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftPostFailureIn = try { std.json.decode_bytes<WftPostFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_file_post_failure_value(parsed), mut out)
+}
+
+@export("workspace_file_post_failure")
+pub fn wasm_workspace_file_post_failure(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_post_failure_abi(input, mut out)
+}
+
+pub fn workspace_file_observed_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftObservedIn = try { std.json.decode_bytes<WftObservedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftResponsePlanOut>(workspace_file_observed_response_value(parsed)), mut out)
+}
+
+@export("workspace_file_observed_response")
+pub fn wasm_workspace_file_observed_response(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_observed_response_abi(input, mut out)
+}
+
+pub fn workspace_file_registration_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftRegistrationIn = try { std.json.decode_bytes<WftRegistrationIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftRegistrationOut>(workspace_file_registration_value(parsed)), mut out)
+}
+
+@export("workspace_file_registration_plan")
+pub fn wasm_workspace_file_registration_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_file_registration_plan_abi(input, mut out)
+}
+
+pub fn dispatched_workspace_operation_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WftDispatchIn = try { std.json.decode_bytes<WftDispatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WftDispatchedOut>(dispatched_workspace_operation_value(parsed)), mut out)
+}
+
+@export("dispatched_workspace_operation")
+pub fn wasm_dispatched_workspace_operation(input: [u8], mut out: [u8]) -> i32 {
+    dispatched_workspace_operation_abi(input, mut out)
+}

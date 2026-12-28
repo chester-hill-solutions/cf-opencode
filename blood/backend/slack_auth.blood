@@ -1,0 +1,102 @@
+namespace aboiteau.backend
+
+// Who may start or steer a turn (src/slack-auth.ts).
+
+@derive(std.Json)
+pub struct ActorCheck {
+    @std.Json(rename: "teamId") team_id: Option<str> = .None
+    @std.Json(rename: "userId") user_id: Option<str> = .None
+    @std.Json(rename: "channelId") channel_id: Option<str> = .None
+    @std.Json(rename: "allowedTeams") allowed_teams: Option<str> = .None
+    @std.Json(rename: "allowedUsers") allowed_users: Option<str> = .None
+    @std.Json(rename: "allowedChannels") allowed_channels: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ApprovalInput {
+    @std.Json(rename: "userId") user_id: Option<str> = .None
+    @std.Json(rename: "channelId") channel_id: Option<str> = .None
+    @std.Json(rename: "buttonChannel") button_channel: Option<str> = .None
+    members: Option<Vec<str>> = .None
+}
+
+/// An unset list allows; a set list requires an exact, non-empty match.
+pub fn listed(csv: Option<str>, value: Option<str>) -> bool {
+    let text = match csv {
+        .Some(v) => v,
+        .None => { return true }
+    }
+    let entries: Vec<str> = []
+    for raw in text.split(",") {
+        let item = raw.trim()
+        if item.len() > 0 { entries.push(item.clone()) }
+    }
+    if entries.len() == 0 { return false }
+    let target = match value {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    entries.contains(target)
+}
+
+/// Explicit channel allowlist membership; an unset list activates nothing.
+pub fn channel_allowlisted(allowed: Option<str>, channel: Option<str>) -> bool {
+    match allowed {
+        .None => false,
+        .Some(csv) => listed(.Some(csv.clone()), channel)
+    }
+}
+
+/// 0 allow, 1 deny_team, 2 deny_user, 3 deny_channel.
+pub fn actor_verdict(check: ActorCheck) -> i32 {
+    if !listed(check.allowed_teams, check.team_id) { return 1 }
+    if !listed(check.allowed_users, check.user_id) { return 2 }
+    if !listed(check.allowed_channels, check.channel_id) { return 3 }
+    0
+}
+
+/// 0 allow, 1 deny, 2 unverifiable, 3 wrong_channel.
+pub fn approval_verdict(check: ApprovalInput) -> i32 {
+    let user = match check.user_id {
+        .Some(v) if v.len() > 0 => v,
+        _ => { return 2 }
+    }
+    let channel = match check.channel_id {
+        .Some(v) if v.len() > 0 => v,
+        _ => { return 2 }
+    }
+    match check.button_channel {
+        .Some(button) if button.len() > 0 && button != channel => { return 3 },
+        _ => {}
+    }
+    let members = match check.members {
+        .Some(v) => v,
+        .None => { return 2 }
+    }
+    if members.contains(user) { 0 } else { 1 }
+}
+
+@export("slack_actor_verdict")
+pub fn wasm_slack_actor_verdict(input: [u8]) -> i32 {
+    let check: ActorCheck = try { std.json.decode_bytes<ActorCheck>(input)? } catch {
+        std.json.Bad { .. } => { return -1 }
+    }
+    actor_verdict(check)
+}
+
+@export("slack_channel_allowlisted")
+pub fn wasm_slack_channel_allowlisted(allowed: [u8], allowed_present: i32, channel: [u8], channel_present: i32) -> bool {
+    let allowed_text = match read_text(allowed) { .Some(t) => t, .None => { return false } }
+    let channel_text = match read_text(channel) { .Some(t) => t, .None => { return false } }
+    let allowed_option: Option<str> = if allowed_present != 0 { .Some(allowed_text) } else { .None }
+    let channel_option: Option<str> = if channel_present != 0 { .Some(channel_text) } else { .None }
+    channel_allowlisted(allowed_option, channel_option)
+}
+
+@export("approval_verdict")
+pub fn wasm_approval_verdict(input: [u8]) -> i32 {
+    let check: ApprovalInput = try { std.json.decode_bytes<ApprovalInput>(input)? } catch {
+        std.json.Bad { .. } => { return -1 }
+    }
+    approval_verdict(check)
+}

@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+priv fn cuv(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn cu_out(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = if kind == "terminal" { usage_execution_terminal_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "plan" { usage_replay_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cursor" { usage_cursor_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "proof" { usage_terminal_proof_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "conversation_usage classifies execution terminals" {
+    assert cu_out("terminal", r#"{"type":"session.execution.succeeded","reason":null}"#) == r#"{"terminalOutcome":"succeeded"}"#
+    assert cu_out("terminal", r#"{"type":"session.execution.failed","reason":null}"#) == r#"{"terminalOutcome":"failed"}"#
+    assert cu_out("terminal", r#"{"type":"session.execution.interrupted","reason":"user"}"#) == r#"{"terminalOutcome":"interrupted"}"#
+    assert cu_out("terminal", r#"{"type":"session.execution.interrupted","reason":"timeout"}"#) == "null"
+    assert cu_out("terminal", r#"{"type":"other","reason":null}"#) == "null"
+}
+
+test "conversation_usage computes replay plan and cursor decisions" {
+    let fresh = cuv(cu_out("plan", r#"{"state":{"usageCursor":{"sessionID":"s","seq":3}},"receipt":{"sessionID":"s","throughSeq":5},"sessionID":"s"}"#))
+    assert json_get(fresh, "reconstructing") == .Some(.Bool { value: true })
+    assert json_get(fresh, "replayAfter") == .Some(cuv("5"))
+    let stored = cuv(cu_out("plan", r#"{"state":{"usageCursor":{"sessionID":"s","seq":4},"usageExecution":{"sessionID":"s","startedSeq":1,"terminalSeq":3,"latestStepSeq":2}},"receipt":null,"sessionID":"s"}"#))
+    assert json_get(stored, "reconstructing") == .Some(.Bool { value: false })
+    assert json_get(stored, "replayAfter") == .Some(cuv("4"))
+    assert json_get(stored, "requiredWatermark") == .Some(cuv("4"))
+    let cursor = cuv(cu_out("cursor", r#"{"logWatermark":4,"latestSeq":5,"previousCursor":3,"receiptThroughSeq":2,"reconstructing":false,"currentState":{"usageCursor":{"sessionID":"s","seq":4}},"sessionID":"s"}"#))
+    assert json_get(cursor, "cursor") == .Some(cuv("5"))
+    assert json_get(cursor, "patch") == .Some(.Bool { value: true })
+    let same = cuv(cu_out("cursor", r#"{"logWatermark":4,"latestSeq":4,"previousCursor":3,"receiptThroughSeq":2,"reconstructing":false,"currentState":{"usageCursor":{"sessionID":"s","seq":4}},"sessionID":"s"}"#))
+    assert json_get(same, "patch") == .Some(.Bool { value: false })
+}
+
+test "conversation_usage verifies terminal proof fences" {
+    let good = r#"{"latest":{"usageTerminal":{"sessionID":"s","assistantMessageID":"m","seq":4},"usageExecution":{"sessionID":"s","startedSeq":1,"terminalSeq":5,"latestStepSeq":4}},"sessionID":"s","terminalMessageID":"m"}"#
+    assert cu_out("proof", good) == "true"
+    let bad = r#"{"latest":{"usageTerminal":{"sessionID":"s","assistantMessageID":"m","seq":4},"usageExecution":{"sessionID":"s","startedSeq":1,"terminalSeq":4,"latestStepSeq":4}},"sessionID":"s","terminalMessageID":"m"}"#
+    assert cu_out("proof", bad) == "false"
+    let mismatch = r#"{"latest":{"usageTerminal":{"sessionID":"s","assistantMessageID":"other","seq":4},"usageExecution":{"sessionID":"s","startedSeq":1,"terminalSeq":5,"latestStepSeq":4}},"sessionID":"s","terminalMessageID":"m"}"#
+    assert cu_out("proof", mismatch) == "false"
+}

@@ -1,10 +1,10 @@
 import type { InternetPolicy } from "./internet-policy"
 /** Harness-wide settings, stored in the singleton Settings Durable Object. */
 
-import { DENY_COMMANDS, EXEC_FLAG_DENIES, SAFE_COMMANDS } from "./permissions"
-import { isTurnModel } from "./turn-model"
+import { DENY_COMMANDS, EXEC_FLAG_DENIES } from "./permissions"
 import type { TurnDeadlineAdminConfig, TurnDeadlineOverride } from "./turn-deadline"
 import { turnDeadlineSettingsPatch } from "./turn-deadline-settings"
+import { turnsBackend as backend } from "./blood/api-turns"
 import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 
 export interface PermissionLists {
@@ -58,50 +58,15 @@ export interface OnboardingState {
   completedAt?: number
 }
 
-export const DEFAULT_ALLOW = SAFE_COMMANDS.map((command) => `${command} *`)
+export const DEFAULT_ALLOW = backend.defaultAllow()
 
 /** Common legitimate-but-risky commands: explicit so operators can see and edit them. */
-export const DEFAULT_ASK = [
-  "git add *",
-  "git commit *",
-  "git push *",
-  "git checkout *",
-  "git switch *",
-  "git merge *",
-  "git rebase *",
-  "bun add *",
-  "bun install *",
-  "bun remove *",
-  "npm install *",
-  "npm add *",
-  "pnpm add *",
-  "yarn add *",
-  "curl *",
-  "wget *",
-  "ssh *",
-  "scp *",
-  "gh *",
-  "docker *",
-  "kubectl *",
-  "terraform *",
-  "ffmpeg *",
-  "python *",
-  "node *",
-]
+export const DEFAULT_ASK = backend.defaultAsk()
 
-export const DEFAULT_DENY = [
-  ...DENY_COMMANDS,
-  // Flags that turn an allowlisted search into deletion or execution. Listed
-  // for operator visibility; `buildPermissionRules` re-adds them regardless.
-  ...EXEC_FLAG_DENIES,
-  "dd *",
-  "mkfs*",
-  "shutdown *",
-  "reboot *",
-  "chown -R *",
-]
+export const DEFAULT_DENY = backend.defaultDeny()
+DEFAULT_DENY.splice(DENY_COMMANDS.length, 0, ...EXEC_FLAG_DENIES)
 
-export const DEFAULT_POLL_SECONDS = 2
+export const DEFAULT_POLL_SECONDS = backend.defaultPollSeconds() as 2
 
 export interface SettingsDefaults {
   WORKSPACE_REPO?: string
@@ -111,18 +76,14 @@ export interface SettingsDefaults {
 }
 
 export function defaultSettings(env: SettingsDefaults): HarnessSettings {
-  return {
-    workspaceRepo: env.WORKSPACE_REPO ?? "",
-    workspaceBranch: env.WORKSPACE_BRANCH ?? "main",
-    model: env.OPENCODE_MODEL ?? "opencode/deepseek-v4.1-flash",
-    pollSeconds: Number(env.POLL_SECONDS ?? DEFAULT_POLL_SECONDS) || DEFAULT_POLL_SECONDS,
-    streaming: true,
-    dailyBudgetUSD: 0,
-    maxContainers: 2,
-    permissions: { allow: DEFAULT_ALLOW, ask: DEFAULT_ASK, deny: DEFAULT_DENY },
-    onboarding: {},
-    version: 1,
-  }
+  const defaults = backend.defaultSettings<HarnessSettings>({
+    WORKSPACE_REPO: env.WORKSPACE_REPO,
+    WORKSPACE_BRANCH: env.WORKSPACE_BRANCH,
+    OPENCODE_MODEL: env.OPENCODE_MODEL,
+    POLL_SECONDS: env.POLL_SECONDS,
+  })
+  defaults.permissions.deny = [...DEFAULT_DENY]
+  return defaults
 }
 
 /**
@@ -135,125 +96,20 @@ export function normalizeSettings(
   fallback: HarnessSettings,
 ): HarnessSettings {
   if (!stored) return fallback
-  const permissions = stored.permissions
-  return {
-    ...fallback,
-    ...stored,
-    workspaceRepo: stored.workspaceRepo ?? fallback.workspaceRepo,
-    workspaceBranch: stored.workspaceBranch ?? fallback.workspaceBranch,
-    model: stored.model ?? fallback.model,
-    pollSeconds: stored.pollSeconds ?? fallback.pollSeconds,
-    streaming: stored.streaming ?? fallback.streaming,
-    dailyBudgetUSD: stored.dailyBudgetUSD ?? fallback.dailyBudgetUSD,
-    maxContainers: stored.maxContainers ?? fallback.maxContainers,
-    permissions: {
-      allow: Array.isArray(permissions?.allow) ? permissions.allow : fallback.permissions.allow,
-      ask: Array.isArray(permissions?.ask) ? permissions.ask : fallback.permissions.ask,
-      deny: Array.isArray(permissions?.deny) ? permissions.deny : fallback.permissions.deny,
-    },
-    onboarding: stored.onboarding ?? {},
-    version: stored.version ?? fallback.version,
-  }
+  return backend.normalizeSettings(stored, fallback)
 }
 
-export const MAX_PERMISSION_PATTERNS = 200
-export const MAX_PATTERN_LENGTH = 200
-
-function validSettingsModel(value: unknown, current: string): value is string {
-  // Live catalogues can use nested IDs. Preserve a verified choice on unrelated writes.
-  if (value === current && isTurnModel(value)) return true
-  return typeof value === "string" && /^[^/\s]+\/[^/\s]+(#[\w.-]+)?$/.test(value)
-}
-
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && !Array.isArray(value)
-}
+export const MAX_PERMISSION_PATTERNS = backend.maxPermissionPatterns() as 200
+export const MAX_PATTERN_LENGTH = backend.maxPatternLength() as 200
 
 export function validateSettings(
   input: unknown,
   base: HarnessSettings,
 ): { ok: true; value: HarnessSettings } | { ok: false; error: string } {
-  if (!input || !isObjectRecord(input)) return { ok: false, error: "body must be an object" }
-  const body = input as Record<string, unknown>
-
-  const workspaceRepo = body.workspaceRepo ?? base.workspaceRepo
-  // Empty is the repo-free default: general work is a first-class outcome, and
-  // a repository is selected per conversation rather than pinned for the whole
-  // installation.
-  if (typeof workspaceRepo !== "string" || !/^(?:https?:\/\/\S+)?$/.test(workspaceRepo)) {
-    return { ok: false, error: "workspaceRepo must be an empty string or an http(s) URL" }
-  }
-
-  const workspaceBranch = body.workspaceBranch ?? base.workspaceBranch
-  if (typeof workspaceBranch !== "string" || !/^[A-Za-z0-9._/-]{1,200}$/.test(workspaceBranch)) {
-    return { ok: false, error: "workspaceBranch is not a valid branch name" }
-  }
-
-  const model = body.model ?? base.model
-  if (!validSettingsModel(model, base.model)) {
-    return { ok: false, error: "model must be provider/model or provider/model#variant" }
-  }
-
-  const pollSeconds = body.pollSeconds ?? base.pollSeconds
-  if (typeof pollSeconds !== "number" || !Number.isInteger(pollSeconds) || pollSeconds < 2 || pollSeconds > 60) {
-    return { ok: false, error: "pollSeconds must be an integer between 2 and 60" }
-  }
-
-  const streaming = body.streaming ?? base.streaming
-  if (typeof streaming !== "boolean") return { ok: false, error: "streaming must be a boolean" }
-
-  const dailyBudgetUSD = body.dailyBudgetUSD ?? base.dailyBudgetUSD
-  if (
-    typeof dailyBudgetUSD !== "number" ||
-    !Number.isFinite(dailyBudgetUSD) ||
-    dailyBudgetUSD < 0 ||
-    dailyBudgetUSD > 100_000
-  ) {
-    return { ok: false, error: "dailyBudgetUSD must be a number between 0 and 100000" }
-  }
-
-  const maxContainers = body.maxContainers ?? base.maxContainers
-  if (
-    typeof maxContainers !== "number" ||
-    !Number.isInteger(maxContainers) ||
-    maxContainers < 1 ||
-    maxContainers > 10
-  ) {
-    return { ok: false, error: "maxContainers must be an integer between 1 and 10" }
-  }
-
-  const permissionsInput = (body.permissions ?? base.permissions) as Record<string, unknown>
-  const permissions: PermissionLists = { allow: [], ask: [], deny: [] }
-  for (const key of ["allow", "ask", "deny"] as const) {
-    const list = permissionsInput?.[key] ?? base.permissions[key]
-    if (!Array.isArray(list) || list.length > MAX_PERMISSION_PATTERNS) {
-      return { ok: false, error: `permissions.${key} must be an array of at most ${MAX_PERMISSION_PATTERNS} patterns` }
-    }
-    for (const pattern of list) {
-      if (typeof pattern !== "string" || !pattern.trim() || pattern.length > MAX_PATTERN_LENGTH) {
-        return { ok: false, error: `permissions.${key} contains an invalid pattern` }
-      }
-    }
-    permissions[key] = (list as string[]).map((pattern) => pattern.trim())
-  }
-
-  const deadline = turnDeadlineSettingsPatch(body, base)
+  const result = backend.validateSettings(input, base)
+  if (!result.ok) return result
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "body must be an object" }
+  const deadline = turnDeadlineSettingsPatch(input as Record<string, unknown>, base)
   if (!deadline.ok) return deadline
-
-  return {
-    ok: true,
-    value: {
-      workspaceRepo,
-      workspaceBranch,
-      model,
-      pollSeconds,
-      streaming,
-      dailyBudgetUSD,
-      maxContainers,
-      permissions,
-      ...deadline.fields,
-      onboarding: base.onboarding ?? {},
-      version: base.version,
-    },
-  }
+  return { ok: true, value: { ...result.value, ...deadline.fields } }
 }

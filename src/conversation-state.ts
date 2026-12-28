@@ -6,6 +6,8 @@
  * type or a pure transition rule; importing it from `state.ts` keeps working.
  */
 
+import { commandCode } from "./blood/state-events.js"
+import { workBackend as backend } from "./blood/api-work"
 import type { WorkspaceRepositoryBinding, WorkspaceRepositoryImportIdentity } from "./workspace-repository"
 import type { TurnKey, TurnRecord } from "./turns"
 import type { CheckpointFailure, SourceRestoreFailureValue, StoredSourceCheckpoint } from "./workspace-source-checkpoint"
@@ -29,17 +31,19 @@ export const STATE_VERSION = 1
  */
 export const STATE_METADATA_FIELDS = ["stateVersion"] as const
 
+const allowedFrom = backend.allowedFrom()
+
 /** Target phase → phases it may be entered from. */
 export const ALLOWED_FROM: Record<ConversationPhase, ConversationPhase[]> = {
-  idle: ["idle", "admitting", "running", "settling", "queued"],
-  admitting: ["idle", "queued"],
-  running: ["admitting", "queued", "running"],
-  settling: ["running", "admitting"],
-  queued: ["idle", "admitting"],
+  idle: allowedFrom.idle,
+  admitting: allowedFrom.admitting,
+  running: allowedFrom.running,
+  settling: allowedFrom.settling,
+  queued: allowedFrom.queued,
 }
 
 export function canTransition(from: ConversationPhase, to: ConversationPhase): boolean {
-  return ALLOWED_FROM[to].includes(from)
+  return backend.canTransition(from, to)
 }
 
 export interface SlackTarget {
@@ -83,6 +87,16 @@ export interface QueuedMessage {
   lastError?: string
   /** Named quota/capacity blocker holding this entry at the head of the queue. */
   blocked?: QuotaBlock
+}
+
+/** Historical wire type only. A singleton is never re-enqueued. */
+export interface LegacyQueuedMessage extends Partial<Pick<QueuedMessage, "id" | "enqueuedAt" | "source">> {
+  text: string
+  idempotencyKey?: string
+  slack?: SlackTarget
+  attempts: number
+  nextAttemptAt?: number
+  lastError?: string
 }
 
 export type QueueEnqueueResult =
@@ -310,8 +324,10 @@ export interface ConversationState {
   permissionNotifications?: Record<string, PermissionNotification>
 }
 
-const benignSlackControls = ["help", "status", "usage", "setup", "connect", "repo", "check", "checks", "review", "workspace"] as const
-export type BenignSlackControlCommand = typeof benignSlackControls[number]
+export type BenignSlackControlCommand = "help" | "status" | "usage" | "setup" | "connect" | "repo" | "check" | "checks" | "review" | "workspace"
+function isBenignCommand(name: string): name is BenignSlackControlCommand {
+  return commandCode(name) !== 0
+}
 export function benignSlackControlCommand(name: string): BenignSlackControlCommand | undefined {
-  return benignSlackControls.find(command => command === name)
+  return isBenignCommand(name) ? name : undefined
 }

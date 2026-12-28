@@ -1,0 +1,513 @@
+namespace aboiteau.backend
+
+// Pure automation timing policy from src/automation-timing.ts.
+//
+// Cadence normalization, same-schedule comparison, saved-rule plans
+// (unchanged/revision/effectiveAt/ruleID descriptors), preview plans and
+// result/error projection, and cron text normalization live here. TypeScript
+// retains Zod execution and issue formatting, Intl schedule planning/validation, storage/DO
+// transactions, crypto.randomUUID, clocks, error construction/throw mapping and
+// orchestration.
+//
+// Reuses abi.blood JSON/UTF/trim helpers, conversation_admissions.blood ordered
+// object helpers, provider_catalog_cache.blood number projection and
+// automation_cron.blood cron parsing/description.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   automation_timing_normalize_cron {text}
+//     -> {value}
+//   automation_timing_cadence {cron?, scheduleEnabled?}
+//     -> {schemaVersion, cron?, scheduleEnabled?}
+//   automation_timing_same_schedule {input, prior, destinationURL}
+//     -> bool
+//   automation_timing_saved_rule_plan {input, prior, now, destinationURL}
+//     -> {unchanged, generateRuleID, validateCronNext, cronError, rule}
+//   automation_timing_preview_plan {input, now}
+//     -> {rule, count}
+//   automation_timing_preview_project {input, nextRuns}
+//     -> {error, result}
+
+pub const ATM_CRON_FUTURE_ERROR: str = "No future cron occurrence"
+pub const ATM_PREVIEW_FUTURE_ERROR: str = "No future occurrence"
+pub const ATM_INVALID_CRON_ERROR: str = "Invalid five-field cron expression"
+pub const ATM_DAILY_PREFIX: str = "Every day at "
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+priv fn atm_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn atm_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn atm_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn atm_prop(value: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(value, key) {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+priv fn atm_nullable_prop_eq(left: std.json.Value, right: std.json.Value, key: str) -> bool {
+    ca_strict_option_eq(ca_opt_field(left, key), ca_opt_field(right, key))
+}
+
+/// JS prior.slackDestination?.url ?? null: only an object property can supply
+/// a non-null URL; absent, null or primitive receivers fall back to null.
+priv fn atm_prior_destination_url(prior: std.json.Value) -> std.json.Value {
+    match ca_opt_field(prior, "slackDestination") {
+        .Some(destination) => {
+            if destination.is_object() {
+                match ca_opt_field(destination, "url") {
+                    .Some(.Null) => .Null,
+                    .Some(value) => value,
+                    .None => .Null,
+                }
+            } else {
+                .Null
+            }
+        },
+        .None => .Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation/normalization helpers
+
+// Field order is observable through getters and validation issues. Keep the
+// two request shapes distinct from the stricter persisted schedule contract.
+@export("automation_timing_schema")
+pub fn wasm_automation_timing_schema(input: [u8], mut out: [u8]) -> i32 {
+    if ca_input_object(input).is_none() { return -2 }
+    write_text(r#"{
+        "clock":"^(?:[01]\\d|2[0-3]):[0-5]\\d$",
+        "minimum":1,"zoneLimit":128,"cronLimit":160,"urlLimit":512,
+        "count":3,"policies":["skip","catch-up-once"],
+        "timing":{"localTime":"clock","timeZone":"zone","cron":"optionalNullableCron"},
+        "preview":{"count":"optionalCount"},
+        "save":{
+            "expectedRevision":"nullablePositiveInteger",
+            "expectedRuleID":"optionalNullableUUID",
+            "expectedProfileID":"nonempty",
+            "expectedBindingID":"nullableNonempty",
+            "task":"trimmedNonempty",
+            "enabled":"boolean",
+            "scheduleEnabled":"optionalBoolean",
+            "missedRunPolicy":"optionalPolicy",
+            "slackDelivery":"optionalBoolean",
+            "expectedSlackDestinationURL":"optionalNullableURL"
+        }
+    }"#, mut out)
+}
+
+/// Zod trims and bounds cron before this transform runs; trim here keeps the
+/// pure helper identical when called directly. Runs of spaces/tabs collapse to
+/// one space and ASCII/Unicode casing is uppercased like String.toUpperCase().
+pub fn automation_timing_normalize_cron_text(text: str) -> str {
+    let trimmed = trim_js(text)
+    let upper = std.text.upper(trimmed)
+    let out: str = ""
+    let gap: bool = false
+    for c in upper.chars() {
+        if c == ' ' || c == '\t' {
+            gap = true
+            continue
+        }
+        if gap {
+            out.push(" ")
+            gap = false
+        }
+        // std.text.upper uses simple case mappings. These are the remaining
+        // multi-scalar String.toUpperCase expansions, keyed by the simple
+        // uppercase code point (including Greek titlecase forms).
+        match c {
+            0xDF => out.push("SS"),
+            0x149 => out.push("ʼN"),
+            0x1F0 => out.push("J̌"),
+            0x390 => out.push("Ϊ́"),
+            0x3B0 => out.push("Ϋ́"),
+            0x587 => out.push("ԵՒ"),
+            0x1E96 => out.push("H̱"),
+            0x1E97 => out.push("T̈"),
+            0x1E98 => out.push("W̊"),
+            0x1E99 => out.push("Y̊"),
+            0x1E9A => out.push("Aʾ"),
+            0x1F50 => out.push("Υ̓"),
+            0x1F52 => out.push("Υ̓̀"),
+            0x1F54 => out.push("Υ̓́"),
+            0x1F56 => out.push("Υ̓͂"),
+            0x1F88 => out.push("ἈΙ"),
+            0x1F89 => out.push("ἉΙ"),
+            0x1F8A => out.push("ἊΙ"),
+            0x1F8B => out.push("ἋΙ"),
+            0x1F8C => out.push("ἌΙ"),
+            0x1F8D => out.push("ἍΙ"),
+            0x1F8E => out.push("ἎΙ"),
+            0x1F8F => out.push("ἏΙ"),
+            0x1F98 => out.push("ἨΙ"),
+            0x1F99 => out.push("ἩΙ"),
+            0x1F9A => out.push("ἪΙ"),
+            0x1F9B => out.push("ἫΙ"),
+            0x1F9C => out.push("ἬΙ"),
+            0x1F9D => out.push("ἭΙ"),
+            0x1F9E => out.push("ἮΙ"),
+            0x1F9F => out.push("ἯΙ"),
+            0x1FA8 => out.push("ὨΙ"),
+            0x1FA9 => out.push("ὩΙ"),
+            0x1FAA => out.push("ὪΙ"),
+            0x1FAB => out.push("ὫΙ"),
+            0x1FAC => out.push("ὬΙ"),
+            0x1FAD => out.push("ὭΙ"),
+            0x1FAE => out.push("ὮΙ"),
+            0x1FAF => out.push("ὯΙ"),
+            0x1FB2 => out.push("ᾺΙ"),
+            0x1FBC => out.push("ΑΙ"),
+            0x1FB4 => out.push("ΆΙ"),
+            0x1FB6 => out.push("Α͂"),
+            0x1FB7 => out.push("Α͂Ι"),
+            0x1FC2 => out.push("ῊΙ"),
+            0x1FCC => out.push("ΗΙ"),
+            0x1FC4 => out.push("ΉΙ"),
+            0x1FC6 => out.push("Η͂"),
+            0x1FC7 => out.push("Η͂Ι"),
+            0x1FD2 => out.push("Ϊ̀"),
+            0x1FD3 => out.push("Ϊ́"),
+            0x1FD6 => out.push("Ι͂"),
+            0x1FD7 => out.push("Ϊ͂"),
+            0x1FE2 => out.push("Ϋ̀"),
+            0x1FE3 => out.push("Ϋ́"),
+            0x1FE4 => out.push("Ρ̓"),
+            0x1FE6 => out.push("Υ͂"),
+            0x1FE7 => out.push("Ϋ͂"),
+            0x1FF2 => out.push("ῺΙ"),
+            0x1FFC => out.push("ΩΙ"),
+            0x1FF4 => out.push("ΏΙ"),
+            0x1FF6 => out.push("Ω͂"),
+            0x1FF7 => out.push("Ω͂Ι"),
+            0xFB00 => out.push("FF"),
+            0xFB01 => out.push("FI"),
+            0xFB02 => out.push("FL"),
+            0xFB03 => out.push("FFI"),
+            0xFB04 => out.push("FFL"),
+            0xFB05 => out.push("ST"),
+            0xFB06 => out.push("ST"),
+            0xFB13 => out.push("ՄՆ"),
+            0xFB14 => out.push("ՄԵ"),
+            0xFB15 => out.push("ՄԻ"),
+            0xFB16 => out.push("ՎՆ"),
+            0xFB17 => out.push("ՄԽ"),
+            _ => out.push_scalar(c),
+        }
+    }
+    out
+}
+
+pub fn automation_timing_normalize_cron_value(document: std.json.Value) -> Option<std.json.Value> {
+    let text = match ca_field_string(document, "text") { .Some(v) => v, .None => { return .None } }
+    let out = ca_empty_object()
+    .Some(ca_set(out, "value", atm_str(automation_timing_normalize_cron_text(text))))
+}
+
+// ---------------------------------------------------------------------------
+// Cadence and schedule comparison
+
+pub fn automation_timing_cadence_value(input: std.json.Value) -> std.json.Value {
+    let cron_truthy = ca_truthy_field(input, "cron")
+    let schedule_false = match ca_opt_field(input, "scheduleEnabled") {
+        .Some(.Bool { value }) => !value,
+        _ => false,
+    }
+    if !cron_truthy && !schedule_false {
+        let out = ca_empty_object()
+        return ca_set(out, "schemaVersion", atm_num(1.0))
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "schemaVersion", atm_num(2.0))
+    let out = if cron_truthy {
+        ca_set(out, "cron", atm_prop(input, "cron"))
+    } else {
+        out
+    }
+    let schedule_value = match ca_opt_field(input, "scheduleEnabled") {
+        .Some(.Null) => atm_bool(true),
+        .Some(value) => value,
+        .None => atm_bool(true),
+    }
+    ca_set(out, "scheduleEnabled", schedule_value)
+}
+
+priv fn atm_same_schedule(input: std.json.Value, prior: std.json.Value, destination_url: std.json.Value) -> bool {
+    let scope = atm_prop(prior, "scope")
+    let rule = atm_prop(prior, "rule")
+    let input_policy = match ca_opt_field(input, "missedRunPolicy") {
+        .Some(.Null) => atm_str("skip"),
+        .Some(value) => value,
+        .None => atm_str("skip"),
+    }
+    let left_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    left_items.push(atm_prop(scope, "profileID"))
+    left_items.push(atm_prop(scope, "bindingID"))
+    left_items.push(atm_prop(rule, "task"))
+    left_items.push(atm_prop(rule, "localTime"))
+    left_items.push(atm_prop(rule, "timeZone"))
+    left_items.push(atm_prop(rule, "enabled"))
+    left_items.push(atm_prop(rule, "missedRunPolicy"))
+    left_items.push(atm_prior_destination_url(prior))
+    left_items.push(automation_timing_cadence_value(rule))
+
+    let right_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    right_items.push(atm_prop(input, "expectedProfileID"))
+    right_items.push(atm_prop(input, "expectedBindingID"))
+    right_items.push(atm_prop(input, "task"))
+    right_items.push(atm_prop(input, "localTime"))
+    right_items.push(atm_prop(input, "timeZone"))
+    right_items.push(atm_prop(input, "enabled"))
+    right_items.push(input_policy)
+    right_items.push(destination_url.clone())
+    right_items.push(automation_timing_cadence_value(input))
+
+    let left = std.json.encode<std.json.Value>(.List { items: left_items })
+    let right = std.json.encode<std.json.Value>(.List { items: right_items })
+    left == right
+}
+
+pub fn automation_timing_same_schedule_value(document: std.json.Value) -> Option<std.json.Value> {
+    let input = match ca_opt_field(document, "input") { .Some(v) => v, .None => { return .None } }
+    let prior = match ca_opt_field(document, "prior") { .Some(v) => v, .None => { return .None } }
+    let destination_url: std.json.Value = match ca_opt_field(document, "destinationURL") {
+        .Some(.Null) => .Null,
+        .Some(.Str { value }) => atm_str(value),
+        _ => { return .None }
+    }
+    if !input.is_object() || !prior.is_object() { return .None }
+    .Some(atm_bool(atm_same_schedule(input, prior, destination_url)))
+}
+
+// ---------------------------------------------------------------------------
+// Saved-rule plan
+
+pub fn automation_timing_saved_rule_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let input = match ca_opt_field(document, "input") { .Some(v) => v, .None => { return .None } }
+    if !input.is_object() { return .None }
+    let prior: std.json.Value = match ca_opt_field(document, "prior") {
+        .Some(.Null) => .Null,
+        .Some(value) => if value.is_object() { value } else { return .None },
+        .None => .Null,
+    }
+    let destination_url: std.json.Value = match ca_opt_field(document, "destinationURL") {
+        .Some(.Null) => .Null,
+        .Some(.Str { value }) => atm_str(value),
+        _ => { return .None }
+    }
+    let now = match ca_field_number(document, "now") { .Some(v) => v, .None => { return .None } }
+
+    let has_prior = prior.is_object()
+    let unchanged = has_prior && atm_same_schedule(input, prior, destination_url)
+
+    let earlier_rule = atm_prop(prior, "rule")
+    let prior_rule_id: std.json.Value = .Null
+    let generate_rule_id: bool = true
+    if has_prior {
+        match ca_opt_field(earlier_rule, "ruleID") {
+            .Some(.Null) => {}
+            .Some(value) => {
+                prior_rule_id = value
+                generate_rule_id = false
+            },
+            .None => {}
+        }
+    }
+
+    let revision: f64 = 1.0
+    if has_prior {
+        let base = match ca_field_number(earlier_rule, "revision") {
+            .Some(value) => value,
+            .None => std.f64.NAN,
+        }
+        revision = base + (if unchanged { 0.0 } else { 1.0 })
+    }
+    let effective_at: std.json.Value = if unchanged {
+        atm_prop(earlier_rule, "effectiveAt")
+    } else {
+        atm_num(now)
+    }
+    let policy: std.json.Value = match ca_opt_field(input, "missedRunPolicy") {
+        .Some(.Null) => atm_str("skip"),
+        .Some(value) => value,
+        .None => atm_str("skip"),
+    }
+
+    let rule = automation_timing_cadence_value(input)
+    let rule = ca_set(rule, "ruleID", prior_rule_id)
+    let rule = ca_set(rule, "revision", atm_num(revision))
+    let rule = ca_set(rule, "effectiveAt", effective_at)
+    let rule = ca_set(rule, "task", atm_prop(input, "task"))
+    let rule = ca_set(rule, "localTime", atm_prop(input, "localTime"))
+    let rule = ca_set(rule, "timeZone", atm_prop(input, "timeZone"))
+    let rule = ca_set(rule, "enabled", atm_prop(input, "enabled"))
+    let rule = ca_set(rule, "missedRunPolicy", policy)
+    let validate_cron_next = ca_truthy_field(rule, "cron")
+
+    let out = ca_empty_object()
+    let out = ca_set(out, "unchanged", atm_bool(unchanged))
+    let out = ca_set(out, "generateRuleID", atm_bool(generate_rule_id))
+    let out = ca_set(out, "validateCronNext", atm_bool(validate_cron_next))
+    let out = ca_set(out, "cronError", atm_str(ATM_CRON_FUTURE_ERROR))
+    .Some(ca_set(out, "rule", rule))
+}
+
+// ---------------------------------------------------------------------------
+// Preview plan and result projection
+
+pub fn automation_timing_preview_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let input = match ca_opt_field(document, "input") { .Some(v) => v, .None => { return .None } }
+    if !input.is_object() { return .None }
+    let now = match ca_field_number(document, "now") { .Some(v) => v, .None => { return .None } }
+
+    let rule = automation_timing_cadence_value(input)
+    let rule = ca_set(rule, "ruleID", atm_str("preview"))
+    let rule = ca_set(rule, "revision", atm_num(1.0))
+    let rule = ca_set(rule, "task", atm_str("Preview"))
+    let rule = ca_set(rule, "enabled", atm_bool(true))
+    let rule = ca_set(rule, "effectiveAt", atm_num(now))
+    let rule = ca_set(rule, "localTime", atm_prop(input, "localTime"))
+    let rule = ca_set(rule, "timeZone", atm_prop(input, "timeZone"))
+
+    let count = match ca_opt_field(input, "count") {
+        .Some(.Number { value }) => match number_as_f64(value) { .Some(v) => v, .None => std.f64.NAN },
+        .Some(.Null) => 1.0,
+        .None => 1.0,
+        .Some(.Str { value }) => js_number(value),
+        .Some(.Bool { value }) => if value { 1.0 } else { 0.0 },
+        _ => std.f64.NAN,
+    }
+
+    let out = ca_empty_object()
+    let out = ca_set(out, "rule", rule)
+    .Some(ca_set(out, "count", atm_num(count)))
+}
+
+priv fn atm_project_error(message: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "error", atm_str(message))
+    ca_set(out, "result", .Null)
+}
+
+pub fn automation_timing_preview_project_value(document: std.json.Value) -> Option<std.json.Value> {
+    let input = match ca_opt_field(document, "input") { .Some(v) => v, .None => { return .None } }
+    if !input.is_object() { return .None }
+    let next_runs = match ca_opt_field(document, "nextRuns") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let has_cron = ca_truthy_field(input, "cron")
+    if has_cron && next_runs.len() == 0 {
+        return .Some(atm_project_error(ATM_PREVIEW_FUTURE_ERROR))
+    }
+    let description: str = if has_cron {
+        let cron_text = match ca_opt_field(input, "cron") {
+            .Some(.Str { value }) => value,
+            _ => "",
+        }
+        let parsed = cron_parse(cron_text)
+        if !parsed.valid { return .Some(atm_project_error(ATM_INVALID_CRON_ERROR)) }
+        parsed.description
+    } else {
+        "${ATM_DAILY_PREFIX}${ca_js_string_option(ca_opt_field(input, "localTime"))}"
+    }
+
+    let next_run: std.json.Value = if next_runs.len() > 0 {
+        next_runs[0].clone()
+    } else {
+        .Null
+    }
+    let result = ca_empty_object()
+    let result = ca_set(result, "nextRun", next_run)
+    let result = if ca_truthy_field(input, "count") {
+        let result = ca_set(result, "nextRuns", .List { items: next_runs })
+        ca_set(result, "description", atm_str(description))
+    } else {
+        result
+    }
+
+    let out = ca_empty_object()
+    let out = ca_set(out, "error", .Null)
+    .Some(ca_set(out, "result", result))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn atm_write_value(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => -2,
+    }
+}
+
+pub fn automation_timing_normalize_cron_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    atm_write_value(automation_timing_normalize_cron_value(document), mut out)
+}
+
+pub fn automation_timing_cadence_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(automation_timing_cadence_value(document)), mut out)
+}
+
+pub fn automation_timing_same_schedule_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    atm_write_value(automation_timing_same_schedule_value(document), mut out)
+}
+
+pub fn automation_timing_saved_rule_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    atm_write_value(automation_timing_saved_rule_plan_value(document), mut out)
+}
+
+pub fn automation_timing_preview_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    atm_write_value(automation_timing_preview_plan_value(document), mut out)
+}
+
+pub fn automation_timing_preview_project_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    atm_write_value(automation_timing_preview_project_value(document), mut out)
+}
+
+@export("automation_timing_normalize_cron")
+pub fn wasm_automation_timing_normalize_cron(input: [u8], mut out: [u8]) -> i32 {
+    automation_timing_normalize_cron_abi(input, mut out)
+}
+
+@export("automation_timing_cadence")
+pub fn wasm_automation_timing_cadence(input: [u8], mut out: [u8]) -> i32 {
+    automation_timing_cadence_abi(input, mut out)
+}
+
+@export("automation_timing_same_schedule")
+pub fn wasm_automation_timing_same_schedule(input: [u8], mut out: [u8]) -> i32 {
+    automation_timing_same_schedule_abi(input, mut out)
+}
+
+@export("automation_timing_saved_rule_plan")
+pub fn wasm_automation_timing_saved_rule_plan(input: [u8], mut out: [u8]) -> i32 {
+    automation_timing_saved_rule_plan_abi(input, mut out)
+}
+
+@export("automation_timing_preview_plan")
+pub fn wasm_automation_timing_preview_plan(input: [u8], mut out: [u8]) -> i32 {
+    automation_timing_preview_plan_abi(input, mut out)
+}
+
+@export("automation_timing_preview_project")
+pub fn wasm_automation_timing_preview_project(input: [u8], mut out: [u8]) -> i32 {
+    automation_timing_preview_project_abi(input, mut out)
+}

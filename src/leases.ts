@@ -2,7 +2,9 @@
  * Published pure container-lease arithmetic, distinct from a credential lease.
  * The tenant/account quota authority (tenancy-quota.ts) now owns the atomic
  * lease store and caps; this decision helper remains for pure policy checks.
+ * Blood implements the pure decision in blood/backend/leases.blood.
  */
+import { baseBackend as backend } from "./blood/api-base"
 
 export interface ContainerLease {
   id: string
@@ -27,17 +29,15 @@ export interface ContainerLeaseRequest {
  * refuse with the earliest expiry so the caller knows when to retry.
  */
 export function decideContainerLease(request: ContainerLeaseRequest): ContainerLeaseDecision {
-  const { id, now, ttlMs } = request
-  const cap = Math.max(1, request.cap)
-  const active = request.leases.filter((lease) => lease.expiresAt > now)
-
-  const held = active.find((lease) => lease.id === id)
-  if (held) return { grant: true, expiresAt: now + ttlMs, active: active.length, refreshed: true }
-
-  if (active.length >= cap) {
-    const retryAt = Math.min(...active.map((lease) => lease.expiresAt))
-    return { grant: false, active: active.length, retryAt }
+  const decision = backend.decideContainerLease({
+    leases: request.leases,
+    id: request.id,
+    now: request.now,
+    ttlMs: request.ttlMs,
+    cap: request.cap,
+  })
+  if (decision.grant) {
+    return { grant: true, expiresAt: decision.expiresAt, active: decision.active, refreshed: decision.refreshed }
   }
-
-  return { grant: true, expiresAt: now + ttlMs, active: active.length + 1, refreshed: false }
+  return { grant: false, active: decision.active, retryAt: decision.retryAt }
 }

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation } from "../src/conversation/workspace-publish"
+import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation, workspacePublishReviewedSelection } from "../src/conversation/workspace-publish"
 import { baseCommit, binding, expectCode, fixture, headCommit, moved, otherID, publish, pull, requestID, resetPublicationFetch, revision, tree } from "./workspace-publication-fixture"
 
 afterEach(resetPublicationFetch)
@@ -11,6 +11,11 @@ describe("Slack publication confirmation", () => {
     const deps = f.deps({ reviewHead: async () => ({ commit: headCommit, tree }) })
     const prepared = await prepareWorkspacePublishConfirmation(deps, requestID, scope, { bindingID: binding.bindingID, base: baseCommit, commit: headCommit, tree })
     expect(prepared.status).toBe(200)
+    const before = [...f.actions]
+    const unscoped = await workspacePublishReviewedSelection(deps, requestID)
+    expect(unscoped.status).toBe(409)
+    expect(await unscoped.json()).toMatchObject({ code: "WORKSPACE_CONFIRMATION_EXPIRED" })
+    expect(f.actions).toEqual(before)
     const wrongActor = await confirmWorkspacePublish(deps, requestID, { ...scope, actor: "U2" })
     expect(wrongActor.status).toBe(409)
     const wrongThread = await confirmWorkspacePublish(deps, requestID, { ...scope, thread: "ts2" })

@@ -90,6 +90,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  blood:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *bun
+      - *root-install
+      - name: Verify Blood sources, native tests and committed Wasm
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin arm64"
+          stage=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")
+          trap 'chmod -R u+w "$stage"; rm -rf "$stage"' EXIT
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz -o "$stage/blood.tar.gz"
+          echo "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4  $stage/blood.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$stage/blood.tar.gz" -C "$stage"
+          export BLOOD_BIN="$stage/blood"
+          # LLVM code generation changes the bytes even with the same Blood release.
+          # The runner image can cache an older patch release for both aliases.
+          export HOMEBREW_CACHE="$stage/homebrew"
+          brew update
+          brew install llvm@23 lld@23
+          export BLOOD_CC="$(brew --prefix llvm@23)/bin/clang"
+          export BLOOD_WASM_LD="$(brew --prefix lld@23)/bin/wasm-ld"
+          "$BLOOD_CC" --version | tee /dev/stderr | grep -F 'clang version 23.1.8'
+          "$BLOOD_WASM_LD" --version | tee /dev/stderr | grep -F 'LLD 23.1.8'
+          bun --no-env-file --no-install scripts/build-blood.ts --check
+
   workers:
     runs-on: ubuntu-latest
     strategy:
@@ -136,7 +164,7 @@ jobs:
       - name: Verify controller ownership, restore and guest recovery checks
         run: |
           bun --version
-          node --test bench/hybrid/storage/backup.test.mjs
+          bun --no-env-file --no-install test bench/hybrid/storage/backup.test.mjs
           bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs
           bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs --pglite
           test -x /usr/bin/flock
@@ -486,13 +514,12 @@ jobs:
       - name: Verify scoped provider access on the isolated native image
         timeout-minutes: 5
         run: |
+          bun install --frozen-lockfile --ignore-scripts
           bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
           bash scripts/smoke-provider-boundary.sh
       - name: Provision a disposable native workspace after MCP caller exit
         timeout-minutes: 5
-        run: |
-          bun install --frozen-lockfile --ignore-scripts
-          bun --no-env-file --no-install scripts/smoke-work-cli-recovery.ts --delegation --native-guest
+        run: bun --no-env-file --no-install scripts/smoke-work-cli-recovery.ts --delegation --native-guest
       - name: Restore sessions across an image upgrade and rollback
         if: github.event_name != 'workflow_dispatch' || inputs.transition_base
         env:
@@ -507,7 +534,7 @@ jobs:
           fi
           git cat-file -e "$BASE_REVISION^{commit}"
           if git diff --quiet "$BASE_REVISION" HEAD -- Dockerfile .dockerignore entrypoint.sh \
-            'control-*.ts' 'workspace-*.ts' stow-workspace.ts src runtime/opencode vendor/crab-mcp \
+            'control-*.ts' 'workspace-*.ts' stow-workspace.ts blood/backend/aboiteau_backend.wasm src runtime/opencode vendor/crab-mcp \
             scripts/portability scripts/smoke-evented-runtime.sh; then
             echo "No conversation image or replay changes"
             exit 0
@@ -597,6 +624,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - core
+      - blood
       - workers
       - linux-probes
       - ui-objectives
@@ -610,6 +638,7 @@ jobs:
         shell: bash
         run: |
           test "${{ needs.core.result }}" = success
+          test "${{ needs.blood.result }}" = success
           test "${{ needs.workers.result }}" = success
           test "${{ needs.linux-probes.result }}" = success
           test "${{ needs.ui-objectives.result }}" = success

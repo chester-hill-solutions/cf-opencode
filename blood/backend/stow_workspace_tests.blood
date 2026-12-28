@@ -1,0 +1,49 @@
+namespace aboiteau.backend
+
+test "Stow workspace IDs start with ASCII alphanumeric and fit in 128 bytes" {
+    assert stow_workspace_id(b"A0._-z")
+    assert stow_workspace_id(b"0")
+    let id = Vec.filled<u8>(128, 'a')
+    assert stow_workspace_id(id)
+    id.push('a')
+    assert !stow_workspace_id(id)
+    for text in ["", "_a", "-a", ".a", "a/b", "a\n", "é", "a b"] {
+        assert !stow_workspace_id(std.bytes.of_str(text))
+    }
+}
+
+test "Stow readiness requires a literal loopback authority and explicit decimal port" {
+    for host in ["127.0.0.1", "[::1]"] {
+        for suffix in ["1", "00001/", "80", "65535/"] {
+            assert stow_workspace_endpoint(std.bytes.of_str("http://$host:$suffix"))
+        }
+        for suffix in ["", "/", "0", "00000", "65536", "000001", "+1", "1//", "1?x", "1\n", "１"] {
+            assert !stow_workspace_endpoint(std.bytes.of_str("http://$host:$suffix"))
+        }
+    }
+    for url in ["http://localhost:1", "https://127.0.0.1:1", "http://::1:1", "http://u@127.0.0.1:1"] {
+        assert !stow_workspace_endpoint(std.bytes.of_str(url))
+    }
+    let bad: Vec<u8> = [255]
+    assert !stow_workspace_endpoint(bad)
+}
+
+test "Stow history counts the base, charges its bytes and rejects cycles before reads" {
+    assert stow_history_step(0, true, 63.0) == 0
+    assert stow_history_step(0, true, 64.0) == -1
+    assert stow_history_step(0, false, 1.0) == -1
+    assert stow_history_step(1, false, 0.0) == -2
+    assert stow_history_step(2, true, 4194304.0) == 1
+    assert stow_history_step(2, false, 4194304.0) == 0
+    assert stow_history_step(2, true, 4194305.0) == -3
+    assert stow_history_step(2, false, 4294967296.0) == -3
+}
+
+test "Stow history separates imported files and native check publications" {
+    assert stow_history_step(3, false, 0.0) == -4
+    assert stow_history_step(4, false, 0.0) == -5
+    assert stow_history_step(5, false, 0.0) == -6
+    assert stow_history_step(6, false, 0.0) == 2
+    assert stow_history_step(6, true, 0.0) == 0
+    assert stow_history_step(7, false, 0.0) == -7
+}

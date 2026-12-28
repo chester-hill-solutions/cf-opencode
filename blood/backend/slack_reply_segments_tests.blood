@@ -1,0 +1,120 @@
+namespace aboiteau.backend
+
+test "slack segments keep raw text and ordered whitespace" {
+    let text = "E17_START\n${"word  ".repeat(2400)}E17_END"
+    let result = prepare_reply_segments(std.bytes.of_str(text))
+    assert result.text == text
+    assert result.segments.len() > 1
+    for segment in result.segments {
+        assert utf16_length(segment) <= MAX_SEGMENT_CHARS
+    }
+    assert std.text.join(result.segments, "") == text
+    assert result.segments[0].contains("E17_START")
+    assert result.segments[result.segments.len() - 1].contains("E17_END")
+}
+
+test "slack segments start a fresh segment at a line boundary" {
+    let first = "${"A".repeat(2000)}\n"
+    let second = "${"B".repeat(2000)}\n"
+    let text = "${first}${second}"
+    let result = prepare_reply_segments(std.bytes.of_str(text))
+    assert result.segments.len() == 2
+    assert result.segments[0] == first
+    assert result.segments[1] == second
+    assert std.text.join(result.segments, "") == text
+}
+
+test "slack segments split beside a surrogate pair" {
+    let prefix = "A".repeat(MAX_SEGMENT_CHARS - 1)
+    let text = "${prefix}🙂"
+    let result = prepare_reply_segments(std.bytes.of_str(text))
+    assert result.text == text
+    assert result.segments.len() == 2
+    assert result.segments[0] == prefix
+    assert result.segments[1] == "🙂"
+    assert std.text.join(result.segments, "") == text
+}
+
+test "slack segments reopen language and tilde fences" {
+    let backtick_text = "```typescript\n${"const marker = 'E17'; // literal ``` token\n".repeat(180)}```\n"
+    let tilde_text = "~~~json\n${"{\"marker\":\"E17\"}\n".repeat(300)}~~~\n"
+    let texts: Vec<str> = [backtick_text, tilde_text]
+    let openings: Vec<str> = ["```typescript\n", "~~~json\n"]
+    for t in 0..texts.len() {
+        let result = prepare_reply_segments(std.bytes.of_str(texts[t]))
+        assert result.text == texts[t]
+        assert result.segments.len() > 1
+        for segment in result.segments {
+            assert utf16_length(segment) <= MAX_SEGMENT_CHARS
+            assert segment.starts_with(openings[t])
+        }
+        assert std.text.join(result.segments, "").contains("E17")
+    }
+}
+
+test "slack segments handle long fences, CRLF and surrogate boundaries" {
+    let long_fence = std.text.join(["```js", "x".repeat(10000), "```"], "\n")
+    let crlf_fence = std.text.join(["~~~text", "y".repeat(10000), "~~~"], "\r\n")
+    let fences: Vec<str> = [long_fence, crlf_fence]
+    for i in 0..fences.len() {
+        let result = prepare_reply_segments(std.bytes.of_str(fences[i]))
+        assert result.text == fences[i]
+        assert result.segments.len() > 1
+        for segment in result.segments {
+            assert utf16_length(segment) <= MAX_SEGMENT_CHARS
+            assert segment.ends_with("```") || segment.ends_with("~~~")
+        }
+    }
+    let pair_text = "${"A".repeat(3899)}🙂"
+    let pair = prepare_reply_segments(std.bytes.of_str(pair_text))
+    assert std.text.join(pair.segments, "") == pair_text
+    let crlf_text = "${"A".repeat(3899)}\r\nrest"
+    let crlf = prepare_reply_segments(std.bytes.of_str(crlf_text))
+    assert std.text.join(crlf.segments, "") == crlf_text
+}
+
+test "slack segments do not turn a hard-split mid-line fence into a closer" {
+    let text = std.text.join(["```js", "${"x".repeat(3890)}```", "<@U123>", "```"], "\n")
+    let result = prepare_reply_segments(std.bytes.of_str(text))
+    assert result.text == text
+    assert result.segments.len() > 1
+    for segment in result.segments {
+        assert segment.starts_with("```js\n")
+    }
+    let found = false
+    for segment in result.segments {
+        if segment.contains("x```\n<@U123>\n```") { found = true }
+    }
+    assert found
+}
+
+test "slack segments neutralize notifications outside fences" {
+    let text = "*bold* [link](https://example.test) <@U123ABC> <!here> <!channel> <!date^123^{date_short}|today>\n```text\n<@U456DEF> <!everyone>\n```"
+    let result = prepare_reply_segments(std.bytes.of_str(text))
+    assert result.text == text
+    assert result.segments.len() == 1
+    let segment = result.segments[0].clone()
+    assert segment.contains("*bold* [link](https://example.test)")
+    assert segment.contains("&lt;@U123ABC> &lt;!here> &lt;!channel> &lt;!date^123^{date_short}|today>")
+    assert segment.contains("```text\n<@U456DEF> <!everyone>\n```")
+}
+
+test "slack segments fall back above the raw byte envelope and for blank delivery" {
+    let supported = "A".repeat(262144)
+    let exact = prepare_reply_segments(std.bytes.of_str(supported))
+    assert exact.text == supported
+    assert exact.segments.len() <= MAX_SEGMENTS
+    let total_bytes: u64 = 0
+    for segment in exact.segments {
+        total_bytes += utf16_length(segment)
+    }
+    assert total_bytes <= MAX_SEGMENT_BYTES
+    assert std.text.join(exact.segments, "") == supported
+    let over_text = "${supported}A"
+    let over = prepare_reply_segments(std.bytes.of_str(over_text))
+    assert over.text == TOO_LARGE_FALLBACK
+    assert over.segments.len() == 1 && over.segments[0] == TOO_LARGE_FALLBACK
+    let blank = prepare_reply_segments(std.bytes.of_str(" \n\t "))
+    assert blank.text == TOO_LARGE_FALLBACK
+    assert blank.segments.len() == 1 && blank.segments[0] == TOO_LARGE_FALLBACK
+}

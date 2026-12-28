@@ -1,10 +1,8 @@
 import { useEffect, useEffectEvent, useReducer, useRef } from "react"
 import { Button } from "@aboiteau/ui"
 import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER, type AgentPreferences } from "../../src/agent-preferences"
-import {
-  branchReference, parseWorkspaceBranch, parseWorkspaceRepositoryURL,
-  type BranchReference, type WorkspaceRepositoryBinding, type WorkspaceRepositorySelection,
-} from "../../src/workspace-repository"
+import type { BranchReference, WorkspaceRepositoryBinding, WorkspaceRepositorySelection } from "../../src/workspace-repository"
+import { branchReference, parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "../shared/contracts/workspace-repository"
 import { api, apiResponse, ApiError } from "../shared/api"
 import { BranchForm, BranchSummary } from "./work-branch-form"
 import { compareSavedBranch, updateBranchAttempt, type BranchAttempt } from "./branch-recovery"

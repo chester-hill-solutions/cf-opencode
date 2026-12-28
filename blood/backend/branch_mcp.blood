@@ -1,0 +1,65 @@
+namespace aboiteau.backend
+
+// Only protocol constants are cached by the host. Grants stay request-local.
+@derive(std.Json)
+pub struct BranchMcpPlan {
+    grantLimit: u64
+    route: str
+    receiptURL: str
+    repositoryURL: str
+    messageURL: str
+    enabled: str
+    claimed: str
+    cancel: str
+    transport: str
+    delivery: str
+    fallback: str
+}
+
+@export("branch_mcp_plan")
+pub fn branch_mcp_plan(mut out: [u8]) -> i32 {
+    write_text(std.json.encode(BranchMcpPlan {
+        grantLimit: 32,
+        route: "/mcp/branches",
+        receiptURL: "https://conversation/branch-receipt",
+        repositoryURL: "https://conversation/workspace/repository",
+        messageURL: "https://conversation/message",
+        enabled: "true",
+        claimed: "claimed",
+        cancel: "cancel",
+        transport: "http",
+        delivery: "queue",
+        fallback: "Receipt unavailable. Check branch_status before retrying.",
+    }), mut out)
+}
+
+pub fn branch_mcp_target(found: i32, expires: f64, now: f64) -> str {
+    if found == 0 { return "Slot outside this grant." }
+    if branch_grant_expired(expires, now) != 0 { return "Grant expired." }
+    ""
+}
+
+@export("branch_mcp_target")
+pub fn wasm_branch_mcp_target(found: i32, expires: f64, now: f64, mut out: [u8]) -> i32 {
+    write_text(branch_mcp_target(found, expires, now), mut out)
+}
+
+// Check each fact before the next host read or write. An empty refusal allows it.
+pub fn branch_mcp_check(stage: i32, accepted: i32, status: i32) -> str {
+    if stage == 4 && status == 409 { return "Order conflict or maintenance. Check branch_status." }
+    if accepted != 0 { return "" }
+    match stage {
+        0 => "Branch status unavailable.",
+        1 => "Repository binding changed. Contact the operator.",
+        2 => "Cannot bind this workspace. Check branch_status.",
+        3 => "Repository binding changed.",
+        4 => "Admission unconfirmed. Check branch_status before retrying the identical order.",
+        5 => "Turn does not match the branch receipt.",
+        _ => "Turn unavailable. Check branch_status.",
+    }
+}
+
+@export("branch_mcp_check")
+pub fn wasm_branch_mcp_check(stage: i32, accepted: i32, status: i32, mut out: [u8]) -> i32 {
+    write_text(branch_mcp_check(stage, accepted, status), mut out)
+}

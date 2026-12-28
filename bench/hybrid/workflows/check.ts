@@ -175,7 +175,8 @@ function documented(entries: Entry[], load: Read) {
     if (!runbook.includes(name) || !source.includes("env." + name)) throw new Error("Stale flag " + name)
   }
   if (!source.includes('pinnedStarts: env.WORKSPACE_PINNED_STARTS === "true"')) throw new Error("Review pinned starts default")
-  if (!load("src/branch-mcp.ts").includes('env.WORKSPACE_PINNED_STARTS !== "true"')) throw new Error("Review branch MCP default")
+  if (!load("src/branch-mcp.ts").includes('env.WORKSPACE_PINNED_STARTS !== branchMcp.enabled') ||
+      !load("blood/backend/branch_mcp.blood").includes('enabled: "true"')) throw new Error("Review branch MCP default")
   return Object.fromEntries(routes)
 }
 

@@ -1,0 +1,573 @@
+namespace aboiteau.backend
+
+// Pure delivery-control policy from src/conversation/delivery-controls.ts.
+//
+// Schedule job plans (active observation retry and FIFO-head admission wake),
+// steer text/gate/outcome decisions, stop follow-up trimming, phase/active
+// refusals, interrupt target/intent construction, durable intent claim/pending/
+// record fences, queue write/retry/full/cleared/replace plans, stop-queue
+// results, cancel target/removal/response decisions, deferred-stop recovery
+// gates and user stop messages live here. Storage/store transactions, locks,
+// unstable clocks, UUID generation, SHA-256 turn digests, the provider steer/
+// interrupt calls, job scheduling, event delivery and orchestration stay in
+// TypeScript.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   delivery_constants
+//     {} -> {"intentKey":"interruptIntent","queueRetryMs":5000}
+//   delivery_schedule_plan
+//     {"state":obj,"delay":number,"now":number}
+//     -> {"jobs":[{kind,at,payload}]}
+//   delivery_refusal
+//     {"delivery":"steer"|"interrupt","stage":"unavailable"|"admitting",
+//      "flagged":bool}
+//     -> DeliveryControlResult | null
+//   delivery_steer_text
+//     {"text":str}
+//     -> {"proceed":true,"guidance":str}
+//        | {"proceed":false,"result":DeliveryControlResult}
+//   delivery_steer_active
+//     {"state":obj}
+//     -> {"proceed":true,"sessionID":any}
+//        | {"proceed":false,"result":DeliveryControlResult}
+//   delivery_steer_outcome
+//     {"failed":bool,"sessionID":str}
+//     -> {"result":DeliveryControlResult,
+//         "event":{"type":"steered","sessionID":str}|null}
+//   delivery_stop_text
+//     {"followUp":str|null} -> {"text":str|null}
+//   delivery_stop_decision
+//     {"state":obj,"options":obj}
+//     -> {"action":"refuse","result":DeliveryControlResult}
+//        | {"action":"queue"} | {"action":"interrupt"}
+//   delivery_interrupt_target
+//     {"state":obj,"now":number}
+//     -> {turnID?,sessionID,runStartedAt,reservationID,requestedAt}
+//   delivery_interrupt_defer
+//     {"deferred":bool,"target":obj,"text":str|null,"options":obj}
+//     -> {"action":"refuse","result":DeliveryControlResult}
+//        | {"action":"continue","deferred":bool,"intent":InterruptIntent}
+//   delivery_prepare_gate
+//     {"state":obj,"target":obj,"admitting":bool}
+//     -> {"action":"refuse","result":DeliveryControlResult}
+//        | {"action":"continue"}
+//   delivery_prepare_pending
+//     {"existing":any,"target":obj}
+//     -> {"action":"refuse","result":DeliveryControlResult}
+//        | {"action":"continue"}
+//   delivery_queue_plan
+//     {"state":obj,"text":str|null,"options":obj,"active":bool,
+//      "queueLimit":number}
+//     -> {"kind":"cleared","patchIdle":bool}
+//        | {"kind":"full","depth":number}
+//        | {"kind":"enqueue","replace":bool,"limit":number,
+//           "source":"http"|"slack","text":str}
+//   delivery_queue_entry
+//     {"plan":EnqueuePlan,"options":obj,"id":str,"turnID":str,
+//      "enqueuedAt":number,"now":number}
+//     -> QueueEntry
+//   delivery_queue_outcome
+//     {"result":QueueEnqueueResult}
+//     -> {"kind":"queued","queue":{id,position,depth}} | {"kind":"full","depth":number}
+//   delivery_queue_write_check
+//     {"queueWrite":obj} -> {"ok":true}
+//        | {"ok":false,"result":DeliveryControlResult}
+//   delivery_stop_queue_result
+//     {"queueWrite":obj} -> DeliveryControlResult
+//   delivery_prepare_mark
+//     {"marked":bool,"options":obj}
+//     -> {"action":"refuse","result":DeliveryControlResult}
+//        | {"action":"continue"}
+//   delivery_intent_waiting
+//     {"intent":any} -> true | false
+//   delivery_interrupt_outcome
+//     {"failed":bool} -> {"outcome":"acknowledged"|"ambiguous"}
+//   delivery_record_intent
+//     {"current":any,"target":obj,"status":str}
+//     -> {"write":false} | {"write":true,"intent":InterruptIntent}
+//   delivery_interrupt_response
+//     {"outcome":str,"queueWrite":obj,"turnID":str|null}
+//     -> DeliveryControlResult
+//   delivery_interrupt_unavailable
+//     {} -> DeliveryControlResult
+//   delivery_cancel_decision
+//     {"turn":any}
+//     -> {"action":"respond","result":TurnCancellationResult}
+//        | {"action":"queued"} | {"action":"stop"}
+//   delivery_cancel_removed
+//     {"removed":str}
+//     -> {"action":"refuse","result":TurnCancellationResult}
+//        | {"action":"removed_head"}
+//        | {"action":"response","result":TurnCancellationResult}
+//   delivery_cancel_removed_head
+//     {"state":obj}
+//     -> {"schedule":bool,"result":TurnCancellationResult}
+//   delivery_cancel_unavailable
+//     {} -> TurnCancellationResult
+//   delivery_cancel_stop_result
+//     {"result":DeliveryControlResult} -> TurnCancellationResult
+//   delivery_claim_deferred
+//     {"current":any,"state":obj,"deferred":obj}
+//     -> {"claim":false} | {"claim":true,"intent":InterruptIntent}
+//   delivery_stop_message
+//     {"result":DeliveryControlResult,"followUp":str|null}
+//     -> raw message text
+
+const DC_INTENT_KEY: str = "interruptIntent"
+const DC_QUEUE_RETRY_MS: f64 = 5_000.0
+const DC_NO_ACTIVE_TURN: str = "no_active_turn"
+const DC_UNAVAILABLE: str = "conversation_unavailable"
+const DC_ADMISSION: str = "admission_in_progress"
+const DC_QUEUE_FULL: str = "queue_full"
+const DC_CANNOT_TARGET: str = "cannot_target"
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+
+priv fn dc_bool_json(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn dc_num_json(value: f64) -> str {
+    js_number_to_string(value)
+}
+
+priv fn dc_str_json(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn dc_raw_json(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn dc_member(current: str, name: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode<str>(name))
+    out.push(":")
+    out.push(value_json)
+    out
+}
+
+priv fn dc_opt_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_property(value, key)
+}
+
+priv fn dc_field_string(document: std.json.Value, key: str) -> Option<str> {
+    match dc_opt_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn dc_field_bool(document: std.json.Value, key: str) -> Option<bool> {
+    match dc_opt_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn dc_field_number(document: std.json.Value, key: str) -> Option<f64> {
+    match dc_opt_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn dc_field_truthy(document: std.json.Value, key: str) -> bool {
+    match dc_opt_field(document, key) {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+priv fn dc_truthy_option(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(found) => json_truthy(found),
+        .None => false,
+    }
+}
+
+priv fn dc_input_object(input: [u8]) -> Option<std.json.Value> {
+    let document = match read_json(input) { .Some(v) => v, .None => { return .None } }
+    if !document.is_object() { return .None }
+    .Some(document)
+}
+
+priv fn dc_default_object(document: std.json.Value, key: str) -> std.json.Value {
+    match dc_opt_field(document, key) {
+        .Some(value) => if value.is_object() { value } else { .Null },
+        .None => .Null,
+    }
+}
+
+priv fn dc_object_set(base: std.json.Value, key: str, field: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let replaced: bool = false
+    match base {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                if !replaced && old_keys[i] == key {
+                    keys.push(key.clone())
+                    values.push(field.clone())
+                    replaced = true
+                } else {
+                    keys.push(old_keys[i].clone())
+                    values.push(old_values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    if !replaced {
+        keys.push(key.clone())
+        values.push(field.clone())
+    }
+    .Object { keys, values }
+}
+
+// ---------------------------------------------------------------------------
+// Strict JavaScript equality and state predicates
+
+priv fn dc_strict_json_eq(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => match right { .Null => true, _ => false },
+        .Bool { value: a } => match right {
+            .Bool { value: b } => a == b,
+            _ => false,
+        },
+        .Str { value: a } => match right {
+            .Str { value: b } => a == b,
+            _ => false,
+        },
+        .Number { value: a } => match right {
+            .Number { value: b } => match number_as_f64(a) {
+                .Some(af) => match number_as_f64(b) {
+                    .Some(bf) => af == bf,
+                    .None => false,
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn dc_strict_option_eq(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => match right {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(a) => match right {
+            .Some(b) => dc_strict_json_eq(a, b),
+            .None => false,
+        },
+    }
+}
+
+priv fn dc_nullish_value(value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(.Null) => .Null,
+        .Some(found) => found.clone(),
+        .None => .Null,
+    }
+}
+
+priv fn dc_strict_nullish_eq(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match right {
+        .Some(b) => dc_strict_json_eq(dc_nullish_value(left), b),
+        .None => false,
+    }
+}
+
+priv fn dc_phase_is(state: std.json.Value, expected: str) -> bool {
+    match dc_opt_field(state, "phase") {
+        .None => expected == "idle",
+        .Some(.Null) => expected == "idle",
+        .Some(.Str { value }) => value == expected,
+        .Some(_) => false,
+    }
+}
+
+pub fn dc_is_active(state: std.json.Value) -> bool {
+    let phase_active = dc_phase_is(state, "running") || dc_phase_is(state, "settling")
+    phase_active && dc_field_truthy(state, "sessionID")
+}
+
+priv fn dc_valid_time_raw(candidate: Option<std.json.Value>) -> Option<std.json.Value> {
+    let raw = match candidate {
+        .Some(value) => value.clone(),
+        .None => { return .None }
+    }
+    let parsed = match raw.clone() {
+        .Number { value: number } => number_as_f64(number),
+        _ => { return .None }
+    }
+    match parsed {
+        .Some(value) => if std.f64.is_finite(value) && value >= 0.0 { .Some(raw.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn dc_reservation_field(state: std.json.Value, key: str) -> Option<std.json.Value> {
+    let reservation = match dc_opt_field(state, "budgetReservation") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !reservation.is_object() { return .None }
+    json_property(reservation, key)
+}
+
+priv fn dc_state_reservation_id(state: std.json.Value) -> Option<std.json.Value> {
+    dc_reservation_field(state, "reservationID")
+}
+
+priv fn dc_reservation_dispatched_true(state: std.json.Value) -> bool {
+    match dc_reservation_field(state, "dispatched") {
+        .Some(.Bool { value: true }) => true,
+        _ => false,
+    }
+}
+
+priv fn dc_queue_head(state: std.json.Value) -> Option<std.json.Value> {
+    match dc_opt_field(state, "queue") {
+        .Some(value) => match value {
+            .List { items } => if items.len() > 0 { .Some(items[0].clone()) } else { .None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn dc_queue_length(state: std.json.Value) -> f64 {
+    match dc_opt_field(state, "queue") {
+        .Some(.List { items }) => items.len().to_f64(),
+        _ => 0.0,
+    }
+}
+
+priv fn dc_same_turn(intent: std.json.Value, target: std.json.Value) -> bool {
+    let session_same = dc_strict_option_eq(dc_opt_field(intent, "sessionID"), dc_opt_field(target, "sessionID"))
+    if !session_same { return false }
+    let run_same = dc_strict_nullish_eq(dc_opt_field(intent, "runStartedAt"), dc_opt_field(target, "runStartedAt"))
+    if !run_same { return false }
+    let reservation_same = dc_strict_nullish_eq(dc_opt_field(intent, "reservationID"), dc_opt_field(target, "reservationID"))
+    if !reservation_same { return false }
+    match dc_opt_field(intent, "turnID") {
+        .None => true,
+        .Some(value) => dc_strict_option_eq(.Some(value), dc_opt_field(target, "turnID")),
+    }
+}
+
+priv fn dc_matches_live_turn(state: std.json.Value, target: std.json.Value) -> bool {
+    if !dc_is_active(state) { return false }
+    if !dc_strict_option_eq(dc_opt_field(state, "turnID"), dc_opt_field(target, "turnID")) { return false }
+    if !dc_strict_option_eq(dc_opt_field(state, "sessionID"), dc_opt_field(target, "sessionID")) { return false }
+    let state_run = dc_valid_time_raw(dc_opt_field(state, "runStartedAt"))
+    if !dc_strict_nullish_eq(state_run, dc_opt_field(target, "runStartedAt")) { return false }
+    if !dc_strict_nullish_eq(dc_state_reservation_id(state), dc_opt_field(target, "reservationID")) { return false }
+    true
+}
+
+priv fn dc_has_verified_cancellation(state: std.json.Value, current: std.json.Value) -> bool {
+    let turns = match dc_opt_field(state, "turns") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    let current_turn = dc_opt_field(current, "turnID")
+    for i in 0..turns.len() {
+        let turn = turns[i].clone()
+        if !turn.is_object() { continue }
+        if !dc_strict_option_eq(dc_opt_field(turn, "id"), current_turn) { continue }
+        let cancellation = match dc_opt_field(turn, "cancellation") {
+            .Some(value) => value,
+            .None => { continue }
+        }
+        if !cancellation.is_object() { continue }
+        match dc_opt_field(cancellation, "verified") {
+            .Some(.Bool { value: true }) => { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Result shapes
+
+priv fn dc_failure(delivery: str, status: f64, error: str) -> str {
+    "{\"ok\":false,\"status\":${dc_num_json(status)},\"error\":${dc_str_json(error)},\"delivery\":${dc_str_json(delivery)}}"
+}
+
+priv fn dc_cancel_failure(status: f64, error: str) -> str {
+    "{\"ok\":false,\"status\":${dc_num_json(status)},\"error\":${dc_str_json(error)}}"
+}
+
+priv fn dc_cancel_success(queued_cleared: bool) -> str {
+    "{\"ok\":true,\"queuedCleared\":${dc_bool_json(queued_cleared)}}"
+}
+
+pub fn delivery_constants_value() -> str {
+    "{\"intentKey\":\"interruptIntent\",\"queueRetryMs\":5000}"
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler plan
+
+priv fn dc_schedule_payload_observe(state: std.json.Value) -> str {
+    let out = "{"
+    match dc_reservation_field(state, "reservationID") {
+        .Some(value) => { out = dc_member(out, "reservationID", dc_raw_json(value)) },
+        .None => {}
+    }
+    match dc_reservation_field(state, "date") {
+        .Some(value) => { out = dc_member(out, "reservationDate", dc_raw_json(value)) },
+        .None => {}
+    }
+    match dc_opt_field(state, "sessionID") {
+        .Some(value) => { out = dc_member(out, "sessionID", dc_raw_json(value)) },
+        .None => {}
+    }
+    out = dc_member(out, "reason", dc_str_json("manual-interrupt"))
+    out.push("}")
+    out
+}
+
+priv fn dc_schedule_payload_head(head: std.json.Value) -> str {
+    let out = "{"
+    match dc_opt_field(head, "id") {
+        .Some(value) => { out = dc_member(out, "queueID", dc_raw_json(value)) },
+        .None => {}
+    }
+    out = dc_member(out, "reason", dc_str_json("manual-follow-up"))
+    out.push("}")
+    out
+}
+
+pub fn delivery_schedule_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match dc_opt_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let delay = match dc_field_number(document, "delay") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let now = match dc_field_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let soon = now + delay
+    let jobs = ""
+    if dc_is_active(state) {
+        let payload = dc_schedule_payload_observe(state)
+        let job = "{\"kind\":\"turn:observe\",\"at\":${dc_num_json(soon)},\"payload\":${payload}}"
+        jobs.push(job)
+    }
+    match dc_queue_head(state) {
+        .Some(head) => {
+            if json_truthy(head) {
+                let next_attempt = match dc_opt_field(head, "nextAttemptAt") {
+                    .Some(.Number { value: number }) => match number_as_f64(number) {
+                        .Some(value) => value,
+                        .None => 0.0,
+                    },
+                    _ => 0.0,
+                }
+                let at = if soon > next_attempt { soon } else { next_attempt }
+                if jobs.len() > 0 { jobs.push(",") }
+                let payload = dc_schedule_payload_head(head)
+                let job = "{\"kind\":\"admission:retry\",\"at\":${dc_num_json(at)},\"payload\":${payload}}"
+                jobs.push(job)
+            }
+        },
+        .None => {}
+    }
+    .Some("{\"jobs\":[${jobs}]}")
+}
+
+// ---------------------------------------------------------------------------
+// Shared refusal/gate builders
+
+pub fn delivery_refusal_value(document: std.json.Value) -> Option<str> {
+    let delivery = match dc_field_string(document, "delivery") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if delivery != "steer" && delivery != "interrupt" { return .None }
+    let stage = match dc_field_string(document, "stage") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if stage != "unavailable" && stage != "admitting" { return .None }
+    let flagged = match dc_field_bool(document, "flagged") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !flagged { return .Some("null") }
+    if stage == "unavailable" { return .Some(dc_failure(delivery, 503.0, DC_UNAVAILABLE)) }
+    .Some(dc_failure(delivery, 409.0, DC_ADMISSION))
+}
+
+// ---------------------------------------------------------------------------
+// Steer decisions
+
+pub fn delivery_steer_text_value(document: std.json.Value) -> Option<str> {
+    let text = match dc_field_string(document, "text") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let guidance = trim_js(text)
+    if guidance.len() == 0 {
+        return .Some("{\"proceed\":false,\"result\":${dc_failure("steer", 400.0, "steer_text_required")}}")
+    }
+    .Some("{\"proceed\":true,\"guidance\":${dc_str_json(guidance)}}")
+}
+
+pub fn delivery_steer_active_value(document: std.json.Value) -> Option<str> {
+    let state = match dc_opt_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let active = dc_phase_is(state, "running") && dc_field_truthy(state, "sessionID") &&
+        dc_reservation_dispatched_true(state)
+    if !active {
+        return .Some("{\"proceed\":false,\"result\":${dc_failure("steer", 409.0, DC_NO_ACTIVE_TURN)}}")
+    }
+    let out = "{\"proceed\":true,\"sessionID\":"
+    match dc_opt_field(state, "sessionID") {
+        .Some(value) => { out.push(dc_raw_json(value)) },
+        .None => { out.push("null") }
+    }
+    out.push("}")
+    .Some(out)
+}
+
+pub fn delivery_steer_outcome_value(document: std.json.Value) -> Option<str> {
+    let failed = match dc_field_bool(document, "failed") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let session_id = match dc_field_string(document, "sessionID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if failed {
+        let result = "{\"ok\":false,\"status\":502,\"error\":\"steer outcome is unknown\",\"delivery\":\"steer\",\"outcome\":\"ambiguous\"}"
+        return .Some("{\"result\":${result},\"event\":null}")
+    }
+    let result = "{\"ok\":true,\"status\":200,\"delivery\":\"steer\",\"outcome\":\"acknowledged\",\"consumed\":null}"
+    let event = "{\"type\":\"steered\",\"sessionID\":${dc_str_json(session_id)}}"
+    .Some("{\"result\":${result},\"event\":${event}}")
+}
+
+// ---------------------------------------------------------------------------
+// Stop text/decision

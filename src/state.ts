@@ -13,25 +13,28 @@ import {
   parseWorkspaceRepositoryImportIdentity,
   parseWorkspaceRepositoryReceipt,
   parseWorkspaceRepositorySelection,
-  sameWorkspaceRepositorySelection,
   WorkspaceRepositoryConflictError,
   type WorkspaceRepositoryBinding,
   type WorkspaceRepositoryImportIdentity,
-  type WorkspaceRepositoryReceipt,
   type WorkspaceRepositorySelection,
 } from "./workspace-repository"
 
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
+import { protectedPatch, storedConversation } from "./blood/state-read.js"
+import { clearRequest, rememberBatch, reuseNotification, syncSnapshot, updateNotification } from "./blood/state-permissions.js"
+import { freshWorkspaceRepositoryState, repositoryAcknowledgement, repositorySelection } from "./blood/state-repository.js"
+import { defaultDepth, freshActivity, queueInsertion, validActivityTime, claimedHead, eligibleTurn, failurePhase, idleAfterRemoval, ownsHead, recordFailure, settleCancellation, settlement } from "./blood/state-queue.js"
+import { holdDecision, reuseHold } from "./blood/state-holds.js"
+import { archiveCandidate, commandCode, eventPolicy, latestReply, validEventID } from "./blood/state-events.js"
+import { benignTombstone, claimedHistory, hasBenignSlackControlHistory, purgeTombstones } from "./state-events.js"
+export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./state-events.js"
 import type { WorkOrder } from "./work-order"
 import { deleteDelegationRecord, readDelegationRecord, type DelegationRecord } from "./delegation-ledger"
-import { benignTombstone, hasBenignSlackControlHistory } from "./slack-control-provenance"
 import type { WorkspaceRevisionBlock } from "./workspace-revision"
-import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, hasVerifiedStop, isTerminalTurn, transitionedTurn, turnByID, turnOutput, waitingTarget, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnFailureReason, type TurnRecord } from "./turns"
+import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, transitionedTurn, turnByID, turnOutput, waitingTarget, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnFailureReason, type TurnRecord } from "./turns"
 
 import {
-  benignSlackControlCommand,
   canTransition,
-  STATE_METADATA_FIELDS,
   type BenignSlackControlCommand,
   type BudgetReservation,
   type ConversationPhase,
@@ -44,7 +47,6 @@ import {
   type QueuedMessage,
 } from "./conversation-state"
 export * from "./conversation-state"
-export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./slack-control-provenance"
 
 
 export interface StoredEventEntry {
@@ -63,58 +65,16 @@ export type WorkspaceRepositorySelectionResult = {
   binding?: WorkspaceRepositoryBinding
 }
 
-function activeToolObservationTurn(state: ConversationState, turnID: string, sessionID: string): TurnRecord | undefined {
-  if (state.phase !== "running" || state.turnID !== turnID || state.sessionID !== sessionID) return undefined
-  const turn = turnByID(state, turnID)
-  if (!turn || turn.sessionID !== sessionID) return undefined
-  return turn.state === "running" || turn.state === "dispatched" ? turn : undefined
-}
-
-function importAcknowledgementBinding(state: ConversationState, receipt: WorkspaceRepositoryReceipt,
-  identity: WorkspaceRepositoryImportIdentity): WorkspaceRepositoryBinding | undefined {
-  let binding: WorkspaceRepositoryBinding
-  try { binding = parseWorkspaceRepositoryBinding(state.workspaceRepository) }
-  catch { return undefined }
-  const matchesReceipt = binding.bindingID === receipt.bindingID && sameWorkspaceRepositorySelection(binding, receipt)
-  const matchesCommit = binding.status !== "bound" || receipt.baseCommit === binding.baseCommit
-  if (!matchesReceipt || !matchesCommit || identity.bindingID !== receipt.bindingID || identity.commit !== receipt.baseCommit) return undefined
-  return binding
-}
-
-function existingImportIdentity(state: ConversationState, identity: WorkspaceRepositoryImportIdentity): boolean | undefined {
-  if (state.workspaceRepositoryImport === undefined) return undefined
-  let prior: WorkspaceRepositoryImportIdentity
-  try { prior = parseWorkspaceRepositoryImportIdentity(state.workspaceRepositoryImport) }
-  catch { return false }
-  return JSON.stringify(prior) === JSON.stringify(identity)
-}
-
-/** Reject evidence of any previous execution; harmless pre-start preferences may remain. */
-function freshWorkspaceRepositoryState(state: ConversationState): boolean {
-  const allowed = new Set<string>([
-    ...STATE_METADATA_FIELDS,
-    "phase", "seen", "pending", "queue", "permissionNotifications", "announcedForms",
-    "modelOverride", "transport", "slack", "slackEngaged", "slackControlHistory", "containerStarts",
-  ])
-  const benignHistory = hasBenignSlackControlHistory(state)
-  if (Object.entries(state).some(([key, value]) => value !== undefined && !allowed.has(key))) return false
-  return (state.phase === undefined || state.phase === "idle") &&
-    (state.seen.length === 0 || benignHistory) && Object.keys(state.pending).length === 0 &&
-    (state.queue?.length ?? 0) === 0 && Object.keys(state.permissionNotifications ?? {}).length === 0 &&
-    (state.announcedForms?.length ?? 0) === 0 && (state.slackEngaged !== true || benignHistory) &&
-    (state.slackControlHistory === undefined || benignHistory) &&
-    (state.containerStarts === undefined || state.containerStarts === 0)
-}
-
-const SEEN_LIMIT = 200
-const EVENT_LIMIT = 200
 export { TURN_REPLY_PREFIX } from "./turn-receipts"
-/** Dedupe tombstones live this long before an event id may be re-processed. */
-const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000
 
 function blocksEvent(ts: unknown, now: number, strict: boolean) {
   if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0 || ts > now) return strict
-  return now - ts < TOMBSTONE_TTL_MS
+  return eventPolicy.blocked(now, ts)
+}
+
+function phaseAction(state: ConversationState, to: ConversationPhase) {
+  const from = state.phase ?? "idle"
+  return eventPolicy.advance(from === to, () => canTransition(from, to))
 }
 
 export class ConversationStore {
@@ -142,16 +102,8 @@ export class ConversationStore {
    */
   private async read(): Promise<ConversationState> {
     const state = await this.storage.get<ConversationState>("state")
-    const queue = Array.isArray(state?.queue) ? state.queue : []
-    return {
-      ...state,
-      queue,
-      seen: Array.isArray(state?.seen) ? state.seen : [],
-      pending: state?.pending && typeof state.pending === "object" ? state.pending : {},
-      permissionNotifications: state?.permissionNotifications && typeof state.permissionNotifications === "object"
-        ? state.permissionNotifications
-        : {},
-    }
+    // A pre-queue singleton is no longer eligible for admission.
+    return storedConversation(state && !Array.isArray(state.queue) ? { ...state, queue: [] } : state)
   }
 
   /**
@@ -179,16 +131,7 @@ export class ConversationStore {
   async selectWorkspaceRepository(selection: WorkspaceRepositorySelection, bindingID: string): Promise<WorkspaceRepositorySelectionResult> {
     const canonical = parseWorkspaceRepositorySelection(selection)
     const candidate = parseWorkspaceRepositoryBinding({ ...canonical, schemaVersion: 1, bindingID, status: "pending", baseCommit: null })
-    return this.transact<WorkspaceRepositorySelectionResult>(state => {
-      if (state.workspaceRepository !== undefined) {
-        let existing: WorkspaceRepositoryBinding
-        try { existing = parseWorkspaceRepositoryBinding(state.workspaceRepository) }
-        catch { return { result: { kind: "conflict" } } }
-        return { result: { kind: sameWorkspaceRepositorySelection(existing, canonical) ? "existing" : "conflict", binding: existing } }
-      }
-      if (!freshWorkspaceRepositoryState(state)) return { result: { kind: "busy" } }
-      return { next: { ...state, workspaceRepository: candidate }, result: { kind: "selected", binding: candidate } }
-    })
+    return this.transact<WorkspaceRepositorySelectionResult>(state => repositorySelection(state, canonical, candidate))
   }
 
   /** Only a matching materialization receipt can resolve the original immutable base. */
@@ -196,14 +139,7 @@ export class ConversationStore {
     let receipt: ReturnType<typeof parseWorkspaceRepositoryReceipt>
     try { receipt = parseWorkspaceRepositoryReceipt(value) }
     catch { return false }
-    return this.transact(state => {
-      let binding: WorkspaceRepositoryBinding
-      try { binding = parseWorkspaceRepositoryBinding(state.workspaceRepository) }
-      catch { return { result: false } }
-      if (binding.bindingID !== receipt.bindingID || !sameWorkspaceRepositorySelection(binding, receipt)) return { result: false }
-      if (binding.status === "bound") return { result: binding.baseCommit === receipt.baseCommit }
-      return { next: { ...state, workspaceRepository: receipt }, result: true }
-    })
+    return this.transact(state => repositoryAcknowledgement(state, receipt))
   }
 
   /** Persist the bound selection and verified Stow root in one state write. */
@@ -214,17 +150,7 @@ export class ConversationStore {
       receipt = parseWorkspaceRepositoryReceipt(value)
       identity = parseWorkspaceRepositoryImportIdentity(identityValue)
     } catch { return false }
-    return this.transact(state => {
-      const binding = importAcknowledgementBinding(state, receipt, identity)
-      if (!binding) return { result: false }
-      const priorMatches = existingImportIdentity(state, identity)
-      if (priorMatches === false) return { result: false }
-      if (priorMatches === true && binding.status === "bound" && binding.baseCommit === receipt.baseCommit) return { result: true }
-      return {
-        next: { ...state, workspaceRepository: receipt, workspaceRepositoryImport: identity },
-        result: true,
-      }
-    })
+    return this.transact(state => repositoryAcknowledgement(state, receipt, identity))
   }
 
   /** Claim an event for processing; false when it was already claimed. */
@@ -232,46 +158,36 @@ export class ConversationStore {
     return this.serial(async () => {
       // Workspace controls can destroy resettable state. Their intake identity
       // therefore survives reset, including failures before a discard POST.
-      if (benignControl === "workspace") {
+      const command = commandCode(benignControl)
+      if (eventPolicy.workspace(command)) {
         const key = workspaceControlEventKey(eventID), prior = await this.storage.get(key)
-        if (prior !== undefined) {
-          if (parseWorkspaceControlEvent(prior).eventID !== eventID) throw new Error("Invalid workspace event identity")
-          return false
-        }
+        if (eventPolicy.replay(command, prior !== undefined, () => parseWorkspaceControlEvent(prior).eventID === eventID)) return false
         await this.storage.put(key, { schemaVersion: 1, eventID, at: Date.now() } satisfies WorkspaceControlEvent)
       }
       if (await this.isTombstoned(eventID)) return false
       const state = await this.read()
-      if (state.seen.includes(eventID)) return false
-      const proven = benignControl && benignSlackControlCommand(benignControl) && eventID.length > 0 && eventID.length <= 256 &&
-        !/[\u0000-\u0020\u007f]/.test(eventID) && (hasBenignSlackControlHistory(state) || freshWorkspaceRepositoryState(state))
-      const slackControlHistory: ConversationState["slackControlHistory"] = proven ? {
-        schemaVersion: 1, kind: "benign_only",
-        events: [...(state.slackControlHistory?.events ?? []), { id: eventID, command: benignControl }].slice(-SEEN_LIMIT),
-      } : undefined
-      await this.storage.put("state", { ...state, seen: [...state.seen, eventID].slice(-SEEN_LIMIT), slackControlHistory })
+      const claim = eventPolicy.claim(state.seen.includes(eventID), command, () =>
+        validEventID(eventID) && (hasBenignSlackControlHistory(state) || freshWorkspaceRepositoryState(state)))
+      if (claim === 0) return false
+      const slackControlHistory = claimedHistory(state, eventID, claim === 3 ? benignControl : undefined)
+      await this.storage.put("state", { ...state, seen: [...state.seen, eventID].slice(-eventPolicy.window), slackControlHistory })
       return true
     })
   }
 
-  /** Persist a tombstone so an event id stays blocked beyond the SEEN_LIMIT window. */
+  /** Persist a tombstone so an event id stays blocked beyond the seen window. */
   async markTombstone(eventID: string, benignControl?: BenignSlackControlCommand): Promise<void> {
     await this.serial(async () => {
       const now = Date.now()
       const date = new Date(now).toISOString().slice(0, 10)
       const key = `tombstones:${date}`
       const store = (await this.storage.get<Record<string, unknown>>(key)) ?? {}
-      const retainUnproven = benignControl && Object.hasOwn(store, eventID) && !benignTombstone(store[eventID])
-      if (!retainUnproven) store[eventID] = benignControl && benignSlackControlCommand(benignControl)
+      const control = benignControl ? commandCode(benignControl) || -1 : 0
+      const unproven = Boolean(control) && Object.hasOwn(store, eventID) && !benignTombstone(store[eventID])
+      const mark = eventPolicy.mark(control, unproven)
+      if (mark) store[eventID] = mark === 2
         ? { schemaVersion: 1, kind: "benign_slack_control", at: now, command: benignControl } : now
-      // Purge tombstones older than the TTL so the map does not grow forever.
-      const cutoff = now - TOMBSTONE_TTL_MS
-      for (const [id, ts] of Object.entries(store)) {
-        // A harmless control must not erase unproven legacy history and thereby
-        // make a later repository selection appear fresh.
-        if (benignControl && !benignTombstone(ts)) continue
-        if (Number(benignTombstone(ts) ? ts.at : ts) <= cutoff) delete store[id]
-      }
+      purgeTombstones(store, control, now)
       await this.storage.put(key, store)
     })
   }
@@ -301,17 +217,15 @@ export class ConversationStore {
   /** Move the lifecycle forward; an invalid transition is ignored, not thrown. */
   async advance(to: ConversationPhase): Promise<boolean> {
     return this.transact((state) => {
-      const from = state.phase ?? "idle"
-      if (from === to) return { result: true }
-      if (!canTransition(from, to)) return { result: false }
+      const action = phaseAction(state, to)
+      if (action !== 2) return { result: action === 1 }
       return { next: { ...state, phase: to }, result: true }
     })
   }
 
   /** Merge fields into the latest state instead of writing a stale snapshot. */
   async patch(patch: Partial<ConversationState>, guard?: (current: Readonly<ConversationState>) => boolean): Promise<ConversationState> {
-    if (Object.hasOwn(patch, "slackControlHistory")) throw new Error("Slack control provenance requires a claimed control event")
-    if (Object.hasOwn(patch, "workspaceRepository") || Object.hasOwn(patch, "workspaceRepositoryImport")) throw new WorkspaceRepositoryConflictError()
+    if (protectedPatch(patch)) throw new WorkspaceRepositoryConflictError()
     return this.transact((state) => {
       if (guard && !guard(state)) throw new Error("Conversation state changed before patch")
       const next = { ...state, ...patch }
@@ -326,7 +240,7 @@ export class ConversationStore {
   async ensureBudgetReservation(proposedID: string, queueID?: string): Promise<BudgetReservation> {
     return this.transact((state) => {
       if (queueID !== undefined && state.queue?.[0]?.id !== queueID) throw new Error("queued admission withdrawn")
-      if (state.budgetReservation) return { result: state.budgetReservation }
+      if (reuseHold(state)) return { result: state.budgetReservation }
       const reservation = { reservationID: proposedID, dispatched: false, queueID }
       return { next: { ...state, budgetReservation: reservation }, result: reservation }
     })
@@ -335,10 +249,9 @@ export class ConversationStore {
   /** Attach Settings' origin day without replacing another or dispatched hold. */
   async setBudgetReservationDate(reservationID: string, date: string, queueID?: string): Promise<boolean> {
     return this.transact((state) => {
+      const decision = holdDecision("date", state, { reservationID, date })
       const reservation = state.budgetReservation
-      if (!reservation || reservation.reservationID !== reservationID || reservation.dispatched !== false) {
-        return { result: false }
-      }
+      if (!decision.result || !reservation) return { result: false }
       // A late grant may date its own withdrawn proposal for release only.
       if (reservation.cancelled && (!queueID || reservation.queueID !== queueID || reservation.date)) return { result: false }
       if (reservation.date === date && reservation.queueID === queueID) return { result: true }
@@ -357,13 +270,10 @@ export class ConversationStore {
     options: DispatchTurnOptions = {},
   ): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.reservationID !== reservationID || reservation.date !== date) {
-        return { result: false }
-      }
-      if (reservation.dispatched || reservation.cancelled) return { result: false }
-      if (options.queueID !== undefined && state.queue?.[0]?.id !== options.queueID) return { result: false }
-      return { next: dispatchConversationTurn(state, reservation, turnBaseline, options), result: true, prune: Boolean(options.turn) }
+      const decision = holdDecision("dispatch", state, { reservationID, date }, options)
+      if (!decision.write) return decision
+      if (decision.write.cancelled) return { result: false }
+      return { next: dispatchConversationTurn(state, decision.write, turnBaseline, options), result: true, prune: Boolean(options.turn) }
     })
   }
 
@@ -376,10 +286,7 @@ export class ConversationStore {
   /** Clear only the same reference after an acknowledged Settings release. */
   async clearBudgetReservation(reservationID: string, date: string): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.reservationID !== reservationID || reservation.date !== date) {
-        return { result: false }
-      }
+      if (!holdDecision("release", state, { reservationID, date }).result) return { result: false }
       return { next: { ...state, budgetReservation: undefined }, result: true }
     })
   }
@@ -392,12 +299,7 @@ export class ConversationStore {
     marker: OperatorReconciliationMarker
   }): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (state.sessionID !== input.sessionID || (state.queue?.length ?? 0) > 0 ||
-        !reservation || reservation.dispatched !== true ||
-        reservation.reservationID !== input.reservationID || reservation.date !== input.date) {
-        return { result: false }
-      }
+      if (!holdDecision("reconcile", state, input).result) return { result: false }
       return {
         next: {
           ...state,
@@ -414,10 +316,7 @@ export class ConversationStore {
   /** Forget a proposal only after Settings definitively denied creation. */
   async clearDeniedBudgetProposal(reservationID: string): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.reservationID !== reservationID || reservation.dispatched !== false) {
-        return { result: false }
-      }
+      if (!holdDecision("deny", state, { reservationID }).result) return { result: false }
       return { next: { ...state, budgetReservation: undefined }, result: true }
     })
   }
@@ -425,12 +324,7 @@ export class ConversationStore {
   /** Clear only the exact captured proposal, and only while dispatch is disproven. */
   async clearUndispatchedBudgetProposal(captured: BudgetReservation): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.dispatched !== false || captured.dispatched !== false ||
-        reservation.reservationID !== captured.reservationID || reservation.date !== captured.date ||
-        (state.queue?.length ?? 0) > 0 || ((state.phase ?? "idle") !== "idle" && state.phase !== "admitting")) {
-        return { result: false }
-      }
+      if (!holdDecision("cancel", state, captured).result) return { result: false }
       return {
         next: {
           ...state,
@@ -451,19 +345,16 @@ export class ConversationStore {
   }
 
   /** Append one FIFO entry atomically, or replace the waiting queue explicitly. */
-  async enqueue(entry: QueuedMessage, limit = 10, replace = false): Promise<QueueEnqueueResult> {
+  async enqueue(entry: QueuedMessage, limit = defaultDepth, replace = false): Promise<QueueEnqueueResult> {
     return this.transact<QueueEnqueueResult>((state) => {
       const currentQueue = state.queue ?? []
       const depth = currentQueue.length
-      if (replace && state.phase === "admitting") return { result: { kind: "admission_in_progress", depth, limit } }
-      if (replace) {
-        const from = state.phase ?? "idle"
-        const phase = from === "idle" ? "queued" : state.phase
+      const plan = queueInsertion(state, replace, depth, limit)
+      if (plan.refusal) return { result: { kind: plan.refusal, depth, limit } }
+      const { phase } = plan
+      if (plan.replace) {
         return { next: { ...state, ...cancelWaitingTurns(state), queue: [entry], phase }, result: { kind: "enqueued", id: entry.id, position: 1, depth: 1, limit } }
       }
-      if (depth >= limit) return { result: { kind: "queue_full", depth, limit } }
-      const from = state.phase ?? "idle"
-      const phase = from === "idle" ? "queued" : state.phase
       const queue = [...currentQueue, entry]
       return { next: { ...state, queue, phase }, result: { kind: "enqueued", id: entry.id, position: queue.length, depth: queue.length, limit } }
     })
@@ -518,12 +409,9 @@ export class ConversationStore {
 
   /** Keep only monotonic tool progress observed for the currently running turn/session. */
   async observeToolActivity(turnID: string, sessionID: string, observedAt: number): Promise<boolean> {
-    if (!Number.isFinite(observedAt) || observedAt <= 0) return false
+    if (!validActivityTime(observedAt)) return false
     return this.transact((state) => {
-      const turn = activeToolObservationTurn(state, turnID, sessionID)
-      if (!turn) return { result: false }
-      const startedAt = Math.max(turn.startedAt ?? 0, state.runStartedAt ?? 0)
-      if (observedAt < startedAt || observedAt <= (turn.lastToolActivityAt ?? 0)) return { result: false }
+      if (!freshActivity(state, turnID, sessionID, observedAt)) return { result: false }
       const moved = transitionedTurn(state, turnID, { lastToolActivityAt: observedAt })
       return moved ? { next: moved.next, result: true } : { result: false }
     })
@@ -564,8 +452,7 @@ export class ConversationStore {
   async markTurnStopRequested(id: string | undefined): Promise<boolean> {
     if (!id) return false
     return this.transact((state) => {
-      const turn = turnByID(state, id)
-      if (state.turnID !== id || !turn || isTerminalTurn(turn.state) || turn.cancellation?.requested) return { result: false }
+      if (!eligibleTurn("request", state, id)) return { result: false }
       const moved = transitionedTurn(state, id, { cancellation: { requested: true, observedStop: false, settled: false, requestedAt: Date.now() } })
       return moved ? { next: moved.next, result: true } : { result: false }
     })
@@ -578,11 +465,10 @@ export class ConversationStore {
 
   async observeTurnStop(id: string): Promise<void> {
     await this.transact((state) => {
-      const turn = turnByID(state, id)
-      if (state.turnID !== id || !turn?.cancellation?.requested || turn.cancellation.verified) return { result: undefined }
-      if (!hasInterruptionEvidence(state, turn)) return { result: undefined }
+      const cancellation = eligibleTurn("observe", state, id)?.cancellation
+      if (!cancellation) return { result: undefined }
       const moved = transitionedTurn(state, id, {
-        cancellation: { ...turn.cancellation, observedStop: true, verified: true, observedAt: Date.now() },
+        cancellation: { ...cancellation, observedStop: true, verified: true, observedAt: Date.now() },
       })
       return { next: moved?.next, result: undefined }
     })
@@ -590,42 +476,49 @@ export class ConversationStore {
 
   async settleTurnRecord(id: string, failed: boolean, failureReason?: TurnFailureReason): Promise<void> {
     await this.transact((state) => {
-      const turn = turnByID(state, id)
-      if (state.turnID !== id || !turn) return { result: undefined }
+      const turn = eligibleTurn("settle", state, id)
+      if (!turn) return { result: undefined }
       const cancellation = turn.cancellation
-      const outcome = hasVerifiedStop(turn) ? "cancelled" : failed ? "failed" : "completed"
+      const outcome = settlement(cancellation, failed)
       const moved = transitionedTurn(state, id, {
         state: outcome,
         ...(outcome === "failed" && failureReason ? { failureReason } : {}),
         finishedAt: Date.now(),
-        ...(cancellation?.requested ? { cancellation: { ...cancellation, settled: true } } : {}),
+        ...settleCancellation(cancellation),
       })
       return { next: moved?.next, result: undefined }
     })
   }
-  async updateQueueHead(id: string, updates: Partial<QueuedMessage>): Promise<boolean> {
+  async updateQueueHead(id: string, updates: Partial<QueuedMessage>, retryPhase?: "queued"): Promise<boolean> {
     return this.transact((state) => {
       const currentQueue = state.queue ?? []
-      if (currentQueue[0]?.id !== id) return { result: false }
+      if (!ownsHead(currentQueue, id)) return { result: false }
       const queue = [{ ...currentQueue[0], ...updates, id }, ...currentQueue.slice(1)]
-      return { next: { ...state, queue }, result: true }
+      const next = { ...state, queue }
+      if (retryPhase && phaseAction(state, retryPhase) === 2) next.phase = retryPhase
+      // Only the head that still owns this retry may publish the quota block.
+      if (!retryPhase || !updates.blocked) return { next, result: true }
+      const turnID = currentQueue[0]?.turnID
+      next.blocked = updates.blocked
+      const moved = turnID && transitionedTurn(next, turnID, { blocked: updates.blocked })
+      return { next: moved ? moved.next : next, result: true }
     })
   }
 
   async removeQueueHead(id: string): Promise<boolean> {
-    return this.transact((state) => (state.queue ?? [])[0]?.id !== id
+    return this.transact((state) => !ownsHead(state.queue ?? [], id)
       ? { result: false }
-      : { next: { ...state, queue: (state.queue ?? []).slice(1), ...((state.queue?.length ?? 0) === 1 && state.phase === "queued" ? { phase: "idle" as const } : {}) }, result: true })
+      : { next: { ...state, queue: (state.queue ?? []).slice(1), ...(idleAfterRemoval(state) ? { phase: "idle" as const } : {}) }, result: true })
   }
 
   /** Keep the idempotency receipt when a claimed head exhausts its startup retries. */
   async failQueueHead(id: string, error: string, reason: import("./turns").AdmissionFailure): Promise<boolean> {
     return this.transact((state) => {
       const head = state.queue?.[0]
-      if (head?.id !== id || state.phase !== "admitting") return { result: false }
+      if (!claimedHead(state, head, id)) return { result: false }
       const next: ConversationState = { ...withoutQueueEntry(state, 0),
-        phase: state.queue && state.queue.length > 1 ? "queued" : "idle", lastTurnError: error }
-      const moved = head.turnID ? transitionedTurn(next, head.turnID, {
+        phase: failurePhase(state), lastTurnError: error }
+      const moved = recordFailure(head) ? transitionedTurn(next, head.turnID, {
         state: "failed", finishedAt: Date.now(), admissionFailure: reason,
       }) : undefined
       return { next: moved?.next ?? next, result: true }
@@ -660,11 +553,11 @@ export class ConversationStore {
       const seq = (current ?? 0) + 1
       const log = stored ?? []
       log.push({ seq, event })
-      const replies = await this.evictedReplies(log.slice(0, -EVENT_LIMIT))
+      const replies = await this.evictedReplies(log.slice(0, -eventPolicy.window))
       // Move replies into storage keyed by turn in the same batch as trimming the log.
       await Promise.all([
         this.storage.put("seq", seq),
-        this.storage.put("events", log.slice(-EVENT_LIMIT)),
+        this.storage.put("events", log.slice(-eventPolicy.window)),
         ...[...replies].map(([id, reply]) => this.storage.put(TURN_REPLY_PREFIX + id, reply)),
       ])
       return seq
@@ -674,12 +567,12 @@ export class ConversationStore {
   private async evictedReplies(entries: StoredEventEntry[]): Promise<Map<string, string>> {
     const replies = new Map<string, string>()
     for (const { event } of entries) {
-      if (event.type === "assistant" && event.turnID) replies.set(event.turnID, event.text)
+      if (archiveCandidate(event)) replies.set(event.turnID, event.text)
     }
     if (replies.size) {
       const retained = new Set((await this.read()).turns?.map(turn => turn.id))
       for (const id of replies.keys()) {
-        if (!retained.has(id)) replies.delete(id)
+        if (eventPolicy.discard(retained.has(id))) replies.delete(id)
       }
     }
     return replies
@@ -693,8 +586,8 @@ export class ConversationStore {
       if (!turn) return undefined
       const [events, workOrder] = await Promise.all([this.eventsAfter(0), includeWorkOrder ? this.turnWorkOrder(turn) : undefined])
       const cursor = events.at(-1)?.seq ?? 0
-      const latest = events.reverse().find(({ event }) => event.turnID === id && event.type === "assistant")?.event
-      const text = latest?.type === "assistant" ? latest.text : await this.storage.get(TURN_REPLY_PREFIX + id)
+      const latest = latestReply(events, id)
+      const text = latest ? latest.text : await this.storage.get(TURN_REPLY_PREFIX + id)
       const reply = typeof text === "string" ? text : undefined
       return { state, turn, reply, cursor, output: turnOutput(turn, text), workOrder }
     })
@@ -715,7 +608,7 @@ export class ConversationStore {
   }
 
   async rememberPermissions(requestIDs: string[], sessionID: string): Promise<void> {
-    if (!requestIDs.length) return
+    if (!rememberBatch(requestIDs)) return
     await this.serial(async () => {
       const state = await this.read()
       const added = await observePermissions(this.storage, state, sessionID, requestIDs)
@@ -733,12 +626,10 @@ export class ConversationStore {
       const state = await this.read()
       if (state.sessionID !== sessionID) return
       const pending = await observePermissions(this.storage, state, sessionID, requestIDs)
-      if (requestIDs.length === Object.keys(state.pending).length &&
-        requestIDs.length === Object.keys(state.permissionNotifications ?? {}).length &&
-        requestIDs.every((id) => state.pending[id] === sessionID && state.permissionNotifications?.[id]?.sessionID === sessionID)) return
+      if (!syncSnapshot(state, sessionID, requestIDs)) return
       const permissionNotifications = Object.fromEntries(requestIDs.map((id) => {
         const saved = state.permissionNotifications?.[id]
-        return [id, state.pending[id] === sessionID && saved?.sessionID === sessionID ? saved : {
+        return [id, reuseNotification(state, id, sessionID, saved) ? saved : {
           sessionID, delivered: false, attempts: 0, nextAttemptAt: 0,
         }]
       }))
@@ -754,7 +645,7 @@ export class ConversationStore {
   ): Promise<boolean> {
     return this.transact((state) => {
       const saved = state.permissionNotifications?.[requestID]
-      if (state.sessionID !== sessionID || state.pending[requestID] !== sessionID || saved?.sessionID !== sessionID) {
+      if (!updateNotification(state, requestID, sessionID, saved)) {
         return { result: false }
       }
       return {
@@ -769,8 +660,7 @@ export class ConversationStore {
   /** Remove a permission only after the decision was recorded. */
   async clearPermission(requestID: string, sessionID?: string): Promise<void> {
     await this.transact((state) => {
-      if (sessionID && state.pending[requestID] !== sessionID) return { result: undefined }
-      if (!state.pending[requestID] && !state.permissionNotifications?.[requestID]) return { result: undefined }
+      if (!clearRequest(state, requestID, sessionID)) return { result: undefined }
       const pending = { ...state.pending }
       delete pending[requestID]
       const permissionNotifications = { ...state.permissionNotifications }

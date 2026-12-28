@@ -1,0 +1,76 @@
+namespace aboiteau.backend
+
+priv fn oav(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn oa_fixture() -> str {
+    r#"{"subjectID":"owner","policyRevision":"v1","now":1000000,"actor":{"tenantID":"t","agentID":"a"},"parent":{"id":"parent","subjectID":"owner","actor":{"tenantID":"t","agentID":"a"},"objectiveID":"objective","policyRevision":"v1","expiresAt":2000000,"revoked":false,"budgetUSD":0.3,"audience":"objective","operations":["claim","recover","dispatch","cancel","publish"],"slots":["contract","consumer"]},"grant":{"id":"child","parentID":"parent","subjectID":"owner","actor":{"tenantID":"t","agentID":"a"},"objectiveID":"objective","policyRevision":"v1","expiresAt":1500000,"revoked":false,"budgetUSD":0.2,"audience":"objective","operations":["claim","recover","dispatch","cancel"],"taskID":"task","slot":"contract","digest":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},"intent":{"objectiveID":"objective","taskID":"task","grantID":"child","operation":"claim","slot":"contract","digest":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","audience":"objective"},"budget":{"spentUSD":0,"reservedUSD":0,"requestedUSD":0}}"#
+}
+
+test "objective_authority matches identity, grant, narrowing and budget reasons" {
+    let base = oa_fixture()
+    assert objective_identity_reason_value(oav(base)).is_none()
+    let parent_revoked = base.replace("\"revoked\":false", "\"revoked\":true")
+    assert objective_identity_reason_value(oav(parent_revoked)) == .Some("parent_revoked")
+    let digest_changed = base.replace("\"intent\":{\"objectiveID\":\"objective\",\"taskID\":\"task\",\"grantID\":\"child\",\"operation\":\"claim\",\"slot\":\"contract\",\"digest\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"", "\"intent\":{\"objectiveID\":\"objective\",\"taskID\":\"task\",\"grantID\":\"child\",\"operation\":\"claim\",\"slot\":\"contract\",\"digest\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"")
+    assert objective_identity_reason_value(oav(digest_changed)) == .Some("task_mismatch")
+    let operation_denied = base.replace("\"operation\":\"claim\"", "\"operation\":\"publish\"")
+    assert objective_identity_reason_value(oav(operation_denied)) == .Some("operation_denied")
+    let budget_expanded = base.replace("\"budgetUSD\":0.2", "\"budgetUSD\":0.4")
+    assert objective_identity_reason_value(oav(budget_expanded)) == .Some("limit_expanded")
+    assert objective_budget_reason_value(oav(base)).is_none()
+    let zero_dispatch = base.replace("\"operation\":\"claim\"", "\"operation\":\"dispatch\"")
+    assert objective_budget_reason_value(oav(zero_dispatch)) == .Some("missing_bound")
+    let allowed_dispatch = base.replace("\"operation\":\"claim\"", "\"operation\":\"dispatch\"").replace("\"requestedUSD\":0", "\"requestedUSD\":0.1")
+    assert objective_budget_reason_value(oav(allowed_dispatch)) == .None
+    let exhausted_start = base.replace("\"operation\":\"claim\"", "\"operation\":\"dispatch\"")
+    let exhausted = exhausted_start.replace("\"requestedUSD\":0", "\"requestedUSD\":0.1").replace("\"spentUSD\":0", "\"spentUSD\":0.10001")
+    assert objective_budget_reason_value(oav(exhausted)) == .Some("budget_exhausted")
+    assert exceeds_objective_budget_value(5.01, 5.0)
+    assert !exceeds_objective_budget_value(5.0, 5.0)
+    assert exceeds_objective_budget_value(std.f64.NAN, 5.0)
+}
+
+test "objective_authority formats allow, review and deny decisions" {
+    assert objective_decision_value(.Null, "claim", "fp", "v1") == r#"{"decision":"allow","reason":"within_scope","fingerprint":"fp","policyRevision":"v1"}"#
+    assert objective_decision_value(.Null, "publish", "fp", "v1") == r#"{"decision":"require_approval","reason":"review_required","fingerprint":"fp","policyRevision":"v1"}"#
+    assert objective_decision_value(.Str { value: "task_mismatch" }, "publish", "fp", "v1") == r#"{"decision":"deny","reason":"task_mismatch","fingerprint":"fp","policyRevision":"v1"}"#
+}
+
+test "objective live headroom preserves zero recovery, precedence and daily rounding" {
+    assert objective_live_gate(1, 503.0)
+    assert !objective_live_gate(1, 403.0)
+    assert !objective_live_gate(2, 0.0)
+    assert objective_live_gate(2, 0.1)
+    assert !objective_live_gate(3, -1.0)
+    assert objective_live_gate(3, 0.0)
+    assert !objective_live_gate(4, 1.0)
+    assert objective_live_headroom(0.3, 0.1, 0.2, 1, 1) == 0
+    assert objective_live_headroom(0.3, 0.2, 0.2, 1, 1) == 2
+    assert objective_live_headroom(0.0, 100.0, 1.0, 1, 1) == 0
+    assert objective_live_headroom(1.0, 2.0, 1.0, 0, 1) == 1
+    assert objective_live_headroom(1.0, 2.0, 1.0, 1, 0) == 1
+    assert objective_live_headroom(1.0, -1.0, 1.0, 1, 1) == 1
+}
+
+priv fn oa_check_plan(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = objective_identity_reason_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "invalid"
+}
+
+test "objective authority plan orders scope, target and completed checks" {
+    let scope = r#"{"step":"scope","now":10,"expiresAt":10,"run":false,"repository":true,"base":true,"commit":true}"#
+    assert oa_check_plan(scope) == r#""branch_expired""#
+    assert oa_check_plan(scope.replace("At\":10", "At\":11")) == r#""resource_mismatch""#
+    assert oa_check_plan(r#"{"step":"slot","slot":"a","slots":["b","a"]}"#) == "1"
+    assert oa_check_plan(r#"{"step":"slot","slot":"a","slots":["a","b","a"]}"#) == r#""slot_denied""#
+    assert oa_check_plan(r#"{"step":"key","same":false}"#) == r#""actor_mismatch""#
+    assert oa_check_plan(r#"{"step":"selection","same":false}"#) == r#""resource_mismatch""#
+    let reasons = r#"{"step":"decision","own":"expired","scope":"slot_denied","budget":"missing_bound"}"#
+    assert oa_check_plan(reasons) == r#""expired""#
+    assert oa_check_plan(reasons.replace("\"expired\"", "null")) == r#""slot_denied""#
+    assert oa_check_plan(r#"{"step":"decision","own":null,"scope":null,"budget":null}"#) == "null"
+}

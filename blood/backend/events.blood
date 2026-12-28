@@ -1,0 +1,46 @@
+namespace aboiteau.backend
+
+/// A subscriber this far behind (bytes queued) is dropped instead of buffered.
+pub const SLOW_SUBSCRIBER_BYTES: f64 = -65536.0
+
+/// Slow-subscriber test with the null coalescing of the TypeScript port.
+pub fn slow_subscriber(desired_size: f64, present: bool) -> bool {
+    let size: f64 = if present { desired_size } else { 0.0 }
+    size < SLOW_SUBSCRIBER_BYTES
+}
+
+@export("slow_subscriber_bytes")
+pub fn wasm_slow_subscriber_bytes() -> f64 { SLOW_SUBSCRIBER_BYTES }
+
+@export("is_slow_subscriber")
+pub fn wasm_is_slow_subscriber(desired_size: f64, present: bool) -> bool {
+    slow_subscriber(desired_size, present)
+}
+
+/// One SSE frame: an event name plus the JSON payload. Reads the wrapper with a
+/// zero-allocation cursor and reuses the original event JSON as the data payload.
+pub fn format_sse_text(input: [u8]) -> Option<str> {
+    let root = std.json.Cursor.new(input)
+    let event = match cursor_field(root, "event") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let seq_present = cursor_bool(root, "seq_present") ?? false
+    let seq = cursor_number(root, "seq") ?? 0.0
+    let kind: str = match cursor_string(event, "type") {
+        .Some(v) => v,
+        .None => "undefined"
+    }
+    let raw: [u8] = try { event.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    let data = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => { return .None } }
+    let id_line: str = if seq_present { "id: ${format_number(seq)}\n" } else { "" }
+    .Some("${id_line}event: ${kind}\ndata: ${data}\n\n")
+}
+
+@export("format_sse")
+pub fn wasm_format_sse(input: [u8], mut out: [u8]) -> i32 {
+    match format_sse_text(input) {
+        .Some(frame) => write_text(frame, mut out),
+        .None => -2,
+    }
+}

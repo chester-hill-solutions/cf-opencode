@@ -1,3 +1,4 @@
+import { credentialPolicy as policy } from "./blood/api-credential-broker.js"
 import type { CredentialAuditEvent } from "./credential-broker"
 
 /**
@@ -9,8 +10,8 @@ import type { CredentialAuditEvent } from "./credential-broker"
  * bound.
  */
 
-const PREFIX = "credentialAudit:"
-const LIMIT = 200
+const { auditPrefix: PREFIX, keyWidth, defaultHistory } = policy.defaults
+const scan = policy.historyLimit(Infinity) + 1
 
 export interface CredentialAuditStorage {
   put(key: string, value: unknown): Promise<void>
@@ -19,7 +20,7 @@ export interface CredentialAuditStorage {
 }
 
 function auditKey(at: number): string {
-  return PREFIX + String(at).padStart(13, "0") + ":" + crypto.randomUUID()
+  return PREFIX + String(at).padStart(keyWidth, "0") + ":" + crypto.randomUUID()
 }
 
 export async function recordCredentialAudit(
@@ -27,8 +28,8 @@ export async function recordCredentialAudit(
   event: CredentialAuditEvent,
 ): Promise<void> {
   await storage.put(auditKey(Date.now()), event)
-  const keys = await storage.list<CredentialAuditEvent>({ prefix: PREFIX, limit: LIMIT + 1 })
-  const excess = keys.size - LIMIT
+  const keys = await storage.list<CredentialAuditEvent>({ prefix: PREFIX, limit: scan })
+  const excess = policy.excess(keys.size)
   if (excess <= 0) return
   const oldest = [...keys.keys()].slice(0, excess)
   await Promise.all(oldest.map((key) => storage.delete(key)))
@@ -37,11 +38,11 @@ export async function recordCredentialAudit(
 /** The most recent records, newest first. */
 export async function recentCredentialAudit(
   storage: CredentialAuditStorage,
-  limit = 50,
+  limit = defaultHistory,
 ): Promise<CredentialAuditEvent[]> {
   const rows = await storage.list<CredentialAuditEvent>({
     prefix: PREFIX,
-    limit: Math.max(1, Math.min(limit, LIMIT)),
+    limit: policy.historyLimit(limit),
     reverse: true,
   })
   return [...rows.values()]

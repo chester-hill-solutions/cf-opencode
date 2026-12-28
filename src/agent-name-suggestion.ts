@@ -1,4 +1,5 @@
-import { z } from "zod"
+import { validProviderKeyShape } from "./blood/api-provider-keys"
+import { Outcome, Reservation, Submission, SuggestMethod, suggestion, type SuggestError } from "./blood/api-agent-name-suggestion"
 import { AgentProviderStore } from "./agent-provider-store"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
@@ -7,20 +8,19 @@ import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, pro
 import { conversationKey, type AgentRef } from "./tenancy"
 import { agentSettingsName } from "./vault"
 import { liveAgentModels, liveModelHeader, providerRevisionHeader } from "./agent-provider-route"
-import { namingModels, original, policySchema, requestSchema, type Policy } from "./agent-name-quota"
+import { namingModels, original, parseNameEdit, type Policy } from "./agent-name-quota"
 export { agentNameQuota } from "./agent-name-quota"
-
-const quotaPath = "/agent-name-quota"
-const prompt = "Suggest one short, distinctive name for a coding assistant. Reply only with one or two words, using letters and spaces."
 
 async function credential(env: Env, agent: AgentRef) {
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
   const store = new AgentProviderStore(settings, agent, env.VAULT_MASTER_KEY)
   const snapshot = await store.load()
-  if (!snapshot.managed.includes("openai")) return undefined
-  const active = snapshot.credentials.filter(item => item.integrationID === "openai" && item.active)
-  const value = active.length === 1 ? active[0]?.value : undefined
-  return value?.type === "key" && /^[!-~]{1,4096}$/.test(value.key) ? { key: value.key, revision: snapshot.revision } : undefined
+  const managed = snapshot.managed.includes("openai")
+  const active = managed ? snapshot.credentials.filter(item => item.integrationID === "openai" && item.active) : []
+  if (!suggestion.credential(managed, active.length)) return
+  const value = active[0]?.value
+  if (value?.type === "key" && validProviderKeyShape(`${value.key}`)) return { key: value.key, revision: snapshot.revision }
+  return undefined
 }
 
 export async function suggestionAvailable(env: Env, agent: AgentRef) {
@@ -28,23 +28,29 @@ export async function suggestionAvailable(env: Env, agent: AgentRef) {
   return Boolean(await credential(env, agent).catch(() => undefined))
 }
 
-const completion = z.object({ choices: z.tuple([z.object({
-  finish_reason: z.literal("stop"), message: z.object({ content: z.string() }),
-})]) })
+function field(value: unknown, key: string): unknown {
+  return value && typeof value === "object" && !Array.isArray(value) ? Reflect.get(value, key) : undefined
+}
 
 function parseSuggestion(value: unknown, key: string) {
-  const result = completion.safeParse(value)
-  if (!result.success) return
-  const name = normalizeAgentName(result.data.choices[0].message.content)
-  if (name && !name.includes(key) && /^\p{L}[\p{L}\p{M}]*(?: \p{L}[\p{L}\p{M}]*)?$/u.test(name)) return name
-  return undefined
+  const choices = field(value, "choices")
+  const list = Array.isArray(choices) ? choices : []
+  const choice: unknown = list[0]
+  const content = field(field(choice, "message"), "content")
+  if (!suggestion.completion(list.length, field(choice, "finish_reason") === "stop", typeof content === "string")) return
+  // Keys contain no whitespace. Check before sharing even an echoed key with the normalizer.
+  if (typeof content !== "string" || content.normalize("NFC").includes(key)) return
+  const name = normalizeAgentName(content)
+  if (!name) return
+  const classes = name.replace(/\p{L}/gu, "L").replace(/\p{M}/gu, "M")
+  return suggestion.words(classes, name.includes(key)) ? name : undefined
 }
 
 const headers = { "cache-control": "private, no-store" }
-const unavailable = () => Response.json({ error: "Name suggestions are unavailable. Enter a name manually." }, { status: 503, headers })
-
-const quotaURL = "https://settings" + quotaPath
-const stale = () => Response.json({ error: "Suggestion settings changed. Reload before trying again." }, { status: 409, headers })
+function failure(status: SuggestError) {
+  return Response.json({ error: suggestion.error(status) }, { status, headers })
+}
+const quotaURL = "https://settings/agent-name-quota"
 
 async function catalog(env: Env, agent: AgentRef) {
   const current = await credential(env, agent).catch(() => undefined)
@@ -53,36 +59,38 @@ async function catalog(env: Env, agent: AgentRef) {
   return { current, models: namingModels.filter(item => refs.includes("openai/" + item.id)) }
 }
 
-function submission(method: string, body: object) {
-  if (method === "PUT") return policySchema.safeParse(body)
-  return requestSchema.safeParse(Object.keys(body).length ? body : original)
+function submission(method: SuggestMethod, body: object) {
+  // PUT goes directly through the policy parser, even for a null runtime input.
+  const plan = suggestion.submission(method, method !== SuggestMethod.Put && !Object.keys(body).length)
+  return parseNameEdit(plan === Submission.Default ? original : body, plan === Submission.Policy)
 }
 
-function quotaFailure(quota: Response) {
-  if (quota.status === 429) return Response.json({ error: "Daily suggestion limit reached." }, { status: 429, headers })
-  return quota.status === 409 ? stale() : unavailable()
+function quotaResult(operation: SuggestMethod, plan: Reservation, quota: Response, current: boolean) {
+  const ok = quota.ok
+  return suggestion.result(operation, ok, ok || plan === Reservation.Read ? 0 : quota.status, current)
 }
 
 export async function nameSuggestions(env: Env, agent: AgentRef, method: string, body: object) {
-  const parsed = submission(method, body)
-  if (!parsed.success) return Response.json({ error: "Check the model and daily limit." }, { status: 400, headers })
+  const operation = suggestion.method(method)
+  const parsed = submission(operation, body)
+  if (!parsed) return failure(400)
   const { current, models } = await catalog(env, agent)
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
-  if (method === "GET") {
-    const result = await settings.fetch(quotaURL)
-    if (!result.ok) return unavailable()
-    return Response.json({ ...await result.json<Policy>(), models }, { headers })
-  }
-  const { model } = parsed.data
+  const { model } = parsed
+  const plan = suggestion.quota(operation, !!current, models.some(item => item.id === model))
+  if (plan === Reservation.Unavailable) return failure(plan)
   const approval = new Headers()
-  if (current && models.some(item => item.id === model)) {
+  if (plan === Reservation.Approved && current) {
     approval.set(liveModelHeader, model)
     approval.set(providerRevisionHeader, String(current.revision))
-  } else if (method === "POST") return unavailable()
-  const quota = await settings.fetch(quotaURL, { method, headers: approval, body: JSON.stringify(parsed.data) })
-  if (!quota.ok) return quotaFailure(quota)
-  if (method === "PUT") return Response.json({ ...await quota.json<Policy>(), models }, { headers })
-  if (!current) return unavailable()
+  }
+  const quota = plan === Reservation.Read
+    ? await settings.fetch(quotaURL)
+    : await settings.fetch(quotaURL, { method, headers: approval, body: JSON.stringify(parsed) })
+  const result = quotaResult(operation, plan, quota, !!current)
+  if (result === Outcome.Policy) return Response.json({ ...await quota.json<Policy>(), models }, { headers })
+  if (result !== Outcome.Infer) return failure(result)
+  if (!current) return failure(503)
   return inferName(agent, model, current.key)
 }
 
@@ -92,7 +100,7 @@ async function inferName(agent: AgentRef, model: string, key: string) {
   const input = new Request("http://" + PROVIDER_PROXY_HOST + PROVIDER_PROXY_PATH, {
     method: "POST",
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-    body: JSON.stringify({ model, max_completion_tokens: 16, stream: false, ...(model === "gpt-6-luna" && { reasoning_effort: "none" }), messages: [{ role: "user", content: prompt }] }),
+    body: suggestion.payload(model),
     signal: AbortSignal.timeout(12_000),
   })
   const response = await proxyProviderRequest(input, scope, {
@@ -101,9 +109,9 @@ async function inferName(agent: AgentRef, model: string, key: string) {
   })
   if (!response.ok) {
     void response.body?.cancel().catch(() => {})
-    return unavailable()
+    return failure(503)
   }
   const body = await readBoundedJsonResponse(response, 16_384, 5000).catch(() => null)
   const name = parseSuggestion(body, key)
-  return name ? Response.json({ name }, { headers }) : unavailable()
+  return name ? Response.json({ name }, { headers }) : failure(503)
 }

@@ -1,0 +1,558 @@
+namespace aboiteau.backend
+
+// Pure provider-onboarding policy from src/conversation/provider-onboarding.ts.
+//
+// Credential/status request gates, key-credential selection, provider-status
+// connection classification, debug diagnostics projection (session/location/
+// model, integrations/connections selection, providers and models), onboarding
+// route/method classification and path normalization, proxy request/response
+// effect descriptors, and every fixed error envelope live here. TypeScript
+// keeps store/DO reads and writes, OpenCode/provider/GitHub network I/O,
+// Request/Response and header construction, Request body streaming,
+// AbortSignal timeouts, clocks, error message extraction and async
+// orchestration. Existing Blood modules are reused for connection detection
+// (onboarding.blood has_connected_provider_value), credential value.type
+// parsing (provider_catalog_cache.blood provider_catalog_credential_type) and
+// JSON/object/UTF helpers (abi.blood and conversation_admissions.blood).
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   provider_onboarding_credentials_gate {identityKey,method}
+//     -> {"action":"proceed"|"reply","status":number,"body":str}
+//   provider_onboarding_filter_credentials {credentials:[...]}
+//     -> [...kept credentials in original order]
+//   provider_onboarding_status_gate {identityKey,method}
+//     -> {"action":"proceed"|"reply","status":number,"body":str}
+//   provider_onboarding_status_result {integrations}
+//     -> {"connected":bool}
+//   provider_onboarding_debug_gate {sessionID}
+//     -> {"action":"fetch"|"empty","status":number,"body":str}
+//   provider_onboarding_debug_projection
+//     {session,integrations,providers,models}
+//     -> {"session":{...},"integrations":[...],"providers":[...],"models":[...]}
+//   provider_onboarding_route {identityKey,pathname,method}
+//     -> {"blocksSettingsRestart":bool,"path":str,"action":str,"modelDirectory":str}
+//   provider_onboarding_proxy_plan {path,method}
+//     -> {"url":str,"method":str,"controlPort":number,"timeoutMs":number,"readBody":bool}
+//   provider_onboarding_response_plan {path,status,byteLength}
+//     -> {"pauseServer":bool,"deleteHeaders":[str],"body":"bytes"|"empty"}
+//   provider_onboarding_failure_reply {operation,error?}
+//     -> {"status":number,"body":str}
+
+const PO_ONBOARDING_KEY: str = "onboarding"
+const PO_ONBOARDING_PREFIX_UNITS: u64 = 11
+const PO_MODEL_DIRECTORY: str = "/workspace"
+const PO_CONTROL_PORT: f64 = 4001.0
+const PO_PROXY_TIMEOUT_MS: f64 = 120_000.0
+const PO_PAUSE_PATH: str = "/state-checkpoint"
+const PO_ERROR_FORBIDDEN: str = "{\"error\":\"forbidden\"}"
+const PO_ERROR_METHOD: str = "{\"error\":\"method not allowed\"}"
+const PO_ERROR_CREDENTIALS: str = "{\"error\":\"provider credentials unavailable\"}"
+const PO_ERROR_STATUS: str = "{\"error\":\"provider status unavailable\",\"retryable\":true}"
+const PO_ERROR_DIAGNOSTICS: str = "{\"error\":\"provider diagnostics unavailable\"}"
+const PO_EMPTY_DEBUG: str = "{\"session\":null,\"integrations\":[],\"providers\":[],\"models\":[]}"
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct PoGateIn {
+    identityKey: str = ""
+    method: str = ""
+}
+
+@derive(std.Json)
+pub struct PoReplyOut {
+    action: str
+    status: f64
+    body: str
+}
+
+@derive(std.Json)
+pub struct PoDebugGateIn {
+    sessionID: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct PoStatusOut {
+    connected: bool
+}
+
+@derive(std.Json)
+pub struct PoRouteIn {
+    identityKey: str = ""
+    pathname: str = ""
+    method: str = ""
+}
+
+@derive(std.Json)
+pub struct PoRouteOut {
+    blocksSettingsRestart: bool
+    path: str
+    action: str
+    modelDirectory: str
+}
+
+@derive(std.Json)
+pub struct PoProxyIn {
+    path: str = ""
+    method: str = ""
+}
+
+@derive(std.Json)
+pub struct PoProxyOut {
+    url: str
+    method: str
+    controlPort: f64
+    timeoutMs: f64
+    readBody: bool
+}
+
+@derive(std.Json)
+pub struct PoResponseIn {
+    path: str = ""
+    status: f64 = 0.0
+    byteLength: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct PoResponseOut {
+    pauseServer: bool
+    deleteHeaders: Vec<str>
+    body: str
+}
+
+@derive(std.Json)
+pub struct PoFailureIn {
+    operation: str = ""
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct PoFailureOut {
+    status: f64
+    body: str
+}
+
+// ---------------------------------------------------------------------------
+// Gates and error envelopes
+
+pub fn provider_onboarding_credentials_gate_value(input: PoGateIn) -> PoReplyOut {
+    if input.identityKey != PO_ONBOARDING_KEY {
+        return PoReplyOut { action: "reply", status: 403.0, body: PO_ERROR_FORBIDDEN.clone() }
+    }
+    if input.method != "GET" {
+        return PoReplyOut { action: "reply", status: 405.0, body: PO_ERROR_METHOD.clone() }
+    }
+    PoReplyOut { action: "proceed", status: 0.0, body: "" }
+}
+
+pub fn provider_onboarding_status_gate_value(input: PoGateIn) -> PoReplyOut {
+    if input.identityKey != PO_ONBOARDING_KEY || input.method != "GET" {
+        return PoReplyOut { action: "reply", status: 403.0, body: PO_ERROR_FORBIDDEN.clone() }
+    }
+    PoReplyOut { action: "proceed", status: 0.0, body: "" }
+}
+
+pub fn provider_onboarding_debug_gate_value(input: PoDebugGateIn) -> PoReplyOut {
+    if !json_truthy(input.sessionID) {
+        return PoReplyOut { action: "empty", status: 200.0, body: PO_EMPTY_DEBUG.clone() }
+    }
+    PoReplyOut { action: "fetch", status: 0.0, body: "" }
+}
+
+priv fn po_onboarding_error_body(error: str) -> str {
+    let out = ca_member("{", "error", ca_str_json(error))
+    let out = ca_member(out, "retryable", "true")
+    "${out}}"
+}
+
+pub fn provider_onboarding_failure_reply_value(input: PoFailureIn) -> Option<PoFailureOut> {
+    let status: f64 = 503.0
+    if input.operation == "credentials" {
+        return .Some(PoFailureOut { status, body: PO_ERROR_CREDENTIALS.clone() })
+    }
+    if input.operation == "status" {
+        return .Some(PoFailureOut { status, body: PO_ERROR_STATUS.clone() })
+    }
+    if input.operation == "diagnostics" {
+        return .Some(PoFailureOut { status, body: PO_ERROR_DIAGNOSTICS.clone() })
+    }
+    if input.operation == "onboarding" {
+        return .Some(PoFailureOut { status, body: po_onboarding_error_body(input.error) })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Credential selection and provider status
+
+/// Keep active static-key credentials in order:
+/// credential.active && credential.value.type === "key".
+/// None mirrors the original TypeError caught as a 503: credentials is not an
+/// array, an entry is null, or an active entry has a missing/null value.
+pub fn provider_onboarding_filter_credentials_value(credentials: std.json.Value) -> Option<std.json.Value> {
+    let items = match credentials {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let item = items[i]
+        if item is .Null { return .None }
+        if !json_truthy(ca_opt_field(item, "active") ?? .Null) { continue }
+        let value = match json_get(item, "value") {
+            .Some(found) => found,
+            .None => { return .None }
+        }
+        if value is .Null { return .None }
+        match provider_catalog_credential_type(item) {
+            .Some(kind) => if kind == "key" { kept.push(item.clone()) },
+            .None => {}
+        }
+    }
+    .Some(.List { items: kept })
+}
+
+/// A provider counts as connected only when at least one integration entry has
+/// a non-empty connections array. Reuses onboarding.blood's cursor predicate.
+pub fn provider_onboarding_status_result_value(document: std.json.Value) -> Option<PoStatusOut> {
+    if !document.is_object() { return .None }
+    let integrations: std.json.Value = match json_get(document, "integrations") {
+        .Some(value) => value,
+        .None => .Null
+    }
+    let encoded = std.json.encode<std.json.Value>(integrations)
+    let connected = has_connected_provider_value(std.bytes.of_str(encoded))
+    .Some(PoStatusOut { connected })
+}
+
+// ---------------------------------------------------------------------------
+// Debug diagnostics projection
+
+priv fn po_copy_field(out: std.json.Value, source: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(source, key) {
+        .Some(value) => ca_set(out, key, value),
+        .None => out,
+    }
+}
+
+priv fn po_is_credential_connection(connection: std.json.Value) -> bool {
+    match ca_opt_field(connection, "type") {
+        .Some(.Str { value }) => value == "credential",
+        _ => false,
+    }
+}
+
+priv fn po_project_integration(item: std.json.Value) -> Option<std.json.Value> {
+    if !item.is_object() { return .None }
+    let connection_items = match ca_opt_field(item, "connections") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let connections: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..connection_items.len() {
+        let connection = connection_items[i]
+        if connection is .Null { return .None }
+        let out = ca_empty_object()
+        let out = po_copy_field(out, connection, "type")
+        let out = if po_is_credential_connection(connection) {
+            let with_id = po_copy_field(out, connection, "id")
+            po_copy_field(with_id, connection, "method")
+        } else {
+            out
+        }
+        let out = if i == 0 {
+            ca_set(out, "selected", .Bool { value: true })
+        } else {
+            out
+        }
+        connections.push(out)
+    }
+    let out = ca_empty_object()
+    let out = po_copy_field(out, item, "id")
+    let out = ca_set(out, "connections", .List { items: connections })
+    .Some(out)
+}
+
+pub fn provider_onboarding_debug_projection_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let session = match ca_opt_field(document, "session") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !session.is_object() { return .None }
+    let location = match ca_opt_field(session, "location") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !location.is_object() { return .None }
+    let integration_items = match ca_opt_field(document, "integrations") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let provider_items = match ca_opt_field(document, "providers") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let model_items = match ca_opt_field(document, "models") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let location_out = ca_empty_object()
+    let location_out = po_copy_field(location_out, location, "directory")
+    let session_out = ca_empty_object()
+    let session_out = po_copy_field(session_out, session, "id")
+    let session_out = ca_set(session_out, "location", location_out)
+    let session_out = match ca_opt_field(session, "model") {
+        .Some(model) => if json_truthy(model) {
+            let model_out = ca_empty_object()
+            let model_out = po_copy_field(model_out, model, "providerID")
+            let model_out = po_copy_field(model_out, model, "id")
+            let model_out = po_copy_field(model_out, model, "variant")
+            ca_set(session_out, "model", model_out)
+        } else {
+            session_out
+        },
+        .None => session_out,
+    }
+    let integrations: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..integration_items.len() {
+        let projected = match po_project_integration(integration_items[i]) {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        integrations.push(projected)
+    }
+    let providers: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..provider_items.len() {
+        let item = provider_items[i]
+        if item is .Null { return .None }
+        let out = ca_empty_object()
+        let out = po_copy_field(out, item, "id")
+        let out = po_copy_field(out, item, "activation")
+        let out = match ca_opt_field(item, "integrationID") {
+            .Some(value) => if json_truthy(value) {
+                ca_set(out, "integrationID", value)
+            } else {
+                out
+            },
+            .None => out,
+        }
+        providers.push(out)
+    }
+    let models: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..model_items.len() {
+        let item = model_items[i]
+        if item is .Null { return .None }
+        let out = ca_empty_object()
+        let out = po_copy_field(out, item, "providerID")
+        let out = po_copy_field(out, item, "id")
+        let out = po_copy_field(out, item, "enabled")
+        let out = match ca_opt_field(item, "type") {
+            .Some(.Null) => ca_set(out, "type", .Str { value: "chat" }),
+            .Some(value) => ca_set(out, "type", value),
+            .None => ca_set(out, "type", .Str { value: "chat" }),
+        }
+        models.push(out)
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "session", session_out)
+    let out = ca_set(out, "integrations", .List { items: integrations })
+    let out = ca_set(out, "providers", .List { items: providers })
+    .Some(ca_set(out, "models", .List { items: models }))
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding route, proxy plan and response plan
+
+/// pathname.slice("/onboarding".length) || "/", counting JS UTF-16 units.
+pub fn provider_onboarding_path_text(pathname: str) -> str {
+    let units: u64 = 0
+    let at: u64 = 0
+    let start: u64 = pathname.len()
+    while at < pathname.len() {
+        if units >= PO_ONBOARDING_PREFIX_UNITS {
+            start = at
+            break
+        }
+        let decoded = std.text.decode_char(pathname, at)
+        let width: u64 = if decoded.c > 0xFFFF { 2 } else { 1 }
+        at += decoded.len
+        if units + width > PO_ONBOARDING_PREFIX_UNITS {
+            // A surrogate pair straddles JS slice(11); keep the remaining suffix.
+            start = at
+            break
+        }
+        units += width
+    }
+    let suffix = if start >= pathname.len() { "" } else { pathname[start..pathname.len()].clone() }
+    if suffix.len() == 0 { "/" } else { suffix }
+}
+
+pub fn provider_onboarding_route_value(input: PoRouteIn) -> PoRouteOut {
+    let path = provider_onboarding_path_text(input.pathname)
+    let action = if input.method == "GET" && path == "/integrations" {
+        "integrations"
+    } else if input.method == "GET" && path == "/models" {
+        "models"
+    } else {
+        "proxy"
+    }
+    PoRouteOut {
+        blocksSettingsRestart: input.identityKey == PO_ONBOARDING_KEY,
+        path,
+        action: action.clone(),
+        modelDirectory: PO_MODEL_DIRECTORY.clone(),
+    }
+}
+
+pub fn provider_onboarding_proxy_plan_value(input: PoProxyIn) -> PoProxyOut {
+    let read_body = input.method != "GET" && input.method != "HEAD"
+    PoProxyOut {
+        url: "http://container${input.path}",
+        method: input.method.clone(),
+        controlPort: PO_CONTROL_PORT,
+        timeoutMs: PO_PROXY_TIMEOUT_MS,
+        readBody: read_body,
+    }
+}
+
+pub fn provider_onboarding_response_plan_value(input: PoResponseIn) -> PoResponseOut {
+    let ok = input.status >= 200.0 && input.status <= 299.0
+    let pause = input.path == PO_PAUSE_PATH && ok
+    let headers: Vec<str> = ["content-encoding", "content-length"]
+    let body = if input.byteLength != 0.0 { "bytes" } else { "empty" }
+    PoResponseOut {
+        pauseServer: pause,
+        deleteHeaders: headers,
+        body: body.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn provider_onboarding_credentials_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PoGateIn = try { std.json.decode_bytes<PoGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<PoReplyOut>(provider_onboarding_credentials_gate_value(parsed)), mut out)
+}
+
+pub fn provider_onboarding_filter_credentials_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let credentials = match json_get(document, "credentials") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    match provider_onboarding_filter_credentials_value(credentials) {
+        .Some(filtered) => write_text(std.json.encode<std.json.Value>(filtered), mut out),
+        .None => -2,
+    }
+}
+
+pub fn provider_onboarding_status_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PoGateIn = try { std.json.decode_bytes<PoGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<PoReplyOut>(provider_onboarding_status_gate_value(parsed)), mut out)
+}
+
+pub fn provider_onboarding_status_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match provider_onboarding_status_result_value(document) {
+        .Some(result) => write_text(std.json.encode<PoStatusOut>(result), mut out),
+        .None => -2,
+    }
+}
+
+pub fn provider_onboarding_debug_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PoDebugGateIn = try { std.json.decode_bytes<PoDebugGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<PoReplyOut>(provider_onboarding_debug_gate_value(parsed)), mut out)
+}
+
+pub fn provider_onboarding_debug_projection_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match provider_onboarding_debug_projection_value(document) {
+        .Some(result) => write_text(std.json.encode<std.json.Value>(result), mut out),
+        .None => -2,
+    }
+}
+
+pub fn provider_onboarding_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PoRouteIn = try { std.json.decode_bytes<PoRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<PoRouteOut>(provider_onboarding_route_value(parsed)), mut out)
+}
+
+pub fn provider_onboarding_proxy_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PoProxyIn = try { std.json.decode_bytes<PoProxyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<PoProxyOut>(provider_onboarding_proxy_plan_value(parsed)), mut out)
+}
+
+pub fn provider_onboarding_response_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PoResponseIn = try { std.json.decode_bytes<PoResponseIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<PoResponseOut>(provider_onboarding_response_plan_value(parsed)), mut out)
+}
+
+pub fn provider_onboarding_failure_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PoFailureIn = try { std.json.decode_bytes<PoFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match provider_onboarding_failure_reply_value(parsed) {
+        .Some(result) => write_text(std.json.encode<PoFailureOut>(result), mut out),
+        .None => -2,
+    }
+}
+
+@export("provider_onboarding_credentials_gate")
+pub fn wasm_provider_onboarding_credentials_gate(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_credentials_gate_abi(input, mut out)
+}
+
+@export("provider_onboarding_filter_credentials")
+pub fn wasm_provider_onboarding_filter_credentials(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_filter_credentials_abi(input, mut out)
+}
+
+@export("provider_onboarding_status_gate")
+pub fn wasm_provider_onboarding_status_gate(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_status_gate_abi(input, mut out)
+}
+
+@export("provider_onboarding_status_result")
+pub fn wasm_provider_onboarding_status_result(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_status_result_abi(input, mut out)
+}
+
+@export("provider_onboarding_debug_gate")
+pub fn wasm_provider_onboarding_debug_gate(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_debug_gate_abi(input, mut out)
+}
+
+@export("provider_onboarding_debug_projection")
+pub fn wasm_provider_onboarding_debug_projection(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_debug_projection_abi(input, mut out)
+}
+
+@export("provider_onboarding_route")
+pub fn wasm_provider_onboarding_route(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_route_abi(input, mut out)
+}
+
+@export("provider_onboarding_proxy_plan")
+pub fn wasm_provider_onboarding_proxy_plan(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_proxy_plan_abi(input, mut out)
+}
+
+@export("provider_onboarding_response_plan")
+pub fn wasm_provider_onboarding_response_plan(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_response_plan_abi(input, mut out)
+}
+
+@export("provider_onboarding_failure_reply")
+pub fn wasm_provider_onboarding_failure_reply(input: [u8], mut out: [u8]) -> i32 {
+    provider_onboarding_failure_reply_abi(input, mut out)
+}

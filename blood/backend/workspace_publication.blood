@@ -1,0 +1,537 @@
+namespace aboiteau.backend
+
+// Pure publication-request validation, repository identity and GitHub response
+// validation from src/workspace-publication.ts. Network calls stay in TypeScript.
+
+pub const INVALID_PUBLICATION: str = "INVALID_PUBLICATION"
+pub const GITHUB_UNAVAILABLE: str = "GITHUB_UNAVAILABLE"
+pub const INVALID_PUBLICATION_MESSAGE: str = "Publication metadata is invalid."
+pub const INVALID_REPOSITORY_MESSAGE: str = "The bound repository is not a GitHub repository."
+pub const UNEXPECTED_PULL_MESSAGE: str = "GitHub returned an unexpected pull request."
+pub const UNEXPECTED_REFERENCES_MESSAGE: str = "GitHub returned an unexpected branch reference result."
+pub const MAX_TITLE: u64 = 200
+pub const MAX_BODY: u64 = 4000
+pub const PUBLICATION_REQUEST_FIELDS: [str; 4] = ["requestID", "revision", "title", "body"]
+pub const REPOSITORY_PREFIX: str = "https://github.com/"
+
+/// The selected revision without the parser's ok/error envelope; matches
+/// WorkspaceRevisionSelection in src/workspace-revision.ts.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PublicationRevisionOut {
+    bindingID: str
+    base: str
+    commit: str
+    tree: str
+    remoteHead: Option<str>
+}
+
+/// Parsed PublicationRequest. Absent optional fields are .None.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PublicationRequestOut {
+    ok: bool
+    code: str
+    message: str
+    requestID: str
+    revision: Option<PublicationRevisionOut>
+    title: Option<str>
+    body: Option<str>
+}
+
+/// RepositoryIdentity result: ok/owner/repo, or INVALID_PUBLICATION.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RepositoryIdentityOut {
+    ok: bool
+    code: str
+    message: str
+    owner: str
+    repo: str
+}
+
+/// matchingBranch result. ok with present=false is the JS null result.
+@derive(std.Json, std.Eq, std.Show)
+pub struct MatchingBranchOut {
+    ok: bool
+    code: str
+    message: str
+    present: bool
+    sha: str
+}
+
+/// githubPull result: the validated PullRequest or GITHUB_UNAVAILABLE.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PublicationPullOut {
+    ok: bool
+    code: str
+    message: str
+    number: f64
+    url: str
+    draft: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExpectedPullIdentity {
+    commit: str
+    baseBranch: str
+}
+
+@derive(std.Json)
+pub struct GitHubPullInput {
+    pull: std.json.Value
+    owner: str
+    repo: str
+    branch: str
+    expected: Option<ExpectedPullIdentity> = .None
+}
+
+priv fn publication_invalid_request() -> PublicationRequestOut {
+    PublicationRequestOut {
+        ok: false,
+        code: INVALID_PUBLICATION.clone(),
+        message: INVALID_PUBLICATION_MESSAGE.clone(),
+        requestID: "",
+        revision: .None,
+        title: .None,
+        body: .None,
+    }
+}
+
+priv fn publication_publication_invalid_request_message(message: str) -> PublicationRequestOut {
+    PublicationRequestOut {
+        ok: false,
+        code: INVALID_PUBLICATION.clone(),
+        message: message.clone(),
+        requestID: "",
+        revision: .None,
+        title: .None,
+        body: .None,
+    }
+}
+
+priv fn publication_cursor_text(cursor: std.json.Cursor) -> Option<str> {
+    if (cursor.kind() ?? .Null) != .Str { return .None }
+    try { .Some(cursor.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Mirrors text(value, max, field) in src/workspace-publication.ts using
+/// JavaScript String.length (UTF-16 code units).
+priv fn publication_bounded_text(cursor: std.json.Cursor, max: u64) -> Option<str> {
+    let text = match publication_cursor_text(cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let length = utf16_length(text)
+    if length == 0 || length > max { return .None }
+    .Some(text)
+}
+
+priv fn publication_revision_selection(revision: WorkspaceRevisionOut) -> PublicationRevisionOut {
+    PublicationRevisionOut {
+        bindingID: revision.bindingID.clone(),
+        base: revision.base.clone(),
+        commit: revision.commit.clone(),
+        tree: revision.tree.clone(),
+        remoteHead: revision.remoteHead.clone(),
+    }
+}
+
+/// Port of parsePublicationRequest(value: unknown): PublicationRequest.
+/// Returns INVALID_PUBLICATION with "Publication metadata is invalid." for a
+/// malformed shape, unknown key, bad requestID or bad revision, and
+/// "title must be 1–200 characters." / "body must be 1–4000 characters." for
+/// present-but-invalid title/body values. Absent optional fields are .None.
+pub fn parse_publication_request_bytes(input: [u8]) -> PublicationRequestOut {
+    let document: std.json.Value = match read_json(input) {
+        .Some(v) => v,
+        .None => { return publication_invalid_request() }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return publication_invalid_request() }
+    if !cursor_only_fields(root, PUBLICATION_REQUEST_FIELDS) { return publication_invalid_request() }
+
+    let request_id = match cursor_string(root, "requestID") {
+        .Some(v) => v,
+        .None => { return publication_invalid_request() }
+    }
+    if !is_publication_uuid(request_id) { return publication_invalid_request() }
+
+    let revision: Option<PublicationRevisionOut> = .None
+    match cursor_field(root, "revision") {
+        .Some(_) => {
+            let revision_value = match json_property(document, "revision") {
+                .Some(v) => v,
+                .None => { return publication_invalid_request() }
+            }
+            let parsed = parse_workspace_revision_value(revision_value)
+            if !parsed.ok { return publication_invalid_request() }
+            revision = .Some(publication_revision_selection(parsed))
+        },
+        .None => {}
+    }
+
+    let title: Option<str> = .None
+    match cursor_field(root, "title") {
+        .Some(field) => match publication_bounded_text(field, MAX_TITLE) {
+            .Some(text) => { title = .Some(text) },
+            .None => { return publication_publication_invalid_request_message("title must be 1–200 characters.") }
+        },
+        .None => {}
+    }
+
+    let body: Option<str> = .None
+    match cursor_field(root, "body") {
+        .Some(field) => match publication_bounded_text(field, MAX_BODY) {
+            .Some(text) => { body = .Some(text) },
+            .None => { return publication_publication_invalid_request_message("body must be 1–4000 characters.") }
+        },
+        .None => {}
+    }
+
+    PublicationRequestOut {
+        ok: true,
+        code: "",
+        message: "",
+        requestID: request_id,
+        revision,
+        title,
+        body,
+    }
+}
+
+/// Encode a successful request with only the fields present, or a failure with
+/// only ok/code/message. This keeps the TS wrapper's object shape exact instead
+/// of emitting null for absent optional fields.
+pub fn publication_request_json(result: PublicationRequestOut) -> str {
+    let text: str = "{\"ok\":"
+    text.push(if result.ok { "true" } else { "false" })
+    text.push(",\"code\":")
+    text.push(std.json.encode<str>(result.code.clone()))
+    text.push(",\"message\":")
+    text.push(std.json.encode<str>(result.message.clone()))
+    if result.ok {
+        text.push(",\"requestID\":")
+        text.push(std.json.encode<str>(result.requestID.clone()))
+        match result.revision.clone() {
+            .Some(revision) => {
+                text.push(",\"revision\":")
+                text.push(std.json.encode<PublicationRevisionOut>(revision))
+            },
+            .None => {}
+        }
+        match result.title.clone() {
+            .Some(title) => {
+                text.push(",\"title\":")
+                text.push(std.json.encode<str>(title))
+            },
+            .None => {}
+        }
+        match result.body.clone() {
+            .Some(body) => {
+                text.push(",\"body\":")
+                text.push(std.json.encode<str>(body))
+            },
+            .None => {}
+        }
+    }
+    text.push("}")
+    text
+}
+
+priv fn publication_parse_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {}
+        .None => { return -2 }
+    }
+    let result = parse_publication_request_bytes(input)
+    write_text(publication_request_json(result), mut out)
+}
+
+@export("parse_publication_request")
+pub fn wasm_parse_publication_request(input: [u8], mut out: [u8]) -> i32 {
+    publication_parse_request_abi(input, mut out)
+}
+
+/// Port of repositoryIdentity(repository: string). Accepts a JSON string
+/// document (for example "\"https://github.com/owner/repo\"") and returns
+/// INVALID_PUBLICATION with "The bound repository is not a GitHub repository."
+/// unless it matches /^https:\/\/github\.com\/([^/]+)\/([^/]+)$/ exactly.
+/// As in JavaScript, the two captured segments may contain any non-slash
+/// character, including newlines; a trailing slash or extra segment fails.
+pub fn repository_identity_text(repository: str) -> RepositoryIdentityOut {
+    let failed = RepositoryIdentityOut {
+        ok: false,
+        code: INVALID_PUBLICATION.clone(),
+        message: INVALID_REPOSITORY_MESSAGE.clone(),
+        owner: "",
+        repo: "",
+    }
+    if repository.len() <= REPOSITORY_PREFIX.len() { return failed }
+    for i in 0..REPOSITORY_PREFIX.len() {
+        if repository.byte(i) != REPOSITORY_PREFIX.byte(i) { return failed }
+    }
+    let start = REPOSITORY_PREFIX.len()
+    let slash: i64 = -1
+    for i in start..repository.len() {
+        if repository.byte(i) == '/' {
+            if slash >= 0 { return failed }
+            slash = i.to_i64()
+        }
+    }
+    if slash <= start.to_i64() { return failed }
+    let at = slash.to_u64()
+    if at + 1 >= repository.len() { return failed }
+    RepositoryIdentityOut {
+        ok: true,
+        code: "",
+        message: "",
+        owner: repository[start..at].clone(),
+        repo: repository[at + 1..repository.len()].clone(),
+    }
+}
+
+priv fn publication_repository_identity_abi(input: [u8], mut out: [u8]) -> i32 {
+    let repository = match json_string_value(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let result = repository_identity_text(repository)
+    write_text(std.json.encode<RepositoryIdentityOut>(result), mut out)
+}
+
+@export("publication_repository_identity")
+pub fn wasm_publication_repository_identity(input: [u8], mut out: [u8]) -> i32 {
+    publication_repository_identity_abi(input, mut out)
+}
+
+/// Validated { ref, sha } pair returned by publication_branch_reference_value.
+@derive(std.Eq, std.Show)
+pub struct PublicationBranchReference {
+    ref: str
+    sha: str
+}
+
+priv fn publication_as_object_value(value: Option<std.json.Value>) -> Option<std.json.Value> {
+    match value {
+        .Some(v) => match v {
+            .Object { .. } => .Some(v.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn publication_object_string(object: std.json.Value, key: str) -> Option<str> {
+    match json_property(object, key) {
+        .Some(v) => match v {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Port of branchReference(value, prefix): object ref/object.type/object.sha
+/// validation with the Publication COMMIT pattern.
+pub fn publication_branch_reference_value(value: std.json.Value, prefix: str) -> Option<PublicationBranchReference> {
+    if !value.is_object() { return .None }
+    let ref = match publication_object_string(value, "ref") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !ref.starts_with(prefix) { return .None }
+    let object = match publication_as_object_value(json_property(value, "object")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let object_type = match publication_object_string(object, "type") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if object_type != "commit" { return .None }
+    let sha = match publication_object_string(object, "sha") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !is_publication_commit(sha) { return .None }
+    .Some(PublicationBranchReference { ref, sha })
+}
+
+/// Port of matchingBranch(matches, branch): requires an array of valid
+/// references whose ref starts with refs/heads/<branch>, returns the exact
+/// match's sha (or present=false), and refuses zero matches, duplicates or
+/// malformed entries with GITHUB_UNAVAILABLE and GitHub's unexpected-result text.
+pub fn matching_branch_value(matches: std.json.Value, branch: str) -> MatchingBranchOut {
+    let failed = MatchingBranchOut {
+        ok: false,
+        code: GITHUB_UNAVAILABLE.clone(),
+        message: UNEXPECTED_REFERENCES_MESSAGE.clone(),
+        present: false,
+        sha: "",
+    }
+    if !matches.is_array() { return failed }
+    let exact = "refs/heads/${branch}"
+    let sha: str = ""
+    let found: bool = false
+    match matches {
+        .List { items } => {
+            for i in 0..items.len() {
+                let entry = items[i].clone()
+                let parsed = match publication_branch_reference_value(entry, exact) {
+                    .Some(v) => v,
+                    .None => { return failed }
+                }
+                if parsed.ref != exact { continue }
+                if found { return failed }
+                sha = parsed.sha
+                found = true
+            }
+        },
+        _ => { return failed }
+    }
+    MatchingBranchOut {
+        ok: true,
+        code: "",
+        message: "",
+        present: found,
+        sha: if found { sha } else { "" },
+    }
+}
+
+priv fn publication_matching_branch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document: std.json.Value = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if !document.is_object() { return -2 }
+    let matches = match json_property(document, "matches") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let branch = match json_property(document, "branch") {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => { return -2 }
+        },
+        .None => { return -2 }
+    }
+    let result = matching_branch_value(matches, branch)
+    write_text(std.json.encode<MatchingBranchOut>(result), mut out)
+}
+
+@export("matching_branch")
+pub fn wasm_matching_branch(input: [u8], mut out: [u8]) -> i32 {
+    publication_matching_branch_abi(input, mut out)
+}
+
+priv fn publication_pull_failed() -> PublicationPullOut {
+    PublicationPullOut {
+        ok: false,
+        code: GITHUB_UNAVAILABLE.clone(),
+        message: UNEXPECTED_PULL_MESSAGE.clone(),
+        number: 0.0,
+        url: "",
+        draft: false,
+    }
+}
+
+/// Port of githubPull(value, lookup) and verifyPullIdentity. All field and
+/// identity validation failures collapse to GITHUB_UNAVAILABLE with
+/// "GitHub returned an unexpected pull request.".
+pub fn github_pull_value(
+    pull: std.json.Value,
+    owner: str,
+    repo: str,
+    branch: str,
+    expected: Option<ExpectedPullIdentity>,
+) -> PublicationPullOut {
+    if !pull.is_object() { return publication_pull_failed() }
+    let number = match json_property(pull, "number") {
+        .Some(v) => match publication_integer_value(v, 1.0) {
+            .Some(n) => n,
+            .None => { return publication_pull_failed() }
+        },
+        .None => { return publication_pull_failed() }
+    }
+    let url = match json_property(pull, "html_url") {
+        .Some(v) => match publication_string_value(v, 3) {
+            .Some(s) => s,
+            .None => { return publication_pull_failed() }
+        },
+        .None => { return publication_pull_failed() }
+    }
+    let draft = match json_property(pull, "draft") {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => { return publication_pull_failed() }
+        },
+        .None => { return publication_pull_failed() }
+    }
+    match expected {
+        .Some(identity) => {
+            let head = match publication_as_object_value(json_property(pull, "head")) {
+                .Some(v) => v,
+                .None => { return publication_pull_failed() }
+            }
+            let base = match publication_as_object_value(json_property(pull, "base")) {
+                .Some(v) => v,
+                .None => { return publication_pull_failed() }
+            }
+            let head_sha = match publication_object_string(head, "sha") {
+                .Some(v) => v,
+                .None => { return publication_pull_failed() }
+            }
+            let head_ref = match publication_object_string(head, "ref") {
+                .Some(v) => v,
+                .None => { return publication_pull_failed() }
+            }
+            let base_ref = match publication_object_string(base, "ref") {
+                .Some(v) => v,
+                .None => { return publication_pull_failed() }
+            }
+            if head_sha != identity.commit || head_ref != branch || base_ref != identity.baseBranch {
+                return publication_pull_failed()
+            }
+            let name = std.text.lower("${owner}/${repo}")
+            let head_repo = match publication_as_object_value(json_property(head, "repo")) {
+                .Some(v) => v,
+                .None => { return publication_pull_failed() }
+            }
+            let base_repo = match publication_as_object_value(json_property(base, "repo")) {
+                .Some(v) => v,
+                .None => { return publication_pull_failed() }
+            }
+            let head_name = match publication_object_string(head_repo, "full_name") {
+                .Some(v) => std.text.lower(v),
+                .None => { return publication_pull_failed() }
+            }
+            let base_name = match publication_object_string(base_repo, "full_name") {
+                .Some(v) => std.text.lower(v),
+                .None => { return publication_pull_failed() }
+            }
+            if head_name != name || base_name != name { return publication_pull_failed() }
+            let expected_url = "https://github.com/${name}/pull/${format_number(number)}"
+            if std.text.lower(url) != expected_url { return publication_pull_failed() }
+        },
+        .None => {}
+    }
+    PublicationPullOut {
+        ok: true,
+        code: "",
+        message: "",
+        number,
+        url,
+        draft,
+    }
+}
+
+priv fn publication_github_pull_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: GitHubPullInput = try { std.json.decode_bytes<GitHubPullInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = github_pull_value(parsed.pull, parsed.owner, parsed.repo, parsed.branch, parsed.expected)
+    write_text(std.json.encode<PublicationPullOut>(result), mut out)
+}
+
+@export("github_pull")
+pub fn wasm_github_pull(input: [u8], mut out: [u8]) -> i32 {
+    publication_github_pull_abi(input, mut out)
+}

@@ -1,0 +1,460 @@
+namespace aboiteau.backend
+
+// Pure dispatcher decisions from src/conversation/workspace-check-dispatcher.ts.
+//
+// Notification text, usage sample/pin projection, unresolved classification,
+// exported-request matching, prior-execution verification, completion receipt
+// matching/time/outcome gates, request-ID formatting, dispatcher validation
+// gates, branch/status/error precedence plans and response plans live here.
+// Storage/DO reads and writes, Request/Response and R2/checkpoint I/O, timers,
+// git/network calls, clocks, hashing/crypto, error classes and orchestration
+// stay in TypeScript.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or wrong top-level shape
+// returns -2, a too-small output buffer returns -1).
+
+pub const WCDP_PREFIX: str = "workspaceCheckExecution:"
+pub const WCDP_NO_STORE: str = "no-store"
+pub const WCDP_COLLECTOR_ERROR: str = "Workspace check collector operation could not be completed."
+pub const WCDP_COLLECTOR_UNAVAILABLE: str = "CHECK_COLLECTOR_UNAVAILABLE"
+pub const WCDP_ROUTE_NOT_FOUND: str = "CHECK_ROUTE_NOT_FOUND"
+pub const WCDP_METHOD_MESSAGE: str = "method not allowed"
+pub const WCDP_NO_CHECKS_TEXT: str = "No checks have been queued for this conversation."
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WcdGateOut {
+    ok: bool
+    code: str
+    status: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WcdReplyOut {
+    status: f64
+    cacheControl: str
+    body: str
+}
+
+@derive(std.Json)
+pub struct WcdRowIn {
+    row: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdRowsIn {
+    rows: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+pub struct WcdPinRowIn {
+    row: std.json.Value = .Null
+    receipt: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdNotificationIn {
+    receipt: std.json.Value = .Null
+    cleanedUp: bool = false
+}
+
+@derive(std.Json)
+pub struct WcdReceiptIn {
+    receipt: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdExportMatchIn {
+    intent: std.json.Value = .Null
+    request: std.json.Value = .Null
+    config: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdConfigIn {
+    imageID: str = ""
+    timeoutMs: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdVerifyPriorIn {
+    prior: std.json.Value = .Null
+    intent: std.json.Value = .Null
+    request: std.json.Value = .Null
+    target: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdReceiptIntentIn {
+    receipt: std.json.Value = .Null
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdReceiptAttemptIn {
+    receipt: std.json.Value = .Null
+    row: std.json.Value = .Null
+    platform: str = ""
+    now: f64 = 0.0
+    timeoutMs: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdCompletionReceiptIn {
+    receipt: std.json.Value = .Null
+    intent: std.json.Value = .Null
+    row: std.json.Value = .Null
+    platform: str = ""
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdHashIn {
+    hash: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdReconcileBodyIn {
+    value: std.json.Value = .Null
+    id: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdPendingItemIn {
+    conversationKey: str = ""
+    row: std.json.Value = .Null
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdPendingItemOut {
+    conversationKey: str
+    requestID: str
+    imageID: str
+    queuedAt: f64
+    status: str
+    attemptID: Option<str>
+    collectorID: Option<str>
+    claimRequestID: Option<str>
+}
+
+@derive(std.Json)
+pub struct WcdIndicesOut {
+    indices: Vec<i32>
+}
+
+@derive(std.Json)
+pub struct WcdQueueEventIn {
+    present: bool = false
+    eventID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdQueueReplyIn {
+    requestID: str = ""
+    status: str = ""
+    checkTarget: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WcdQueueSourceIn {
+    priorPresent: bool = false
+    prior: std.json.Value = .Null
+    request: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdQueueSourceOut {
+    action: str
+    gate: WcdGateOut
+}
+
+@derive(Copy, std.Json)
+pub struct WcdExportResultIn {
+    ok: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdIntentGateIn {
+    present: bool = false
+    intent: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct WcdPresentIn {
+    present: bool = false
+}
+
+@derive(std.Json)
+pub struct WcdCollectorGateIn {
+    collectorID: str = ""
+    expectedCollectorID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdImageGateIn {
+    imageID: str = ""
+    expectedImageID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdCodeIn {
+    code: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct WcdIndexOut {
+    index: f64
+}
+
+@derive(std.Json)
+pub struct WcdRequestIDsOut {
+    requestIDs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct WcdCandidateIn {
+    present: bool = false
+    candidate: std.json.Value = .Null
+    imageID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdAttemptFindOut {
+    found: bool
+    index: f64
+    gate: WcdGateOut
+}
+
+@derive(std.Json)
+pub struct WcdAttemptLookupIn {
+    rows: Vec<std.json.Value> = []
+    attemptID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdAttemptCollectorIn {
+    row: std.json.Value = .Null
+    collectorID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdClaimedRowIn {
+    row: std.json.Value = .Null
+    attemptID: str = ""
+    collectorID: str = ""
+    claimRequestID: str = ""
+    claimedAt: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdCompletionAttemptIn {
+    completion: std.json.Value = .Null
+    row: std.json.Value = .Null
+    id: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdCompletionStateIn {
+    row: std.json.Value = .Null
+    completionSHA256: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdCompletionStateOut {
+    action: str
+    reschedule: bool
+    gate: WcdGateOut
+}
+
+@derive(std.Json)
+pub struct WcdReceiptGateIn {
+    receipt: std.json.Value = .Null
+    intent: std.json.Value = .Null
+    row: std.json.Value = .Null
+    platform: str = ""
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdMachineEvidenceIn {
+    row: std.json.Value = .Null
+    receipt: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdLogIn {
+    receipt: std.json.Value = .Null
+    name: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdLogBytesIn {
+    receipt: std.json.Value = .Null
+    name: str = ""
+    capturedBytes: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdLogDigestIn {
+    receipt: std.json.Value = .Null
+    name: str = ""
+    sha256: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdLogKeyIn {
+    id: str = ""
+    requestID: str = ""
+    attemptID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdExistingLogIn {
+    metadata: std.json.Value = .Null
+    size: f64 = 0.0
+    completionSHA256: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdDigestGateIn {
+    actual: str = ""
+    expected: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct WcdKeyPresentIn {
+    keyPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WcdCompletedRowIn {
+    row: std.json.Value = .Null
+    receipt: std.json.Value = .Null
+    completedAt: f64 = 0.0
+    completionSHA256: str = ""
+    logsKey: str = ""
+    logsSHA256: str = ""
+    nextAttemptAt: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdReconciledRowIn {
+    row: std.json.Value = .Null
+    cleanupReconciledAt: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdNotifyAttemptIn {
+    row: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct WcdNotifyAttemptOut {
+    attempts: f64
+    nextAttemptAt: f64
+}
+
+@derive(Copy, std.Json)
+pub struct WcdNotifyRowOut {
+    eligible: bool
+    nextAttemptAt: f64
+}
+
+@derive(std.Json)
+pub struct WcdNotifyMessageOut {
+    eligible: bool
+    text: str
+}
+
+@derive(Copy, std.Json)
+pub struct WcdNotifyLaterIn {
+    nextAttemptAt: f64 = 0.0
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdNotifyDeliveryIn {
+    currentPresent: bool = false
+    current: std.json.Value = .Null
+    selectedCompletionSHA256: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WcdNotifyDeliveryOut {
+    update: bool
+    row: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct WcdNotifyResultIn {
+    present: bool = false
+    earliest: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct WcdNotifyResultOut {
+    hasReschedule: bool
+    rescheduleAt: f64
+}
+
+@derive(std.Json)
+pub struct WcdRouteIn {
+    pathname: str = ""
+    method: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdRouteOut {
+    kind: str
+    id: str
+    operation: str
+    source: bool
+    status: f64
+    body: str
+    allow: str
+    code: str
+}
+
+@derive(std.Json)
+pub struct WcdCollectorErrorIn {
+    kind: str = ""
+    code: str = ""
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WcdBoolRowIn {
+    present: bool = false
+    row: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcdReconcileAttemptIn {
+    row: std.json.Value = .Null
+    collectorID: str = ""
+    claimRequestID: str = ""
+}
+
+@derive(std.Json)
+pub struct WcdReconcileStateOut {
+    gate: WcdGateOut
+    reconciled: bool
+    cleanupReconciledAt: Option<f64>
+}
+
+@derive(std.Json)
+pub struct WcdBindingPlanOut {
+    required: bool
+    gate: WcdGateOut
+}
+
+@derive(std.Json)
+pub struct WcdTurnAllowedIn {
+    intent: std.json.Value = .Null
+    allowed: std.json.Value = .Null
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers

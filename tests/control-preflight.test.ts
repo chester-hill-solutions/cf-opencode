@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseWorkspacePreflight } from "../src/workspace-preflight"
@@ -10,29 +10,52 @@ import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } fr
 const sourceRoot = join(import.meta.dir, "..")
 const token = "synthetic-control-preflight-token"
 
+function stageController(app: string) {
+  // The runtime-deps stage supplies the OpenCode pin. Stage the controller
+  // from the final image's COPY instructions so missing imports fail at boot.
+  copyFileSync(join(sourceRoot, "runtime/opencode/package.json"), join(app, "runtime/opencode/package.json"))
+  const dockerfile = readFileSync(join(sourceRoot, "Dockerfile"), "utf8")
+  for (const [, sources, destination] of dockerfile.matchAll(/^COPY (.+) (\.\/\S*)$/gm)) {
+    if (!sources || !destination) throw new Error("missing controller COPY operands")
+    if (sources.startsWith("--") || sources.startsWith("runtime/") || sources.startsWith("vendor/")) continue
+    for (const source of sources.split(" ")) {
+      const target = destination.endsWith("/") ? destination + source.split("/").pop() : destination
+      cpSync(join(sourceRoot, source), join(app, target), { recursive: true })
+    }
+  }
+}
+
+function stopInspector(root: string) {
+  if (existsSync(join(root, "inspector.pid"))) {
+    const pid = Number(readFileSync(join(root, "inspector.pid"), "utf8"))
+    if (Number.isSafeInteger(pid) && pid > 0) { try { process.kill(-pid, "SIGKILL") } catch { /* Already stopped. */ } }
+  }
+}
+
+function fixtureEnvironment(root: string, state: string, workspace: string) {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    CONTROL_PORT: "4001",
+    CONTROL_TOKEN: token,
+    WORKSPACE: workspace,
+    WORKSPACE_REPO: "https://invalid.example/never-clone",
+    ABOITEAU_STATE_DIR: state,
+    ABOITEAU_RUN_DIR: join(root, "run"),
+    AGENT_UID: String(process.getuid?.() ?? 1001),
+    AGENT_GID: String(process.getgid?.() ?? 1001),
+  }
+}
+
 async function controlFixture(inspector?: string) {
   const root = mkdtempSync(join(tmpdir(), "aboiteau-control-preflight-"))
   const app = join(root, "app")
   const workspace = join(root, "workspace")
   const state = join(root, "state")
-  mkdirSync(join(app, "src/provider-channel"), { recursive: true })
   mkdirSync(join(app, "runtime/opencode"), { recursive: true })
   mkdirSync(workspace)
   mkdirSync(state)
-  // src/accounting-policy.ts reads the OpenCode pin this Worker was built for.
-  copyFileSync(join(sourceRoot, "runtime/opencode/package.json"), join(app, "runtime/opencode/package.json"))
-  for (const file of [
-    "control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "workspace-patch.ts", "workspace-sync.ts",
-    "src/workspace-repository.ts", "src/workspace-commit.ts", "src/workspace-publication-contract.ts", "src/printable.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts", "src/g1c-synthetic.ts",
-    "src/provider-proxy-config.ts", "src/provider-egress.ts", "src/provider-channel/types.ts",
-    "src/control-auth.ts", "src/log.ts", "src/git-clone-env.ts", "src/provider-proxy-base.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/workspace-revision.ts", "src/harness-feedback-contract.ts", "src/browser-mcp.ts", "src/browser-attachment.ts", "src/browser-tunnel.ts",
-    "workspace-source-checkpoint.ts", "src/workspace-source-checkpoint.ts", "workspace-composite.ts",
-    "src/repository-inspection.ts", "src/workspace-review-changes.ts",
-  ]) {
-    copyFileSync(join(sourceRoot, file), join(app, file))
-  }
-  if (inspector === undefined) copyFileSync(join(sourceRoot, "workspace-preflight.ts"), join(app, "workspace-preflight.ts"))
-  else writeFileSync(join(app, "workspace-preflight.ts"), `await Bun.write(${JSON.stringify(join(root, "inspector.pid"))}, String(process.pid));\n${inspector}`)
+  stageController(app)
+  if (inspector !== undefined) writeFileSync(join(app, "workspace-preflight.ts"), `await Bun.write(${JSON.stringify(join(root, "inspector.pid"))}, String(process.pid));\n${inspector}`)
   // Execute the actual main entrypoint and fetch handler over stdio. This
   // substitutes only the listening transport; no TCP permission is required.
   const preload = join(root, "capture-server.ts")
@@ -57,19 +80,9 @@ async function controlFixture(inspector?: string) {
       return {};
     };
   `)
-  const child = Bun.spawn([process.execPath, `--preload=${preload}`, join(app, "control-server.ts")], {
+  const child = Bun.spawn([process.execPath, "--no-install", `--preload=${preload}`, join(app, "control-server.ts")], {
     cwd: app,
-    env: {
-      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-      CONTROL_PORT: "4001",
-      CONTROL_TOKEN: token,
-      WORKSPACE: workspace,
-      WORKSPACE_REPO: "https://invalid.example/never-clone",
-      ABOITEAU_STATE_DIR: state,
-      ABOITEAU_RUN_DIR: join(root, "run"),
-      AGENT_UID: String(process.getuid?.() ?? 1001),
-      AGENT_GID: String(process.getgid?.() ?? 1001),
-    },
+    env: fixtureEnvironment(root, state, workspace),
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
@@ -98,10 +111,7 @@ async function controlFixture(inspector?: string) {
     }
   })()
   const close = async () => {
-    if (existsSync(join(root, "inspector.pid"))) {
-      const pid = Number(readFileSync(join(root, "inspector.pid"), "utf8"))
-      if (Number.isSafeInteger(pid) && pid > 0) { try { process.kill(-pid, "SIGKILL") } catch {} }
-    }
+    stopInspector(root)
     if (child.exitCode === null) child.kill("SIGKILL")
     await Promise.race([child.exited, Bun.sleep(2_000)])
     await output
@@ -130,6 +140,23 @@ async function controlFixture(inspector?: string) {
     }),
   }
 }
+
+test("controller Wasm ships without compiler state and participates in image qualification", () => {
+  const binary = "blood/backend/aboiteau_backend.wasm"
+  const read = (path: string) => readFileSync(join(sourceRoot, path), "utf8")
+  const excluded = read(".dockerignore").split("\n").filter(Boolean)
+  expect(excluded).toContain("blood/backend/.blood")
+  for (const pattern of excluded) {
+    // Docker negations re-include paths; Bun.Glob would match their complement.
+    if (pattern.startsWith("!")) continue
+    const glob = new Bun.Glob(pattern)
+    expect(["blood", "blood/backend", binary].some(path => glob.match(path))).toBe(false)
+  }
+  for (const file of [".github/workflows/image.yml", ".github/workflows/ci.yml",
+    "scripts/qualify-conversation-images.ts", "scripts/characterize-stow-workspace.sh"]) {
+    expect(read(file)).toContain(binary)
+  }
+})
 
 describe("control workspace preflight", () => {
   test("acknowledges isolated configuration only after writing a validated fixed provider", async () => {
@@ -259,7 +286,7 @@ describe("control workspace preflight", () => {
       const next = await fixture.request("/workspace/preflight")
       expect(next.status).toBe(503)
     } finally {
-      if (pid) { try { process.kill(pid, "SIGKILL") } catch {} }
+      if (pid) { try { process.kill(pid, "SIGKILL") } catch { /* Already stopped. */ } }
       await fixture.close()
     }
   }, 15_000)

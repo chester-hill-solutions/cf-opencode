@@ -7,11 +7,11 @@
  * storage by name, so namespacing the conversation key isolates state,
  * checkpoints and account seeds without changing the container model.
  *
- * Deployments with neither D1 nor a mode keep their single-tenant keys.
- * With D1 bound or strict mode configured, resolution is strict: an
- * unknown, invalid or unavailable binding fails closed instead of falling back.
+ * Channel resolution requires D1 and fails closed when it is unavailable.
+ * Pure decisions run in blood/backend/tenancy.blood.
  */
 
+import { turnsBackend as backend } from "./blood/api-turns"
 import { logEvent } from "./log"
 
 export interface AgentRef {
@@ -40,22 +40,22 @@ export interface TenancyDatabase {
  * it to tell an insert that happened from one a conditional statement skipped.
  */
 export function changedRows(result: unknown): number {
-  const meta = (result as { meta?: { changes?: unknown } } | null)?.meta
-  return typeof meta?.changes === "number" ? meta.changes : 0
+  return backend.changedRows(result)
 }
 
-const TENANT_PREFIX = "tenant:"
-const AGENT_SEGMENT = ":agent:"
 /** Account seed for the default agent, including the pre-tenant onboarding conversation. */
+/** Historical archive identifier. Active routing always uses agent-scoped keys. */
+export const LEGACY_ACCOUNT_STATE_KEY = backend.legacyAccountStateKey() as "account/state.tar.gz"
+
 export const DEFAULT_ACCOUNT_STATE_KEY = "tenants/default/agents/default/account/state.tar.gz"
 
 /** Tenant/agent ids are used in DO names and R2 keys; keep them boring. */
 export function validTenantID(value: string | undefined): value is string {
-  return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(value)
+  return backend.validTenantId(value)
 }
 
 export function validAgentRef(agent: AgentRef | undefined): agent is AgentRef {
-  return Boolean(agent && validTenantID(agent.tenantID) && validTenantID(agent.agentID))
+  return backend.validAgentRef(agent)
 }
 
 /** Check the current agent owner before opening a scoped Settings or conversation handle. */
@@ -69,38 +69,39 @@ export async function agentBelongsToTenant(db: TenancyDatabase, agent: AgentRef)
 
 /** Prefix that identifies every conversation belonging to one agent. */
 export function agentKeyPrefix(agent: AgentRef): string {
-  return `${TENANT_PREFIX}${agent.tenantID}${AGENT_SEGMENT}${agent.agentID}:`
+  return backend.agentKeyPrefix(agent)
 }
 
 /** Namespace a legacy conversation key (`channel:thread`) under an agent. */
 export function conversationKey(agent: AgentRef, legacyKey: string): string {
-  if (!validAgentRef(agent)) throw new Error("invalid tenant/agent id")
-  return `${agentKeyPrefix(agent)}${legacyKey}`
+  const result = backend.conversationKey(agent, legacyKey)
+  if (!result.ok) throw new Error(result.error)
+  return result.key
 }
 
 /** Recover the agent from a namespaced conversation key, if there is one. */
 export function parseConversationKey(key: string | undefined): AgentRef | undefined {
-  if (!key?.startsWith(TENANT_PREFIX)) return undefined
-  const rest = key.slice(TENANT_PREFIX.length)
-  const marker = rest.indexOf(AGENT_SEGMENT)
-  if (marker <= 0) return undefined
-  const tenantID = rest.slice(0, marker)
-  const after = rest.slice(marker + AGENT_SEGMENT.length)
-  const end = after.indexOf(":")
-  if (end <= 0) return undefined
-  const agent: AgentRef = { tenantID, agentID: after.slice(0, end) }
-  return validAgentRef(agent) ? agent : undefined
+  const agent = backend.parseConversationKey(key)
+  return agent === null ? undefined : agent
 }
 
 /** Account seed (provider credentials) for an agent; never a global seed. */
 export function accountStateKey(agent: AgentRef): string {
   if (!validAgentRef(agent)) throw new Error("invalid tenant/agent id")
-  return `tenants/${agent.tenantID}/agents/${agent.agentID}/account/state.tar.gz`
+  return backend.tenantAccountStateKey(agent)
 }
 
-/** The subset of the Worker environment the resolver needs. */
 export interface TenancyEnv {
   TENANCY?: TenancyDatabase
+  /** Only for interpreting historical configuration with tenancyMode(). */
+  TENANCY_MODE?: string
+}
+
+export type TenancyMode = "legacy" | "strict"
+
+/** Historical configuration query. Resolution and dispatch always enforce strict tenancy. */
+export function tenancyMode(env: TenancyEnv): TenancyMode {
+  return backend.tenancyMode(Boolean(env.TENANCY), env.TENANCY_MODE)
 }
 
 /** Explicit outcome of resolving one Slack channel; callers must handle each. */
@@ -122,8 +123,9 @@ export async function resolveChannelAgent(
 ): Promise<TenancyResolution> {
   if (!env.TENANCY) return { state: "unavailable", cause: new Error("TENANCY binding is missing") }
   if (!teamId || !channelId) return { state: "unbound" }
+  let row: { agent_id: string | null; tenant_id: string | null } | null
   try {
-    const row = await env.TENANCY.prepare(
+    row = await env.TENANCY.prepare(
       `SELECT b.agent_id AS agent_id, t.id AS tenant_id
          FROM channel_bindings b
          LEFT JOIN agents a ON a.id = b.agent_id
@@ -132,17 +134,17 @@ export async function resolveChannelAgent(
     )
       .bind(teamId, channelId)
       .first<{ agent_id: string | null; tenant_id: string | null }>()
-    if (!row) return { state: "unbound" }
-    if (!row.agent_id || !row.tenant_id) {
-      return { state: "invalid", reason: "binding references a missing agent or tenant" }
-    }
-    const agent: AgentRef = { tenantID: row.tenant_id, agentID: row.agent_id }
-    return validAgentRef(agent)
-      ? { state: "resolved", agent }
-      : { state: "invalid", reason: "unsafe tenant or agent id" }
   } catch (cause) {
     return { state: "unavailable", cause }
   }
+  const resolution = backend.resolveChannelAgentDecision({
+    tenancyPresent: true, tenancyMode: "strict", teamId, channelId, row,
+  })
+  if (resolution.state === "resolved" && resolution.agent !== null) {
+    return { state: "resolved", agent: resolution.agent }
+  }
+  if (resolution.state === "invalid") return { state: "invalid", reason: resolution.reason }
+  return { state: "unbound" }
 }
 
 /**
@@ -163,7 +165,7 @@ export async function resolveAgentForChannel(
   return undefined
 }
 
-/** The registry the alert fan-out reads; D1 is absent in legacy mode. */
+/** The registry the alert fan-out reads. */
 export interface AgentRegistryEnv {
   TENANCY?: TenancyDatabase
 }
@@ -175,30 +177,12 @@ export interface AgentSelection {
   rejected: number
 }
 
-/** Deduplication identity: tenant and agent ids cannot contain `:`. */
-function agentIdentity(agent: AgentRef): string {
-  return `${agent.tenantID}:${agent.agentID}`
-}
-
 /**
  * Validate and deduplicate agent refs, keeping first-seen order. Invalid refs
  * are counted in `rejected`, never dropped silently.
  */
 export function selectAgents(agents: Iterable<AgentRef>): AgentSelection {
-  const seen = new Set<string>()
-  const selected: AgentRef[] = []
-  let rejected = 0
-  for (const agent of agents) {
-    if (!validAgentRef(agent)) {
-      rejected++
-      continue
-    }
-    const identity = agentIdentity(agent)
-    if (seen.has(identity)) continue
-    seen.add(identity)
-    selected.push({ tenantID: agent.tenantID, agentID: agent.agentID })
-  }
-  return { agents: selected, rejected }
+  return backend.selectAgents(Array.from(agents))
 }
 
 /**
@@ -234,7 +218,7 @@ export async function listAgents(env: TenancyEnv): Promise<AgentRef[]> {
 export type TenantRole = "owner"
 
 /** Higher outranks lower; requireTenantRole compares against this. */
-export const TENANT_ROLE_RANK: Readonly<Record<TenantRole, number>> = { owner: 1 }
+export const TENANT_ROLE_RANK: Readonly<Record<TenantRole, number>> = { owner: backend.tenantRoleOwnerRank() }
 
 /**
  * Who is asking for a tenant-scoped action. A bearer token is the deployment
@@ -258,11 +242,21 @@ export async function requireTenantRole(
   env: Pick<TenancyEnv, "TENANCY">,
   actor: TenantActor,
   tenantID: string,
-  required: TenantRole = "owner",
+  requiredRole: TenantRole = "owner",
 ): Promise<Response | undefined> {
-  if (!validTenantID(tenantID)) return Response.json({ error: "invalid tenant id" }, { status: 400 })
+  // The Blood role policy calls the authenticated deployment operator "bearer".
+  const principal = actor.kind === "operator" ? { kind: "bearer" } : { kind: "session", userID: actor.userID }
+  const answer = (decision: { allowed: boolean; status: number; error: string }) =>
+    decision.allowed ? undefined : Response.json({ error: decision.error }, { status: decision.status })
+  if (!validTenantID(tenantID)) {
+    return answer(backend.requireTenantRoleDecision({
+      tenantID, tenancyPresent: Boolean(env.TENANCY), dbUnavailable: false, row: null, actor: principal, requiredRole,
+    }))
+  }
   if (!env.TENANCY) {
-    return Response.json({ error: "tenancy database is not configured" }, { status: 503 })
+    return answer(backend.requireTenantRoleDecision({
+      tenantID, tenancyPresent: false, dbUnavailable: false, row: null, actor: principal, requiredRole,
+    }))
   }
   let row: { id: string; owner_user_id: string | null } | null
   try {
@@ -270,17 +264,11 @@ export async function requireTenantRole(
       .bind(tenantID)
       .first<{ id: string; owner_user_id: string | null }>()
   } catch {
-    return Response.json({ error: "tenancy database is unavailable" }, { status: 503 })
+    return answer(backend.requireTenantRoleDecision({
+      tenantID, tenancyPresent: true, dbUnavailable: true, row: null, actor: principal, requiredRole,
+    }))
   }
-  if (actor.kind === "operator") {
-    return row ? undefined : Response.json({ error: "not found" }, { status: 404 })
-  }
-  // Missing tenant, unowned tenant and another user's tenant are one answer.
-  if (!row || row.owner_user_id !== actor.userID) {
-    return Response.json({ error: "tenant access denied" }, { status: 403 })
-  }
-  if (TENANT_ROLE_RANK.owner < TENANT_ROLE_RANK[required]) {
-    return Response.json({ error: "insufficient tenant role" }, { status: 403 })
-  }
-  return undefined
+  return answer(backend.requireTenantRoleDecision({
+    tenantID, tenancyPresent: true, dbUnavailable: false, row, actor: principal, requiredRole,
+  }))
 }

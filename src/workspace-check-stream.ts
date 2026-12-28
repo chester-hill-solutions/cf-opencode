@@ -1,38 +1,40 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
+import { workspaceCheckStreamBackend as backend } from "./blood/api-workspace-check-stream"
 import {
-  parseWorkspaceCheckSnapshotHeader, WorkspaceCheckGraph, WorkspaceCheckSnapshotError,
-  WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits, type VerifiedWorkspaceCheckSnapshot,
+  WorkspaceCheckGraph, WorkspaceCheckSnapshotError,
+  type VerifiedWorkspaceCheckSnapshot,
   type WorkspaceCheckGitObject, type WorkspaceCheckSnapshotHeader, type WorkspaceCheckSnapshotIdentity,
 } from "./workspace-check-snapshot"
+import type { WorkspaceCheckStreamLineResult } from "./blood/api-workspace-check-stream"
 
-export const WORKSPACE_CHECK_STREAM_FORMAT = "json-lines-v1"
-export const WORKSPACE_CHECK_FORMAT_HEADER = "x-workspace-check-format"
-export const WORKSPACE_CHECK_DIGEST_HEADER = "x-workspace-check-sha256"
-export const WORKSPACE_CHECK_BYTES_HEADER = "x-workspace-check-bytes"
-export const WORKSPACE_CHECK_EXPORT_TIMEOUT_MS = 90_000
-const suffix = ',"objects":['
-const close = "]}"
+const CONSTANTS = backend.workspaceCheckStreamConstants()
+
+export const WORKSPACE_CHECK_STREAM_FORMAT = CONSTANTS.format as "json-lines-v1"
+export const WORKSPACE_CHECK_FORMAT_HEADER = CONSTANTS.formatHeader as "x-workspace-check-format"
+export const WORKSPACE_CHECK_DIGEST_HEADER = CONSTANTS.digestHeader as "x-workspace-check-sha256"
+export const WORKSPACE_CHECK_BYTES_HEADER = CONSTANTS.bytesHeader as "x-workspace-check-bytes"
+export const WORKSPACE_CHECK_EXPORT_TIMEOUT_MS = CONSTANTS.exportTimeoutMs as 90000
 const encoder = new TextEncoder()
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-const maxLine = 4 * Math.ceil(limits.objectBytes / 3) + 256
 const invalid = () => new WorkspaceCheckSnapshotError()
-
-function prefix(header: WorkspaceCheckSnapshotHeader) {
-  return JSON.stringify(header).slice(0, -1) + suffix
-}
 
 /** The newline framing is JSON whitespace. Receipt hashes continue to cover canonical JSON. */
 export function streamWorkspaceCheckSnapshot(snapshot: VerifiedWorkspaceCheckSnapshot) {
   const { schemaVersion, mode, worktreeChanges, workspaceRepository, commit, tree, objects } = snapshot
-  const bytes = Buffer.byteLength(snapshot.canonicalJSON) + objects.length + 2
-  if (bytes > limits.wireBytes) throw invalid()
+  const plan = backend.workspaceCheckStreamPlan({
+    header: { schemaVersion, mode, worktreeChanges, workspaceRepository, commit, tree },
+    canonicalBytes: Buffer.byteLength(snapshot.canonicalJSON),
+    objectCount: objects.length,
+  })
+  if (!plan.ok) throw invalid()
+  const { bytes } = plan
   function* lines() {
-    yield prefix({ schemaVersion, mode, worktreeChanges, workspaceRepository, commit, tree }) + "\n"
+    yield plan.headerLine
     for (const [index, object] of objects.entries()) {
-      yield JSON.stringify(object) + (index === objects.length - 1 ? "\n" : ",\n")
+      yield JSON.stringify(object) + (index === objects.length - 1 ? plan.lastObjectSeparator : plan.objectSeparator)
     }
-    yield close + "\n"
+    yield plan.closeLine
   }
   const source = lines()
   const body = new ReadableStream<Uint8Array>({
@@ -56,40 +58,62 @@ class SnapshotFrames {
 
   constructor(private readonly observeObject?: (object: WorkspaceCheckGitObject) => void) {}
 
-  add(line: string) {
-    if (this.closed) throw invalid()
-    if (!this.graph) { this.start(line); return }
-    if (this.lastObject) { this.end(line); return }
-    const comma = line.endsWith(",")
-    const object = this.graph.add(JSON.parse(comma ? line.slice(0, -1) : line))
-    if (object.oid <= this.previousOID || JSON.stringify(object) + (comma ? "," : "") !== line) throw invalid()
-    this.observeObject?.(object)
-    this.previousOID = object.oid
-    this.lastObject = !comma
-    this.hash.update(line)
+  add(line: Uint8Array) {
+    const flags = (this.closed ? 1 : 0) | (this.graph ? 2 : 0) | (this.lastObject ? 4 : 0)
+    const commitLength = this.header ? this.header.commit.length : 0
+    const result = backend.workspaceCheckStreamAddLine(line, this.previousOID, flags, commitLength)
+    if (!result.ok) return this.fail(result, line)
+    if (result.action === "start") return this.start(result.header as WorkspaceCheckSnapshotHeader, line)
+    if (result.action === "end") return this.end(line)
+    this.object(result, line)
   }
 
-  private start(line: string) {
-    if (!line.endsWith(suffix) || line.length > 2048) throw invalid()
-    const header = parseWorkspaceCheckSnapshotHeader(JSON.parse(line.slice(0, -suffix.length) + "}"))
-    if (prefix(header) !== line) throw invalid()
+  private start(header: WorkspaceCheckSnapshotHeader, line: Uint8Array) {
     this.header = header
     this.graph = new WorkspaceCheckGraph(header)
     this.hash.update(line)
   }
 
-  private end(line: string) {
-    if (line !== close) throw invalid()
+  private end(line: Uint8Array) {
     this.tree = this.graph?.finish()
     this.hash.update(line)
     this.closed = true
   }
 
+  private object(result: WorkspaceCheckStreamLineResult, line: Uint8Array) {
+    const graph = this.graph
+    if (!graph) throw invalid()
+    const object = graph.add(result.object)
+    this.observeObject?.(object)
+    this.previousOID = object.oid
+    this.lastObject = !result.comma
+    this.hash.update(line)
+  }
+
+  /** Recreate the original TextDecoder/JSON.parse error class for malformed lines. */
+  private fail(result: WorkspaceCheckStreamLineResult, line: Uint8Array): never {
+    if (result.error === "utf8") decoder.decode(line)
+    if (result.error === "json") {
+      const text = decoder.decode(line)
+      if (result.context === "header") {
+        JSON.parse(text.slice(0, -CONSTANTS.suffix.length) + "}")
+      } else {
+        JSON.parse(text.endsWith(",") ? text.slice(0, -1) : text)
+      }
+    }
+    throw invalid()
+  }
+
   finish(): { identity: WorkspaceCheckSnapshotIdentity; tree: ReturnType<WorkspaceCheckGraph["finish"]> } {
-    if (!this.closed || !this.header) throw invalid()
+    const gate = backend.workspaceCheckStreamFinishGate({
+      closed: this.closed,
+      headerPresent: this.header !== undefined,
+      treePresent: this.tree !== undefined,
+    })
     const tree = this.tree
-    if (!tree) throw invalid()
-    return { identity: { ...this.header, snapshotSHA256: this.hash.digest("hex") }, tree }
+    const header = this.header
+    if (!gate.ok || !header || !tree) throw invalid()
+    return { identity: { ...header, snapshotSHA256: this.hash.digest("hex") }, tree }
   }
 }
 
@@ -100,26 +124,29 @@ export function verifyWorkspaceCheckStream(
   observeTree?: (tree: ReturnType<WorkspaceCheckGraph["finish"]>) => void,
   observeObject?: (object: WorkspaceCheckGitObject) => void,
 ) {
-  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > limits.wireBytes) throw invalid()
+  const start = backend.workspaceCheckStreamStart({ bytes: bytes ?? null })
+  if (!start.ok) throw invalid()
   const frames = new SnapshotFrames(observeObject)
   let pending: Uint8Array | undefined
   let used = 0, received = 0
 
   function line(part: Uint8Array, complete: boolean) {
-    if (used + part.byteLength > maxLine) throw invalid()
-    if (complete && used === 0) { frames.add(decoder.decode(part)); return }
-    pending ??= new Uint8Array(maxLine)
+    const decision = backend.workspaceCheckStreamLine({ used, partBytes: part.byteLength, complete })
+    if (!decision.ok) throw invalid()
+    if (decision.action === "direct") { frames.add(part); return }
+    pending ??= new Uint8Array(CONSTANTS.maxLine)
     pending.set(part, used)
+    if (decision.action === "buffer") { used = decision.used; return }
     used += part.byteLength
-    if (!complete) return
-    frames.add(decoder.decode(pending.subarray(0, used)))
+    frames.add(pending.subarray(0, used))
     used = 0
   }
 
   return new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
-      received += chunk.byteLength
-      if (received > bytes) throw invalid()
+      const counted = backend.workspaceCheckStreamChunk({ received, chunkBytes: chunk.byteLength, bytes })
+      if (!counted.ok) throw invalid()
+      received = counted.received
       let start = 0
       for (;;) {
         const end = chunk.indexOf(10, start)
@@ -131,7 +158,8 @@ export function verifyWorkspaceCheckStream(
       controller.enqueue(chunk)
     },
     flush() {
-      if (received !== bytes || used !== 0) throw invalid()
+      const gate = backend.workspaceCheckStreamFlush({ received, bytes, used })
+      if (!gate.ok) throw invalid()
       const verified = frames.finish()
       accept(verified.identity)
       observeTree?.(verified.tree)

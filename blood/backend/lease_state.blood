@@ -1,0 +1,56 @@
+namespace aboiteau.backend
+
+// Durable conversation-side lease intent from src/conversation/lease-state.ts.
+
+pub fn is_lease_record_cursor(root: std.json.Cursor) -> bool {
+    if (root.kind() ?? .Null) != .Object { return false }
+    let version: Option<f64> = match cursor_field(root, "version") {
+        .Some(v) => cursor_as_number(v),
+        .None => .None
+    }
+    match version {
+        .Some(v) => if v != 1.0 { return false },
+        .None => { return false }
+    }
+    let desired = cursor_string(root, "desired") ?? ""
+    if desired != "held" && desired != "released" { return false }
+    let status = cursor_string(root, "status") ?? ""
+    if status != "pending" && status != "acknowledged" { return false }
+    let started: Option<f64> = match cursor_field(root, "requestStartedAt") {
+        .Some(v) => cursor_as_number(v),
+        .None => .None
+    }
+    let started_value = match started {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !std.f64.is_finite(started_value) || started_value < 0.0 { return false }
+    match cursor_field(root, "errorCode") {
+        .Some(v) => {
+            if (v.kind() ?? .Null) is .Null { return false }
+            let code = try { v.as_str()? } catch { std.json.Bad { .. } => { return false } }
+            if code != "capacity" && code != "authority_unavailable" && code != "stopped_unconfirmed" { return false }
+        },
+        .None => {}
+    }
+    let acknowledged: Option<f64> = .None
+    match cursor_field(root, "acknowledgedUntil") {
+        .Some(v) => {
+            if (v.kind() ?? .Null) is .Null { return false }
+            let until = match cursor_as_number(v) {
+                .Some(n) => n,
+                .None => { return false }
+            }
+            if !std.f64.is_finite(until) || until < started_value { return false }
+            acknowledged = .Some(until)
+        },
+        .None => {}
+    }
+    if desired == "held" && status == "acknowledged" && acknowledged.is_none() { return false }
+    true
+}
+
+@export("is_conversation_lease_record")
+pub fn wasm_is_conversation_lease_record(input: [u8]) -> bool {
+    is_lease_record_cursor(std.json.Cursor.new(input))
+}

@@ -1,0 +1,491 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_project_setup.blood.
+
+priv fn wpst_integrity() -> str {
+    "sha512-EREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREQ=="
+}
+
+priv fn wpst_sha_a() -> str { "a".repeat(64) }
+priv fn wpst_sha_b() -> str { "b".repeat(64) }
+priv fn wpst_registry() -> str { "http://127.0.0.1:4873" }
+priv fn wpst_profile_error() -> str { "Committed project setup profile or dependency graph is unsupported." }
+
+priv fn wpst_profile(
+    repository: str,
+    registry: str,
+    commit: str,
+    tree: str,
+    image: str,
+    platform: str,
+    bun: str,
+    cache_bytes: str,
+) -> str {
+    let text: str = "{\"schemaVersion\":1,\"source\":{\"repository\":"
+    text.push(std.json.encode<str>(repository))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(tree))
+    text.push(",\"manifestSHA256\":")
+    text.push(std.json.encode<str>(wpst_sha_a()))
+    text.push(",\"lockfileSHA256\":")
+    text.push(std.json.encode<str>(wpst_sha_b()))
+    text.push("},\"checker\":{\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(platform))
+    text.push(",\"bunVersion\":")
+    text.push(std.json.encode<str>(bun))
+    text.push("},\"registry\":")
+    text.push(std.json.encode<str>(registry))
+    text.push(",\"cache\":{\"sha256\":")
+    text.push(std.json.encode<str>("c".repeat(64)))
+    text.push(",\"bytes\":")
+    text.push(cache_bytes)
+    text.push("}}")
+    text
+}
+
+priv fn wpst_valid_profile() -> str {
+    wpst_profile(
+        "https://github.com/example/project",
+        wpst_registry(),
+        "a".repeat(40),
+        "b".repeat(40),
+        "sha256:${"c".repeat(64)}",
+        "linux/amd64",
+        "1.4.5",
+        "1024",
+    )
+}
+
+priv fn wpst_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "profile" { workspace_project_setup_parse_profile_abi(std.bytes.of_str(input), mut out) }
+    else { workspace_project_setup_inputs_abi(std.bytes.of_str(input), mut out) }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wpst_manifest(dependency: str, extra: str) -> str {
+    let text: str = "{\"name\":\"project\",\"dependencies\":{\"alpha\":"
+    text.push(std.json.encode<str>(dependency))
+    text.push("}")
+    if extra.len() > 0u64 {
+        text.push(",")
+        text.push(extra)
+    }
+    text.push("}")
+    text
+}
+
+priv fn wpst_default_manifest() -> str {
+    wpst_manifest("^1.0.0", "")
+}
+
+priv fn wpst_archive(name: str, version: str) -> str {
+    "${wpst_registry()}/${name}/-/${name}-${version}.tgz"
+}
+
+priv fn wpst_alpha_row(meta: str) -> str {
+    "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},${meta},${std.json.encode<str>(wpst_integrity())}]"
+}
+
+priv fn wpst_lock(packages: str) -> str {
+    "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"name\":\"project\",\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{${packages}}"
+}
+
+priv fn wpst_lock_with(lock_root_extra: str, packages: str, lock_extra: str) -> str {
+    let text: str = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"name\":\"project\",\"dependencies\":{\"alpha\":\"^1.0.0\"}"
+    if lock_root_extra.len() > 0u64 {
+        text.push(",")
+        text.push(lock_root_extra)
+    }
+    text.push("}},\"packages\":{${packages}}")
+    if lock_extra.len() > 0u64 {
+        text.push(",")
+        text.push(lock_extra)
+    }
+    text.push("}")
+    text
+}
+
+priv fn wpst_default_lock() -> str {
+    let packages: str = wpst_alpha_row(
+        "{\"dependencies\":{\"base\":\"^2.0.0\"},\"optionalDependencies\":{\"darwin-only\":\"1.0.0\"},\"os\":\"linux\",\"cpu\":\"x64\",\"libc\":\"glibc\"}")
+    let text: str = packages
+    text.push(",\"base\":[\"base@2.3.4\",")
+    text.push(std.json.encode<str>(wpst_archive("base", "2.3.4")))
+    text.push(",{},")
+    text.push(std.json.encode<str>(wpst_integrity()))
+    text.push("],\"darwin-only\":[\"darwin-only@1.0.0\",")
+    text.push(std.json.encode<str>(wpst_archive("darwin-only", "1.0.0")))
+    text.push(",{\"os\":\"darwin\",\"cpu\":\"x64\",\"dependencies\":{\"foreign-child\":\"1.0.0\"}},")
+    text.push(std.json.encode<str>(wpst_integrity()))
+    text.push("],\"foreign-child\":[\"foreign-child@1.0.0\",")
+    text.push(std.json.encode<str>(wpst_archive("foreign-child", "1.0.0")))
+    text.push(",{},")
+    text.push(std.json.encode<str>(wpst_integrity()))
+    text.push("],\"musl-only\":[\"musl-only@1.0.0\",")
+    text.push(std.json.encode<str>(wpst_archive("musl-only", "1.0.0")))
+    text.push(",{\"os\":\"linux\",\"cpu\":\"x64\",\"libc\":\"musl\"},")
+    text.push(std.json.encode<str>(wpst_integrity()))
+    text.push("],\"arm-only\":[\"arm-only@1.0.0\",")
+    text.push(std.json.encode<str>(wpst_archive("arm-only", "1.0.0")))
+    text.push(",{\"os\":\"linux\",\"cpu\":\"arm64\"},")
+    text.push(std.json.encode<str>(wpst_integrity()))
+    text.push("]}")
+    wpst_lock(text)
+}
+
+priv fn wpst_option(value: str) -> str {
+    if value.len() == 0u64 { "null" } else { std.json.encode<str>(value) }
+}
+
+priv fn wpst_input(
+    registry: str,
+    expected_manifest: str,
+    expected_lockfile: str,
+    manifest_bytes: f64,
+    manifest_valid: bool,
+    manifest_digest: str,
+    lockfile_bytes: f64,
+    lockfile_valid: bool,
+    lockfile_digest: str,
+    manifest: str,
+    lockfile: str,
+) -> str {
+    let text: str = "{\"registry\":"
+    text.push(std.json.encode<str>(registry))
+    text.push(",\"expectedManifestSHA256\":")
+    text.push(wpst_option(expected_manifest))
+    text.push(",\"expectedLockfileSHA256\":")
+    text.push(wpst_option(expected_lockfile))
+    text.push(",\"manifestBytes\":")
+    text.push(format_number(manifest_bytes))
+    text.push(",\"manifestUtf8Valid\":")
+    text.push(if manifest_valid { "true" } else { "false" })
+    text.push(",\"manifestDigest\":")
+    text.push(std.json.encode<str>(manifest_digest))
+    text.push(",\"lockfileBytes\":")
+    text.push(format_number(lockfile_bytes))
+    text.push(",\"lockfileUtf8Valid\":")
+    text.push(if lockfile_valid { "true" } else { "false" })
+    text.push(",\"lockfileDigest\":")
+    text.push(std.json.encode<str>(lockfile_digest))
+    text.push(",\"manifest\":")
+    text.push(manifest)
+    text.push(",\"lockfile\":")
+    text.push(lockfile)
+    text.push("}")
+    text
+}
+
+priv fn wpst_default_input() -> str {
+    wpst_input(
+        wpst_registry(),
+        wpst_sha_a(),
+        wpst_sha_b(),
+        32.0,
+        true,
+        wpst_sha_a(),
+        128.0,
+        true,
+        wpst_sha_b(),
+        wpst_default_manifest(),
+        wpst_default_lock(),
+    )
+}
+
+priv fn wpst_lock_for(packages: str, workspaces: str) -> str {
+    "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":${workspaces},\"packages\":{${packages}}}"
+}
+
+priv fn wpst_ok(input: str) -> bool {
+    let result = wpst_out("inputs", input)
+    !result.starts_with("REFUSED:") && result.contains("\"ok\":true")
+}
+
+priv fn wpst_fails(input: str) -> bool {
+    let result = wpst_out("inputs", input)
+    result.contains("\"ok\":false") && result.contains(wpst_profile_error())
+}
+
+test "workspace_project_setup parse profile ABI canonicalizes and validates" {
+    let result = wpst_out("profile", wpst_valid_profile())
+    assert result == "{\"ok\":true,\"error\":\"\",\"value\":{\"schemaVersion\":1,\"source\":{\"repository\":\"https://github.com/example/project\",\"commit\":\"${"a".repeat(40)}\",\"tree\":\"${"b".repeat(40)}\",\"manifestSHA256\":\"${wpst_sha_a()}\",\"lockfileSHA256\":\"${wpst_sha_b()}\"},\"checker\":{\"imageID\":\"sha256:${"c".repeat(64)}\",\"platform\":\"linux/amd64\",\"bunVersion\":\"1.4.5\"},\"registry\":\"${wpst_registry()}\",\"cache\":{\"sha256\":\"${"c".repeat(64)}\",\"bytes\":1024}}}"
+    let npm = wpst_out("profile", wpst_profile("https://github.com/a/b.git", "https://registry.npmjs.org", "a".repeat(64), "b".repeat(64), "sha256:${"c".repeat(64)}", "linux/amd64", "1.4.5", "402653184"))
+    assert npm.contains("\"ok\":true")
+    assert npm.contains("\"repository\":\"https://github.com/a/b.git\"")
+    let bad_registries: [str; 7] = ["http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:01", "http://localhost:4873", "https://registry.npmjs.org/", "http://127.0.0.1:4873/", "bad"]
+    for registry in bad_registries {
+        let result = wpst_out("profile", wpst_profile("https://github.com/example/project", registry, "a".repeat(40), "b".repeat(40), "sha256:${"c".repeat(64)}", "linux/amd64", "1.4.5", "1024"))
+        assert result.contains("\"ok\":false") && result.contains(wpst_profile_error())
+    }
+    let bad_repos: [str; 7] = ["http://github.com/a/b", "https://github.com/a/b/", "https://user@github.com/a/b", "https://github.com/a/b?x=1", "https://github.com/a/b#x", "https://github.com/a/../b", "not a url"]
+    for repo in bad_repos {
+        let result = wpst_out("profile", wpst_profile(repo, wpst_registry(), "a".repeat(40), "b".repeat(40), "sha256:${"c".repeat(64)}", "linux/amd64", "1.4.5", "1024"))
+        assert result.contains("\"ok\":false")
+    }
+    let length_mismatch = wpst_out("profile", wpst_profile("https://github.com/example/project", wpst_registry(), "a".repeat(40), "b".repeat(64), "sha256:${"c".repeat(64)}", "linux/amd64", "1.4.5", "1024"))
+    assert length_mismatch.contains("\"ok\":false")
+    let bad_platform = wpst_out("profile", wpst_profile("https://github.com/example/project", wpst_registry(), "a".repeat(40), "b".repeat(40), "sha256:${"c".repeat(64)}", "linux/arm64", "1.4.5", "1024"))
+    assert bad_platform.contains("\"ok\":false")
+    let bad_bun = wpst_out("profile", wpst_profile("https://github.com/example/project", wpst_registry(), "a".repeat(40), "b".repeat(40), "sha256:${"c".repeat(64)}", "linux/amd64", "1.4.4", "1024"))
+    assert bad_bun.contains("\"ok\":false")
+    let bad_cache = wpst_out("profile", wpst_profile("https://github.com/example/project", wpst_registry(), "a".repeat(40), "b".repeat(40), "sha256:${"c".repeat(64)}", "linux/amd64", "1.4.5", "402653185"))
+    assert bad_cache.contains("\"ok\":false")
+    for bytes in ["0", "-1", "1.5", "\"1024\"", "null"] {
+        let result = wpst_out("profile", wpst_profile("https://github.com/example/project", wpst_registry(), "a".repeat(40), "b".repeat(40), "sha256:${"c".repeat(64)}", "linux/amd64", "1.4.5", bytes))
+        assert result.contains("\"ok\":false")
+    }
+    assert wpst_out("profile", "[]").contains("\"ok\":false")
+    assert wpst_out("profile", "null").contains("\"ok\":false")
+    assert wpst_out("profile", "{\"schemaVersion\":1}").contains("\"ok\":false")
+    assert wpst_out("profile", "not json").starts_with("REFUSED:-2")
+    assert wpst_out("inputs", "not json").starts_with("REFUSED:-2")
+    let bad_utf8: [u8; 2] = [0xff, 0xfe]
+    let out: [u8; 64] = [0; 64]
+    assert workspace_project_setup_parse_profile_abi(bad_utf8, mut out) == -2
+    assert workspace_project_setup_inputs_abi(bad_utf8, mut out) == -2
+    let small: [u8; 4] = [0; 4]
+    assert workspace_project_setup_parse_profile_abi(std.bytes.of_str(wpst_valid_profile()), mut small) == -1
+}
+
+test "workspace_project_setup inputs derive reachable compatible Linux packages" {
+    let result = wpst_out("inputs", wpst_default_input())
+    assert result == "{\"ok\":true,\"error\":\"\",\"packages\":[{\"name\":\"alpha\",\"version\":\"1.2.3\"},{\"name\":\"base\",\"version\":\"2.3.4\"}]}"
+    // Locale order: underscore < hyphen < dot, and lowercase before uppercase.
+    let manifest = "{\"dependencies\":{\"a_b\":\"1.0.0\",\"a-b\":\"1.0.0\",\"a.b\":\"1.0.0\",\"aa\":\"1.0.0\"}}"
+    let lock_obj = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"a_b\":\"1.0.0\",\"a-b\":\"1.0.0\",\"a.b\":\"1.0.0\",\"aa\":\"1.0.0\"}}},\"packages\":{\"a_b\":[\"a_b@1.0.0\",${std.json.encode<str>(wpst_archive("a_b", "1.0.0"))},{},${std.json.encode<str>(wpst_integrity())}],\"a-b\":[\"a-b@1.0.0\",${std.json.encode<str>(wpst_archive("a-b", "1.0.0"))},{},${std.json.encode<str>(wpst_integrity())}],\"a.b\":[\"a.b@1.0.0\",${std.json.encode<str>(wpst_archive("a.b", "1.0.0"))},{},${std.json.encode<str>(wpst_integrity())}],\"aa\":[\"aa@1.0.0-A\",${std.json.encode<str>(wpst_archive("aa", "1.0.0-A"))},{},${std.json.encode<str>(wpst_integrity())}]}}"
+    let ordered = wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, lock_obj)
+    let packed = wpst_out("inputs", ordered)
+    assert packed.contains("\"name\":\"a_b\"")
+    let expected_order = "[{\"name\":\"a_b\",\"version\":\"1.0.0\"},{\"name\":\"a-b\",\"version\":\"1.0.0\"},{\"name\":\"a.b\",\"version\":\"1.0.0\"},{\"name\":\"aa\",\"version\":\"1.0.0-A\"}]"
+    assert packed.contains(expected_order)
+    // npm registry accepts empty tarball and localhost registry does not.
+    let npm_manifest = wpst_manifest("^1.0.0", "")
+    let npm_lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},${std.json.encode<str>(wpst_integrity())}]}}"
+    let npm_packed = wpst_out("inputs", wpst_input("https://registry.npmjs.org", "", "", 32.0, true, "", 128.0, true, "", npm_manifest, npm_lock))
+    assert npm_packed.contains("\"ok\":true")
+    let local_empty = wpst_out("inputs", wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", npm_manifest, npm_lock))
+    assert local_empty.contains("\"ok\":false")
+    // Scoped package and reachability defaults when expected digests are absent.
+    let scoped = "@scope/pkg"
+    let scoped_archive = "${wpst_registry()}/${scoped}/-/pkg-1.2.3.tgz"
+    let scoped_manifest = "{\"dependencies\":{\"${scoped}\":\"^1.0.0\"}}"
+    let scoped_lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"${scoped}\":\"^1.0.0\"}}},\"packages\":{\"${scoped}\":[\"${scoped}@1.2.3\",${std.json.encode<str>(scoped_archive)},{},${std.json.encode<str>(wpst_integrity())}]}}"
+    let scoped_packed = wpst_out("inputs", wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", scoped_manifest, scoped_lock))
+    assert scoped_packed.contains("\"ok\":true")
+    assert scoped_packed.contains("\"name\":\"@scope/pkg\"")
+    // Empty reachable set is refused.
+    let empty_manifest = "{\"dependencies\":{}}"
+    let empty_lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{},${std.json.encode<str>(wpst_integrity())}]}}"
+    assert wpst_out("inputs", wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", empty_manifest, empty_lock)).contains("\"ok\":false")
+}
+
+test "workspace_project_setup inputs enforce text, byte, digest and registry gates" {
+    let base_manifest = wpst_default_manifest()
+    let base_lock = wpst_default_lock()
+    assert wpst_fails(wpst_input(wpst_registry(), wpst_sha_a(), wpst_sha_b(), 0.0, true, wpst_sha_a(), 128.0, true, wpst_sha_b(), base_manifest, base_lock))
+    assert wpst_fails(wpst_input(wpst_registry(), wpst_sha_a(), wpst_sha_b(), 65537.0, true, wpst_sha_a(), 128.0, true, wpst_sha_b(), base_manifest, base_lock))
+    assert wpst_fails(wpst_input(wpst_registry(), wpst_sha_a(), wpst_sha_b(), 32.0, true, wpst_sha_a(), 262145.0, true, wpst_sha_b(), base_manifest, base_lock))
+    assert wpst_fails(wpst_input(wpst_registry(), wpst_sha_a(), wpst_sha_b(), 32.0, false, wpst_sha_a(), 128.0, true, wpst_sha_b(), base_manifest, base_lock))
+    assert wpst_fails(wpst_input(wpst_registry(), wpst_sha_a(), wpst_sha_b(), 32.0, true, wpst_sha_a(), 128.0, false, wpst_sha_b(), base_manifest, base_lock))
+    assert wpst_fails(wpst_input(wpst_registry(), wpst_sha_a(), wpst_sha_b(), 32.0, true, "c".repeat(64), 128.0, true, wpst_sha_b(), base_manifest, base_lock))
+    assert wpst_fails(wpst_input(wpst_registry(), wpst_sha_a(), wpst_sha_b(), 32.0, true, wpst_sha_a(), 128.0, true, "c".repeat(64), base_manifest, base_lock))
+    assert wpst_ok(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", base_manifest, base_lock))
+    assert wpst_fails(wpst_input("bad", "", "", 32.0, true, "", 128.0, true, "", base_manifest, base_lock))
+    assert wpst_fails(wpst_input("https://registry.npmjs.org", "", "", 32.0, true, "", 128.0, true, "", base_manifest, base_lock))
+}
+
+test "workspace_project_setup validates manifest and lockfile containers" {
+    let packages: str = wpst_alpha_row("{}")
+    let good_lock = wpst_default_lock()
+    for key in ["workspaces", "overrides", "resolutions", "patchedDependencies", "patch", "catalog", "catalogs", "os", "cpu", "libc", "bundleDependencies", "bundledDependencies"] {
+        let manifest = wpst_manifest("^1.0.0", "\"${key}\":{}")
+        assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, good_lock))
+    }
+    let bad_locks: [str; 11] = [
+        "{\"lockfileVersion\":1,\"configVersion\":1,\"workspaces\":{\"\":{}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}",
+        "{\"lockfileVersion\":2,\"configVersion\":2,\"workspaces\":{\"\":{}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"extra\":1,\"workspaces\":{\"\":{}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{},\"other\":{}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":null},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"extra\":1}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{}},\"packages\":[]}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{}},\"packages\":{}}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{}},\"packages\":{\"alpha\":[]}}",
+        "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"],\"Bad\":[\"Bad@1.0.0\",\"\",{},\"${wpst_integrity()}\"]}}"
+    ]
+    for lock in bad_locks {
+        let manifest = "{\"dependencies\":{\"alpha\":\"^1.0.0\"}}"
+        assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, lock))
+    }
+    // Dependency map mismatches, null maps, bad names/specs.
+    let mismatch = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^2.0.0\"}}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", "{\"dependencies\":{\"alpha\":\"^1.0.0\"}}", mismatch))
+    let null_maps = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":null}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", "{\"dependencies\":null}", null_maps))
+    let bad_name = "{\"dependencies\":{\"Bad Name\":\"^1.0.0\"}}"
+    let bad_name_lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"Bad Name\":\"^1.0.0\"}}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}}"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", bad_name, bad_name_lock))
+    let bad_specs: [str; 6] = ["file:../local", "git+https://x/y", "", "1  2", "  ", "1\t2"]
+    for spec in bad_specs {
+        let manifest = wpst_manifest(spec, "")
+        let lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":${std.json.encode<str>(spec)}}}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{},${std.json.encode<str>(wpst_integrity())}]}}"
+        assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, lock))
+    }
+    // trustedDependencies list validation, sort equality and mismatch.
+    let trusted_manifest = "{\"dependencies\":{\"alpha\":\"^1.0.0\"},\"trustedDependencies\":[\"b\",\"a\"]}"
+    let trusted_lock_ok = "{\"lockfileVersion\":2,\"configVersion\":1,\"trustedDependencies\":[\"a\"],\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"},\"trustedDependencies\":[\"a\",\"b\"]}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{},${std.json.encode<str>(wpst_integrity())}]}}"
+    assert wpst_ok(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", trusted_manifest, trusted_lock_ok))
+    let trusted_lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"},\"trustedDependencies\":[\"a\",\"b\"]}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{},${std.json.encode<str>(wpst_integrity())}]}}"
+    assert wpst_ok(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", trusted_manifest, trusted_lock))
+    let trusted_mismatch = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"},\"trustedDependencies\":[\"a\"]}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{},${std.json.encode<str>(wpst_integrity())}]}}"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", trusted_manifest, trusted_mismatch))
+    let trusted_bad = "{\"lockfileVersion\":2,\"configVersion\":1,\"trustedDependencies\":[\"Bad\"],\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{},${std.json.encode<str>(wpst_integrity())}]}}"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", "{\"dependencies\":{\"alpha\":\"^1.0.0\"}}", trusted_bad))
+    let _ = packages
+}
+
+test "workspace_project_setup validates package tuples, versions, tarballs and integrity" {
+    let manifest = wpst_default_manifest()
+    let meta = "{\"os\":\"linux\",\"cpu\":\"x64\"}"
+    let versions: [str; 8] = ["0.0.1", "1.2.3-alpha.1", "1.2.3+build.5", "1.2.3-a-b+c-d", "01.2.3", "1.2", "1.2.3-", "1.2.3-a+b+c"]
+    let oks: [bool; 8] = [true, true, true, true, false, false, false, false]
+    for i in 0..8u64 {
+        let version = versions[i]
+        let row = "\"alpha\":[\"alpha@${version}\",${std.json.encode<str>(wpst_archive("alpha", version))},${meta},${std.json.encode<str>(wpst_integrity())}]"
+        let result = wpst_ok(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{${row}}}"))
+        assert result == oks[i]
+    }
+    let bad_tuples: [str; 6] = [
+        "{\"alpha\":[\"alpha@1.2.3\"]}",
+        "{\"alpha\":[\"alpha@1.2.3\",\"\",{},1]}",
+        "{\"alpha\":[\"alpha@1.2.3\",\"\",null,\"${wpst_integrity()}\"]}",
+        "{\"alpha\":[\"bad@1.2.3\",\"\",{},\"${wpst_integrity()}\"]}",
+        "{\"alpha\":[\"alpha@1.2.3\",\"\",{},\"${wpst_integrity()}\",1]}",
+        "{\"alpha\":{\"0\":\"alpha@1.2.3\"}}"
+    ]
+    for packages in bad_tuples {
+        let lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":${packages}}"
+        assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, lock))
+    }
+    let bad_tarballs: [str; 3] = [
+        "https://registry.npmjs.org/alpha/-/alpha-1.2.3.tgz",
+        "http://127.0.0.1:4873/alpha/-/wrong.tgz",
+        "http://127.0.0.1:4873/@scope/alpha/-/alpha-1.2.3.tgz"
+    ]
+    for tarball in bad_tarballs {
+        let row = "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(tarball)},{},${std.json.encode<str>(wpst_integrity())}]"
+        let lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{${row}}}"
+        assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, lock))
+    }
+    let bad_integrity: [str; 7] = [
+        "sha512-AAAA",
+        "sha256-EREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREQ==",
+        "sha512-EREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREQ=",
+        "sha512-A",
+        "sha512-EREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREQ== ",
+        "sha512-ERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERER==",
+        "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=="
+    ]
+    for integrity in bad_integrity {
+        let row = "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{},${std.json.encode<str>(integrity)}]"
+        let lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{${row}}}"
+        assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, lock))
+    }
+}
+
+test "workspace_project_setup validates metadata, platform branches and graph edges" {
+    let manifest = wpst_default_manifest()
+    let root_ws = "{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}}"
+    let good_row = wpst_alpha_row("{}")
+    let bad_metas: [str; 12] = [
+        "{\"extra\":1}",
+        "{\"dependencies\":null}",
+        "{\"dependencies\":{\"bad\":\"1.0.0\"}}",
+        "{\"dependencies\":{\"base\":\"file:../x\"}}",
+        "{\"optionalPeers\":[\"Base\"]}",
+        "{\"optionalPeers\":\"base\"}",
+        "{\"hasInstallScript\":1}",
+        "{\"bin\":\"a/../b\"}",
+        "{\"bin\":{}}",
+        "{\"bin\":{\"bad name\":\"cli.js\"}}",
+        "{\"bin\":{\"cli\":\"/abs\"}}",
+        "{\"os\":[]}"
+    ]
+    for meta in bad_metas {
+        let packages = "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},${meta},${std.json.encode<str>(wpst_integrity())}]"
+        assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, wpst_lock_for(packages, root_ws)))
+    }
+    let good_metas: [str; 8] = [
+        "{\"dependencies\":{},\"optionalDependencies\":{},\"peerDependencies\":{}}",
+        "{\"optionalPeers\":[]}",
+        "{\"hasInstallScript\":true}",
+        "{\"bin\":\"cli.js\"}",
+        "{\"bin\":{\"cli\":\"./cli.js\"}}",
+        "{\"os\":[\"linux\",\"darwin\"],\"cpu\":\"x64\",\"libc\":[\"glibc\"]}",
+        "{\"os\":[\"!darwin\"]}",
+        "{\"os\":[\"!foo\",\"linux\"]}"
+    ]
+    for meta in good_metas {
+        let packages = "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},${meta},${std.json.encode<str>(wpst_integrity())}]"
+        assert wpst_ok(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, wpst_lock_for(packages, root_ws)))
+    }
+    // Peer optional peer is allowed; required missing peers and deps are refused.
+    let peer_ok = "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{\"peerDependencies\":{\"ghost\":\"1.0.0\"},\"optionalPeers\":[\"ghost\"]},${std.json.encode<str>(wpst_integrity())}]"
+    assert wpst_ok(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, wpst_lock_for(peer_ok, root_ws)))
+    let peer_bad = "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{\"peerDependencies\":{\"ghost\":\"1.0.0\"}},${std.json.encode<str>(wpst_integrity())}]"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, wpst_lock_for(peer_bad, root_ws)))
+    let dep_bad = "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{\"dependencies\":{\"ghost\":\"1.0.0\"}},${std.json.encode<str>(wpst_integrity())}]"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, wpst_lock_for(dep_bad, root_ws)))
+    // Compatible row cannot depend on an incompatible branch, but optional branch children are omitted.
+    let branch_lock = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{\"dependencies\":{\"darwin-only\":\"1.0.0\"},\"os\":\"linux\",\"cpu\":\"x64\"},${std.json.encode<str>(wpst_integrity())}],\"darwin-only\":[\"darwin-only@1.0.0\",\"\",{\"os\":\"darwin\",\"cpu\":\"x64\"},${std.json.encode<str>(wpst_integrity())}]}}"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, branch_lock))
+    let incompatible_root = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",\"\",{\"os\":\"darwin\",\"cpu\":\"x64\"},${std.json.encode<str>(wpst_integrity())}]}}"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, incompatible_root))
+    // Cycles are finite and reachable; invalid platform metadata is refused.
+    let cycle = "{\"lockfileVersion\":2,\"configVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"alpha\":\"^1.0.0\"}}},\"packages\":{\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{\"dependencies\":{\"base\":\"1.0.0\"}},${std.json.encode<str>(wpst_integrity())}],\"base\":[\"base@1.0.0\",${std.json.encode<str>(wpst_archive("base", "1.0.0"))},{\"dependencies\":{\"alpha\":\"1.0.0\"}},${std.json.encode<str>(wpst_integrity())}]}}"
+    assert wpst_ok(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, cycle))
+    let invalid_platform = "\"alpha\":[\"alpha@1.2.3\",${std.json.encode<str>(wpst_archive("alpha", "1.2.3"))},{\"cpu\":[1]},${std.json.encode<str>(wpst_integrity())}]"
+    assert wpst_fails(wpst_input(wpst_registry(), "", "", 32.0, true, "", 128.0, true, "", manifest, wpst_lock_for(invalid_platform, root_ws)))
+    let _ = good_row
+}
+
+test "workspace_project_setup patterns and locale comparator" {
+    let valid_names: [str; 8] = ["alpha", "a.b-c_d", "0", "@scope/pkg", "@s/a", "@a/b.c", "1pkg", "a"]
+    for name in valid_names { assert workspace_project_setup_package_name(name) }
+    let invalid_names: [str; 9] = ["", "Alpha", "-a", ".a", "_a", "@scope", "@/pkg", "@scope/", "a/b"]
+    for name in invalid_names { assert !workspace_project_setup_package_name(name) }
+    assert workspace_project_setup_exact_version("1.2.3")
+    assert workspace_project_setup_exact_version("0.0.0-alpha.1+build.5")
+    assert !workspace_project_setup_exact_version("01.2.3")
+    assert !workspace_project_setup_exact_version("1.02.3")
+    assert !workspace_project_setup_exact_version("1.2.03")
+    assert !workspace_project_setup_exact_version("1.2.3-")
+    assert !workspace_project_setup_exact_version("1.2.3+")
+    assert !workspace_project_setup_exact_version("1.2.3-a+b+c")
+    assert workspace_project_setup_valid_range("*")
+    assert workspace_project_setup_valid_range("^1.0.0")
+    assert workspace_project_setup_valid_range("1.0.0 || 2.0.0")
+    assert workspace_project_setup_valid_range("1.0.0-alpha")
+    assert workspace_project_setup_valid_range("1  2")
+    assert workspace_project_setup_valid_range("a1")
+    assert !workspace_project_setup_valid_range("file:../local")
+    assert !workspace_project_setup_valid_range("")
+    assert workspace_project_setup_bin_command("cli.js")
+    assert workspace_project_setup_bin_command("A1")
+    assert !workspace_project_setup_bin_command("")
+    assert !workspace_project_setup_bin_command("-cli")
+    assert workspace_project_setup_locale_compare("a_b", "a-b") == .Less
+    assert workspace_project_setup_locale_compare("a-b", "a-b-c") == .Less
+    assert workspace_project_setup_locale_compare("a-b", "a.b") == .Less
+    assert workspace_project_setup_locale_compare("a", "A") == .Less
+    assert workspace_project_setup_locale_compare("1.0.0-A", "1.0.0-a") == .Greater
+    assert workspace_project_setup_locale_compare("@a/a", "@a-b/c") == .Greater
+    assert workspace_project_setup_locale_compare("same", "same") == .Equal
+}

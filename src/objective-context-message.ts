@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { sha256Hex } from "./control-auth"
+import { workBackend as backend } from "./blood/api-work"
 import { validTenantID } from "./tenancy"
 
 // Internal pilot only. One direct recipient and one already admitted turn.
@@ -14,9 +14,9 @@ export const scopeSchema = z.strictObject({
 }).refine(scope => scope.senderID !== scope.recipientID)
 
 const payload = z.string().refine(text => {
-  if (text.length > OBJECTIVE_MAILBOX_LIMITS.bytes || !text.trim()) return false
+  if (!backend.objectivePayloadFits(text.length) || !text.trim()) return false
   const bytes = new TextEncoder().encode(text)
-  return bytes.length <= OBJECTIVE_MAILBOX_LIMITS.bytes && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) === text
+  return backend.objectivePayloadFits(bytes.length) && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) === text
 })
 export const messageSchema = z.strictObject({ deliveryID: id, text: payload, expiresAt: time })
 export const entrySchema = z.strictObject({
@@ -24,10 +24,7 @@ export const entrySchema = z.strictObject({
   deliveredAt: time.optional(), incorporatedAt: time.optional(),
 })
 export function validTimeline(entry: z.infer<typeof entrySchema>) {
-  if (entry.expiresAt <= entry.acceptedAt || entry.expiresAt - entry.acceptedAt > OBJECTIVE_MAILBOX_LIMITS.lifetimeMs) return false
-  if (entry.deliveredAt === undefined) return entry.incorporatedAt === undefined
-  if (entry.deliveredAt < entry.acceptedAt || entry.deliveredAt >= entry.expiresAt) return false
-  return entry.incorporatedAt === undefined || (entry.incorporatedAt >= entry.deliveredAt && entry.incorporatedAt < entry.expiresAt)
+  return backend.validObjectiveTimeline(entry)
 }
 
 export type ObjectiveMailboxScope = Readonly<z.infer<typeof scopeSchema>>
@@ -40,12 +37,12 @@ export type ObjectiveDeliveryReceipt = Readonly<Entry & {
   modelConsumption: "unknown"
 }>
 
-export function digestFor(scope: ObjectiveMailboxScope, input: ObjectiveMessage) {
-  return sha256Hex(JSON.stringify(["objective-mailbox-v1", scope, input.deliveryID, input.expiresAt, input.text]))
+export function digestFor(scope: ObjectiveMailboxScope, input: ObjectiveMessage): Promise<string> {
+  return Promise.resolve(backend.objectiveMessageDigest(scope, input))
 }
 
 /** Prepare an exact authority binding on the host without creating a delivery. */
-export function objectiveMessageDigest(scope: ObjectiveMailboxScope, input: ObjectiveMessage) {
+export function objectiveMessageDigest(scope: ObjectiveMailboxScope, input: ObjectiveMessage): Promise<string> {
   return digestFor(scopeSchema.parse(scope), messageSchema.parse(input))
 }
 
@@ -66,7 +63,9 @@ export async function checkObjectiveDelivery(scope: ObjectiveMailboxScope, expec
   const { deliveryID, digest, expiresAt, deliveredAt } = receipt
   const recomputed = await objectiveMessageDigest(scope, { deliveryID, expiresAt, text })
   const now = Date.now()
-  if (receipt.taskID !== scope.taskID || receipt.turnID !== scope.turnID || digest !== expectedDigest ||
-    recomputed !== digest || deliveredAt > now || expiresAt <= now) throw new Error("objective_context_scope_mismatch")
+  const task = receipt.taskID === scope.taskID
+  const turn = task && receipt.turnID === scope.turnID
+  if (!backend.objectiveDeliveryBound([task, turn, digest === expectedDigest, recomputed === digest],
+    deliveredAt, expiresAt, now)) throw new Error("objective_context_scope_mismatch")
   return { text, digest, expiresAt, deliveryID }
 }

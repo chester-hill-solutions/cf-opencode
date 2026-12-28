@@ -1,0 +1,301 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/root_workspace_access.blood.
+
+priv fn war_test_out(kind: str, input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { workspace_access_root_constants_abi(data, mut out) }
+    else if kind == "slackEnv" { workspace_access_root_slack_environment_abi(data, mut out) }
+    else if kind == "providers" { workspace_access_root_providers_abi(data, mut out) }
+    else if kind == "connections" { workspace_access_root_connections_abi(data, mut out) }
+    else if kind == "resolve" { workspace_access_root_resolve_abi(data, mut out) }
+    else if kind == "slackUrl" { workspace_access_root_url_from_slack_abi(data, mut out) }
+    else if kind == "statusPlan" { workspace_access_root_status_plan_abi(data, mut out) }
+    else if kind == "statusResponse" { workspace_access_root_status_response_abi(data, mut out) }
+    else if kind == "statusBody" { workspace_access_root_status_body_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn war_test_tiny(kind: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    let data = std.bytes.of_str(input)
+    if kind == "constants" { workspace_access_root_constants_abi(data, mut out) }
+    else if kind == "providers" { workspace_access_root_providers_abi(data, mut out) }
+    else { -99 }
+}
+
+priv fn war_test_key(key: str) -> bool {
+    let input = "{\"key\":${std.json.encode<str>(key)}}"
+    let out: [u8; 1] = [0; 1]
+    workspace_access_root_valid_key_abi(std.bytes.of_str(input), mut out) == 1
+}
+
+priv fn war_test_providers(raw: str) -> str {
+    war_test_out("providers", "{\"raw\":${std.json.encode<str>(raw)}}")
+}
+
+priv fn war_test_connections(raw: str) -> str {
+    war_test_out("connections", "{\"raw\":${std.json.encode<str>(raw)}}")
+}
+
+priv fn war_test_resolve(lookup: str, connections: str, providers: str) -> str {
+    "{\"lookup\":${std.json.encode<str>(lookup)},\"connections\":${connections},\"providers\":${providers}}"
+}
+
+priv fn war_test_body(text: str, key: str, projection: str) -> str {
+    let input = "{\"text\":${std.json.encode<str>(text)},\"key\":${std.json.encode<str>(key)},\"projection\":${projection}}"
+    war_test_out("statusBody", input)
+}
+
+const war_provider_json: str = r#"{"id":"metrics","label":"Metrics","origin":"https://metrics.example.test","workspacePath":"/workspaces/","statusPath":"/workspaces/{workspace}/status"}"#
+const war_provider_catalog: str = "[${war_provider_json}]"
+const war_connection_json: str = r#"{"workspace":"outreach-team","label":"Outreach","url":"https://metrics.example.test/status","auth":"bearer"}"#
+
+test "workspace access root constants, slack environment and wrappers" {
+    let constants = war_test_out("constants", "{}")
+    assert constants.contains("\"action\":\"connect_workspace\"")
+    assert constants.contains("\"connectPath\":\"/connect/workspace\"")
+    assert constants.contains("\"accessInternalPath\":\"/workspace-access\"")
+    assert constants.contains("\"migratePath\":\"/workspace-access/migrate\"")
+    assert constants.contains("\"statusAgentPath\":\"/agent/workspace-status\"")
+    assert constants.contains("\"turnIdPattern\":\"^turn_[a-f0-9-]{36}$\"")
+    assert constants.contains("\"capabilityPattern\":\"^[a-f0-9]{64}$\"")
+    assert constants.contains("\"actorIdPattern\":\"^[A-Z][A-Z0-9]{1,63}$\"")
+    assert constants.contains("\"workspaceSlugPattern\":\"^[a-z0-9][a-z0-9_-]{0,63}$\"")
+    assert constants.contains("\"statusTimeoutMs\":8000")
+    assert constants.contains("\"statusMaxBytes\":32768")
+    assert constants.contains("\"projectionMaxBytes\":2097152")
+    assert constants.contains("\"projectionRows\":100")
+    assert constants.contains("\"catalogLimit\":32")
+    assert constants.contains("\"fieldsMax\":12")
+    assert war_test_out("slackEnv", "{}") == r#"{"fields":["SLACK_BOT_TOKEN","SLACK_BOT_USER_ID","WORKSPACE_STATUS_ORIGIN","WORKSPACE_STATUS_PROVIDERS"]}"#
+    assert war_test_tiny("constants", "{}") == -1
+    assert war_test_out("constants", "{") == "REFUSED:-2"
+    assert war_test_out("constants", "[]") == "REFUSED:-2"
+    assert war_test_out("providers", "{") == "REFUSED:-2"
+    assert war_test_out("statusResponse", "{") == "REFUSED:-2"
+    assert war_test_out("statusPlan", "[]") == "REFUSED:-2"
+}
+
+test "workspace access root provider validation mirrors zod" {
+    assert war_test_providers("[]") == "[]"
+    assert war_test_providers("") == "[]"
+    assert war_test_providers("not json") == "[]"
+    assert war_test_providers(r#"{"id":"metrics"}"#) == "[]"
+    assert war_test_providers("[{\"id\":\"metrics\",\"label\":\"M\",\"origin\":\"https://metrics.example.test\",\"workspacePath\":\"/workspaces/\",\"statusPath\":\"/workspaces/{workspace}/status\",\"extra\":1}]") ==
+        r#"[{"id":"metrics","label":"M","origin":"https://metrics.example.test","workspacePath":"/workspaces/","statusPath":"/workspaces/{workspace}/status","auth":"bearer"}]"#
+    assert war_test_providers("[{\"id\":\"metrics\",\"label\":\"  Metrics  \",\"origin\":\"  https://metrics.example.test  \",\"workspacePath\":\"/workspaces/\",\"statusPath\":\"/{workspace}\",\"auth\":\"api-key\",\"projection\":{\"collection\":\"rows\",\"fields\":[\"a\",\"b\"],\"extra\":true}}]") ==
+        r#"[{"id":"metrics","label":"Metrics","origin":"https://metrics.example.test","workspacePath":"/workspaces/","statusPath":"/{workspace}","auth":"api-key","projection":{"collection":"rows","fields":["a","b"]}}]"#
+    assert war_test_providers("[\"${war_provider_json}\",\"${war_provider_json}\"]") == "[]"
+    let too_many = "["
+    for i in 0..33 {
+        if i > 0 { too_many.push(",") }
+        too_many.push(war_provider_json.replace("metrics", "m${i}"))
+    }
+    too_many.push("]")
+    assert war_test_providers(too_many) == "[]"
+    assert war_test_providers("[{\"id\":\"m\",\"label\":\"M\",\"origin\":\"https://x.test\",\"workspacePath\":\"/w/\",\"statusPath\":\"/a/{workspace}\"}]") != "[]"
+    let invalid: [str; 11] = [
+        r#"[{"id":"BAD","label":"M","origin":"https://x.test","workspacePath":"/w/","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":" ","origin":"https://x.test","workspacePath":"/w/","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":"M","origin":"http://x.test","workspacePath":"/w/","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":"M","origin":"HTTPS://X.TEST","workspacePath":"/w/","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":"M","origin":"https://x.test/","workspacePath":"/w/","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":"M","origin":"https://x.test:443","workspacePath":"/w/","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":"M","origin":"https://x.test/path","workspacePath":"/w/","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":"M","origin":"https://x.test","workspacePath":"/w","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":"M","origin":"https://x.test","workspacePath":"/w//","statusPath":"/{workspace}"}]"#,
+        r#"[{"id":"m","label":"M","origin":"https://x.test","workspacePath":"/w/","statusPath":"/{workspace}/"}]"#,
+        r#"[{"id":"m","label":"M","origin":"https://x.test","workspacePath":"/w/","statusPath":"/a//{workspace}"}]"#
+    ]
+    for item in invalid {
+        assert war_test_providers(item) == "[]"
+    }
+    assert war_test_providers("[{\"id\":\"m\",\"label\":\"M\",\"origin\":\"https://x.test\",\"workspacePath\":\"/w/\",\"statusPath\":\"/a/{workspace}/b\",\"auth\":\"other\"}]") == "[]"
+    assert war_test_providers("[{\"id\":\"m\",\"label\":\"M\",\"origin\":\"https://x.test\",\"workspacePath\":\"/w/\",\"statusPath\":\"/a/{workspace}/b\",\"projection\":{\"collection\":\"rows\",\"fields\":[]}}]") == "[]"
+    assert war_test_providers("[{\"id\":\"m\",\"label\":\"M\",\"origin\":\"https://x.test\",\"workspacePath\":\"/w/\",\"statusPath\":\"/a/{workspace}/b\",\"projection\":{\"collection\":\"1rows\",\"fields\":[\"a\"]}}]") == "[]"
+}
+
+test "workspace access root connection validation, dedupe and safe destinations" {
+    assert war_test_connections("[]") == "[]"
+    assert war_test_connections("null") == "[]"
+    assert war_test_connections(r#"{"workspace":"x"}"#) == "[]"
+    assert war_test_connections("[{\"workspace\":\"outreach-team\",\"label\":\"  Outreach  \",\"url\":\" https://metrics.example.test/status \",\"extra\":true}]") ==
+        r#"[{"workspace":"outreach-team","label":"Outreach","url":"https://metrics.example.test/status","auth":"bearer"}]"#
+    assert war_test_connections("[{\"workspace\":\"w\",\"label\":\"W\",\"url\":\"https://x.test/#frag\",\"auth\":\"bearer\"}]") == "[]"
+    assert war_test_connections("[{\"workspace\":\"w\",\"label\":\"W\",\"url\":\"https://user@x.test/a\",\"auth\":\"bearer\"}]") == "[]"
+    assert war_test_connections("[{\"workspace\":\"w\",\"label\":\"W\",\"url\":\"https://:@x.test/a\",\"auth\":\"bearer\"}]") ==
+        r#"[{"workspace":"w","label":"W","url":"https://:@x.test/a","auth":"bearer"}]"#
+    assert war_test_connections("[{\"workspace\":\"w\",\"label\":\"W\",\"url\":\"https://x.test/#\",\"auth\":\"bearer\"}]") ==
+        r#"[{"workspace":"w","label":"W","url":"https://x.test/#","auth":"bearer"}]"#
+    assert war_test_connections("[{\"workspace\":\"w\",\"label\":\"W\",\"url\":\"https://x.test\",\"auth\":\"bearer\"},{\"workspace\":\"w\",\"label\":\"W2\",\"url\":\"https://y.test\",\"auth\":\"bearer\"}]") == "[]"
+    assert war_test_connections("[{\"workspace\":\"w\",\"label\":\"W\",\"url\":\"https://x.test\",\"projection\":{\"collection\":\"rows\",\"fields\":[\"a\"]}}]") ==
+        r#"[{"workspace":"w","label":"W","url":"https://x.test","auth":"bearer","projection":{"collection":"rows","fields":["a"]}}]"#
+    assert war_test_connections("[{\"workspace\":\"w\",\"label\":\"W\",\"url\":\"https://x.test\",\"auth\":\"api-key\"},{\"workspace\":\"v\",\"label\":\"V\",\"url\":\"https://u:p@y.test\"}]") ==
+        r#"[{"workspace":"w","label":"W","url":"https://x.test","auth":"api-key"}]"#
+    assert war_test_connections("[{\"workspace\":\"w\",\"label\":\"W\",\"url\":\"https://x.test\\n/a\"}]") ==
+        r#"[{"workspace":"w","label":"W","url":"https://x.test/a","auth":"bearer"}]"#
+    let emoji100 = "😀".repeat(100)
+    let label100 = "{\"workspace\":\"w\",\"label\":${std.json.encode<str>(emoji100)},\"url\":\"https://x.test\"}"
+    assert war_test_connections("[${label100}]") != "[]"
+    let emoji101 = "😀".repeat(101)
+    let label101 = "{\"workspace\":\"w\",\"label\":${std.json.encode<str>(emoji101)},\"url\":\"https://x.test\"}"
+    assert war_test_connections("[${label101}]") == "[]"
+}
+
+test "workspace access root resolves connections and providers deterministically" {
+    let connections = "[${war_connection_json}]"
+    let providers = war_provider_catalog
+    assert war_test_out("resolve", war_test_resolve("outreach-team", connections, providers)) ==
+        r#"{"kind":"connection","index":0}"#
+    assert war_test_out("resolve", war_test_resolve("metrics/outreach-team", connections, providers)) ==
+        r#"{"kind":"provider","index":0,"workspace":"metrics/outreach-team","label":"Metrics workspace","url":"https://metrics.example.test/workspaces/outreach-team/status"}"#
+    assert war_test_out("resolve", war_test_resolve("https://METRICS.example.test/workspaces/outreach-team/projects/december?x=1#frag", connections, providers)) ==
+        r#"{"kind":"provider","index":0,"workspace":"metrics/outreach-team","label":"Metrics workspace","url":"https://metrics.example.test/workspaces/outreach-team/status"}"#
+    assert war_test_out("resolve", war_test_resolve("https://metrics.example.test/x/../workspaces/outreach-team", connections, providers)) ==
+        r#"{"kind":"provider","index":0,"workspace":"metrics/outreach-team","label":"Metrics workspace","url":"https://metrics.example.test/workspaces/outreach-team/status"}"#
+    assert war_test_out("resolve", war_test_resolve("https://user@metrics.example.test/workspaces/outreach-team", connections, providers)) ==
+        r#"{"kind":"none"}"#
+    assert war_test_out("resolve", war_test_resolve("https://metrics.example.test/other/outreach-team", connections, providers)) ==
+        r#"{"kind":"none"}"#
+    assert war_test_out("resolve", war_test_resolve("metrics/bad%20id", connections, providers)) ==
+        r#"{"kind":"none"}"#
+    assert war_test_out("resolve", war_test_resolve("https://metrics.example.test/workspaces/../other", connections, providers)) ==
+        r#"{"kind":"none"}"#
+    assert war_test_out("resolve", war_test_resolve("unknown", "[]", providers)) == r#"{"kind":"none"}"#
+    let two = "[{\"id\":\"first\",\"label\":\"First\",\"origin\":\"https://a.test\",\"workspacePath\":\"/w/\",\"statusPath\":\"/{workspace}\"},${war_provider_json}]"
+    assert war_test_out("resolve", war_test_resolve("https://metrics.example.test/workspaces/outreach-team", "[]", two)) ==
+        r#"{"kind":"provider","index":1,"workspace":"metrics/outreach-team","label":"Metrics workspace","url":"https://metrics.example.test/workspaces/outreach-team/status"}"#
+    // Known connection wins over a provider even when lookup is a URL.
+    let same = "[{\"workspace\":\"https://metrics.example.test/workspaces/outreach-team\",\"label\":\"Known\",\"url\":\"https://k.test\"}]"
+    assert war_test_out("resolve", war_test_resolve("https://metrics.example.test/workspaces/outreach-team", same, providers)) ==
+        r#"{"kind":"connection","index":0}"#
+}
+
+test "workspace access root Slack link extraction canonicalizes and dedupes" {
+    let catalog = std.json.encode<str>(war_provider_catalog)
+    let one = "<https://metrics.example.test/workspaces/outreach-team/projects/december|open>"
+    let input = "{\"text\":${std.json.encode<str>(one)},\"catalog\":${catalog}}"
+    assert war_test_out("slackUrl", input) ==
+        r#"{"url":"https://metrics.example.test/workspaces/outreach-team/projects/december"}"#
+    let trailing = "Look at https://metrics.example.test/workspaces/outreach-team/projects/december.,!? please"
+    let trailing_input = "{\"text\":${std.json.encode<str>(trailing)},\"catalog\":${catalog}}"
+    assert war_test_out("slackUrl", trailing_input) ==
+        r#"{"url":"https://metrics.example.test/workspaces/outreach-team/projects/december"}"#
+    let same_twice = "https://metrics.example.test/workspaces/outreach-team/a https://metrics.example.test/workspaces/outreach-team/b?x=1#frag"
+    let twice_input = "{\"text\":${std.json.encode<str>(same_twice)},\"catalog\":${catalog}}"
+    assert war_test_out("slackUrl", twice_input) ==
+        r#"{"url":"https://metrics.example.test/workspaces/outreach-team/b"}"#
+    let both = "https://metrics.example.test/workspaces/one https://metrics.example.test/workspaces/two"
+    let both_input = "{\"text\":${std.json.encode<str>(both)},\"catalog\":${catalog}}"
+    assert war_test_out("slackUrl", both_input) == r#"{"url":null}"#
+    let uppercase = "HTTPS://metrics.example.test/workspaces/outreach-team"
+    let upper_input = "{\"text\":${std.json.encode<str>(uppercase)},\"catalog\":${catalog}}"
+    assert war_test_out("slackUrl", upper_input) == r#"{"url":null}"#
+    let no_catalog = "{\"text\":${std.json.encode<str>(one)}}"
+    assert war_test_out("slackUrl", no_catalog) == r#"{"url":null}"#
+    let bad_catalog = "{\"text\":${std.json.encode<str>(one)},\"catalog\":\"{\"}"
+    assert war_test_out("slackUrl", bad_catalog) == r#"{"url":null}"#
+    let parens = "(https://metrics.example.test/workspaces/outreach-team/x)"
+    let parens_input = "{\"text\":${std.json.encode<str>(parens)},\"catalog\":${catalog}}"
+    assert war_test_out("slackUrl", parens_input) ==
+        r#"{"url":"https://metrics.example.test/workspaces/outreach-team/x"}"#
+}
+
+test "workspace access root valid workspace key boundaries" {
+    assert war_test_key("12345678")
+    assert !war_test_key("1234567")
+    assert war_test_key("!".repeat(2048))
+    assert !war_test_key("!".repeat(2049))
+    assert !war_test_key("1234 567")
+    assert !war_test_key("1234\t5678")
+    assert war_test_key("~abcdefg")
+    assert !war_test_key("éééééééé")
+    assert !war_test_key("😀😀😀😀")
+    assert war_test_key("😀😀😀😀!" ) == false
+}
+
+test "workspace access root status plan and response mapping" {
+    let bearer = war_test_out("statusPlan", "{\"connection\":${war_connection_json},\"key\":\"fixture_secret_key\"}")
+    assert bearer ==
+        r#"{"url":"https://metrics.example.test/status","method":"GET","headers":{"authorization":"Bearer fixture_secret_key","accept":"application/json"},"redirect":"manual","timeoutMs":8000,"byteLimit":32768}"#
+    let api_key_connection = r#"{"workspace":"w","label":"W","url":"https://x.test/a","auth":"api-key","projection":{"collection":"rows","fields":["a"]}}"#
+    let api = war_test_out("statusPlan", "{\"connection\":${api_key_connection},\"key\":\"fixture_secret_key\"}")
+    assert api ==
+        r#"{"url":"https://x.test/a","method":"GET","headers":{"x-api-key":"fixture_secret_key","accept":"application/json"},"redirect":"manual","timeoutMs":8000,"byteLimit":2097152}"#
+    let false_projection = r#"{"workspace":"w","label":"W","url":"https://x.test/a","auth":"bearer","projection":false}"#
+    assert war_test_out("statusPlan", "{\"connection\":${false_projection},\"key\":\"k\"}").contains("\"byteLimit\":32768")
+    assert war_test_out("statusResponse", "{\"ok\":true,\"status\":500}") == r#"{"kind":"read"}"#
+    assert war_test_out("statusResponse", "{\"ok\":false,\"status\":401}") == r#"{"kind":"denied"}"#
+    assert war_test_out("statusResponse", "{\"ok\":false,\"status\":403}") == r#"{"kind":"denied"}"#
+    assert war_test_out("statusResponse", "{\"ok\":false,\"status\":500}") == r#"{"kind":"unavailable"}"#
+    assert war_test_out("statusResponse", "{\"ok\":false,\"status\":302}") == r#"{"kind":"unavailable"}"#
+}
+
+test "workspace access root status body redacts strings and rejects keyed property names" {
+    let key = "fixture_secret_key"
+    assert war_test_body("{\"project\":\"ok\",\"echo\":\"${key}\"}", key, "null") ==
+        r#"{"ok":true,"data":{"project":"ok","echo":"[redacted]"}}"#
+    assert war_test_body("\"${key}\"", key, "null") == r#"{"ok":true,"data":"[redacted]"}"#
+    assert war_test_body("{\"echo\":\"${key}\"}", key, "null").contains("[redacted]")
+    assert war_test_body("{\"${key}Name\":1}", key, "null") == r#"{"ok":false,"data":null}"#
+    assert war_test_body("{\"project\":\"ok\"} trailing", key, "null") == r#"{"ok":false,"data":null}"#
+    assert war_test_body("{\"project\":\"ok\"}", "", "null") == r#"{"ok":false,"data":null}"#
+    assert war_test_body("{\"a\":1,\"b\":2,\"a\":3}", key, "null") == r#"{"ok":true,"data":{"a":3,"b":2}}"#
+    assert war_test_body("{\"a\":\"x${key}y${key}z\"}", key, "null") == r#"{"ok":true,"data":{"a":"x[redacted]y[redacted]z"}}"#
+    // Reviver array-index names are checked as strings: key "1" rejects index 1.
+    assert war_test_body("[10,20]", "1", "null") == r#"{"ok":false,"data":null}"#
+    assert war_test_body("[10,20]", "9", "null") == r#"{"ok":true,"data":[10,20]}"#
+}
+
+test "workspace access root status projection, ordering, filtering and limits" {
+    let key = "fixture_secret_key"
+    let projection = r#"{"collection":"rows","fields":["name","status","count","flag","nothing","extra"]}"#
+    let data = "{\"rows\":[{\"name\":\"a\",\"status\":\"on track\",\"count\":3,\"flag\":true,\"nothing\":null,\"extra\":{\"deep\":1}},{\"name\":\"b\",\"extra\":[1,2]},{\"name\":\"${key}\",\"status\":\"ok\"}]}"
+    let result = war_test_body(data, key, projection)
+    assert result == r#"{"ok":true,"data":{"total":3,"rows":[{"name":"a","status":"on track","count":3,"flag":true,"nothing":null},{"name":"b"},{"name":"[redacted]","status":"ok"}]}}"#
+    let total_collection = r#"{"collection":"total","fields":["x"]}"#
+    assert war_test_body(r#"{"total":[{"x":1,"y":2}]}"#, key, total_collection) ==
+        r#"{"ok":true,"data":{"total":[{"x":1}]}}"#
+    let duplicate_fields = r#"{"collection":"rows","fields":["a","b","a","c"]}"#
+    assert war_test_body(r#"{"rows":[{"a":1,"b":{"no":true},"c":"z"}]}"#, key, duplicate_fields) ==
+        r#"{"ok":true,"data":{"total":1,"rows":[{"a":1,"c":"z"}]}}"#
+    assert war_test_body(r#"{"rows":{}}"#, key, projection) == r#"{"ok":false,"data":null}"#
+    assert war_test_body(r#"{"rows":[]}"#, key, projection) == r#"{"ok":true,"data":{"total":0,"rows":[]}}"#
+    assert war_test_body(r#"{"rows":[{"name":"a"},{"name":2},null]}"#, key, projection) == r#"{"ok":false,"data":null}"#
+    assert war_test_body(r#"{"rows":[{"name":"a"}]}"#, key, r#"{"collection":"rows","fields":null}"#) == r#"{"ok":false,"data":null}"#
+    assert war_test_body(r#"{"rows":[{"name":"a"}]}"#, key, "[]") == r#"{"ok":false,"data":null}"#
+    // Validate rows beyond the 100-row projection limit.
+    let many = "{\"rows\":["
+    for i in 0..101 {
+        if i > 0 { many.push(",") }
+        many.push("{\"name\":\"n${i}\"}")
+    }
+    many.push("]}")
+    let many_result = war_test_body(many, key, projection)
+    assert many_result.contains("\"total\":101")
+    assert !many_result.contains("n100")
+    let bad_last = many.replace("{\"name\":\"n100\"}", "42")
+    assert war_test_body(bad_last, key, projection) == r#"{"ok":false,"data":null}"#
+}
+
+test "workspace access root status shape size gate uses JSON.stringify units" {
+    let key = "fixture_secret_key"
+    let ok_text = "\"${"a".repeat(32766)}\""
+    assert war_test_body(ok_text, key, "null").contains("\"ok\":true")
+    let too_long = "\"${"a".repeat(32767)}\""
+    assert war_test_body(too_long, key, "null") == r#"{"ok":false,"data":null}"#
+    // Projection drops large non-selected fields before the 32 KiB size gate.
+    let big = "x".repeat(40000)
+    let projected = "{\"collection\":\"rows\",\"fields\":[\"name\"]}"
+    let data = "{\"rows\":[{\"name\":\"small\",\"big\":\"${big}\"}],\"big\":\"${big}\"}"
+    assert war_test_body(data, key, projected) == r#"{"ok":true,"data":{"total":1,"rows":[{"name":"small"}]}}"#
+    // Escaped strings count their serialized UTF-16 length (newline = 2 units).
+    let escapes = "\"${"\\n".repeat(16384)}\""
+    assert war_test_body(escapes, key, "null") == r#"{"ok":false,"data":null}"#
+    let fits = "\"${"\\n".repeat(16383)}\""
+    assert war_test_body(fits, key, "null").contains("\"ok\":true")
+}

@@ -1,0 +1,248 @@
+namespace aboiteau.backend
+
+pub fn workspace_check_parse_argv_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = match parse_workspace_check_argv_cursor(root) {
+        .Some(argv) => workspace_check_success_json(workspace_check_argv_json(argv)),
+        .None => workspace_check_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_check_parse_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = match parse_workspace_check_request_cursor(root) {
+        .Some(request) => workspace_check_success_json(workspace_check_request_json(request)),
+        .None => workspace_check_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_check_request_from_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = match workspace_check_request_from_cursor(root) {
+        .Some(request) => workspace_check_success_json(workspace_check_request_json(request)),
+        .None => workspace_check_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_check_parse_intent_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = match parse_workspace_check_intent_cursor(root) {
+        .Some(intent) => workspace_check_success_json(workspace_check_intent_json(intent)),
+        .None => workspace_check_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+pub fn workspace_check_same_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let left_cursor = match workspace_check_field(root, "left") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let right_cursor = match workspace_check_field(root, "right") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let left = match workspace_check_request_from_cursor(left_cursor) {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let right = match workspace_check_request_from_cursor(right_cursor) {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let same = workspace_check_same_requests(left, right)
+    write_text(workspace_check_success_json(if same { "true" } else { "false" }), mut out)
+}
+
+pub fn workspace_check_parse_local_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = match parse_workspace_check_local_receipt_cursor(root) {
+        .Some(receipt) => workspace_check_success_json(workspace_check_local_receipt_json(receipt)),
+        .None => workspace_check_failure_json(),
+    }
+    write_text(result, mut out)
+}
+
+/// JS helper export workspaceCheckRecord(value, required, optional = []).
+/// JSON input: {"value": <any>, "required": [<key>...], "optional": [<key>...]?}
+/// Success value is the original record JSON.
+pub fn workspace_check_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return write_text(workspace_check_failure_json(), mut out) }
+    let value_cursor = match workspace_check_field(root, "value") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let required_cursor = match workspace_check_field(root, "required") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let required = match workspace_check_string_array_value(required_cursor) {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let optional: Vec<str> = []
+    match workspace_check_field(root, "optional") {
+        .Some(v) => {
+            optional = match workspace_check_string_array_value(v) {
+                .Some(list) => list,
+                .None => { return write_text(workspace_check_failure_json(), mut out) }
+            }
+        },
+        .None => {}
+    }
+    if !workspace_check_has_exact_fields(value_cursor, required, optional) {
+        return write_text(workspace_check_failure_json(), mut out)
+    }
+    let raw: [u8] = try { value_cursor.raw()? } catch {
+        std.json.Bad { .. } => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let raw_text: str = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    write_text(workspace_check_success_json(trim_js(raw_text)), mut out)
+}
+
+/// Named patterns of the RegExp arguments the TypeScript module uses:
+/// "uuid", "oid", "digest", "image". JSON input: {"value": <any>, "pattern": <name>}
+pub fn workspace_check_string_pattern_text(text: str, pattern: str) -> bool {
+    if pattern == "uuid" { return workspace_check_uuid_text(text) }
+    if pattern == "oid" { return workspace_check_oid_text(text) }
+    if pattern == "digest" { return workspace_check_digest_text(text) }
+    if pattern == "image" { return workspace_check_image_text(text) }
+    false
+}
+
+pub fn workspace_check_string_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return write_text(workspace_check_failure_json(), mut out) }
+    let value_cursor = match workspace_check_field(root, "value") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let pattern = match workspace_check_field(root, "pattern") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(s) => s,
+            .None => { return write_text(workspace_check_failure_json(), mut out) }
+        },
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let text = match workspace_check_string_value(value_cursor) {
+        .Some(s) => s,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    if !workspace_check_string_pattern_text(text, pattern) {
+        return write_text(workspace_check_failure_json(), mut out)
+    }
+    write_text(workspace_check_success_json(std.json.encode<str>(text)), mut out)
+}
+
+/// JSON input: {"value": <any>, "max": <number>?}; max defaults to MAX_SAFE_INTEGER.
+pub fn workspace_check_integer_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return write_text(workspace_check_failure_json(), mut out) }
+    let value_cursor = match workspace_check_field(root, "value") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_check_failure_json(), mut out) }
+    }
+    let max: f64 = WORKSPACE_CHECK_MAX_SAFE_INTEGER
+    match workspace_check_field(root, "max") {
+        .Some(v) => match cursor_as_number(v) {
+            .Some(n) => { max = n },
+            .None => { return write_text(workspace_check_failure_json(), mut out) }
+        },
+        .None => {}
+    }
+    match workspace_check_integer_value(value_cursor, max) {
+        .Some(n) => write_text(workspace_check_success_json(format_number(n)), mut out),
+        .None => write_text(workspace_check_failure_json(), mut out),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("parse_workspace_check_argv")
+pub fn wasm_parse_workspace_check_argv(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_argv_abi(input, mut out)
+}
+
+@export("parse_workspace_check_request")
+pub fn wasm_parse_workspace_check_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_request_abi(input, mut out)
+}
+
+@export("workspace_check_request_from")
+pub fn wasm_workspace_check_request_from(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_request_from_abi(input, mut out)
+}
+
+@export("parse_workspace_check_intent")
+pub fn wasm_parse_workspace_check_intent(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_intent_abi(input, mut out)
+}
+
+@export("same_workspace_check_request")
+pub fn wasm_same_workspace_check_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_same_request_abi(input, mut out)
+}
+
+@export("parse_workspace_check_local_receipt")
+pub fn wasm_parse_workspace_check_local_receipt(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_local_receipt_abi(input, mut out)
+}
+
+@export("workspace_check_record")
+pub fn wasm_workspace_check_record(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_record_abi(input, mut out)
+}
+
+@export("workspace_check_string")
+pub fn wasm_workspace_check_string(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_string_abi(input, mut out)
+}
+
+@export("workspace_check_integer")
+pub fn wasm_workspace_check_integer(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_integer_abi(input, mut out)
+}

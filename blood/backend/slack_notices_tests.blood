@@ -1,0 +1,24 @@
+namespace aboiteau.backend
+
+priv fn notice_result(input: str) -> str {
+    let out: [u8; 2048] = [0; 2048]
+    let n = slack_notice_abi(std.bytes.of_str(input), mut out)
+    assert n > 0
+    std.text.from_utf8_slice(out[0..n.to_u64()]) catch {
+        std.Malformed { .. } => { assert false; "invalid UTF-8 in Slack notice" }
+    }
+}
+
+test "Slack notice orders fields and escapes only section text" {
+    assert notice_result(r#"{"kind":"notice","title":"<&","detail":"","context":">"}"#) ==
+        r#"{"text":"<&. >","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"*&lt;&amp;*\n"}},{"type":"context","elements":[{"type":"plain_text","text":">"}]}]}"#
+    assert !notice_result(r#"{"kind":"notice","context":""}"#).contains("context")
+}
+
+test "Slack stop notice prioritizes verified stops and distinguishes requested work" {
+    assert notice_result(r#"{"kind":"requested","outcome":"waiting_for_runtime","queue":{}}"#).contains("Waiting to reconnect to the runtime. Your new follow-up is queued.")
+    assert notice_result(r#"{"kind":"requested"}"#).contains("Waiting for the runtime to confirm the stop. Queued follow-ups stay in place")
+    assert notice_result(r#"{"kind":"outcome","state":"completed","cancellation":{"verified":true,"observedStop":true}}"#).contains("Stopped. Queued")
+    assert notice_result(r#"{"kind":"outcome","state":"completed","cancellation":{"verified":true}}"#).contains("Turn completed.")
+    assert notice_result(r#"{"kind":"outcome","state":"failed"}"#).contains("Turn ended.")
+}

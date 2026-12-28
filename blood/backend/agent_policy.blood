@@ -1,0 +1,575 @@
+namespace aboiteau.backend
+
+// Port of src/agent-policy.ts.
+//
+// ABI contracts for the exported JSON wrappers:
+//
+//   with_agent_bounds:
+//     input  { "settings": HarnessSettings, "stored": bool }
+//     output HarnessSettings (JS property order and JSON.stringify number text)
+//   with_operator_bounds:
+//     input  { "next": HarnessSettings, "current": HarnessSettings, "body": object }
+//     output HarnessSettings (JS property order and JSON.stringify number text)
+//   parse_owner_policy:
+//     input  { "value": any, "bounds"?: AgentPolicyBounds | null }
+//     output { "ok": true, "error": "", "value": AgentPolicy } or
+//            { "ok": false, "error": str } or
+//            { "ok": false, "error": str, "field": str }
+//   changed_policy:
+//     input  { "next": AgentPolicy, "current": AgentPolicy }
+//     output Partial<AgentPolicy> (only keys present in the partial, in the
+//            order dailyBudgetUSD, maxContainers, permissions)
+//
+// Refusal codes for every export:
+//   -1  output buffer too small
+//   -2  malformed UTF-8/JSON, invalid envelope shape, or invalid bounds shape
+
+pub const OWNER_POLICY_FIELDS: [str; 3] = ["allow", "ask", "deny"]
+pub const OWNER_POLICY_KEYS: [str; 3] = ["dailyBudgetUSD", "maxContainers", "permissions"]
+
+pub const POLICY_COMPLETE_ERROR: str = "Send the complete policy."
+pub const POLICY_LISTS_ERROR: str = "Send the Allow, Ask and Deny lists."
+pub const POLICY_PATTERNS_ERROR: str = "Enter up to 200 single-line patterns of 1–200 characters each."
+pub const POLICY_ALLOW_LIMIT_ERROR: str = "Choose only commands on the operator’s Allow list."
+pub const POLICY_PATTERN_ROOM_ERROR: str = "Allow room for the required rules within 200 patterns."
+
+pub const POLICY_FRESH_MAX_CONTAINERS: f64 = 10.0
+pub const POLICY_DEFAULT_BUDGET_CAP: f64 = 100_000.0
+pub const POLICY_OPEN_INTERNET_JSON: str = "{\"mode\":\"on\",\"hosts\":[]}"
+
+pub const WITH_AGENT_BOUNDS_INPUT_FIELDS: [str; 2] = ["settings", "stored"]
+pub const WITH_OPERATOR_BOUNDS_INPUT_FIELDS: [str; 3] = ["next", "current", "body"]
+pub const PARSE_OWNER_POLICY_INPUT_FIELDS: [str; 2] = ["value", "bounds"]
+pub const CHANGED_POLICY_INPUT_FIELDS: [str; 2] = ["next", "current"]
+
+pub struct PolicyBoundsInput {
+    dailyBudgetUSD: f64
+    maxContainers: f64
+    allow: Option<Vec<str>>
+    ask: Vec<str>
+    deny: Vec<str>
+}
+
+pub struct PolicyRulesResult {
+    ok: bool
+    error: str
+    field: str
+    has_field: bool
+    lists: PermissionLists
+}
+
+pub struct OwnerPolicyResult {
+    ok: bool
+    error: str
+    field: str
+    has_field: bool
+    dailyBudgetUSD: f64
+    maxContainers: f64
+    permissions: PermissionLists
+}
+
+// --- JS object / JSON helpers -------------------------------------------------
+
+priv fn ap_keys_has(keys: buf<str>, key: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key { return true }
+    }
+    false
+}
+
+/// Assign an own property, keeping an existing key's position.
+priv fn ap_set_field(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+/// Assign an undefined property: JSON.stringify omits it, so remove the key.
+priv fn ap_remove_field(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str) {
+    let keep_keys: buf<str> = std.buf.new<str>()
+    let keep_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..keys.len() {
+        if keys[i] != key {
+            keep_keys.push(keys[i].clone())
+            keep_values.push(values[i].clone())
+        }
+    }
+    keys.clear()
+    values.clear()
+    for i in 0..keep_keys.len() {
+        keys.push(keep_keys[i].clone())
+        values.push(keep_values[i].clone())
+    }
+}
+
+priv fn ap_index_key(index: u64) -> str {
+    let key: str = ""
+    std.text.push_u64(mut key, index)
+    key
+}
+
+/// JS object spread into an ordered key/value list.
+/// Returns false only for a string containing a supplementary code point.
+priv fn ap_spread_value(mut keys: buf<str>, mut values: buf<std.json.Value>, source: std.json.Value) -> bool {
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                ap_set_field(mut keys, mut values, source_keys[i].clone(), source_values[i].clone())
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                ap_set_field(mut keys, mut values, ap_index_key(i), items[i].clone())
+            }
+        },
+        .Str { value } => {
+            let position: u64 = 0
+            for c in value.chars() {
+                if c > 0xFFFF { return false }
+                let unit: str = ""
+                unit.push_scalar(c)
+                ap_set_field(mut keys, mut values, ap_index_key(position), .Str { value: unit })
+                position += 1
+            }
+        },
+        _ => {}
+    }
+    true
+}
+
+/// Canonical JS array-index property name check, for JSON.stringify key order.
+priv fn ap_array_index(text: str) -> i64 {
+    if text.len() == 0 || text.len() > 10 { return -1 }
+    if text.len() > 1 && text.byte(0) == '0' { return -1 }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return -1 }
+        value = value * 10 + (c - '0').to_u64()
+        if value >= 4_294_967_295 { return -1 }
+    }
+    value.to_i64()
+}
+
+priv fn ap_encode_js_object(keys: buf<str>, values: buf<std.json.Value>) -> str {
+    let index_positions: Vec<u64> = []
+    for i in 0..keys.len() {
+        if ap_array_index(keys[i]) >= 0 { index_positions.push(i) }
+    }
+    for i in 1..index_positions.len() {
+        let current = index_positions[i]
+        let current_value = ap_array_index(keys[current])
+        let j = i
+        while j > 0 && ap_array_index(keys[index_positions[j - 1]]) > current_value {
+            index_positions[j] = index_positions[j - 1]
+            j -= 1
+        }
+        index_positions[j] = current
+    }
+    let out: str = "{"
+    let written: u64 = 0
+    for i in 0..index_positions.len() {
+        let position = index_positions[i]
+        if written > 0 { out.push(",") }
+        out.push(std.json.encode<str>(keys[position]))
+        out.push(":")
+        out.push(ap_encode_js_json(values[position].clone()))
+        written += 1
+    }
+    for i in 0..keys.len() {
+        if ap_array_index(keys[i]) >= 0 { continue }
+        if written > 0 { out.push(",") }
+        out.push(std.json.encode<str>(keys[i]))
+        out.push(":")
+        out.push(ap_encode_js_json(values[i].clone()))
+        written += 1
+    }
+    out.push("}")
+    out
+}
+
+/// JSON.stringify for a decoded JSON value (canonical JS numbers and key order).
+priv fn ap_encode_js_json(document: std.json.Value) -> str {
+    match document {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) { js_number_to_string(n) } else { "null" },
+            .None => "null",
+        },
+        .Str { value } => std.json.encode<str>(value),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(ap_encode_js_json(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => ap_encode_js_object(keys, values),
+    }
+}
+
+priv fn ap_encode_string_list(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// A JSON value for a JS number, using JSON.stringify's null for non-finite.
+priv fn ap_number_value(n: f64) -> std.json.Value {
+    if std.f64.is_finite(n) {
+        return .Number { value: std.json.Number { text: js_number_to_string(n) } }
+    }
+    .Null
+}
+
+priv fn ap_strings_value(items: Vec<str>) -> std.json.Value {
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        values.push(.Str { value: items[i].clone() })
+    }
+    .List { items: values }
+}
+
+priv fn ap_open_internet_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("mode")
+    values.push(.Str { value: "on" })
+    keys.push("hosts")
+    values.push(ap_strings_value([]))
+    .Object { keys, values }
+}
+
+priv fn ap_default_permissions_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("allow")
+    values.push(.Null)
+    keys.push("ask")
+    values.push(ap_strings_value([]))
+    keys.push("deny")
+    values.push(ap_strings_value([]))
+    .Object { keys, values }
+}
+
+priv fn ap_deny_commands_value() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for command in DENY_COMMANDS {
+        items.push(.Str { value: command.clone() })
+    }
+    .List { items }
+}
+
+// --- withAgentBounds ---------------------------------------------------------
+
+priv fn ap_default_policy_bounds(settings: std.json.Value, stored: bool) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match ap_value_property(settings, "dailyBudgetUSD") {
+        .Some(v) => ap_set_field(mut keys, mut values, "dailyBudgetUSD", v),
+        .None => {}
+    }
+    if stored {
+        match ap_value_property(settings, "maxContainers") {
+            .Some(v) => ap_set_field(mut keys, mut values, "maxContainers", v),
+            .None => {}
+        }
+        match ap_value_property(settings, "permissions") {
+            .Some(v) => ap_set_field(mut keys, mut values, "permissions", v),
+            .None => {}
+        }
+    } else {
+        ap_set_field(mut keys, mut values, "maxContainers", ap_number_value(POLICY_FRESH_MAX_CONTAINERS))
+        ap_set_field(mut keys, mut values, "permissions", ap_default_permissions_value())
+    }
+    ap_set_field(mut keys, mut values, "mandatoryDeny", ap_deny_commands_value())
+    .Object { keys, values }
+}
+
+/// Legacy agent records have no writer provenance. Preserve all existing limits
+/// until the operator explicitly changes them. Fresh agents use editable defaults.
+/// Returns the resulting settings JSON; None only for an unrepresentable spread.
+pub fn with_agent_bounds(settings: std.json.Value, stored: bool) -> Option<str> {
+    if !settings.is_object() { return .None }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !ap_spread_value(mut keys, mut values, settings) { return .None }
+
+    let bounds_source: std.json.Value = match ap_value_property(settings, "policyBounds") {
+        .Some(v) => match v {
+            .Null => ap_default_policy_bounds(settings, stored),
+            _ => v,
+        },
+        .None => ap_default_policy_bounds(settings, stored),
+    }
+    let bound_keys: buf<str> = std.buf.new<str>()
+    let bound_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !ap_spread_value(mut bound_keys, mut bound_values, bounds_source) { return .None }
+    ap_set_field(mut bound_keys, mut bound_values, "mandatoryDeny", ap_deny_commands_value())
+    let policy_bounds = std.json.Value.Object { keys: bound_keys, values: bound_values }
+
+    // settings.internet === undefined: an explicit JSON null is kept.
+    let internet: std.json.Value = match ap_value_property(settings, "internet") {
+        .Some(v) => v,
+        .None => ap_open_internet_value(),
+    }
+    let internet_bounds: std.json.Value = match ap_value_property(settings, "internetBounds") {
+        .Some(v) => v,
+        .None => ap_open_internet_value(),
+    }
+    ap_set_field(mut keys, mut values, "internet", internet)
+    ap_set_field(mut keys, mut values, "internetBounds", internet_bounds)
+    ap_set_field(mut keys, mut values, "policyBounds", policy_bounds)
+    .Some(ap_encode_js_object(keys, values))
+}
+
+// --- parseOwnerPolicy --------------------------------------------------------
+
+priv fn ap_number_of(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+/// Bounds cap as JS evaluates limit || 100_000.
+priv fn ap_budget_cap(limit: f64) -> f64 {
+    if !std.f64.is_nan(limit) && limit != 0.0 { limit } else { POLICY_DEFAULT_BUDGET_CAP }
+}
+
+pub fn policy_budget_error(limit: f64) -> str {
+    let cap = ap_budget_cap(limit)
+    let minimum = if limit > 0.0 { "above 0" } else { "of 0 or more" }
+    "Enter a daily budget ${minimum}, up to ${js_number_to_string(cap)} USD."
+}
+
+pub fn policy_count_error(limit: f64) -> str {
+    "Choose a whole number from 1 to ${js_number_to_string(limit)}."
+}
+
+priv fn ap_valid_budget(candidate: Option<f64>, cap: f64) -> bool {
+    let budget = match candidate {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    std.f64.is_finite(budget) && budget >= 0.0 &&
+        (cap == 0.0 || budget > 0.0) &&
+        budget <= ap_budget_cap(cap)
+}
+
+priv fn ap_valid_count(candidate: Option<f64>, limit: f64) -> bool {
+    let count = match candidate {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    std.f64.is_finite(count) && std.f64.floor(count) == count && count >= 1.0 && count <= limit
+}
+
+pub fn ap_has_control_char(text: str) -> bool {
+    for c in text.chars() {
+        if c <= 0x1F || (c >= 0x7F && c <= 0x9F) { return true }
+    }
+    false
+}
+
+/// patterns(value): up to 200 trimmed non-empty single-line strings of at most
+/// 200 UTF-16 units, deduplicated in first-seen order.
+pub fn parse_policy_patterns(value: std.json.Value) -> Option<Vec<str>> {
+    let items = match value {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    if items.len() > MAX_PERMISSION_PATTERNS { return .None }
+    let list: Vec<str> = []
+    for i in 0..items.len() {
+        let item = match items[i] {
+            .Str { value: text } => text.clone(),
+            _ => { return .None }
+        }
+        if utf16_length(item) > MAX_PATTERN_LENGTH { return .None }
+        if ap_has_control_char(item) { return .None }
+        let trimmed = trim_js(item)
+        if trimmed.len() == 0 { return .None }
+        if !list.contains(trimmed.clone()) { list.push(trimmed) }
+    }
+    .Some(list)
+}
+
+priv fn ap_merge_lists(owner: Vec<str>, locked: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..owner.len() {
+        if !out.contains(owner[i].clone()) { out.push(owner[i].clone()) }
+    }
+    for i in 0..locked.len() {
+        if !out.contains(locked[i].clone()) { out.push(locked[i].clone()) }
+    }
+    out
+}
+
+priv fn ap_value_property(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn ap_value_record(value: std.json.Value, expected: [str]) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            if keys.len() != expected.len() { return false }
+            for i in 0..expected.len() {
+                if !ap_keys_has(keys, expected[i]) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn ap_rules_invalid(error: str, field: str, has_field: bool) -> PolicyRulesResult {
+    PolicyRulesResult {
+        ok: false,
+        error: error.clone(),
+        field: field.clone(),
+        has_field,
+        lists: PermissionLists { allow: [], ask: [], deny: [] },
+    }
+}
+
+priv fn ap_policy_invalid(error: str, field: str, has_field: bool) -> OwnerPolicyResult {
+    OwnerPolicyResult {
+        ok: false,
+        error: error.clone(),
+        field: field.clone(),
+        has_field,
+        dailyBudgetUSD: 0.0,
+        maxContainers: 0.0,
+        permissions: PermissionLists { allow: [], ask: [], deny: [] },
+    }
+}
+
+priv fn ap_parse_rules(value: std.json.Value, bounds: PolicyBoundsInput) -> PolicyRulesResult {
+    if !ap_value_record(value, OWNER_POLICY_FIELDS) {
+        return ap_rules_invalid(POLICY_LISTS_ERROR, "", false)
+    }
+    let allow = match parse_policy_patterns(ap_value_property(value, "allow") ?? .Null) {
+        .Some(v) => v,
+        .None => { return ap_rules_invalid(POLICY_PATTERNS_ERROR, "allow", true) }
+    }
+    let ask = match parse_policy_patterns(ap_value_property(value, "ask") ?? .Null) {
+        .Some(v) => v,
+        .None => { return ap_rules_invalid(POLICY_PATTERNS_ERROR, "ask", true) }
+    }
+    let deny = match parse_policy_patterns(ap_value_property(value, "deny") ?? .Null) {
+        .Some(v) => v,
+        .None => { return ap_rules_invalid(POLICY_PATTERNS_ERROR, "deny", true) }
+    }
+
+    match bounds.allow.clone() {
+        .Some(locked) => {
+            for i in 0..allow.len() {
+                if !locked.contains(allow[i].clone()) {
+                    return ap_rules_invalid(POLICY_ALLOW_LIMIT_ERROR, "allow", true)
+                }
+            }
+        },
+        .None => {}
+    }
+
+    let effective_allow: Vec<str> = []
+    match bounds.allow.clone() {
+        .Some(locked) => {
+            for i in 0..allow.len() {
+                if locked.contains(allow[i].clone()) { effective_allow.push(allow[i].clone()) }
+            }
+        },
+        .None => {
+            for i in 0..allow.len() { effective_allow.push(allow[i].clone()) }
+        }
+    }
+    let effective_ask = ap_merge_lists(ask, bounds.ask)
+    let effective_deny = ap_merge_lists(deny, bounds.deny)
+
+    if effective_allow.len() > MAX_PERMISSION_PATTERNS {
+        return ap_rules_invalid(POLICY_PATTERN_ROOM_ERROR, "allow", true)
+    }
+    if effective_ask.len() > MAX_PERMISSION_PATTERNS {
+        return ap_rules_invalid(POLICY_PATTERN_ROOM_ERROR, "ask", true)
+    }
+    if effective_deny.len() > MAX_PERMISSION_PATTERNS {
+        return ap_rules_invalid(POLICY_PATTERN_ROOM_ERROR, "deny", true)
+    }
+    PolicyRulesResult {
+        ok: true,
+        error: "",
+        field: "",
+        has_field: false,
+        lists: PermissionLists { allow: effective_allow, ask: effective_ask, deny: effective_deny },
+    }
+}
+
+pub fn parse_policy_bounds(value: std.json.Value) -> Option<PolicyBoundsInput> {
+    if !value.is_object() { return .None }
+    let daily = match ap_value_property(value, "dailyBudgetUSD") {
+        .Some(v) => match ap_number_of(v) { .Some(n) => n, .None => { return .None } },
+        .None => { return .None }
+    }
+    let max_containers = match ap_value_property(value, "maxContainers") {
+        .Some(v) => match ap_number_of(v) { .Some(n) => n, .None => { return .None } },
+        .None => { return .None }
+    }
+    let permissions = match ap_value_property(value, "permissions") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !permissions.is_object() { return .None }
+    let allow: Option<Vec<str>> = match ap_value_property(permissions, "allow") {
+        .Some(v) => match v {
+            .Null => .None,
+            _ => match ap_json_string_list(v) { .Some(l) => .Some(l), .None => { return .None } },
+        },
+        .None => { return .None }
+    }
+    let ask = match ap_value_property(permissions, "ask") {
+        .Some(v) => match ap_json_string_list(v) { .Some(l) => l, .None => { return .None } },
+        .None => { return .None }
+    }
+    let deny = match ap_value_property(permissions, "deny") {
+        .Some(v) => match ap_json_string_list(v) { .Some(l) => l, .None => { return .None } },
+        .None => { return .None }
+    }
+    .Some(PolicyBoundsInput {
+        dailyBudgetUSD: daily,
+        maxContainers: max_containers,
+        allow,
+        ask,
+        deny,
+    })
+}
+
+priv fn ap_json_string_list(value: std.json.Value) -> Option<Vec<str>> {
+    match value {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value: text } => out.push(text.clone()),
+                    _ => { return .None }
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}

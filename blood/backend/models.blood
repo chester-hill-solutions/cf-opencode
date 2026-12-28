@@ -1,0 +1,101 @@
+namespace aboiteau.backend
+
+// Model catalogue selection from src/models.ts. The catalogue data stays in the
+// TypeScript module; Blood decides which entry wins. Inputs are read with
+// std.json.Cursor (zero-allocation navigation, no DOM).
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProviderGroup {
+    provider: str
+    indices: Vec<i64>
+}
+
+/// Index of the recommended model, else 0; -1 for an empty list.
+pub fn recommend_index_text(input: [u8]) -> i32 {
+    let iter = std.json.Cursor.new(input)
+    let index: i32 = 0
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let recommended: bool = match cursor_field(item, "recommended") {
+            .Some(v) => cursor_truthy(v),
+            .None => false
+        }
+        if recommended { return index }
+        index += 1
+    }
+    if index == 0 { -1 } else { 0 }
+}
+
+/// Index of the first model whose ref matches, or -1.
+pub fn find_index_text(input: [u8], reference: str) -> i32 {
+    let iter = std.json.Cursor.new(input)
+    let index: i32 = 0
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if cursor_field_equals(item, "ref", reference) { return index }
+        index += 1
+    }
+    -1
+}
+
+/// Groups provider ids in first-seen order with their model indices.
+pub fn group_models_text(input: [u8]) -> Vec<ProviderGroup> {
+    let iter = std.json.Cursor.new(input)
+    let providers: Vec<str> = []
+    let groups: Vec<Vec<i64>> = []
+    let index: i64 = 0
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let provider = match cursor_string(item, "providerID") {
+            .Some(v) => v,
+            .None => { index += 1; continue }
+        }
+        let found: i64 = -1
+        for j in 0..providers.len() {
+            if providers[j] == provider {
+                found = j.to_i64()
+                break
+            }
+        }
+        if found >= 0 {
+            groups[found.to_u64()].push(index)
+        } else {
+            providers.push(provider)
+            let indices: Vec<i64> = []
+            indices.push(index)
+            groups.push(move indices)
+        }
+        index += 1
+    }
+    let result: Vec<ProviderGroup> = []
+    for j in 0..providers.len() {
+        result.push(ProviderGroup { provider: providers[j].clone(), indices: groups[j].clone() })
+    }
+    result
+}
+
+@export("recommend_model")
+pub fn wasm_recommend_model(input: [u8]) -> i32 {
+    recommend_index_text(input)
+}
+
+@export("find_model")
+pub fn wasm_find_model(input: [u8], reference: [u8]) -> i32 {
+    let target = match read_text(reference) { .Some(t) => t, .None => { return -1 } }
+    find_index_text(input, target)
+}
+
+@export("group_models")
+pub fn wasm_group_models(input: [u8], mut out: [u8]) -> i32 {
+    let groups = group_models_text(input)
+    write_text(std.json.encode<Vec<ProviderGroup>>(groups), mut out)
+}

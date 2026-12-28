@@ -17,6 +17,21 @@ import {
   scheduleTurnRetry,
   type RetryStateStorage,
 } from "./turn-retry-state"
+import { turnRetryBackend as backend } from "../blood/api-turn-retry"
+
+function retryState(state: ConversationState) {
+  const reservation = state.budgetReservation
+  return {
+    turnID: state.turnID ?? null,
+    turnBaseline: state.turnBaseline ?? null,
+    sessionID: state.sessionID ?? null,
+    turnRetry: state.turnRetry ?? null,
+    budgetReservation: reservation ? {
+      reservationID: reservation.reservationID ?? null,
+      date: reservation.date ?? null,
+    } : null,
+  }
+}
 
 type OpenCodeClient = ReturnType<typeof makeClient>
 
@@ -44,8 +59,7 @@ export class ConversationTurnRetry {
   constructor(private readonly options: TurnRetryOptions) {}
 
   active(state: ConversationState): NonNullable<ConversationState["turnRetry"]> | undefined {
-    const retry = state.turnRetry
-    return retry && retry.turnID === state.turnID ? retry : undefined
+    return backend.turnRetryActive({ state: retryState(state) }) ?? undefined
   }
 
   /** Wait out a pending resume's backoff and deliver it when due. */
@@ -125,8 +139,9 @@ export class ConversationTurnRetry {
     state: ConversationState,
     retry: NonNullable<ConversationState["turnRetry"]>,
   ): Promise<"prompted" | "unknown" | "stopped" | "superseded" | "skipped" | false> {
-    const sessionID = state.sessionID
-    if (!sessionID) return "skipped"
+    const plan = backend.turnRetryDeliveryPlan({ state: retryState(state), retry })
+    if (plan.action === "skip") return "skipped"
+    const sessionID = plan.sessionID
     try {
       // A stop during backoff avoids preparing a runtime at all.
       if ((await this.options.store.getTurn(retry.turnID))?.cancellation?.requested) return "stopped"
@@ -157,8 +172,8 @@ export class ConversationTurnRetry {
             await client.session.prompt({
               sessionID: claim.sessionID,
               metadata: this.options.runtime.startup?.(claim.sessionID, claim.reservationID, "retry"),
-              text: `The previous step ended with a transient failure (${retry.reason}). Continue the original task from where it stopped. Do not repeat completed work.`,
-              delivery: "queue",
+              text: plan.text,
+              delivery: plan.delivery,
             })
           })
         } catch (error) {

@@ -1,3 +1,4 @@
+import { repositoryCalls as policy } from "../blood/api-repository-broker-calls.js"
 import type { OperatorReconciliationReceipt } from "../operator-reconciliation"
 import type { ReservationRetirement } from "../settings-reservations"
 import type { AgentRef } from "../tenancy"
@@ -8,6 +9,9 @@ import { repositoryReservationID } from "./repository-result-ledger"
 import { brokerState, type Call, type Session, type Stop } from "./repository-turn"
 
 export { brokerState, type Call, type Session }
+const [reserving, uncertain] = policy.dispatch
+const [settling, settled] = policy.finish
+const [, reconciled] = policy.reconcile
 
 export async function readSession({ storage }: RepositoryHost) {
   const saved = await storage.get<Session>(brokerState)
@@ -45,11 +49,17 @@ function transition(host: RepositoryHost, id: string, from: Call["phase"], next:
 export async function beginCall(host: RepositoryHost, digest: string, session: Session) {
   const id = repositoryReservationID(session, digest)
   await update(host, current => {
-    if (!current.generation || current.stop || current.scope.expiresAt <= Date.now()) throw denied()
-    if (repositoryReservationID(current, digest) !== id || current.allocation?.envelopeUSD !== envelopeUSD) throw denied()
-    if (current.calls.length >= callLimit) throw denied()
-    if (current.calls.some(call => call.digest === digest || call.phase !== "settled")) throw denied()
-    current.calls.push({ id, digest, phase: "reserving" })
+    if (current.stop || repositoryReservationID(current, digest) !== id || current.allocation?.envelopeUSD !== envelopeUSD) throw denied()
+    if (!policy.checkGuards(policy.admit, {
+      generation: () => !!current.generation,
+      capacity: () => !(current.calls.length >= callLimit),
+      live: () => !(current.scope.expiresAt <= Date.now()),
+      history: () => !current.calls.some(call => !policy.checkGuards(policy.prior, {
+        different: () => call.digest !== digest,
+        settled: () => call.phase === settled,
+      })),
+    })) throw denied()
+    current.calls.push({ id, digest, phase: reserving })
   })
   const hold = await reserveModel(host.env, session.actor, id)
   if (typeof hold === "number") {
@@ -57,24 +67,24 @@ export async function beginCall(host: RepositoryHost, digest: string, session: S
     if (hold === 429) await transition(host, id, "reserving", { phase: "declined" })
     return hold
   }
-  await transition(host, id, "reserving", { phase: "uncertain", hold })
+  await transition(host, id, reserving, { phase: uncertain, hold })
   return hold
 }
 
 async function finish(host: RepositoryHost, actor: AgentRef, hold: ModelHold, charge?: Charge) {
   await settleModel(host.env, actor, hold, charge)
-  await transition(host, hold.reservationID, "settling", { phase: "settled" })
+  await transition(host, hold.reservationID, settling, { phase: settled })
 }
 
 export async function settleCall(host: RepositoryHost, actor: AgentRef, hold: ModelHold, charge?: Charge) {
   // A delayed response cannot move another reservation into settling. Bind the
   // whole receipt before persisting it, including when the turn has stopped.
   const receipt = structuredClone({ actor, hold, charge })
-  await transition(host, receipt.hold.reservationID, "uncertain", (session, last) => {
+  await transition(host, receipt.hold.reservationID, policy.settle[0], (session, last) => {
     if (last.hold?.reservationID !== last.id || last.hold.date !== receipt.hold.date ||
       last.hold.conversationID !== receipt.hold.conversationID ||
       session.actor.tenantID !== receipt.actor.tenantID || session.actor.agentID !== receipt.actor.agentID) throw denied()
-    return { phase: "settling", charge: receipt.charge }
+    return { phase: policy.settle[1], charge: receipt.charge }
   })
   await finish(host, receipt.actor, receipt.hold, receipt.charge)
 }
@@ -103,9 +113,15 @@ export async function requireHold(host: RepositoryHost, actor: AgentRef, hold: M
 async function verifiedReceipt(host: RepositoryHost, actor: AgentRef, hold: ModelHold) {
   const { reservationID, conversationID, date } = hold
   const { existingReceipt: receipt, hold: current } = await reservation(host, actor, hold)
-  if (current !== null || !receipt?.receiptID || receipt.originDate !== date) return
-  if (receipt.reservationID !== reservationID || receipt.sessionID !== reservationID || receipt.conversationID !== conversationID) return
-  return reconciliation(receipt)
+  if (!policy.checkGuards(policy.receipt, {
+    cleared: () => current === null,
+    identified: () => !!receipt?.receiptID,
+    date: () => receipt?.originDate === date,
+    reservation: () => receipt?.reservationID === reservationID,
+    session: () => receipt?.sessionID === reservationID,
+    conversation: () => receipt?.conversationID === conversationID,
+  })) return
+  return receipt ? reconciliation(receipt) : undefined
 }
 
 function reconciliation(receipt: OperatorReconciliationReceipt) {
@@ -141,14 +157,26 @@ export async function recoverRepositoryCall(host: RepositoryHost) {
   await stopRepositoryBroker(host, "recovery")
   const { actor, calls } = await readSession(host)
   const last = calls.at(-1)
-  if (!last || ["settled", "reconciled", "declined"].includes(last.phase)) return last
-  if (last.phase === "reserving" || last.phase === "cancelling") {
+  if (!last || last.phase === "declined") return last
+  const action = policy.recover({
+    settled: () => last.phase === settled,
+    reconciled: () => last.phase === reconciled,
+    reserving: () => last.phase === reserving || last.phase === "cancelling",
+    held: () => !!last.hold,
+    settling: () => last.phase === settling,
+  })
+  if (action === "return") return last
+  if (action === "reserve") {
+    // Retire the pending reservation without acquiring a new hold.
     await cancelPending(host, actor, last)
-  } else if (last.hold && last.phase === "settling") {
-    await finish(host, actor, last.hold, last.charge)
-  } else if (last.hold) {
-    const verified = await verifiedReceipt(host, actor, last.hold)
-    if (verified) await transition(host, last.id, "uncertain", { phase: "reconciled", ...verified })
+  } else if (action === "finish" || action === "verify") {
+    const hold = last.hold
+    if (!hold) throw denied()
+    if (action === "finish") await finish(host, actor, hold, last.charge)
+    else {
+      const verified = await verifiedReceipt(host, actor, hold)
+      if (verified) await transition(host, last.id, uncertain, { phase: reconciled, ...verified })
+    }
   }
   return (await readSession(host)).calls.at(-1)
 }

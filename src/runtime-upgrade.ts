@@ -1,3 +1,4 @@
+import { turnsBackend as backend } from "./blood/api-turns"
 import type { makeClient } from "./opencode"
 import type { CheckpointManifest } from "./state"
 import { digestRuntimeContext } from "./runtime-quiescence"
@@ -45,44 +46,110 @@ export class RuntimeUpgradeError extends Error {
  * A split checkpoint with both parts and a content-addressed target are required.
  */
 export function parseRuntimeUpgradePending(value: unknown): RuntimeUpgradePending {
-  if (!isRecord(value) || Object.keys(value).some((key) => !PENDING_FIELDS.has(key)) ||
-    [...PENDING_FIELDS].some((key) => !(key in value))) {
-    throw new RuntimeUpgradeError("runtime upgrade intent is malformed")
+  const result = backend.parseRuntimeUpgradePending<RuntimeUpgradePending>(value)
+  if (!result.ok || result.value === undefined) {
+    throw new RuntimeUpgradeError(result.error ?? "runtime upgrade intent is malformed")
   }
-  const manifest = parseSplitManifest(value.checkpointManifest)
-  if (!bounded(value.planID) || !bounded(value.conversationID) || !bounded(value.sessionID) ||
-    !isSha256(value.contextDigest) || !bounded(value.sourceGeneration) ||
-    !isPinnedImage(value.targetImage) || !Number.isSafeInteger(value.startedAt) || (value.startedAt as number) <= 0) {
-    throw new RuntimeUpgradeError("runtime upgrade intent is malformed")
-  }
+  return result.value
+}
+
+const SESSION_ERROR = "original session was not restored"
+const CONTEXT_ERROR = "original session history is unreadable"
+
+function verifyInput(input: VerifyRestoredRuntimeUpgradeInput, pending: RuntimeUpgradePending, timeoutMs: number) {
   return {
-    planID: value.planID,
-    conversationID: value.conversationID,
-    sessionID: value.sessionID,
-    contextDigest: value.contextDigest,
-    sourceGeneration: value.sourceGeneration,
-    targetImage: value.targetImage,
-    checkpointManifest: manifest,
-    startedAt: value.startedAt as number,
+    pending,
+    actualTargetImage: input.actualTargetImage,
+    eventPersistence: input.eventPersistence,
+    currentGeneration: input.currentGeneration,
+    timeoutMs,
   }
+}
+
+/** Runs the pre-client checks (pending, image, events, generation, timeout) in Blood. */
+function preflightRuntimeUpgrade(input: VerifyRestoredRuntimeUpgradeInput, pending: RuntimeUpgradePending): number {
+  const preflight = backend.verifyRestoredRuntimeUpgrade<RuntimeUpgradeCompletion>({
+    ...verifyInput(input, pending, input.timeoutMs ?? 0),
+    timeoutMs: input.timeoutMs === undefined ? null : input.timeoutMs,
+    session: null,
+    context: null,
+    contextDigest: "",
+    completedAt: 0,
+  })
+  if (!preflight.ok && preflight.error !== SESSION_ERROR) {
+    throw new RuntimeUpgradeError(preflight.error ?? "runtime upgrade intent is malformed")
+  }
+  const resolved = backend.runtimeUpgradeTimeoutMs(input.timeoutMs === undefined ? null : input.timeoutMs)
+  if (!resolved.ok || resolved.value === undefined) {
+    throw new RuntimeUpgradeError(resolved.error ?? "invalid restore verification timeout")
+  }
+  return resolved.value
+}
+
+function verifySessionStage(
+  input: VerifyRestoredRuntimeUpgradeInput,
+  pending: RuntimeUpgradePending,
+  timeoutMs: number,
+  session: unknown,
+): void {
+  const check = backend.verifyRestoredRuntimeUpgrade<RuntimeUpgradeCompletion>({
+    ...verifyInput(input, pending, timeoutMs),
+    session,
+    context: null,
+    contextDigest: "",
+    completedAt: 0,
+  })
+  if (!check.ok && check.error !== CONTEXT_ERROR) {
+    throw new RuntimeUpgradeError(check.error ?? SESSION_ERROR)
+  }
+}
+
+function completeRuntimeUpgrade(request: {
+  input: VerifyRestoredRuntimeUpgradeInput
+  pending: RuntimeUpgradePending
+  timeoutMs: number
+  session: unknown
+  context: unknown
+  contextDigest: string
+}): RuntimeUpgradeCompletion {
+  const result = backend.verifyRestoredRuntimeUpgrade<RuntimeUpgradeCompletion>({
+    ...verifyInput(request.input, request.pending, request.timeoutMs),
+    session: request.session,
+    context: request.context,
+    contextDigest: request.contextDigest,
+    completedAt: request.input.completedAt ?? Date.now(),
+  })
+  if (!result.ok || result.value === undefined) {
+    throw new RuntimeUpgradeError(result.error ?? "restored session history could not be verified")
+  }
+  return result.value
+}
+
+function freezeCompletion(completion: RuntimeUpgradeCompletion): Readonly<RuntimeUpgradeCompletion> {
+  const stateArchive = completion.checkpointManifest.state
+  if (stateArchive === undefined) {
+    throw new RuntimeUpgradeError(backend.runtimeUpgradeRestoreError(false, null))
+  }
+  return Object.freeze({
+    ...completion,
+    checkpointManifest: Object.freeze({
+      ...completion.checkpointManifest,
+      workspace: Object.freeze({ ...completion.checkpointManifest.workspace }),
+      state: Object.freeze({ ...stateArchive }),
+    }),
+  })
 }
 
 /**
  * Restore barrier to call before caching readiness or allowing ensureSession to
  * replace/create a session. The caller owns DO admission/recovery/usage fences.
+ * Validation and decisions run in blood/backend/runtime_upgrade.blood.
  */
 export async function verifyRestoredRuntimeUpgrade(
   input: VerifyRestoredRuntimeUpgradeInput,
 ): Promise<Readonly<RuntimeUpgradeCompletion>> {
   const pending = parseRuntimeUpgradePending(input.pending)
-  if (input.actualTargetImage !== pending.targetImage) throw new RuntimeUpgradeError("runtime upgrade target image changed")
-  if (input.eventPersistence !== true) throw new RuntimeUpgradeError("restored runtime does not retain events")
-  if (!bounded(input.currentGeneration) || input.currentGeneration === pending.sourceGeneration) {
-    throw new RuntimeUpgradeError("runtime generation did not change")
-  }
-  const timeoutMs = Math.min(input.timeoutMs ?? 10_000, 10_000)
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RuntimeUpgradeError("invalid restore verification timeout")
-
+  const timeoutMs = preflightRuntimeUpgrade(input, pending)
   const controller = new AbortController()
   const abortFromCaller = () => controller.abort()
   if (input.signal?.aborted) controller.abort()
@@ -93,100 +160,23 @@ export async function verifyRestoredRuntimeUpgrade(
     const session = await withinDeadline(
       input.client.get({ sessionID: pending.sessionID }, { signal }), signal,
     )
-    if (!session || session.id !== pending.sessionID) {
-      throw new RuntimeUpgradeError("original session was not restored")
-    }
+    verifySessionStage(input, pending, timeoutMs, session)
     const context = await withinDeadline(
       input.client.context({ sessionID: pending.sessionID }, { signal }), signal,
     )
-    if (!Array.isArray(context)) throw new RuntimeUpgradeError("original session history is unreadable")
-    const contextDigest = await digestRuntimeContext(context)
-    if (contextDigest !== pending.contextDigest) {
-      throw new RuntimeUpgradeError("original session history changed during runtime upgrade")
-    }
-    return Object.freeze({
-      ...pending,
-      checkpointManifest: Object.freeze({
-        ...pending.checkpointManifest,
-        workspace: Object.freeze({ ...pending.checkpointManifest.workspace }),
-        state: Object.freeze({ ...pending.checkpointManifest.state! }),
-      }),
-      targetGeneration: input.currentGeneration,
-      completedAt: input.completedAt ?? Date.now(),
-    })
+    const contextDigest = Array.isArray(context) ? await digestRuntimeContext(context) : ""
+    const completion = completeRuntimeUpgrade({ input, pending, timeoutMs, session, context, contextDigest })
+    return freezeCompletion(completion)
   } catch (error) {
-    if (signal.aborted) throw new RuntimeUpgradeError("restored runtime verification timed out or was cancelled")
+    if (signal.aborted) {
+      throw new RuntimeUpgradeError(backend.runtimeUpgradeRestoreError(true, null))
+    }
     if (error instanceof RuntimeUpgradeError) throw error
-    throw new RuntimeUpgradeError("restored session history could not be verified")
+    throw new RuntimeUpgradeError(backend.runtimeUpgradeRestoreError(false, null))
   } finally {
     clearTimeout(timer)
     input.signal?.removeEventListener("abort", abortFromCaller)
   }
-}
-
-const PENDING_FIELDS = new Set([
-  "planID", "conversationID", "sessionID", "contextDigest", "sourceGeneration",
-  "targetImage", "checkpointManifest", "startedAt",
-])
-
-function parseSplitManifest(value: unknown): CheckpointManifest {
-  if (!isRecord(value) || !isRecord(value.workspace) || !isRecord(value.state) ||
-    !hasOnlyKeys(value, ["workspace", "state", "fingerprint", "stateFingerprint", "createdAt"]) ||
-    !hasOnlyKeys(value.workspace, ["key", "size", "encrypted"]) ||
-    !hasOnlyKeys(value.state, ["key", "size", "encrypted"]) ||
-    !bounded(value.workspace.key) || !bounded(value.state.key) ||
-    value.workspace.key === value.state.key ||
-    !positiveInteger(value.workspace.size) || !positiveInteger(value.state.size) ||
-    typeof value.workspace.encrypted !== "boolean" || typeof value.state.encrypted !== "boolean" ||
-    !Number.isSafeInteger(value.createdAt) || (value.createdAt as number) <= 0) {
-    throw new RuntimeUpgradeError("runtime upgrade requires a valid split checkpoint manifest")
-  }
-  if (value.fingerprint !== undefined && !isSha256(value.fingerprint)) {
-    throw new RuntimeUpgradeError("runtime upgrade checkpoint fingerprint is malformed")
-  }
-  if (value.stateFingerprint !== undefined && !isSha256(value.stateFingerprint)) {
-    throw new RuntimeUpgradeError("runtime upgrade state fingerprint is malformed")
-  }
-  return {
-    workspace: {
-      key: value.workspace.key,
-      size: value.workspace.size,
-      encrypted: value.workspace.encrypted,
-    },
-    state: {
-      key: value.state.key,
-      size: value.state.size,
-      encrypted: value.state.encrypted,
-    },
-    ...(value.fingerprint === undefined ? {} : { fingerprint: value.fingerprint }),
-    ...(value.stateFingerprint === undefined ? {} : { stateFingerprint: value.stateFingerprint }),
-    createdAt: value.createdAt as number,
-  }
-}
-
-function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  return Object.keys(value).every((key) => keys.includes(key))
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function bounded(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= 512
-}
-
-function isSha256(value: unknown): value is string {
-  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value)
-}
-
-function isPinnedImage(value: unknown): value is string {
-  return typeof value === "string" && value.length <= 2048 &&
-    /^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$/.test(value)
-}
-
-function positiveInteger(value: unknown): value is number {
-  return Number.isSafeInteger(value) && (value as number) > 0
 }
 
 function withinDeadline<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {

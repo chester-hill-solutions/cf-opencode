@@ -1,0 +1,208 @@
+namespace aboiteau.backend
+
+priv fn limit(path: str) -> f64 {
+    request_body_limit(path)
+}
+
+test "request body canonical path collapses slashes and drops one trailing slash" {
+    assert canonical_request_path("") == ""
+    assert canonical_request_path("/") == ""
+    assert canonical_request_path("//") == ""
+    assert canonical_request_path("///") == ""
+    assert canonical_request_path("/v1") == "/v1"
+    assert canonical_request_path("/v1/") == "/v1"
+    assert canonical_request_path("/v1///") == "/v1"
+    assert canonical_request_path("///v1///foo///") == "/v1/foo"
+    assert canonical_request_path("/api//agent///commit") == "/api/agent/commit"
+    assert canonical_request_path("/a/b") == "/a/b"
+    assert canonical_request_path("v1/x") == "v1/x"
+    assert canonical_request_path("no-slash") == "no-slash"
+    assert canonical_request_path("/é//x") == "/é/x"
+}
+
+test "request body limits default to one MiB for empty, root, relative and unknown paths" {
+    assert MAX_JSON_BYTES == 1_048_576.0
+    assert limit("") == MAX_JSON_BYTES
+    assert limit("/") == MAX_JSON_BYTES
+    assert limit("//") == MAX_JSON_BYTES
+    assert limit("///") == MAX_JSON_BYTES
+    assert limit("v1/x") == MAX_JSON_BYTES
+    assert limit("api/agent/commit") == MAX_JSON_BYTES
+    assert limit("/api") == MAX_JSON_BYTES
+    assert limit("/api/settings") == MAX_JSON_BYTES
+    assert limit("/api/agent") == MAX_JSON_BYTES
+    assert limit("/api/agent/unknown") == MAX_JSON_BYTES
+    assert limit("/rpc") == MAX_JSON_BYTES
+    assert limit("/API/AGENT/COMMIT") == MAX_JSON_BYTES
+    assert limit("/api/agent/commit?x=1") == MAX_JSON_BYTES
+    assert limit("/api/agent/commit#frag") == MAX_JSON_BYTES
+    assert limit("/é/agent/commit") == MAX_JSON_BYTES
+}
+
+test "v1 prefix is limited to 64 KiB at a segment boundary" {
+    assert limit("/v1") == 65_536.0
+    assert limit("/v1/") == 65_536.0
+    assert limit("/v1/models") == 65_536.0
+    assert limit("/v1//models") == 65_536.0
+    assert limit("///v1///models///") == 65_536.0
+    assert limit("/v1x") == MAX_JSON_BYTES
+    assert limit("/v1beta") == MAX_JSON_BYTES
+    assert limit("/v10") == MAX_JSON_BYTES
+    assert limit("/v1-foo") == MAX_JSON_BYTES
+    assert limit("/v1foo/bar") == MAX_JSON_BYTES
+}
+
+test "agent routes use their exact limits" {
+    // 2. provider-keys: 4096
+    assert limit("/api/agent/provider-keys") == 4096.0
+    assert limit("/api/agent/provider-keys/") == 4096.0
+    assert limit("/api//agent///provider-keys//") == 4096.0
+    assert limit("/api/agent/provider-keys/extra") == MAX_JSON_BYTES
+    assert limit("/api/agent/provider-key") == MAX_JSON_BYTES
+
+    // 5. slack-access: 16384
+    assert limit("/api/agent/slack-access") == 16_384.0
+    assert limit("/api/agent/slack-access/") == 16_384.0
+    assert limit("/api/agent/slack-access/extra") == MAX_JSON_BYTES
+    assert limit("/api/agent/slack-accessx") == MAX_JSON_BYTES
+
+    // 8. preferences: 524288
+    assert limit("/api/agent/preferences") == 524_288.0
+    assert limit("/api/agent/preferences/") == 524_288.0
+    assert limit("/api/agent/preferences/extra") == MAX_JSON_BYTES
+    assert limit("/api/agent/preferencesx") == MAX_JSON_BYTES
+
+    // 9. integrations prefix: 12288
+    assert limit("/api/agent/integrations") == 12_288.0
+    assert limit("/api/agent/integrations/") == 12_288.0
+    assert limit("/api/agent/integrations/slack") == 12_288.0
+    assert limit("/api/agent//integrations//slack/") == 12_288.0
+    assert limit("/api/agent/integrationsfoo") == MAX_JSON_BYTES
+    assert limit("/api/agent/integrationsfoo/x") == MAX_JSON_BYTES
+    assert limit("/api/agent/integrations-extra") == MAX_JSON_BYTES
+
+    // 10. commit: 32768
+    assert limit("/api/agent/commit") == 32_768.0
+    assert limit("/api/agent/commit/") == 32_768.0
+    assert limit("/api/agent/commit//") == 32_768.0
+    assert limit("/api/agent/commit/extra") == MAX_JSON_BYTES
+    assert limit("/api/agent/commitx") == MAX_JSON_BYTES
+
+    // 11. credential-use: 307200
+    assert limit("/api/agent/credential-use") == 307_200.0
+    assert limit("/api/agent/credential-use/") == 307_200.0
+    assert limit("/api/agent/credential-use/extra") == MAX_JSON_BYTES
+    assert limit("/api/agent/credential-usex") == MAX_JSON_BYTES
+}
+
+test "workspace invitation and member routes are limited to 4 KiB" {
+    // 3. /api/workspace/(members|invitations(/preview)?|accept)
+    assert limit("/api/workspace/members") == 4096.0
+    assert limit("/api/workspace/members/") == 4096.0
+    assert limit("/api/workspace/members/extra") == MAX_JSON_BYTES
+    assert limit("/api/workspace/invitations") == 4096.0
+    assert limit("/api/workspace/invitations/") == 4096.0
+    assert limit("/api/workspace/invitations/preview") == 4096.0
+    assert limit("/api/workspace/invitations/preview/") == 4096.0
+    assert limit("/api/workspace/invitations/preview/extra") == MAX_JSON_BYTES
+    assert limit("/api/workspace/invitations/other") == MAX_JSON_BYTES
+    assert limit("/api/workspace/accept") == 4096.0
+    assert limit("/api/workspace/accept/") == 4096.0
+    assert limit("/api/workspace/accept/extra") == MAX_JSON_BYTES
+    assert limit("/api/workspace") == MAX_JSON_BYTES
+    assert limit("/api/workspace/other") == MAX_JSON_BYTES
+
+    // 4. /api/tenants/[^/]+/workspace/(members|invitations)
+    assert limit("/api/tenants/team/workspace/members") == 4096.0
+    assert limit("/api/tenants/team/workspace/invitations") == 4096.0
+    assert limit("/api/tenants/team/workspace/members/") == 4096.0
+    assert limit("/api/tenants/team/workspace/accept") == MAX_JSON_BYTES
+    assert limit("/api/tenants/team/workspace/members/extra") == MAX_JSON_BYTES
+    assert limit("/api/tenants//workspace/members") == MAX_JSON_BYTES
+    assert limit("/api/tenants///workspace/members") == MAX_JSON_BYTES
+    assert limit("/api/tenants/a/b/workspace/members") == MAX_JSON_BYTES
+}
+
+test "automation webhook routes require a non-empty segment after webhooks" {
+    // 6. /^\/api\/automations\/webhooks\//
+    assert limit("/api/automations/webhooks/") == MAX_JSON_BYTES
+    assert limit("/api/automations/webhooks") == MAX_JSON_BYTES
+    assert limit("/api/automations/webhooks/slack") == 65_536.0
+    assert limit("/api/automations/webhooks/x/y") == 65_536.0
+    assert limit("/api/automations/webhooks//x") == 65_536.0
+    assert limit("/api/automations/webhooksX/y") == MAX_JSON_BYTES
+    assert limit("/api/automations/webhooks-other/x") == MAX_JSON_BYTES
+
+    // 7. /api/conversations/[^/]+/workspace/automation/webhook
+    assert limit("/api/conversations/abc/workspace/automation/webhook") == 65_536.0
+    assert limit("/api/conversations/abc/workspace/automation/webhook/") == 65_536.0
+    assert limit("/api/conversations//abc//workspace/automation/webhook") == 65_536.0
+    assert limit("/api/conversations//workspace/automation/webhook") == MAX_JSON_BYTES
+    assert limit("/api/conversations/abc/workspace/automation/webhooks") == MAX_JSON_BYTES
+    assert limit("/api/conversations/abc/workspace/automation/webhook/x") == MAX_JSON_BYTES
+    assert limit("/api/conversations/a/b/workspace/automation/webhook") == MAX_JSON_BYTES
+}
+
+test "transfer, session and tenant-agent routes use their exact limits" {
+    // 12. /api/work-run-transfers(?:/|$)
+    assert limit("/api/work-run-transfers") == 4096.0
+    assert limit("/api/work-run-transfers/") == 4096.0
+    assert limit("/api/work-run-transfers/abc") == 4096.0
+    assert limit("/api/work-run-transfersX") == MAX_JSON_BYTES
+    assert limit("/api/work-run-transfersX/abc") == MAX_JSON_BYTES
+    assert limit("/api/work-run-transfers-extra") == MAX_JSON_BYTES
+
+    // 13. session/agent: 1024
+    assert limit("/api/session/agent") == 1024.0
+    assert limit("/api/session/agent/") == 1024.0
+    assert limit("/api/session/agent/extra") == MAX_JSON_BYTES
+    assert limit("/api/session/agentx") == MAX_JSON_BYTES
+
+    // 14. /api/tenants/[^/]+/agents/[^/]+/internet: 16384
+    assert limit("/api/tenants/team/agents/bot/internet") == 16_384.0
+    assert limit("/api/tenants/team/agents/bot/internet/") == 16_384.0
+    assert limit("/api/tenants//agents/bot/internet") == MAX_JSON_BYTES
+    assert limit("/api/tenants/team/agents/bot/internet/extra") == MAX_JSON_BYTES
+    assert limit("/api/tenants/team/agents/bot/browser-access") == MAX_JSON_BYTES
+    assert limit("/api/tenants/default/agents/default/internet") == 16_384.0
+
+    // 15. /api/tenants/default/agents/default/browser-access: 4096
+    assert limit("/api/tenants/default/agents/default/browser-access") == 4096.0
+    assert limit("/api/tenants/default/agents/default/browser-access/") == 4096.0
+    assert limit("/api/tenants/other/agents/default/browser-access") == MAX_JSON_BYTES
+    assert limit("/api/tenants/default/agents/other/browser-access") == MAX_JSON_BYTES
+    assert limit("/api/tenants/default/agents/default/browser-access/extra") == MAX_JSON_BYTES
+}
+
+test "conversation workspace profile, discard, verify, repair and checks routes" {
+    // 16. /api/conversations/[^/]+/workspace/(profile|discard|automation/slack-destination/verify)
+    assert limit("/api/conversations/c/workspace/profile") == 4096.0
+    assert limit("/api/conversations/c/workspace/discard") == 4096.0
+    assert limit("/api/conversations/c/workspace/profile/") == 4096.0
+    assert limit("/api/conversations/c/workspace/profiles") == MAX_JSON_BYTES
+    assert limit("/api/conversations/c/workspace/profile/extra") == MAX_JSON_BYTES
+    assert limit("/api/conversations/c/workspace/automation/slack-destination/verify") == 4096.0
+    assert limit("/api/conversations/c/workspace/automation/slack-destination/verify/") == 4096.0
+    assert limit("/api/conversations/c/workspace/automation/slack-destination/verify/extra") == MAX_JSON_BYTES
+    assert limit("/api/conversations//workspace/profile") == MAX_JSON_BYTES
+
+    // 17. /api/conversations/[^/]+/(providers/repair|workspace/checks)
+    assert limit("/api/conversations/c/providers/repair") == 16_384.0
+    assert limit("/api/conversations/c/providers/repair/") == 16_384.0
+    assert limit("/api/conversations/c/workspace/checks") == 16_384.0
+    assert limit("/api/conversations/c/workspace/checks/") == 16_384.0
+    assert limit("/api/conversations/c/providers/repair/extra") == MAX_JSON_BYTES
+    assert limit("/api/conversations/c/workspace/checks/extra") == MAX_JSON_BYTES
+}
+
+test "body guard includes the exact limit and selects JSON errors in order" {
+    assert !body_exceeds_limit(10.0, 10.0)
+    assert body_exceeds_limit(10.0, 9.5)
+    assert !body_exceeds_limit(0.0, 0.0)
+    assert body_json_result(413.0, 0, 0) == 3
+    assert body_json_result(408.0, 0, 0) == 1
+    assert body_json_result(0.0, 1, 0) == 2
+    assert body_json_result(0.0, 1, 1) == 0
+    let small: [u8; 1] = [0; 1]
+    assert body_read_layout(mut small) == -1
+}

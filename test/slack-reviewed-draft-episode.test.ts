@@ -26,8 +26,8 @@ import { usageLogResponse } from "./helpers/usage-log"
 
 const runID = crypto.randomUUID()
 const channel = `C${runID.replaceAll("-", "").slice(0, 12).toUpperCase()}`
-const thread = `1710000000.${runID.replaceAll(/[^0-9]/g, "").slice(0, 6).padEnd(6, "0")}`
-const key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
+let thread: string
+let key: string
 
 let apiToken = ""
 beforeEach(async () => {
@@ -39,7 +39,7 @@ const token = `gho_${"a".repeat(36)}`
 const slackToken = `xoxb-${"1".repeat(40)}`
 const firstContent = "# Reviewed workspace\n\nInitial local synthetic repository content.\n"
 const secondContent = "# Reviewed workspace\n\nRevised local synthetic repository content with the requested follow-up.\n"
-const event = { type: "app_mention", channel, channel_type: "channel", ts: thread, user, text: "Please review the workspace change" }
+const event = { type: "app_mention", channel, channel_type: "channel", user, text: "Please review the workspace change" }
 const revision = {
   bindingID: "11111111-1111-4111-8111-111111111111",
   base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null,
@@ -65,11 +65,11 @@ async function signed(eventID: string, message: Record<string, unknown>, retry =
 }
 
 async function sendOrdinary(eventID: string, retry = false) {
-  return (await SELF.fetch(await signed(eventID, event, retry))).status
+  return (await SELF.fetch(await signed(eventID, { ...event, ts: thread }, retry))).status
 }
 
 async function sendWorkspaceEvent(eventID: string, text: string, retry = false) {
-  const request = await signed(eventID, { ...event, text }, retry)
+  const request = await signed(eventID, { ...event, ts: thread, text }, retry)
   const ctx = createExecutionContext()
   const response = await worker.fetch(request, { ...env, SLACK_ALLOWED_USERS: user, ...workspaceCheck }, ctx)
   await waitOnExecutionContext(ctx)
@@ -87,7 +87,10 @@ async function sendPublish(eventID: string, snapshot: WorkspaceCheckSnapshot, re
   return response.status
 }
 
-async function setup() {
+async function setup(timestamp: string) {
+  // Each scenario owns a separate mailbox and conversation, including alarm claims.
+  thread = timestamp
+  key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
   const github = mockWorkspacePublication({ ...selection, token, retainDraft: true, slack: { channel, threadTs: thread, botToken: slackToken } })
   const conversation = env.CONVERSATION.getByName(key)
   const calls: string[] = [], replies: string[] = [], dispatchReceipts: string[] = [], pushedCommits: string[] = []
@@ -101,7 +104,14 @@ async function setup() {
   const history: Array<Record<string, unknown>> = []
   const usageEvents: Record<string, unknown>[] = []
   let usageSequence = 0
-  const messages = () => history
+  // A real observation may run while the mailbox is retrying. Keep the
+  // synthetic turn open until the scenario explicitly supplies a completion.
+  async function complete() {
+    const assistant = { id: `a_reviewed_episode_${prompts}`, type: "assistant", content: [{ type: "text", text: `Synthetic completion ${prompts}` }],
+      time: { created: Date.now() - 1, completed: Date.now() }, finish: "stop", cost: 0.2, tokens: { input: 20, output: 10 } }
+    history.push(assistant)
+    await appendUsageTurn(assistant)
+  }
   async function appendUsageTurn(message: Record<string, unknown>) {
     const response = usageLogResponse("https://container/api/experimental/session/ses_existing/log?after=0", "ses_existing", [message])
     const lines = (await response.text()).split("\n")
@@ -152,13 +162,9 @@ async function setup() {
       prompts++
       workingFiles.set("README.md", { path: "README.md", mode: 0o644, data: new TextEncoder().encode(stagedContent) })
       history.push({ id: `u_reviewed_episode_${prompts}`, type: "user", content: [{ type: "text", text: activeUserText }] })
-      const assistant = { id: `a_reviewed_episode_${prompts}`, type: "assistant", content: [{ type: "text", text: `Synthetic completion ${prompts}` }],
-        time: { created: Date.now() - 1, completed: Date.now() }, finish: "stop", cost: 0.2, tokens: { input: 20, output: 10 } }
-      history.push(assistant)
-      await appendUsageTurn(assistant)
       return Response.json({ data: {} })
     }
-    if (path === "/api/session/ses_existing/context") return Response.json({ data: messages() })
+    if (path === "/api/session/ses_existing/context") return Response.json({ data: history })
     if (path === "/api/experimental/session/ses_existing/log") return logResponse(request)
     if (path === "/api/session/ses_existing/permission") return Response.json({ data: [] })
     if (path === "/api/event") return new Response("")
@@ -245,7 +251,7 @@ async function setup() {
     currentSnapshot = await buildWorkspaceRevisionSnapshot(workspaceBinding, parentCommit, crypto.randomUUID(), [...workingFiles.values()])
     return currentSnapshot
   }
-  return { conversation, github, calls, replies, promptCount: () => prompts, attach, dispatchReceipts, pushedCommits,
+  return { complete, conversation, github, calls, replies, promptCount: () => prompts, attach, dispatchReceipts, pushedCommits,
     setStagedContent(value: string, userText: string) { stagedContent = value; activeUserText = userText }, snapshot, workspaceBinding: () => workspaceBinding,
     snapshotValue: () => currentSnapshot }
 }
@@ -282,6 +288,7 @@ async function loseAcknowledgement(eventID: string, attach: (instance: Conversat
     return id as string
   })
   const conversation = env.CONVERSATION.getByName(key)
+  await runInDurableObject(conversation, async (instance, state) => driveConversationJobs(instance, state.storage, ["turn:observe"]))
   await expect(runInDurableObject(conversation, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
   await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
     await attach(instance)
@@ -353,7 +360,7 @@ async function completeSlackCheck(eventID: string, snapshot: WorkspaceCheckSnaps
 afterEach(() => { vi.restoreAllMocks(); Reflect.deleteProperty(Conversation.prototype, "transport") })
 
 it("carries one signed Slack conversation through exact checks and a revised draft", async () => {
-  const { github, replies, promptCount, attach, calls, dispatchReceipts, pushedCommits, setStagedContent, snapshot, snapshotValue } = await setup()
+  const { complete, github, replies, promptCount, attach, calls, dispatchReceipts, pushedCommits, setStagedContent, snapshot, snapshotValue } = await setup("1710000000.000001")
   setStagedContent("# Reviewed workspace\n\nInitial local synthetic repository content.\n", event.text)
   const intakeEventID = `Ev-reviewed-ordinary-${runID}`
   const { turnID } = await loseAcknowledgement(intakeEventID, attach, () => ({ calls, replies, prompts: promptCount(), dispatchReceipts }))
@@ -372,6 +379,7 @@ it("carries one signed Slack conversation through exact checks and a revised dra
   expect(accepted.phase).toBe("running")
   expect(accepted.turns).toHaveLength(1)
   expect(accepted.turns[0]?.id).toBe(turnID)
+  await complete()
   expect(await settleActiveTurn(conversation)).toBe(turnID)
 
   const firstSnapshot = await snapshot(revision.base)
@@ -406,6 +414,7 @@ it("carries one signed Slack conversation through exact checks and a revised dra
         tree: firstSnapshot.tree, remoteHead: firstSnapshot.commit }) }))
     return current.turnID
   })
+  await complete()
   expect(await settleActiveTurn(conversation)).toBe(revisionTurnID)
   expect(promptCount()).toBe(2)
   const secondSnapshot = await snapshot(firstSnapshot.commit)
@@ -481,23 +490,16 @@ it("carries one signed Slack conversation through exact checks and a revised dra
  * grade remains publication-HOLD blocked.
  */
 it("composes intake, preview, server-resolved publish and client recovery (PE-3)", async () => {
-  const { github, replies, promptCount, attach, calls, dispatchReceipts, pushedCommits, setStagedContent, snapshot } = await setup()
+  const { complete, github, replies, promptCount, attach, calls, dispatchReceipts, pushedCommits, setStagedContent, snapshot } = await setup("1710000000.000002")
   const content = "# Reviewed workspace\n\nPE-3 composed episode content.\n"
   setStagedContent(content, event.text)
   const conversation = env.CONVERSATION.getByName(key)
   const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   const intakeID = `Ev-pe3-intake-${runID}`
   const { turnID } = await loseAcknowledgement(intakeID, attach, () => ({ calls, replies, prompts: promptCount(), dispatchReceipts }))
+  await complete()
   expect(await settleActiveTurn(conversation)).toBe(turnID)
   expect(promptCount()).toBe(1)
-  // The two scenarios share one conversation DO; the first scenario's fake
-  // runtime leaves stale pending-permission ids that trip the check gate.
-  await runInDurableObject(conversation, async (instance, state) => {
-    await driveConversationJobs(instance, state.storage, ["turn:observe"])
-    const store = new ConversationStore(state.storage)
-    const current = await store.get()
-    if (Object.keys(current.pending ?? {}).length) await store.patch({ pending: {} })
-  })
   const snap = await snapshot(revision.base)
   const checkID = await completeSlackCheck(`Ev-pe3-check-${runID}`, snap, content, replies)
   const promptsBefore = promptCount()

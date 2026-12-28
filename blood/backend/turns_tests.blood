@@ -1,0 +1,545 @@
+namespace aboiteau.backend
+
+// Blood tests for turns.blood (ported from test/turns.test.ts plus the turn
+// lifecycle helpers in src/turns.ts).
+
+priv fn tv(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn tjson(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn tpresent(value: std.json.Value, key: str) -> bool {
+    json_get(value, key).is_some()
+}
+
+priv fn tget(value: std.json.Value, key: str) -> std.json.Value {
+    match json_get(value, key) {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+priv fn tstr(source: std.json.Value, key: str) -> str {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn tnum(source: std.json.Value, key: str) -> f64 {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .Number { value } => number_as_f64(value) ?? 0.0,
+            _ => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn tbool(source: std.json.Value, key: str) -> bool {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn tlen(value: std.json.Value, key: str) -> u64 {
+    match json_get(value, key) {
+        .Some(found) => match found {
+            .List { items } => items.len(),
+            _ => 0,
+        },
+        .None => 0,
+    }
+}
+
+priv fn titem(value: std.json.Value, key: str, index: u64) -> std.json.Value {
+    match json_get(value, key) {
+        .Some(found) => match found {
+            .List { items } => if index < items.len() { items[index].clone() } else { .Null },
+            _ => .Null,
+        },
+        .None => .Null,
+    }
+}
+
+priv fn tsome(value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(found) => found.clone(),
+        .None => .Null,
+    }
+}
+
+priv fn tnext(value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(found) => found.clone(),
+        .None => .Null,
+    }
+}
+
+priv fn tid(i: u64) -> str {
+    let text: str = "turn_"
+    std.text.push_u64(mut text, i)
+    text
+}
+
+priv fn ttext(out: [u8], n: i32) -> str {
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn make_old_turn_items(start: u64, count: u64, accepted_at: f64) -> str {
+    let text: str = ""
+    for i in 0..count {
+        if i > 0 { text.push(",") }
+        let index = start + i
+        text.push("{\"id\":\"${tid(index)}\",\"state\":\"completed\",\"acceptedAt\":${js_number_to_string(accepted_at)},\"delivery\":\"queue\",\"digest\":\"d\"}")
+    }
+    text
+}
+
+priv fn make_old_turns(start: u64, count: u64, accepted_at: f64) -> str {
+    "[${make_old_turn_items(start, count, accepted_at)}]"
+}
+
+test "turns constants and terminal states" {
+    assert TURN_RETENTION_COUNT == 50
+    assert TURN_RETENTION_MS == 259_200_000.0
+    assert TURN_KEY_WINDOW_MS == 86_400_000.0
+    assert TURN_KEY_LIMIT == 200
+    assert TERMINAL_TURN_STATES.len() == 3
+    assert TERMINAL_TURN_STATES[0] == "completed"
+    assert TERMINAL_TURN_STATES[1] == "failed"
+    assert TERMINAL_TURN_STATES[2] == "cancelled"
+    assert is_terminal_turn("completed")
+    assert is_terminal_turn("failed")
+    assert is_terminal_turn("cancelled")
+    assert !is_terminal_turn("queued")
+    assert !is_terminal_turn("accepted")
+    assert !is_terminal_turn("dispatched")
+    assert !is_terminal_turn("running")
+    assert !is_terminal_turn("unknown")
+    assert !is_terminal_turn("")
+    assert !is_terminal_turn("Completed")
+
+    assert wasm_turn_retention_count() == 50.0
+    assert wasm_turn_retention_ms() == 259_200_000.0
+    assert wasm_turn_key_window_ms() == 86_400_000.0
+    assert wasm_turn_key_limit() == 200.0
+    let out: [u8; 128] = [0; 128]
+    let n = wasm_terminal_turn_states(mut out)
+    assert ttext(out, n) == r#"["completed","failed","cancelled"]"#
+    let tiny: [u8; 4] = [0; 4]
+    assert wasm_terminal_turn_states(mut tiny) == -1
+    assert wasm_is_terminal_turn(std.bytes.of_str(r#""completed""#))
+    assert !wasm_is_terminal_turn(std.bytes.of_str(r#""queued""#))
+    assert !wasm_is_terminal_turn(std.bytes.of_str(r#"1"#))
+    assert !wasm_is_terminal_turn(b"not json")
+}
+
+test "turns verified stop detection" {
+    assert !has_verified_stop(.Null)
+    assert !has_verified_stop(tv("{}"))
+    assert !has_verified_stop(tv(r#"{"cancellation":{"requested":true,"observedStop":true,"settled":false}}"#))
+    assert !has_verified_stop(tv(r#"{"cancellation":{"requested":true,"observedStop":true,"settled":false,"verified":false}}"#))
+    assert !has_verified_stop(tv(r#"{"cancellation":{"verified":true,"observedStop":false}}"#))
+    assert !has_verified_stop(tv(r#"{"cancellation":{"verified":"true","observedStop":true}}"#))
+    assert !has_verified_stop(tv(r#"{"cancellation":null}"#))
+    assert has_verified_stop(tv(r#"{"cancellation":{"requested":true,"observedStop":true,"settled":false,"verified":true}}"#))
+    assert !wasm_has_verified_stop(b"not json")
+    assert wasm_has_verified_stop(std.bytes.of_str(r#"{"cancellation":{"verified":true,"observedStop":true}}"#))
+    assert !wasm_has_verified_stop(std.bytes.of_str(r#"null"#))
+}
+
+test "turns digest canonical body includes optional identity parts" {
+    let ordinary = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue"}"#))
+    assert ordinary == r#"[null,"queue","edit then test"]"#
+    let same = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue"}"#))
+    assert same == ordinary
+    let granted = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue","nativeCheckGrant":"workspace-test-v1"}"#))
+    assert granted == r#"[null,"queue","edit then test","native-check-grant","workspace-test-v1"]"#
+    assert granted != ordinary
+    let repeated_grant = turn_digest_body(tv(r#"{"nativeCheckGrant":"workspace-test-v1","delivery":"queue","text":"edit then test"}"#))
+    assert repeated_grant == granted
+    let empty_grant = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue","nativeCheckGrant":""}"#))
+    assert empty_grant == ordinary
+    let null_grant = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue","nativeCheckGrant":null}"#))
+    assert null_grant == ordinary
+
+    let user_model = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue","user":"alice","model":"provider/model"}"#))
+    assert user_model == r#"["alice","queue","edit then test","provider/model"]"#
+    let empty_model = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue","model":""}"#))
+    assert empty_model == r#"[null,"queue","edit then test",""]"#
+    let null_model = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue","model":null}"#))
+    assert null_model == r#"[null,"queue","edit then test",null]"#
+    let null_user = turn_digest_body(tv(r#"{"text":"edit then test","delivery":"queue","user":null}"#))
+    assert null_user == ordinary
+
+    let first_paths = turn_digest_body(tv(r#"{"text":"write these","delivery":"queue","nativeCheckGrant":{"scope":"workspace-write-v1","paths":["b","a"]}}"#))
+    let other_paths = turn_digest_body(tv(r#"{"text":"write these","delivery":"queue","nativeCheckGrant":{"scope":"workspace-write-v1","paths":["a","b"]}}"#))
+    assert first_paths == other_paths
+    assert first_paths == r#"[null,"queue","write these","native-check-grant","{\"scope\":\"workspace-write-v1\",\"paths\":[\"a\",\"b\"]}"]"#
+
+    let full_order = turn_digest_body(tv(r#"{"text":"goal","delivery":"steer","workOrder":{"goal":"do this","context":"ctx","constraints":"bounds","acceptanceCriteria":"pass"}}"#))
+    assert full_order == r#"[null,"steer","goal","work-order",["do this","ctx","bounds","pass"]]"#
+    let bare_order = turn_digest_body(tv(r#"{"text":"goal","delivery":"queue","workOrder":{"goal":"do this"}}"#))
+    assert bare_order == r#"[null,"queue","goal","work-order",["do this",null,null,null]]"#
+    let null_context = turn_digest_body(tv(r#"{"text":"goal","delivery":"queue","workOrder":{"goal":"do this","context":null}}"#))
+    assert null_context == bare_order
+    let empty_order = turn_digest_body(tv(r#"{"text":"goal","delivery":"queue","workOrder":{}}"#))
+    assert empty_order == r#"[null,"queue","goal","work-order",[null,null,null,null]]"#
+    let null_order = turn_digest_body(tv(r#"{"text":"goal","delivery":"queue","workOrder":null}"#))
+    assert null_order == r#"[null,"queue","goal"]"#
+
+    let out: [u8; 512] = [0; 512]
+    let n = wasm_turn_digest_body(std.bytes.of_str(r#"{"text":"edit then test","delivery":"queue"}"#), mut out)
+    assert ttext(out, n) == ordinary
+    assert wasm_turn_digest_body(b"not json", mut out) == -2
+    assert wasm_turn_digest_body(std.bytes.of_str(r#"{"text":"x"}"#), mut out) == -2
+    assert wasm_turn_digest_body(std.bytes.of_str(r#"[]"#), mut out) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert wasm_turn_digest_body(std.bytes.of_str(r#"{"text":"edit then test","delivery":"queue"}"#), mut tiny) == -1
+}
+
+test "turns new turn defaults and fields" {
+    let base = new_turn(tv(r#"{"id":"uuid-1","now":5000,"delivery":"queue","digest":"d1","state":"accepted"}"#))
+    assert tjson(base) == r#"{"id":"turn_uuid-1","state":"accepted","acceptedAt":5000,"delivery":"queue","digest":"d1"}"#
+    let explicit = new_turn(tv(r#"{"id":"uuid-2","now":5000,"acceptedAt":0,"delivery":"steer","digest":"d2","state":"queued","queueID":"q1","model":"p/m","settingsVersion":0}"#))
+    assert tjson(explicit) == r#"{"id":"turn_uuid-2","state":"queued","acceptedAt":0,"delivery":"steer","digest":"d2","queueID":"q1","requestedModel":"p/m","configuration":{"settingsVersion":0}}"#
+    let empties = new_turn(tv(r#"{"id":"uuid-3","now":7,"delivery":"interrupt","digest":"d3","state":"running","queueID":"","model":""}"#))
+    assert !tpresent(empties, "queueID")
+    assert !tpresent(empties, "requestedModel")
+    assert !tpresent(empties, "configuration")
+    let null_settings = new_turn(tv(r#"{"id":"uuid-4","now":1,"delivery":"queue","digest":"d4","state":"queued","settingsVersion":null}"#))
+    assert tjson(tget(null_settings, "configuration")) == r#"{"settingsVersion":null}"#
+    let null_accepted = new_turn(tv(r#"{"id":"uuid-5","now":42,"acceptedAt":null,"delivery":"queue","digest":"d5","state":"queued"}"#))
+    assert tnum(null_accepted, "acceptedAt") == 42.0
+
+    let out: [u8; 1024] = [0; 1024]
+    let n = wasm_new_turn(std.bytes.of_str(r#"{"id":"uuid-1","now":5000,"delivery":"queue","digest":"d1","state":"accepted"}"#), mut out)
+    assert ttext(out, n) == tjson(base)
+    assert wasm_new_turn(b"not json", mut out) == -2
+    assert wasm_new_turn(std.bytes.of_str(r#"{"id":"u","delivery":"queue","digest":"d"}"#), mut out) == -2
+    assert wasm_new_turn(std.bytes.of_str(r#"{"id":"u","delivery":"queue","state":"queued"}"#), mut out) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert wasm_new_turn(std.bytes.of_str(r#"{"id":"uuid-1","now":5000,"delivery":"queue","digest":"d1","state":"accepted"}"#), mut tiny) == -1
+    let bad_utf8: [u8; 3] = [34, 255, 34]
+    assert wasm_new_turn(bad_utf8, mut out) == -2
+}
+
+test "turns retention keeps newest window and references" {
+    let now: f64 = 1_000_000_000_000.0
+    let old: f64 = now - TURN_RETENTION_MS - 60_000.0
+    let state = tv(r#"{"phase":"idle","custom":"keep"}"#)
+    let active_id = ""
+    for i in 0..60u64 {
+        let accepted = old - i.to_f64() * 1000.0
+        let turn_text = "{\"id\":\"${tid(i)}\",\"state\":\"completed\",\"acceptedAt\":${js_number_to_string(accepted)},\"delivery\":\"queue\",\"digest\":\"digest-${i}\"}"
+        let outcome = admit_turn(state, tv(turn_text), Option.None, i == 0, now)
+        state = match outcome.next {
+            .Some(next) => next,
+            .None => state,
+        }
+        if i == 0 { active_id = tid(i) }
+    }
+    let retained = retain_turns(state, now)
+    assert retained.turns.len() == 51
+    assert retained.turns.len() == TURN_RETENTION_COUNT + 1u64
+    assert tstr(retained.turns[0], "id") == active_id
+    assert tstr(retained.turns[1], "id") == "turn_10"
+    assert tstr(retained.turns[50], "id") == "turn_59"
+    assert tlen(state, "turns") == 51
+    assert tstr(state, "turnID") == "turn_0"
+    assert tstr(state, "custom") == "keep"
+
+    // 52 turns: the newest 50 are indices 2..51, so index 0/1 are outside
+    // the count window.
+    let boundary_now: f64 = 2_000_000_000_000.0
+    let cutoff: f64 = boundary_now - TURN_RETENTION_MS
+    let old_state_text = "{\"turns\":${make_old_turns(0, 52, cutoff - 1.0)}}"
+    let old_retained = retain_turns(tv(old_state_text), boundary_now)
+    assert old_retained.turns.len() == 50
+    assert tstr(old_retained.turns[0], "id") == "turn_2"
+    assert tstr(old_retained.turns[49], "id") == "turn_51"
+
+    let exact_boundary_text = "{\"turns\":${make_old_turns(0, 52, cutoff)}}"
+    let exact_retained = retain_turns(tv(exact_boundary_text), boundary_now)
+    assert exact_retained.turns.len() == 50
+    assert tstr(exact_retained.turns[0], "id") == "turn_2"
+
+    let just_inside_text = "{\"turns\":[${make_old_turn_items(0, 1, cutoff + 1.0)},${make_old_turn_items(1, 51, cutoff - 1.0)}]}"
+    let inside_retained = retain_turns(tv(just_inside_text), boundary_now)
+    assert inside_retained.turns.len() == 51
+    assert tstr(inside_retained.turns[0], "id") == "turn_0"
+    assert tstr(inside_retained.turns[1], "id") == "turn_2"
+
+    // Referenced by turnID, referenced by a queue entry, and pending GitHub
+    // reviews are kept even outside both retention windows.
+    let ref_text = "{\"turnID\":\"turn_0\",\"queue\":[{\"id\":\"q\",\"turnID\":\"turn_1\"}],\"turns\":${make_old_turns(0, 52, cutoff - 1.0)}}"
+    let ref_retained = retain_turns(tv(ref_text), boundary_now)
+    assert ref_retained.turns.len() == 52
+    assert tstr(ref_retained.turns[0], "id") == "turn_0"
+    assert tstr(ref_retained.turns[1], "id") == "turn_1"
+
+    // 52 turns: index 0 has a pending review and is kept; index 1 is an old
+    // completed review and is pruned; indices 2..51 are the newest 50.
+    let review_text = "{\"turns\":[{\"id\":\"turn_0\",\"state\":\"running\",\"acceptedAt\":1,\"delivery\":\"queue\",\"digest\":\"d\",\"githubReview\":{\"held\":false}},{\"id\":\"turn_1\",\"state\":\"completed\",\"acceptedAt\":1,\"delivery\":\"queue\",\"digest\":\"d\",\"githubReview\":{\"held\":true}},"
+    review_text.push(make_old_turn_items(2, 50, cutoff - 1.0))
+    review_text.push("]}")
+    let review_retained = retain_turns(tv(review_text), boundary_now)
+    assert review_retained.turns.len() == 51
+    assert tstr(review_retained.turns[0], "id") == "turn_0"
+    assert tstr(review_retained.turns[1], "id") == "turn_2"
+    let queued_review_text = "{\"turns\":[{\"id\":\"turn_0\",\"state\":\"running\",\"acceptedAt\":1,\"delivery\":\"queue\",\"digest\":\"d\",\"githubReview\":{\"held\":false}},{\"id\":\"turn_1\",\"state\":\"queued\",\"acceptedAt\":1,\"delivery\":\"queue\",\"digest\":\"d\",\"githubReview\":{\"held\":false}},{\"id\":\"turn_2\",\"state\":\"completed\",\"acceptedAt\":1,\"delivery\":\"queue\",\"digest\":\"d\",\"githubReview\":{\"held\":true}},"
+    queued_review_text.push(make_old_turn_items(3, 49, cutoff - 1.0))
+    queued_review_text.push("]}")
+    let queued_review_retained = retain_turns(tv(queued_review_text), boundary_now)
+    assert queued_review_retained.turns.len() == 52
+    assert tstr(queued_review_retained.turns[0], "id") == "turn_0"
+    assert tstr(queued_review_retained.turns[1], "id") == "turn_1"
+}
+
+test "turns retention keys window limit and stability" {
+    let now: f64 = 1_000_000.0
+    let window_state = tv(r#"{"turnKeys":{"young":{"turnID":"t1","digest":"d","at":1000},"edge":{"turnID":"t2","digest":"d","at":0},"old":{"turnID":"t3","digest":"d","at":-1}}}"#)
+    let window_retained = retain_turns(window_state, TURN_KEY_WINDOW_MS)
+    assert tpresent(window_retained.turnKeys, "edge")
+    assert tpresent(window_retained.turnKeys, "young")
+    assert !tpresent(window_retained.turnKeys, "old")
+    assert tjson(window_retained.turnKeys).starts_with(r#"{"edge":{"turnID":"t2""#)
+    assert tjson(window_retained.turnKeys).ends_with(r#"{"turnID":"t1","digest":"d","at":1000}}"#)
+    let after_window = retain_turns(tv(r#"{"turnKeys":{"edge":{"turnID":"t2","digest":"d","at":0}}}"#), TURN_KEY_WINDOW_MS + 1.0)
+    assert !tpresent(after_window.turnKeys, "edge")
+
+    // 202 distinct keys with identical timestamps keep the last 200 in original
+    // order (sort is stable).
+    let keys_text: str = "{"
+    for i in 0..202u64 {
+        if i > 0 { keys_text.push(",") }
+        keys_text.push("\"k${i}\":{\"turnID\":\"turn_${i}\",\"digest\":\"d\",\"at\":1000}")
+    }
+    keys_text.push("}")
+    let limited = retain_turns(tv("{\"turnKeys\":${keys_text}}"), now)
+    let limited_json = tjson(limited.turnKeys)
+    assert !limited_json.contains("\"k0\"")
+    assert !limited_json.contains("\"k1\"")
+    assert limited_json.contains("\"k2\"")
+    assert limited_json.contains("\"k201\"")
+    assert limited_json.starts_with(r#"{"k2":{"turnID":"turn_2""#)
+    assert limited_json.ends_with(r#"{"turnID":"turn_201","digest":"d","at":1000}}"#)
+
+    let mixed = retain_turns(tv(r#"{"turnKeys":{"late":{"turnID":"t3","digest":"d","at":300},"early":{"turnID":"t1","digest":"d","at":100},"middle":{"turnID":"t2","digest":"d","at":200}}}"#), now)
+    assert tjson(mixed.turnKeys) == r#"{"early":{"turnID":"t1","digest":"d","at":100},"middle":{"turnID":"t2","digest":"d","at":200},"late":{"turnID":"t3","digest":"d","at":300}}"#
+
+    let out: [u8; 4096] = [0; 4096]
+    let n = wasm_retain_turns(std.bytes.of_str(r#"{"state":{"turns":[{"id":"t1","state":"completed","acceptedAt":100,"delivery":"queue","digest":"d"}],"turnKeys":{"k":{"turnID":"t1","digest":"d","at":100}}},"now":200}"#), mut out)
+    assert n > 0
+    let decoded = tv(ttext(out, n))
+    assert tlen(decoded, "turns") == 1
+    assert tpresent(decoded, "turnKeys")
+    assert wasm_retain_turns(b"not json", mut out) == -2
+    assert wasm_retain_turns(std.bytes.of_str(r#"{"now":1}"#), mut out) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert wasm_retain_turns(std.bytes.of_str(r#"{"state":{},"now":1}"#), mut tiny) == -1
+}
+
+test "turns admission create replay conflict and expired" {
+    let now: f64 = 1000.0
+    let state = tv(r#"{"phase":"idle","keep":"yes"}"#)
+    let turn = new_turn(tv(r#"{"id":"u1","now":1000,"delivery":"queue","digest":"d1","state":"queued"}"#))
+    let created = admit_turn(state, turn, Option.Some("k1"), true, now)
+    assert tstr(created.result, "kind") == "created"
+    assert tstr(tget(created.result, "turn"), "id") == "turn_u1"
+    let next = tnext(created.next)
+    assert tstr(next, "turnID") == "turn_u1"
+    assert tstr(next, "keep") == "yes"
+    assert tstr(next, "phase") == "idle"
+    assert tlen(next, "turns") == 1
+    assert tstr(tget(tget(next, "turnKeys"), "k1"), "turnID") == "turn_u1"
+    assert tstr(tget(tget(next, "turnKeys"), "k1"), "digest") == "d1"
+    assert tnum(tget(tget(next, "turnKeys"), "k1"), "at") == 1000.0
+
+    // Same key and same digest replays the retained turn without a write.
+    let second = new_turn(tv(r#"{"id":"u2","now":1001,"delivery":"queue","digest":"d1","state":"queued"}"#))
+    let replayed = admit_turn(next, second, Option.Some("k1"), false, 1001.0)
+    assert tstr(replayed.result, "kind") == "replayed"
+    assert tstr(tget(replayed.result, "turn"), "id") == "turn_u1"
+    assert replayed.next.is_none()
+
+    // Same key with different content is a conflict, never a second turn.
+    let conflicting = new_turn(tv(r#"{"id":"u3","now":1001,"delivery":"queue","digest":"different","state":"queued"}"#))
+    let conflict = admit_turn(next, conflicting, Option.Some("k1"), false, 1001.0)
+    assert tstr(conflict.result, "kind") == "conflict"
+    assert tstr(conflict.result, "turnID") == "turn_u1"
+    assert conflict.next.is_none()
+
+    // A retained key whose turn was pruned is expired.
+    let expired_state = tv(r#"{"turns":[],"turnKeys":{"k1":{"turnID":"turn_u1","digest":"d1","at":1000}}}"#)
+    let expired = admit_turn(expired_state, turn, Option.Some("k1"), false, now)
+    assert tstr(expired.result, "kind") == "expired"
+    assert expired.next.is_none()
+
+    // Empty key is falsy: it neither replays nor records a key.
+    let empty_key = admit_turn(state, turn, Option.Some(""), false, now)
+    assert tstr(empty_key.result, "kind") == "created"
+    let empty_next = tnext(empty_key.next)
+    assert tstr(empty_next, "turnKeys") == ""
+    assert tpresent(empty_next, "turnKeys")
+    assert tjson(tget(empty_next, "turnKeys")) == "{}"
+    assert !tpresent(empty_next, "turnID")
+
+    // No key does not overwrite an existing turnID when inactive.
+    let inactive = admit_turn(tv(r#"{"turnID":"turn_existing"}"#), turn, Option.None, false, now)
+    assert tstr(tnext(inactive.next), "turnID") == "turn_existing"
+
+    // Admission sweeps expired keys and old turns during the same write.
+    let sweeping = tv(r#"{"turns":[{"id":"turn_old","state":"completed","acceptedAt":1,"delivery":"queue","digest":"d"},{"id":"turn_new","state":"completed","acceptedAt":299999999,"delivery":"queue","digest":"d"}],"turnKeys":{"old":{"turnID":"turn_old","digest":"d","at":1},"fresh":{"turnID":"turn_new","digest":"d","at":299999999}}}"#)
+    let swept = admit_turn(sweeping, turn, Option.Some("k2"), false, 300_000_000.0)
+    let swept_next = tnext(swept.next)
+    assert !tpresent(tget(swept_next, "turnKeys"), "old")
+    assert tpresent(tget(swept_next, "turnKeys"), "fresh")
+    assert tpresent(tget(swept_next, "turnKeys"), "k2")
+    assert tlen(swept_next, "turns") == 3
+    assert tstr(titem(swept_next, "turns", 1), "id") == "turn_new"
+    assert tstr(titem(swept_next, "turns", 2), "id") == "turn_u1"
+
+    let out: [u8; 8192] = [0; 8192]
+    let admit_input = "{\"state\":{\"phase\":\"idle\"},\"turn\":${tjson(turn)},\"key\":\"k1\",\"active\":true,\"now\":1000}"
+    let n = wasm_admit_turn(std.bytes.of_str(admit_input), mut out)
+    let decoded = tv(ttext(out, n))
+    assert tstr(tget(decoded, "result"), "kind") == "created"
+    assert tpresent(decoded, "next")
+    let replay_input = "{\"state\":${tjson(next)},\"turn\":${tjson(second)},\"key\":\"k1\",\"active\":false,\"now\":1001}"
+    let n2 = wasm_admit_turn(std.bytes.of_str(replay_input), mut out)
+    let replay_decoded = tv(ttext(out, n2))
+    assert tstr(tget(replay_decoded, "result"), "kind") == "replayed"
+    assert !tpresent(replay_decoded, "next")
+    assert wasm_admit_turn(b"not json", mut out) == -2
+    assert wasm_admit_turn(std.bytes.of_str(r#"{"state":{}}"#), mut out) == -2
+    let tiny_admit: [u8; 4] = [0; 4]
+    assert wasm_admit_turn(std.bytes.of_str(admit_input), mut tiny_admit) == -1
+}
+
+test "turns public projection defaults and status" {
+    let turn = new_turn(tv(r#"{"id":"u1","now":1000,"delivery":"queue","digest":"secret-digest","state":"queued","queueID":"q1"}"#))
+    let projected = public_turn(turn, tv("{}"))
+    assert tjson(projected) == r#"{"id":"turn_u1","state":"queued","acceptedAt":"1970-01-01T00:00:01.000Z","configuration":{"settingsVersion":null,"fingerprint":null},"accounting":{"state":"unknown"},"cancellation":{"requested":false,"observedStop":false,"settled":false},"recovery":{"available":false,"fromTurnID":null,"restored":false}}"#
+    let encoded = tjson(projected)
+    assert !encoded.contains("digest")
+    assert !encoded.contains("queueID")
+    assert !encoded.contains("checkpointKey")
+    assert !encoded.contains("reservationID")
+    let same_with_now = public_turn(turn, tv(r#"{"now":999999}"#))
+    assert tjson(same_with_now) == encoded
+
+    let terminal = tv(r#"{"id":"turn_t","state":"completed","acceptedAt":1000,"delivery":"queue","digest":"d","finishedAt":1500}"#)
+    let terminal_projected = public_turn(terminal, tv(r#"{"completion":{"at":9000,"outcome":"failed"}}"#))
+    assert tstr(terminal_projected, "state") == "completed"
+    assert tstr(terminal_projected, "finishedAt") == "1970-01-01T00:00:01.500Z"
+    assert tstr(terminal_projected, "acceptedAt") == "1970-01-01T00:00:01.000Z"
+
+    let in_progress = tv(r#"{"id":"turn_p","state":"running","acceptedAt":1000,"startedAt":1100,"delivery":"queue","digest":"d"}"#)
+    let completed = public_turn(in_progress, tv(r#"{"completion":{"at":2000,"outcome":"completed"}}"#))
+    assert tstr(completed, "state") == "completed"
+    assert tstr(completed, "startedAt") == "1970-01-01T00:00:01.100Z"
+    assert tstr(completed, "finishedAt") == "1970-01-01T00:00:02.000Z"
+    assert tjson(completed).starts_with(r#"{"id":"turn_p","state":"completed","acceptedAt":"1970-01-01T00:00:01.000Z","startedAt":"1970-01-01T00:00:01.100Z","finishedAt":"#)
+    let failed = public_turn(in_progress, tv(r#"{"completion":{"at":2500,"outcome":"failed"}}"#))
+    assert tstr(failed, "state") == "failed"
+    assert tstr(failed, "finishedAt") == "1970-01-01T00:00:02.500Z"
+
+    let existing_finish = tv(r#"{"id":"turn_f","state":"running","acceptedAt":1000,"finishedAt":1200,"delivery":"queue","digest":"d"}"#)
+    let overridden = public_turn(existing_finish, tv(r#"{"completion":{"at":3000,"outcome":"completed"}}"#))
+    assert tstr(overridden, "finishedAt") == "1970-01-01T00:00:03.000Z"
+
+    let out: [u8; 4096] = [0; 4096]
+    let input = "{\"turn\":${tjson(turn)},\"options\":{}}"
+    let n = wasm_public_turn(std.bytes.of_str(input), mut out)
+    assert ttext(out, n) == encoded
+    assert wasm_public_turn(b"not json", mut out) == -2
+    assert wasm_public_turn(std.bytes.of_str(r#"{"options":{}}"#), mut out) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert wasm_public_turn(std.bytes.of_str(input), mut tiny) == -1
+}
+
+test "turns public projection completion accounting and native execution" {
+    let held_turn = tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","reservationID":"r1"}"#)
+    assert tstr(tget(public_turn(held_turn, tv(r#"{"activeReservationID":"r1"}"#)), "accounting"), "state") == "held"
+    assert tstr(tget(public_turn(held_turn, tv(r#"{"activeReservationID":"r2"}"#)), "accounting"), "state") == "unknown"
+    assert tstr(tget(public_turn(held_turn, tv("{}")), "accounting"), "state") == "unknown"
+    let terminal_held = tv(r#"{"id":"turn_1","state":"completed","acceptedAt":1000,"delivery":"queue","digest":"d","reservationID":"r1"}"#)
+    assert tstr(tget(public_turn(terminal_held, tv(r#"{"activeReservationID":"r1"}"#)), "accounting"), "state") == "held"
+    assert tstr(tget(public_turn(terminal_held, tv("{}")), "accounting"), "state") == "settled"
+    let terminal_queued = tv(r#"{"id":"turn_1","state":"queued","acceptedAt":1000,"delivery":"queue","digest":"d","reservationID":"r1"}"#)
+    assert tstr(tget(public_turn(terminal_queued, tv(r#"{"activeReservationID":"r1"}"#)), "accounting"), "state") == "held"
+    let review_held = tv(r#"{"id":"turn_1","state":"failed","acceptedAt":1000,"delivery":"queue","digest":"d","githubReview":{"held":true}}"#)
+    assert tstr(tget(public_turn(review_held, tv("{}")), "accounting"), "state") == "held"
+    let review_not_held = tv(r#"{"id":"turn_1","state":"completed","acceptedAt":1000,"delivery":"queue","digest":"d","githubReview":{"held":false}}"#)
+    assert tstr(tget(public_turn(review_not_held, tv("{}")), "accounting"), "state") == "settled"
+
+    let excluded = tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","nativeExecutionExcluded":true}"#)
+    let defaulted = public_turn(excluded, tv("{}"))
+    assert tjson(tget(tget(defaulted, "accounting"), "nativeExecution")) == r#"{"state":"not_started","starts":0,"activeMs":0,"costUSD":0}"#
+    let explicit = public_turn(excluded, tv(r#"{"nativeExecution":{"state":"pending","starts":null,"activeMs":null,"costUSD":null}}"#))
+    assert tjson(tget(tget(explicit, "accounting"), "nativeExecution")) == r#"{"state":"pending","starts":null,"activeMs":null,"costUSD":null}"#
+    let measured = public_turn(excluded, tv(r#"{"nativeExecution":{"state":"measured","starts":1,"activeMs":250,"costUSD":0.5}}"#))
+    assert tnum(tget(tget(measured, "accounting"), "nativeExecution"), "activeMs") == 250.0
+    let null_option = public_turn(excluded, tv(r#"{"nativeExecution":null}"#))
+    assert tjson(tget(tget(null_option, "accounting"), "nativeExecution")) == r#"{"state":"not_started","starts":0,"activeMs":0,"costUSD":0}"#
+    let no_exclusion = tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d"}"#)
+    assert !tpresent(tget(public_turn(no_exclusion, tv("{}")), "accounting"), "nativeExecution")
+    let falsy_native = public_turn(excluded, tv(r#"{"nativeExecution":false}"#))
+    assert !tpresent(tget(falsy_native, "accounting"), "nativeExecution")
+}
+
+test "turns public projection cancellation revision admission model inspection and recovery" {
+    let legacy_stop = tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","cancellation":{"requested":true,"observedStop":true,"settled":false}}"#)
+    let legacy = public_turn(legacy_stop, tv("{}"))
+    assert tjson(tget(legacy, "cancellation")) == r#"{"requested":true,"observedStop":false,"settled":false}"#
+    let verified_stop = tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","cancellation":{"requested":true,"observedStop":true,"settled":true,"verified":true,"requestedAt":900}}"#)
+    let verified = public_turn(verified_stop, tv("{}"))
+    assert tjson(tget(verified, "cancellation")) == r#"{"requested":true,"observedStop":true,"settled":true}"#
+    let no_stop = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d"}"#), tv("{}"))
+    assert tjson(tget(no_stop, "cancellation")) == r#"{"requested":false,"observedStop":false,"settled":false}"#
+
+    let revision_turn = tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","revision":{"sessionID":"ses_internal","bindingID":"b1","base":"base","commit":"commit","tree":"tree","remoteHead":null,"blocked":"WORKSPACE_REVISION_SESSION_CHANGED"}}"#)
+    let with_revision = public_turn(revision_turn, tv("{}"))
+    assert tjson(tget(with_revision, "revision")) == r#"{"bindingID":"b1","base":"base","commit":"commit","tree":"tree","remoteHead":null,"blocked":"WORKSPACE_REVISION_SESSION_CHANGED"}"#
+    let no_revision = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d"}"#), tv("{}"))
+    assert !tpresent(no_revision, "revision")
+
+    let startup_failure = public_turn(tv(r#"{"id":"turn_1","state":"failed","acceptedAt":1000,"delivery":"queue","digest":"d","admissionFailure":"session_start_retry_limit"}"#), tv("{}"))
+    assert tstr(startup_failure, "admissionFailure") == "session_start_retry_limit"
+    assert tstr(startup_failure, "nextAction") == "resolve_startup_then_submit_with_new_key"
+    let lost_failure = public_turn(tv(r#"{"id":"turn_1","state":"failed","acceptedAt":1000,"delivery":"queue","digest":"d","admissionFailure":"queue_entry_lost"}"#), tv("{}"))
+    assert tstr(lost_failure, "nextAction") == "resolve_startup_then_submit_with_new_key"
+    let model_failure = public_turn(tv(r#"{"id":"turn_1","state":"failed","acceptedAt":1000,"delivery":"queue","digest":"d","admissionFailure":"model_unavailable"}"#), tv("{}"))
+    assert tstr(model_failure, "nextAction") == "choose_available_model_then_submit_with_new_key"
+
+    let model_turn = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","requestedModel":"p/m","appliedModel":"p/m"}"#), tv("{}"))
+    assert tjson(tget(model_turn, "model")) == r#"{"requested":"p/m","applied":"p/m"}"#
+    let default_applied = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","requestedModel":"p/m"}"#), tv("{}"))
+    assert tjson(tget(default_applied, "model")) == r#"{"requested":"p/m","applied":null}"#
+    let empty_applied = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","requestedModel":"p/m","appliedModel":""}"#), tv("{}"))
+    assert tjson(tget(empty_applied, "model")) == r#"{"requested":"p/m","applied":""}"#
+
+    let inspected = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","repositoryInspection":{"bindingID":"b","sessionID":"s","grantedAt":1,"expiresAt":2000,"uses":[{"requestID":"1","path":"a","operation":"read","authorizedAt":1,"acknowledgedAt":2},{"requestID":"2","path":"b","operation":"read","authorizedAt":1},{"requestID":"3","path":"c","operation":"read","authorizedAt":1,"acknowledgedAt":null}]}}"#), tv("{}"))
+    assert tjson(tget(inspected, "repositoryInspection")) == r#"{"expiresAt":"1970-01-01T00:00:02.000Z","authorized":3,"acknowledged":2}"#
+
+    let recovered = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","recovery":{"available":true,"fromTurnID":"turn_0","verifiedAt":1000,"restored":false}}"#), tv("{}"))
+    assert tjson(tget(recovered, "recovery")) == r#"{"available":true,"fromTurnID":"turn_0","verifiedAt":"1970-01-01T00:00:01.000Z","restored":false}"#
+    let not_recovered = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","recovery":{"available":"true","restored":true}}"#), tv("{}"))
+    assert tjson(tget(not_recovered, "recovery")) == r#"{"available":false,"fromTurnID":null,"restored":true}"#
+    let identity = public_turn(tv(r#"{"id":"turn_1","state":"running","acceptedAt":1000,"delivery":"queue","digest":"d","sessionID":"ses_1","runtimeGeneration":"gen_1"}"#), tv("{}"))
+    assert tstr(identity, "sessionID") == "ses_1"
+    assert tstr(identity, "runtimeGeneration") == "gen_1"
+}

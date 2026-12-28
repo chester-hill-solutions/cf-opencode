@@ -1,0 +1,380 @@
+namespace aboiteau.backend
+
+pub fn conversation_runtime_upgrade_plan_core_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let conversation_id = match cru_required_raw(root, "conversationID") { .Some(v) => v, .None => { return .None } }
+    let session_id = match cru_required_raw(root, "sessionID") { .Some(v) => v, .None => { return .None } }
+    let context_digest = match cru_required_raw(root, "contextDigest") { .Some(v) => v, .None => { return .None } }
+    let source_generation = match cru_required_raw(root, "sourceGeneration") { .Some(v) => v, .None => { return .None } }
+    let target_image = match cru_required_raw(root, "targetImage") { .Some(v) => v, .None => { return .None } }
+    let local_snapshot_id = match cru_required_raw(root, "localSnapshotID") { .Some(v) => v, .None => { return .None } }
+    let out: str = "{"
+    out = cru_member(out, "conversationID", conversation_id)
+    out = cru_member(out, "sessionID", session_id)
+    out = cru_member(out, "contextDigest", context_digest)
+    out = cru_member(out, "sourceGeneration", source_generation)
+    out = cru_member(out, "targetImage", target_image)
+    out = cru_member(out, "localSnapshotID", local_snapshot_id)
+    match cru_field_cursor(root, "centralSnapshotID") {
+        .Some(found) => {
+            let raw = if (found.kind() ?? .Null) == .Null { "null" } else {
+                match cru_cursor_raw_text(found) {
+                    .Some(text) => text,
+                    .None => { return .None }
+                }
+            }
+            out = cru_member(out, "centralSnapshotID", raw)
+        },
+        .None => {}
+    }
+    out.push("}")
+    .Some(out)
+}
+
+pub fn conversation_runtime_upgrade_plan_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let plan_id = match cru_field_string(root, "planID") { .Some(v) => v, .None => { return .None } }
+    let conversation_id = match cru_field_string(root, "conversationID") { .Some(v) => v, .None => { return .None } }
+    let session_id = match cru_field_string(root, "sessionID") { .Some(v) => v, .None => { return .None } }
+    let context_digest = match cru_field_string(root, "contextDigest") { .Some(v) => v, .None => { return .None } }
+    let source_generation = match cru_field_string(root, "sourceGeneration") { .Some(v) => v, .None => { return .None } }
+    let target_image = match cru_field_string(root, "targetImage") { .Some(v) => v, .None => { return .None } }
+    let local_snapshot_id = match cru_field_string(root, "localSnapshotID") { .Some(v) => v, .None => { return .None } }
+    let now = match cru_field_number(root, "now") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !std.f64.is_finite(now) { return .None }
+    let started_at: f64 = if now > 1.0 { now } else { 1.0 }
+    let pending: str = "{"
+    pending = cru_member(pending, "planID", std.json.encode<str>(plan_id.clone()))
+    pending = cru_member(pending, "conversationID", std.json.encode<str>(conversation_id.clone()))
+    pending = cru_member(pending, "sessionID", std.json.encode<str>(session_id.clone()))
+    pending = cru_member(pending, "contextDigest", std.json.encode<str>(context_digest.clone()))
+    pending = cru_member(pending, "sourceGeneration", std.json.encode<str>(source_generation.clone()))
+    pending = cru_member(pending, "targetImage", std.json.encode<str>(target_image.clone()))
+    pending = cru_member(pending, "checkpointManifest", CRU_PREVIEW_MANIFEST)
+    pending = cru_member(pending, "startedAt", js_number_to_string(started_at))
+    pending.push("}")
+    let body: str = "{"
+    body = cru_member(body, "canApply", "true")
+    body = cru_member(body, "planID", std.json.encode<str>(plan_id))
+    body = cru_member(body, "conversationID", std.json.encode<str>(conversation_id))
+    body = cru_member(body, "sessionID", std.json.encode<str>(session_id))
+    body = cru_member(body, "sourceGeneration", std.json.encode<str>(source_generation))
+    body = cru_member(body, "targetImage", std.json.encode<str>(target_image))
+    body = cru_member(body, "contextDigest", std.json.encode<str>(context_digest))
+    body = cru_member(body, "localSnapshotID", std.json.encode<str>(local_snapshot_id))
+    match cru_field_cursor(root, "centralSnapshotID") {
+        .Some(found) => {
+            let raw = if (found.kind() ?? .Null) == .Null { "null" } else {
+                match cru_cursor_raw_text(found) {
+                    .Some(text) => text,
+                    .None => { return .None }
+                }
+            }
+            body = cru_member(body, "centralSnapshotID", raw)
+        },
+        .None => {}
+    }
+    body = cru_member(body, "checkpointParts", "[\"workspace\",\"state\"]")
+    body = cru_member(body, "note", std.json.encode<str>(CRU_PLAN_NOTE))
+    body.push("}")
+    let out: str = "{\"pending\":"
+    out.push(pending)
+    out.push(",\"body\":")
+    out.push(body)
+    out.push("}")
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime proof and gates
+
+pub fn conversation_runtime_upgrade_proof_check_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let response_ok = match cru_field_bool(root, "responseOk") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !response_ok {
+        return .Some("{\"ok\":false,\"error\":\"runtime proof unavailable\",\"generation\":null,\"recordPersistence\":false}")
+    }
+    let invalid = "{\"ok\":false,\"error\":\"runtime generation proof invalid\",\"generation\":null,\"recordPersistence\":false}"
+    let proof = match cru_field_cursor(root, "proof") {
+        .Some(v) => v,
+        .None => { return .Some(invalid) }
+    }
+    if (proof.kind() ?? .Null) != .Object {
+        return .Some(invalid)
+    }
+    let ok_flag = match cru_field_bool(proof, "ok") {
+        .Some(true) => true,
+        _ => false,
+    }
+    let policy_ok = match cru_field_string(proof, "accountingPolicy") {
+        .Some(text) => text == ACCOUNTING_CUTOVER_POLICY_ID,
+        .None => false,
+    }
+    let generation: Option<str> = match cru_field_string(proof, "opencodeGeneration") {
+        .Some(text) => if text.len() > 0 { .Some(text) } else { .None },
+        .None => .None,
+    }
+    if !ok_flag || !policy_ok {
+        return .Some(invalid)
+    }
+    let generation_text = match generation {
+        .Some(text) => text,
+        .None => { return .Some(invalid) }
+    }
+    let persistence = match cru_field_bool(proof, "eventPersistence") {
+        .Some(true) => true,
+        _ => false,
+    }
+    let out: str = "{\"ok\":true,\"error\":\"\",\"generation\":"
+    out.push(std.json.encode<str>(generation_text))
+    out.push(",\"recordPersistence\":")
+    out.push(cru_bool_text(persistence))
+    out.push("}")
+    .Some(out)
+}
+
+pub fn conversation_runtime_upgrade_runtime_availability_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let port_present = match cru_field_bool(root, "portPresent") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let generation_truthy = cru_field_truthy(root, "generation")
+    if port_present && generation_truthy {
+        .Some("{\"ok\":true,\"error\":\"\"}")
+    } else {
+        .Some("{\"ok\":false,\"error\":\"runtime generation unavailable\"}")
+    }
+}
+
+pub fn conversation_runtime_upgrade_quiescence_proof_gate_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let session_id = match cru_field_string(root, "sessionID") { .Some(v) => v, .None => { return .None } }
+    let source_generation = match cru_field_string(root, "sourceGeneration") { .Some(v) => v, .None => { return .None } }
+    let failed = "{\"ok\":false,\"error\":\"runtime changed during quiescence proof\"}"
+    let proof_session = match cru_field_string(root, "proofSessionID") { .Some(v) => v, .None => { return .Some(failed) } }
+    let proof_generation = match cru_field_string(root, "proofRuntimeGeneration") { .Some(v) => v, .None => { return .Some(failed) } }
+    if proof_session != session_id || proof_generation != source_generation {
+        .Some(failed)
+    } else {
+        .Some("{\"ok\":true,\"error\":\"\"}")
+    }
+}
+
+pub fn conversation_runtime_upgrade_after_checkpoint_gate_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let context_digest = match cru_field_string(root, "contextDigest") { .Some(v) => v, .None => { return .None } }
+    let source_generation = match cru_field_string(root, "sourceGeneration") { .Some(v) => v, .None => { return .None } }
+    let proof_context = cru_field_string(root, "proofContextDigest")
+    let proof_generation = cru_field_string(root, "proofRuntimeGeneration")
+    let matches = match proof_context {
+        .Some(text) => if text == context_digest {
+            match proof_generation {
+                .Some(gen) => gen == source_generation,
+                .None => false,
+            }
+        } else { false },
+        .None => false,
+    }
+    cru_gate_response(!matches, "session_changed")
+}
+
+// ---------------------------------------------------------------------------
+// Preview/apply response plans
+
+pub fn conversation_runtime_upgrade_preview_draft_response_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let ok = match cru_field_bool(root, "ok") { .Some(v) => v, .None => { return .None } }
+    if ok {
+        let body = match cru_field_cursor(root, "body") {
+            .Some(found) => if (found.kind() ?? .Null) == .Null { "null" } else { cru_cursor_raw_text(found) ?? "null" },
+            .None => "null",
+        }
+        let out: str = "{\"status\":200,\"body\":"
+        out.push(body)
+        out.push("}")
+        return .Some(out)
+    }
+    let status_num = match cru_field_number(root, "status") { .Some(v) => v, .None => { return .None } }
+    if !std.f64.is_finite(status_num) { return .None }
+    let error = match cru_field_string(root, "error") { .Some(v) => v, .None => { return .None } }
+    let blockers_cursor = match cru_field_cursor(root, "blockers") { .Some(v) => v, .None => { return .None } }
+    let blockers = match cru_string_array_json(blockers_cursor) { .Some(v) => v, .None => { return .None } }
+    let out: str = "{\"status\":"
+    out.push(js_number_to_string(status_num))
+    out.push(",\"body\":{\"canApply\":false,\"blockers\":")
+    out.push(blockers)
+    out.push(",\"error\":")
+    out.push(std.json.encode<str>(error))
+    out.push("}}")
+    .Some(out)
+}
+
+pub fn conversation_runtime_upgrade_preview_error_response_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    .Some("{\"status\":503,\"body\":{\"error\":\"runtime upgrade preview could not be verified\",\"retryable\":true}}")
+}
+
+pub fn conversation_runtime_upgrade_error_response_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let code = match cru_field_string(root, "code") { .Some(v) => v, .None => { return .None } }
+    let status = match cru_error_status(code) { .Some(v) => v, .None => { return .None } }
+    let body = match cru_error_body(code) { .Some(v) => v, .None => { return .None } }
+    .Some("{\"status\":${status},\"body\":${body}}")
+}
+
+pub fn conversation_runtime_upgrade_apply_plan_decision_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let ok = match cru_field_bool(root, "ok") { .Some(v) => v, .None => { return .None } }
+    let expected = match cru_field_string(root, "expectedPlanID") { .Some(v) => v, .None => { return .None } }
+    if !ok {
+        let status_num = match cru_field_number(root, "status") { .Some(v) => v, .None => { return .None } }
+        if !std.f64.is_finite(status_num) { return .None }
+        let error = match cru_field_string(root, "error") { .Some(v) => v, .None => { return .None } }
+        let blockers_cursor = match cru_field_cursor(root, "blockers") { .Some(v) => v, .None => { return .None } }
+        let blockers = match cru_string_array_json(blockers_cursor) { .Some(v) => v, .None => { return .None } }
+        let out: str = "{\"action\":\"respond\",\"status\":"
+        out.push(js_number_to_string(status_num))
+        out.push(",\"body\":{\"error\":")
+        out.push(std.json.encode<str>(error))
+        out.push(",\"blockers\":")
+        out.push(blockers)
+        out.push("}}")
+        return .Some(out)
+    }
+    let plan_id = cru_field_string(root, "planID")
+    let matches = match plan_id {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+    if matches {
+        .Some("{\"action\":\"continue\"}")
+    } else {
+        cru_respond_error("plan_changed")
+    }
+}
+
+pub fn conversation_runtime_upgrade_apply_replay_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let expected = match cru_field_string(root, "expectedPlanID") { .Some(v) => v, .None => { return .None } }
+    let conversation_id = match cru_field_string(root, "conversationID") { .Some(v) => v, .None => { return .None } }
+    let completed = match cru_field_cursor(root, "completed") {
+        .Some(v) => v,
+        .None => { return .Some("{\"action\":\"continue\"}") }
+    }
+    if (completed.kind() ?? .Null) != .Object { return .Some("{\"action\":\"continue\"}") }
+    let plan_matches = match cru_field_string(completed, "planID") {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+    let conversation_matches = match cru_field_string(completed, "conversationID") {
+        .Some(text) => text == conversation_id,
+        .None => false,
+    }
+    if !plan_matches || !conversation_matches {
+        return .Some("{\"action\":\"continue\"}")
+    }
+    let raw = cru_cursor_raw_text(completed) ?? "null"
+    let out: str = "{\"action\":\"replay\",\"status\":200,\"body\":{\"ok\":true,\"completed\":true,\"replayed\":true,\"receipt\":"
+    out.push(raw)
+    out.push("}}")
+    .Some(out)
+}
+
+pub fn conversation_runtime_upgrade_apply_pending_decision_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let pending = match cru_field_cursor(root, "pending") {
+        .Some(v) => if (v.kind() ?? .Null) == .Object { v } else { return .None },
+        .None => { return .None }
+    }
+    let expected = match cru_field_string(root, "expectedPlanID") { .Some(v) => v, .None => { return .None } }
+    let matches = match cru_field_string(pending, "planID") {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+    if matches {
+        .Some("{\"action\":\"continue\"}")
+    } else {
+        cru_respond_error("another_pending")
+    }
+}
+
+pub fn conversation_runtime_upgrade_apply_container_gate_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let container_present = match cru_field_bool(root, "containerPresent") { .Some(v) => v, .None => { return .None } }
+    let target_image = match cru_field_string(root, "targetImage") { .Some(v) => v, .None => { return .None } }
+    if !container_present {
+        return cru_respond_error("container_unavailable")
+    }
+    let matches = match cru_field_string(root, "eventedImage") {
+        .Some(text) => text == target_image,
+        .None => false,
+    }
+    if matches {
+        .Some("{\"action\":\"continue\"}")
+    } else {
+        cru_respond_error("target_changed")
+    }
+}
+
+pub fn conversation_runtime_upgrade_apply_receipt_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let expected = match cru_field_string(root, "expectedPlanID") { .Some(v) => v, .None => { return .None } }
+    let receipt = match cru_field_cursor(root, "receipt") {
+        .Some(v) => v,
+        .None => { return cru_respond_error("restored_incomplete") }
+    }
+    if !cursor_truthy(receipt) {
+        return cru_respond_error("restored_incomplete")
+    }
+    let matches = if (receipt.kind() ?? .Null) == .Object {
+        match cru_field_string(receipt, "planID") {
+            .Some(text) => text == expected,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    if !matches {
+        return cru_respond_error("restored_incomplete")
+    }
+    let raw = cru_cursor_raw_text(receipt) ?? "null"
+    let out: str = "{\"action\":\"complete\",\"status\":200,\"body\":{\"ok\":true,\"completed\":true,\"receipt\":"
+    out.push(raw)
+    out.push("}}")
+    .Some(out)
+}
+
+pub fn conversation_runtime_upgrade_apply_error_response_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let error = match cru_field_string(root, "error") { .Some(v) => v, .None => { return .None } }
+    let out: str = "{\"status\":503,\"body\":{\"error\":"
+    out.push(std.json.encode<str>(error))
+    out.push(",\"pending\":true,\"retryable\":true}}")
+    .Some(out)
+}
+
+pub fn conversation_runtime_upgrade_quiescence_failure_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    .Some("{\"ok\":false,\"status\":503,\"error\":\"runtime upgrade quiescence could not be verified\",\"blockers\":[\"runtime_or_session_unavailable\"]}")
+}
+
+pub fn conversation_runtime_upgrade_checkpoint_gate_text(root: std.json.Cursor) -> Option<str> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    let has_workspace = match cru_field_bool(root, "hasWorkspace") { .Some(v) => v, .None => { return .None } }
+    let has_state = match cru_field_bool(root, "hasState") { .Some(v) => v, .None => { return .None } }
+    if has_workspace && has_state {
+        .Some("{\"ok\":true,\"error\":\"\"}")
+    } else {
+        .Some("{\"ok\":false,\"error\":\"pending runtime upgrade checkpoint parts are unavailable\"}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI exports

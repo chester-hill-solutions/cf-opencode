@@ -1,0 +1,384 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_offline_setup_report_store.blood.
+
+priv fn worspt_collector() -> str { "33333333-3333-4333-8333-333333333333" }
+priv fn worspt_request_id() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn worspt_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn worspt_commit() -> str { "a".repeat(40) }
+priv fn worspt_tree() -> str { "b".repeat(40) }
+priv fn worspt_source_sha() -> str { "c".repeat(64) }
+priv fn worspt_manifest_sha() -> str { "d".repeat(64) }
+priv fn worspt_lockfile_sha() -> str { "e".repeat(64) }
+priv fn worspt_log_sha() -> str { "a".repeat(64) }
+priv fn worspt_image() -> str { "sha256:${"2".repeat(64)}" }
+priv fn worspt_platform() -> str { "linux/amd64" }
+
+priv fn worspt_request(request_id: str, timeout: str) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(request_id))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(worspt_binding_id()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(worspt_commit()))
+    text.push(",\"argv\":[\"aboiteau-setup-fixture-v1\"],\"imageID\":")
+    text.push(std.json.encode<str>(worspt_image()))
+    text.push(",\"timeoutMs\":")
+    text.push(timeout)
+    text.push("}")
+    text
+}
+
+priv fn worspt_binding(base: str, binding_id: str) -> str {
+    let text: str = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":"
+    text.push(std.json.encode<str>(binding_id))
+    text.push(",\"status\":\"bound\",\"baseCommit\":")
+    text.push(std.json.encode<str>(base))
+    text.push("}")
+    text
+}
+
+priv fn worspt_log() -> str {
+    "{\"sha256\":\"${worspt_log_sha()}\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":false}"
+}
+
+priv fn worspt_receipt(request_id: str, timeout: str) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"provenance\":\"local_operator\",\"request\":"
+    text.push(worspt_request(request_id, timeout))
+    text.push(",\"binding\":")
+    text.push(worspt_binding(worspt_commit(), worspt_binding_id()))
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(worspt_tree()))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(worspt_source_sha()))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(worspt_platform()))
+    text.push(",\"startedAt\":5000,\"finishedAt\":5010,\"outcome\":\"passed\",\"exitCode\":0,\"cleanupConfirmed\":true,\"freshness\":{\"before\":\"matched\",\"after\":\"matched\"},\"worktreeChanges\":\"unverified\",\"baselineChecks\":\"not_run\",\"testOrConfigChanges\":\"not_evaluated\",\"logs\":{\"stdout\":")
+    text.push(worspt_log())
+    text.push(",\"stderr\":")
+    text.push(worspt_log())
+    text.push("}}")
+    text
+}
+
+priv fn worspt_setup() -> str {
+    let text: str = "{\"profile\":\"bun-offline-fixture-v1\",\"tool\":{\"name\":\"bun\",\"version\":\"1.4.5\"},\"manifest\":{\"path\":\"package.json\",\"sha256\":"
+    text.push(std.json.encode<str>(worspt_manifest_sha()))
+    text.push("},\"lockfile\":{\"path\":\"bun.lock\",\"sha256\":")
+    text.push(std.json.encode<str>(worspt_lockfile_sha()))
+    text.push("},\"artifactSHA256\":\"34764cce2dd5f7359bf43b23d9538b38091a23430a5daecd149ff4bf8ac8476a\",\"policy\":{\"network\":\"disabled\",\"lifecycleHooks\":\"disabled\",\"filesystem\":\"disposable\"}}")
+    text
+}
+
+priv fn worspt_report(request_id: str, timeout: str) -> str {
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(worspt_collector()))
+    text.push(",\"receipt\":")
+    text.push(worspt_receipt(request_id, timeout))
+    text.push(",\"setup\":")
+    text.push(worspt_setup())
+    text.push("}")
+    text
+}
+
+priv fn worspt_intent(status: str, binding: str, source: str) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(worspt_request_id()))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(worspt_binding_id()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(worspt_commit()))
+    text.push(",\"argv\":[\"aboiteau-setup-fixture-v1\"],\"imageID\":")
+    text.push(std.json.encode<str>(worspt_image()))
+    text.push(",\"timeoutMs\":1000,\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":")
+    text.push(binding)
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"checksNotRun\":true,\"createdAt\":1000,\"source\":")
+    text.push(source)
+    text.push(",\"worktreeChanges\":\"unverified\"}")
+    text
+}
+
+priv fn worspt_source() -> str {
+    "{\"treeOID\":\"${worspt_tree()}\",\"sourceSHA256\":\"${worspt_source_sha()}\"}"
+}
+
+priv fn worspt_binding_value() -> str {
+    worspt_binding(worspt_commit(), worspt_binding_id())
+}
+
+priv fn worspt_default_intent() -> str {
+    worspt_intent("exported", worspt_binding_value(), worspt_source())
+}
+
+priv fn worspt_ack(sha: str, reported_at: str) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(worspt_request_id()))
+    text.push(",\"reportSHA256\":")
+    text.push(std.json.encode<str>(sha))
+    text.push(",\"reportedAt\":")
+    text.push(reported_at)
+    text.push("}")
+    text
+}
+
+priv fn worspt_record() -> str {
+    let text: str = "{\"schemaVersion\":1,\"report\":"
+    text.push(worspt_report(worspt_request_id(), "1000"))
+    text.push(",\"ack\":")
+    text.push(worspt_ack(worspt_source_sha(), "160"))
+    text.push("}")
+    text
+}
+
+priv fn worspt_gate_input(current: str, expected: str, repository: str, report: str) -> str {
+    "{\"report\":${report},\"expected\":${expected},\"current\":${current},\"workspaceRepository\":${repository}}"
+}
+
+priv fn worspt_valid_gate() -> str {
+    worspt_gate_input(worspt_default_intent(), worspt_default_intent(), worspt_binding_value(),
+        worspt_report(worspt_request_id(), "1000"))
+}
+
+priv fn worspt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { workspace_offline_setup_report_store_constants_abi(data, mut out) }
+    else if kind == "retainGate" { workspace_offline_setup_report_store_retain_gate_abi(data, mut out) }
+    else if kind == "configGate" { workspace_offline_setup_report_store_config_gate_abi(data, mut out) }
+    else if kind == "retainPlan" { workspace_offline_setup_report_store_retain_plan_abi(data, mut out) }
+    else if kind == "replay" { workspace_offline_setup_report_store_replay_abi(data, mut out) }
+    else if kind == "retainCapacity" { workspace_offline_setup_report_store_retain_capacity_abi(data, mut out) }
+    else if kind == "listGate" { workspace_offline_setup_report_store_list_gate_abi(data, mut out) }
+    else if kind == "listRow" { workspace_offline_setup_report_store_list_row_abi(data, mut out) }
+    else if kind == "savePlan" { workspace_offline_setup_report_store_save_plan_abi(data, mut out) }
+    else if kind == "clearPlan" { workspace_offline_setup_report_store_clear_plan_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "offline setup report store constants and malformed inputs" {
+    let constants = worspt_out("constants", "")
+    assert constants.contains("\"prefix\":\"workspaceOfflineSetupReport:\"")
+    assert constants.contains("\"limit\":10.0")
+    assert constants.contains("\"scanLimit\":11.0")
+    assert constants.contains("\"staleStatus\":409.0,\"staleCode\":\"WORKSPACE_OFFLINE_SETUP_STALE\"")
+    assert constants.contains("\"rotatedStatus\":409.0,\"rotatedCode\":\"OFFLINE_SETUP_REPORT_CONFIG_ROTATED\"")
+    assert constants.contains("\"conflictStatus\":409.0,\"conflictCode\":\"WORKSPACE_OFFLINE_SETUP_CONFLICT\"")
+    assert constants.contains("\"limitStatus\":429.0,\"limitCode\":\"WORKSPACE_OFFLINE_SETUP_LIMIT\"")
+    assert constants.contains("\"unavailableStatus\":503.0,\"unavailableCode\":\"WORKSPACE_OFFLINE_SETUP_STATE_UNAVAILABLE\"")
+
+    assert worspt_out("retainGate", "{") == "REFUSED:-2"
+    assert worspt_out("retainGate", "[]") == "REFUSED:-2"
+    assert worspt_out("configGate", "{") == "REFUSED:-2"
+    assert worspt_out("configGate", "[]") == "REFUSED:-2"
+    assert worspt_out("retainPlan", "{") == "REFUSED:-2"
+    assert worspt_out("retainPlan", "[]") == "REFUSED:-2"
+    assert worspt_out("replay", "{") == "REFUSED:-2"
+    assert worspt_out("replay", "[]") == "REFUSED:-2"
+    assert worspt_out("retainCapacity", "{") == "REFUSED:-2"
+    assert worspt_out("retainCapacity", "[]") == "REFUSED:-2"
+    assert worspt_out("listGate", "{") == "REFUSED:-2"
+    assert worspt_out("listGate", "[]") == "REFUSED:-2"
+    assert worspt_out("listRow", "{") == "REFUSED:-2"
+    assert worspt_out("listRow", "[]") == "REFUSED:-2"
+    assert worspt_out("savePlan", "{") == "REFUSED:-2"
+    assert worspt_out("savePlan", "[]") == "REFUSED:-2"
+    assert worspt_out("clearPlan", "{") == "REFUSED:-2"
+    assert worspt_out("clearPlan", "[]") == "REFUSED:-2"
+
+    let small: [u8; 2] = [0; 2]
+    assert workspace_offline_setup_report_store_constants_abi(std.bytes.of_str(""), mut small) == -1
+}
+
+priv fn worspt_reordered_intent() -> str {
+    let text: str = "{\"worktreeChanges\":\"unverified\",\"source\":"
+    text.push(worspt_source())
+    text.push(",\"createdAt\":1000,\"checksNotRun\":true,\"status\":\"exported\",\"binding\":")
+    text.push(worspt_binding_value())
+    text.push(",\"mode\":\"committed_only\",\"schemaVersion\":1,\"timeoutMs\":1000,\"imageID\":")
+    text.push(std.json.encode<str>(worspt_image()))
+    text.push(",\"argv\":[\"aboiteau-setup-fixture-v1\"],\"commitOID\":")
+    text.push(std.json.encode<str>(worspt_commit()))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(worspt_binding_id()))
+    text.push(",\"requestID\":")
+    text.push(std.json.encode<str>(worspt_request_id()))
+    text.push("}")
+    text
+}
+
+priv fn worspt_reordered_repo() -> str {
+    let text: str = "{\"baseCommit\":"
+    text.push(std.json.encode<str>(worspt_commit()))
+    text.push(",\"status\":\"bound\",\"bindingID\":")
+    text.push(std.json.encode<str>(worspt_binding_id()))
+    text.push(",\"schemaVersion\":1,\"workingBranch\":\"aboiteau/check\",\"baseBranch\":\"main\",\"repository\":\"https://github.com/example/fixture\"}")
+    text
+}
+
+priv fn worspt_plan_input(request_id: str, reported_at: str, sha: str) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(request_id))
+    text.push(",\"reportedAt\":")
+    text.push(reported_at)
+    text.push(",\"reportSHA256\":")
+    text.push(std.json.encode<str>(sha))
+    text.push("}")
+    text
+}
+
+priv fn worspt_count_input(count: str) -> str {
+    "{\"rowCount\":${count}}"
+}
+
+priv fn worspt_list_row_input(key: str, ack: str) -> str {
+    let text: str = "{\"key\":"
+    text.push(std.json.encode<str>(key))
+    text.push(",\"ack\":")
+    text.push(ack)
+    text.push("}")
+    text
+}
+
+priv fn worspt_save_input(ack: str) -> str {
+    "{\"ack\":${ack}}"
+}
+
+priv fn worspt_replay_input(ack: str, sha: str) -> str {
+    let text: str = "{\"ack\":"
+    text.push(ack)
+    text.push(",\"reportSHA256\":")
+    text.push(std.json.encode<str>(sha))
+    text.push("}")
+    text
+}
+
+test "offline setup report store retain gate checks status, exact JSON, binding and request" {
+    assert worspt_out("retainGate", worspt_valid_gate()) ==
+        r#"{"ok":true,"status":0.0,"code":"","kind":"ok","requestID":"22222222-2222-4222-8222-222222222222"}"#
+
+    // Missing, falsy, null or non-exported current intents are stale.
+    let stale = r#"{"ok":false,"status":409.0,"code":"WORKSPACE_OFFLINE_SETUP_STALE","kind":"stale","requestID":""}"#
+    let expected = worspt_default_intent()
+    let repository = worspt_binding_value()
+    let report = worspt_report(worspt_request_id(), "1000")
+    assert worspt_out("retainGate", worspt_gate_input("null", expected, repository, report)) == stale
+    assert worspt_out("retainGate", worspt_gate_input("false", expected, repository, report)) == stale
+    assert worspt_out("retainGate", worspt_gate_input("0", expected, repository, report)) == stale
+    assert worspt_out("retainGate", worspt_gate_input("\"\"", expected, repository, report)) == stale
+    assert worspt_out("retainGate", worspt_gate_input("{}", expected, repository, report)) == stale
+    let requested = worspt_intent("requested", worspt_binding_value(), "null")
+    assert worspt_out("retainGate", worspt_gate_input(requested, requested, repository, report)) == stale
+
+    // JSON.stringify equality is exact across values, extra fields and key order.
+    let extra = expected.replace("\"worktreeChanges\":\"unverified\"", "\"worktreeChanges\":\"unverified\",\"extra\":1")
+    assert worspt_out("retainGate", worspt_gate_input(extra, expected, repository, report)) == stale
+    assert worspt_out("retainGate", worspt_gate_input(expected, worspt_reordered_intent(), repository, report)) == stale
+
+    // Binding comparison is exact JSON too (values, extra fields and key order).
+    let other_repo = worspt_binding("9".repeat(40), worspt_binding_id())
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, other_repo, report)) == stale
+    let extra_repo = worspt_binding_value().replace("}", ",\"extra\":1}")
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, extra_repo, report)) == stale
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, worspt_reordered_repo(), report)) == stale
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, "null", report)) == stale
+    // Missing repository field stringifies as undefined and is stale against a binding object.
+    let missing_field: str = "{\"report\":"
+    missing_field.push(report)
+    missing_field.push(",\"expected\":")
+    missing_field.push(expected)
+    missing_field.push(",\"current\":")
+    missing_field.push(expected)
+    missing_field.push("}")
+    assert worspt_out("retainGate", missing_field) == stale
+
+    // Request equality uses sameWorkspaceCheckRequest after all earlier gates pass.
+    let report_other_request = worspt_report("55555555-5555-4555-8555-555555555555", "1000")
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, repository, report_other_request)) == stale
+    let report_other_timeout = worspt_report(worspt_request_id(), "1001")
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, repository, report_other_timeout)) == stale
+
+    // Malformed request fields are invalid (mapped to WorkspaceCheckValidationError),
+    // and only reached after the JSON equality and binding checks pass.
+    let bad_intent: str = "{\"requestID\":\"bad\",\"status\":\"exported\",\"binding\":"
+    bad_intent.push(repository)
+    bad_intent.push("}")
+    assert worspt_out("retainGate", worspt_gate_input(bad_intent, bad_intent, repository, report)) ==
+        r#"{"ok":false,"status":0.0,"code":"","kind":"invalid","requestID":""}"#
+    let bad_report = "{\"receipt\":{\"request\":{\"requestID\":\"bad\"}}}"
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, repository, bad_report)) ==
+        r#"{"ok":false,"status":0.0,"code":"","kind":"invalid","requestID":""}"#
+    let missing_report_receipt = "{}"
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, repository, missing_report_receipt)) ==
+        r#"{"ok":false,"status":0.0,"code":"","kind":"invalid","requestID":""}"#
+    // Earlier stale conditions keep precedence over malformed report/request.
+    assert worspt_out("retainGate", worspt_gate_input("null", expected, repository, bad_report)) == stale
+    assert worspt_out("retainGate", worspt_gate_input(expected, expected, "null", bad_report)) == stale
+}
+
+test "offline setup report store config, plan, replay and capacity decisions" {
+    assert worspt_out("configGate", r#"{"configCurrent":true}"#) == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert worspt_out("configGate", r#"{"configCurrent":false}"#) ==
+        r#"{"ok":false,"status":409.0,"code":"OFFLINE_SETUP_REPORT_CONFIG_ROTATED"}"#
+    assert worspt_out("configGate", "{}") == r#"{"ok":false,"status":409.0,"code":"OFFLINE_SETUP_REPORT_CONFIG_ROTATED"}"#
+
+    let plan = worspt_out("retainPlan", worspt_plan_input(worspt_request_id(), "160", worspt_source_sha()))
+    assert plan ==
+        r#"{"action":"lookup","status":0.0,"code":"","key":"workspaceOfflineSetupReport:22222222-2222-4222-8222-222222222222","ack":{"requestID":"22222222-2222-4222-8222-222222222222","reportSHA256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","reportedAt":160}}"#
+    assert worspt_out("retainPlan", worspt_plan_input(worspt_request_id(), "-5.5", "abc")).contains("\"reportedAt\":-5.5")
+
+    let ack = worspt_ack(worspt_source_sha(), "160")
+    assert worspt_out("replay", worspt_replay_input(ack, worspt_source_sha())) == r#"{"action":"return","status":0.0,"code":""}"#
+    assert worspt_out("replay", worspt_replay_input(ack, "f".repeat(64))) ==
+        r#"{"action":"conflict","status":409.0,"code":"WORKSPACE_OFFLINE_SETUP_CONFLICT"}"#
+    assert worspt_out("replay", r#"{"ack":{"schemaVersion":2},"reportSHA256":"x"}"#) ==
+        r#"{"action":"invalid","status":0.0,"code":"Invalid offline setup report."}"#
+
+    // Retain capacity refuses at >= limit (10); list capacity refuses above limit (>10).
+    for count in [0u64, 1, 9] {
+        assert worspt_out("retainCapacity", worspt_count_input(std.text.show(count))) ==
+            r#"{"ok":true,"status":0.0,"code":""}"#
+    }
+    for count in [10u64, 11, 100] {
+        assert worspt_out("retainCapacity", worspt_count_input(std.text.show(count))) ==
+            r#"{"ok":false,"status":429.0,"code":"WORKSPACE_OFFLINE_SETUP_LIMIT"}"#
+    }
+    for count in [0u64, 1, 10] {
+        assert worspt_out("listGate", worspt_count_input(std.text.show(count))) ==
+            r#"{"ok":true,"status":0.0,"code":""}"#
+    }
+    for count in [11u64, 12, 100] {
+        assert worspt_out("listGate", worspt_count_input(std.text.show(count))) ==
+            r#"{"ok":false,"status":503.0,"code":"WORKSPACE_OFFLINE_SETUP_STATE_UNAVAILABLE"}"#
+    }
+}
+
+test "offline setup report store list-row, save and clear plans preserve key and field order" {
+    let ack = worspt_ack(worspt_source_sha(), "160")
+    let good_key: str = "workspaceOfflineSetupReport:"
+    good_key.push(worspt_request_id())
+    assert worspt_out("listRow", worspt_list_row_input(good_key, ack)) ==
+        r#"{"ok":true,"status":0.0,"code":""}"#
+    let unavailable = r#"{"ok":false,"status":503.0,"code":"WORKSPACE_OFFLINE_SETUP_STATE_UNAVAILABLE"}"#
+    for key in ["", "workspaceOfflineSetupReport:", "workspaceOfflineSetupReport:other",
+        "workspaceOfflineSetupReport:22222222-2222-4222-8222-222222222222:extra", "workspaceProjectSetupReport:22222222-2222-4222-8222-222222222222"] {
+        assert worspt_out("listRow", worspt_list_row_input(key, ack)) == unavailable
+    }
+    assert worspt_out("listRow", worspt_list_row_input(good_key, r#"{"schemaVersion":2}"#)) == unavailable
+
+    let save = worspt_out("savePlan", worspt_save_input(ack))
+    let expected_save: str = "{\"action\":\"put\",\"status\":0.0,\"code\":\"\",\"key\":"
+    expected_save.push(std.json.encode<str>(good_key))
+    expected_save.push("}")
+    assert save == expected_save
+    assert worspt_out("savePlan", worspt_save_input(r#"{"schemaVersion":2}"#)) ==
+        r#"{"action":"invalid","status":0.0,"code":"Invalid offline setup report.","key":""}"#
+
+    assert worspt_out("clearPlan", r#"{"keys":["workspaceOfflineSetupReport:b","workspaceOfflineSetupReport:a"]}"#) ==
+        r#"{"action":"delete","keys":["workspaceOfflineSetupReport:b","workspaceOfflineSetupReport:a"]}"#
+    assert worspt_out("clearPlan", r#"{"keys":[]}"#) == r#"{"action":"delete","keys":[]}"#
+    assert worspt_out("clearPlan", "{}") == r#"{"action":"delete","keys":[]}"#
+}

@@ -1,3 +1,5 @@
+/** Legacy alarm migration record. The guard runs in blood/backend/job_state.blood. */
+import { workBackend as backend } from "../blood/api-work"
 import { isWorkspaceLifecycleMetadata } from "../workspace-profile"
 
 export interface LegacyAlarmMigration {
@@ -10,10 +12,7 @@ export interface LegacyAlarmMigration {
 export const LEGACY_ALARM_MIGRATION_KEY = "lifecycleLegacyAlarmMigration"
 
 export function isFreshLegacyAlarmMigration(value: unknown): value is LegacyAlarmMigration {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
-  const record = value as Record<string, unknown>
-  return Object.keys(record).length === 4 && record.version === 1 && record.dueAt === null &&
-    record.scheduled === false && record.consumed === true
+  return backend.isFreshLegacyAlarmMigration(value)
 }
 
 /** Agents 0.37.1 persists its root schema version even before any user work.

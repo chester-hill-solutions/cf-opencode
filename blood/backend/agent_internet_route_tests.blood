@@ -1,0 +1,33 @@
+namespace aboiteau.backend
+
+priv fn air_test(input: str) -> str {
+    let out: [u8; 512] = [0; 512]
+    let n = agent_internet_route_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "agent internet gates before lookup, binding and read" {
+    assert air_test("{}") == "refused"
+    assert air_test(r#"{"step":"gate","agent":false}"#).contains("403")
+    assert air_test(r#"{"step":"operator","method":"PATCH"}"#).contains("405")
+    assert air_test(r#"{"step":"operator","method":"GET"}"#).contains("lookup")
+    assert air_test(r#"{"step":"access","member":false}"#).contains("404")
+    assert air_test(r#"{"step":"access","member":true,"bound":false}"#).contains("503")
+    assert air_test(r#"{"step":"dispatch","method":"PUT"}"#) == r#"{"action":"read","maxBytes":16384,"timeoutMs":5000}"#
+    assert air_test(r#"{"step":"forward","truthy":false}"#).contains("Expected a bounded JSON object.")
+    let tiny: [u8; 1] = [0; 1]
+    assert agent_internet_route_abi(std.bytes.of_str(r#"{"step":"forward","truthy":true}"#), mut tiny) == -1
+}
+
+test "agent internet validates safe versions before policy, increments only on change" {
+    let request = r#"{"step":"validate","keys":2,"expected":9007199254740991,"version":9007199254740991}"#
+    assert air_test(request).contains("compare")
+    assert air_test(request.replace("validate", "compare")).contains("parse")
+    assert air_test(request.replace("0991", "0992")).contains("400")
+    assert air_test(request.replace("keys\":2", "keys\":3")).contains("400")
+    assert air_test(r#"{"step":"validate","keys":2,"expected":1.1,"version":2}"#).contains("400")
+    assert air_test(r#"{"step":"compare","keys":2,"expected":-9007199254740991,"version":2}"#).contains("409")
+    assert air_test(r#"{"step":"finish","same":true,"version":0}"#) == r#"{"action":"view"}"#
+    assert air_test(r#"{"step":"increment","version":9007199254740991}"#) == r#"{"action":"save","version":9007199254740992}"#
+}

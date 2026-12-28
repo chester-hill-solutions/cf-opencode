@@ -150,18 +150,30 @@ const builds = await Promise.all(
   entries.map((entrypoint) =>
     Bun.build({
       entrypoints: [entrypoint],
-      outdir: resolve(output, "assets"),
+      metafile: true,
       target: "browser",
       format: "esm",
       splitting: false,
       minify: true,
+      publicPath: "/assets/",
       define: { "process.env.NODE_ENV": JSON.stringify("production") },
     })
   )
 )
-for (const build of builds) {
+const entriesToWrite = builds.map(build => {
   if (!build.success) throw new AggregateError(build.logs, "UI JavaScript build failed")
-}
+  if (!build.metafile) throw new Error("Missing UI dependency graph")
+  const backend = Object.keys(build.metafile.inputs).find(path => /(?:^|\/)blood\/|\.wasm$/i.test(path))
+  if (backend) throw new Error("Server-only UI dependency: " + backend)
+  const [entry] = build.outputs
+  if (build.outputs.length !== 1 || entry?.kind !== "entry-point") {
+    throw new Error("Unexpected UI assets: " + build.outputs.map(asset => asset.path).join(", "))
+  }
+  return entry
+})
+
+// Keep all outputs in memory until every page passes the dependency check.
+await Promise.all(entriesToWrite.map(entry => Bun.write(resolve(output, "assets", entry.path), entry)))
 
 const css = Bun.spawnSync(
   [
@@ -196,6 +208,10 @@ for (const file of await readdir(resolve(root, "packages/ui/assets"))) {
   await copyFile(resolve(root, "packages/ui/assets", file), resolve(output, "brand", file))
 }
 await Bun.write(resolve(output, "brand/logo.svg"), logoSvgMarkup())
+const audit = Bun.spawnSync([process.execPath, resolve(root, "scripts/check-client-bundle.mjs")], {
+  cwd: root, stdout: "inherit", stderr: "inherit",
+})
+if (audit.exitCode !== 0) throw new Error("UI asset audit failed")
 console.log(
   "Built Aboiteau marketing, workspace, settings, onboarding, auth, design system and brand assets in public/."
 )

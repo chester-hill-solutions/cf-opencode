@@ -1,0 +1,550 @@
+namespace aboiteau.backend
+
+// Pure policy and transaction plans from src/conversation/github-review-journal.ts.
+//
+// Journal/event/receipt/pending projections, rule ownership and scope equality,
+// queue selection and limits, skip/receipt dedupe and truncation, save revision
+// gates, update/finish/retire merge and effect ordering, head/resolution/wake
+// gates and exact ownership error live here. Stage.js storage/DO transactions,
+// UUIDs, turnDigest (WebCrypto SHA-256), clocks (Date.now), the store seam,
+// scheduling and orchestration stay in TypeScript.
+//
+// Reuses abi.blood JSON/UTF helpers, slack_forms.blood JS number formatting,
+// github_review_trigger.blood match_review and turns.blood via the TS newTurn
+// wrapper. Explicit undefined values cross as
+// {"__aboiteauUndefined__":true} so TypeScript restores own undefined keys.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or wrong wrapper
+// shape returns -2, output buffer too small returns -1):
+//   github_review_journal_constants {} -> {journalKey,queueLimit,receiptLimit,occurrencePrefix}
+//   github_review_journal_default {} -> {rule:null,pending:[],recent:[]}
+//   github_review_journal_same_scope {left?,right?} -> bool
+//   github_review_journal_rule_owns_delivery {rule,delivery,scope} -> bool
+//   github_review_journal_next_wake_needed journal -> bool
+//   github_review_journal_has_unresolved journal -> bool
+//   github_review_journal_head journal -> PendingReview | undefined marker
+//   github_review_journal_seed_receipt {rule,delivery,runID,at} -> ReviewReceipt
+//   github_review_journal_save_plan {journal,expectedRevision,next}
+//     -> {save:false} | {save:true,journal}
+//   github_review_journal_enqueue_decision {journal,delivery,occurrence}
+//     -> {action:"ack"|"busy"|"enqueue"} | {action:"skip",reason}
+//   github_review_journal_record_skip_plan {journal,receipt,reason}
+//     -> {changed:false} | {changed:true,journal}
+//   github_review_journal_queue_plan {journal,delivery,digest,turn,at}
+//     -> {journal,beginTurn,runID,occurrenceKey,signal}
+//   github_review_journal_update_plan {journal,runID,patch,receipt}
+//     -> {action:"error",error} | {action:"ok",journal,next,transition?}
+//   github_review_journal_finish_plan {journal,runID,status,reason?,report?}
+//     -> {changed:false} | {changed:true,journal,transition,append?}
+//   github_review_journal_retire_plan journal
+//     -> {action:"return",result} | {action:"retire",journal,transitions}
+
+pub const JR_JOURNAL_KEY: str = "githubReviewJournal"
+pub const JR_QUEUE_LIMIT: u64 = 25
+pub const JR_RECEIPT_LIMIT: u64 = 80
+pub const JR_OCCURRENCE_PREFIX: str = "githubReviewOccurrence:"
+pub const JR_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+pub const JR_RUN_PREFIX: str = "review_"
+pub const JR_OWNERSHIP_ERROR: str = "GitHub review ownership changed"
+pub const JR_SKIP_PAUSED: str = "paused"
+pub const JR_RETIRED_REASON: str = "workspace_retired"
+pub const JR_DEFAULT_JOURNAL: str = "{\"rule\":null,\"pending\":[],\"recent\":[]}"
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+
+priv fn jr_json_str(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn jr_num_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn jr_empty_object() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .Object { keys, values }
+}
+
+priv fn jr_undefined_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push(JR_UNDEFINED_KEY.clone())
+    values.push(.Bool { value: true })
+    .Object { keys, values }
+}
+
+priv fn jr_is_undefined_marker(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 { return false }
+            if keys[0] != JR_UNDEFINED_KEY { return false }
+            match values[0] {
+                .Bool { value: b } => b,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn jr_truthy(value: std.json.Value) -> bool {
+    if jr_is_undefined_marker(value) { return false }
+    json_truthy(value)
+}
+
+priv fn jr_opt_truthy(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(v) => jr_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn jr_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn jr_opt_field(value: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match value {
+        .Some(v) => jr_field(v, key),
+        .None => .None,
+    }
+}
+
+priv fn jr_opt_value(value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(v) => v.clone(),
+        .None => jr_undefined_value(),
+    }
+}
+
+priv fn jr_string_from_opt(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(.Str { value: text }) => text.clone(),
+        .Some(.Null) => "null",
+        .Some(.Bool { value: b }) => if b { "true" } else { "false" },
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) { js_number_to_string(parsed) } else { "NaN" },
+            .None => "NaN",
+        },
+        .Some(.List { .. }) => "",
+        .Some(.Object { .. }) => "[object Object]",
+        .None => "undefined",
+    }
+}
+
+priv fn jr_value_equals_str(value: std.json.Value, text: str) -> bool {
+    match value {
+        .Str { value: found } => found == text,
+        _ => false,
+    }
+}
+
+priv fn jr_opt_equals_str(value: Option<std.json.Value>, text: str) -> bool {
+    match value {
+        .Some(v) => jr_value_equals_str(v, text),
+        .None => false,
+    }
+}
+
+/// JS strict equality for the primitive values the journal compares.
+priv fn jr_same(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    let l: Option<std.json.Value> = match left {
+        .Some(v) => if jr_is_undefined_marker(v) { .None } else { .Some(v.clone()) },
+        .None => .None,
+    }
+    let r: Option<std.json.Value> = match right {
+        .Some(v) => if jr_is_undefined_marker(v) { .None } else { .Some(v.clone()) },
+        .None => .None,
+    }
+    match l {
+        .None => match r {
+            .None => true,
+            _ => false,
+        },
+        .Some(lv) => match r {
+            .None => false,
+            .Some(rv) => match lv {
+                .Null => match rv {
+                    .Null => true,
+                    _ => false,
+                },
+                .Bool { value: a } => match rv {
+                    .Bool { value: b } => a == b,
+                    _ => false,
+                },
+                .Number { value: a } => match rv {
+                    .Number { value: b } => match number_as_f64(a) {
+                        .Some(x) => match number_as_f64(b) {
+                            .Some(y) => x == y,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                .Str { value: a } => match rv {
+                    .Str { value: b } => a == b,
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+    }
+}
+
+/// JS assignment to an own string key: existing keys keep their position.
+priv fn jr_set_field(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+/// JS object spread into an ordered key/value list. Undefined markers spread as nothing.
+priv fn jr_spread_into(source: std.json.Value, mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    if jr_is_undefined_marker(source) { return }
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                jr_set_field(mut keys, mut values, source_keys[i].clone(), source_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+}
+
+/// JS assignment on a record preserving existing key order.
+priv fn jr_object_set(base: std.json.Value, key: str, field: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    jr_spread_into(base, mut keys, mut values)
+    jr_set_field(mut keys, mut values, key, field)
+    .Object { keys, values }
+}
+
+priv fn jr_list_field(document: std.json.Value, key: str) -> buf<std.json.Value> {
+    match jr_field(document, key) {
+        .Some(.List { items }) => items,
+        _ => std.buf.new<std.json.Value>(),
+    }
+}
+
+priv fn jr_encode_value(document: std.json.Value) -> str {
+    match document {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) { js_number_to_string(n) } else { "null" },
+            .None => "null",
+        },
+        .Str { value } => jr_json_str(value),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(jr_encode_value(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if i > 0 { out.push(",") }
+                out.push(jr_json_str(keys[i].clone()))
+                out.push(":")
+                out.push(jr_encode_value(values[i].clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+priv fn jr_prepend_recent(recent: buf<std.json.Value>, receipt: std.json.Value) -> buf<std.json.Value> {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.push(receipt.clone())
+    let take = std.num.min<u64>(recent.len(), JR_RECEIPT_LIMIT - 1)
+    for i in 0..take {
+        out.push(recent[i].clone())
+    }
+    out
+}
+
+priv fn jr_held_value(held: bool) -> std.json.Value {
+    jr_object_set(jr_empty_object(), "held", .Bool { value: held })
+}
+
+priv fn jr_action_value(action: str) -> std.json.Value {
+    jr_object_set(jr_empty_object(), "action", .Str { value: action.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Constants and defaults
+
+pub fn github_review_journal_constants_value() -> str {
+    let out: str = "{\"journalKey\":${jr_json_str(JR_JOURNAL_KEY.clone())}"
+    out.push(",\"queueLimit\":${js_number_to_string(JR_QUEUE_LIMIT.to_f64())}")
+    out.push(",\"receiptLimit\":${js_number_to_string(JR_RECEIPT_LIMIT.to_f64())}")
+    out.push(",\"occurrencePrefix\":${jr_json_str(JR_OCCURRENCE_PREFIX.clone())}}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Scope and rule ownership
+
+priv fn jr_same_scope(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    if !jr_opt_truthy(left) || !jr_opt_truthy(right) { return false }
+    let l = jr_opt_value(left)
+    let r = jr_opt_value(right)
+    jr_same(jr_field(l, "profileID"), jr_field(r, "profileID")) &&
+        jr_same(jr_field(l, "bindingID"), jr_field(r, "bindingID")) &&
+        jr_same(jr_field(l, "repository"), jr_field(r, "repository"))
+}
+
+pub fn github_review_journal_same_scope_value(document: std.json.Value) -> bool {
+    jr_same_scope(jr_field(document, "left"), jr_field(document, "right"))
+}
+
+pub fn github_review_journal_rule_owns_delivery_value(document: std.json.Value) -> bool {
+    let rule_opt = jr_field(document, "rule")
+    if !jr_opt_truthy(rule_opt) { return false }
+    let rule = jr_opt_value(rule_opt)
+    let delivery = jr_opt_value(jr_field(document, "delivery"))
+    let event = jr_opt_value(jr_field(delivery, "event"))
+    let same_scope = jr_same_scope(jr_field(document, "scope"), jr_field(rule, "scope"))
+    if !same_scope { return false }
+    jr_same(jr_field(rule, "ruleID"), jr_field(delivery, "ruleID")) &&
+        jr_same(jr_field(rule, "repositoryID"), jr_field(event, "repositoryID")) &&
+        jr_same(jr_field(rule, "repository"), jr_field(event, "repository"))
+}
+
+// ---------------------------------------------------------------------------
+// Journal read projections
+
+pub fn github_review_journal_next_wake_needed_value(journal: std.json.Value) -> bool {
+    if jr_opt_truthy(jr_field(journal, "unconfirmed")) { return false }
+    let pending = jr_list_field(journal, "pending")
+    pending.len() > 0
+}
+
+pub fn github_review_journal_has_unresolved_value(journal: std.json.Value) -> bool {
+    if jr_opt_truthy(jr_field(journal, "unconfirmed")) { return true }
+    let pending = jr_list_field(journal, "pending")
+    for i in 0..pending.len() {
+        if !jr_opt_equals_str(jr_field(pending[i].clone(), "phase"), "queued") { return true }
+    }
+    false
+}
+
+pub fn github_review_journal_head_value(journal: std.json.Value) -> std.json.Value {
+    if jr_opt_truthy(jr_field(journal, "unconfirmed")) { return jr_undefined_value() }
+    let pending = jr_list_field(journal, "pending")
+    if pending.len() > 0 { return pending[0].clone() }
+    jr_undefined_value()
+}
+
+// ---------------------------------------------------------------------------
+// Receipt seeding
+
+priv fn jr_seed_receipt_core(
+    rule: std.json.Value,
+    delivery: std.json.Value,
+    run_id: std.json.Value,
+    at: std.json.Value,
+) -> std.json.Value {
+    let event = jr_opt_value(jr_field(delivery, "event"))
+    let receipt = jr_empty_object()
+    let receipt = jr_object_set(receipt, "runID", run_id)
+    let receipt = jr_object_set(receipt, "ruleID", jr_opt_value(jr_field(rule, "ruleID")))
+    let receipt = jr_object_set(receipt, "ruleRevision", jr_opt_value(jr_field(rule, "revision")))
+    let receipt = jr_object_set(receipt, "deliveryID", jr_opt_value(jr_field(delivery, "deliveryID")))
+    let receipt = jr_object_set(receipt, "repository", jr_opt_value(jr_field(event, "repository")))
+    let receipt = jr_object_set(receipt, "headSHA", jr_opt_value(jr_field(event, "headSHA")))
+    let receipt = jr_object_set(receipt, "pullNumber", jr_opt_value(jr_field(event, "pullNumber")))
+    let receipt = jr_object_set(receipt, "at", at)
+    jr_object_set(receipt, "status", .Str { value: "queued" })
+}
+
+pub fn github_review_journal_seed_receipt_value(document: std.json.Value) -> std.json.Value {
+    jr_seed_receipt_core(
+        jr_opt_value(jr_field(document, "rule")),
+        jr_opt_value(jr_field(document, "delivery")),
+        jr_opt_value(jr_field(document, "runID")),
+        jr_opt_value(jr_field(document, "at")),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Save plan
+
+priv fn jr_current_revision(journal: std.json.Value) -> std.json.Value {
+    match jr_field(journal, "rule") {
+        .Some(rule) => if rule.is_object() {
+            match jr_field(rule, "revision") {
+                .Some(.Null) => .Null,
+                .Some(v) => if jr_is_undefined_marker(v) { .Null } else { v },
+                .None => .Null,
+            }
+        } else { .Null },
+        .None => .Null,
+    }
+}
+
+pub fn github_review_journal_save_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let journal = match jr_field(document, "journal") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    let expected = jr_field(document, "expectedRevision")
+    let next = jr_opt_value(jr_field(document, "next"))
+    if !jr_same(.Some(jr_current_revision(journal)), expected) {
+        return .Some(jr_object_set(jr_empty_object(), "save", .Bool { value: false }))
+    }
+    let updated = jr_object_set(journal, "rule", next)
+    let out = jr_object_set(jr_empty_object(), "save", .Bool { value: true })
+    .Some(jr_object_set(out, "journal", updated))
+}
+
+// ---------------------------------------------------------------------------
+// Review matching extraction (reuses github_review_trigger.blood)
+
+priv fn jr_str_or_empty(value: std.json.Value, key: str) -> str {
+    match jr_field(value, key) {
+        .Some(.Str { value: text }) => text,
+        _ => "",
+    }
+}
+
+priv fn jr_num_or_zero(value: std.json.Value, key: str) -> f64 {
+    match jr_field(value, key) {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed,
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn jr_bool_or_false(value: std.json.Value, key: str) -> bool {
+    match jr_field(value, key) {
+        .Some(.Bool { value: b }) => b,
+        _ => false,
+    }
+}
+
+priv fn jr_labels(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match jr_field(value, key) {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Str { value: name } => out.push(name),
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn jr_rule_core(value: std.json.Value) -> GitHubReviewRule {
+    let reviewer = jr_opt_value(jr_field(value, "reviewer"))
+    GitHubReviewRule {
+        repository: jr_str_or_empty(value, "repository"),
+        repositoryID: jr_num_or_zero(value, "repositoryID"),
+        reviewer: GitHubReviewer {
+            kind: jr_str_or_empty(reviewer, "kind"),
+            id: jr_num_or_zero(reviewer, "id"),
+        },
+        baseBranch: jr_str_or_empty(value, "baseBranch"),
+        labels: jr_labels(value, "labels"),
+    }
+}
+
+priv fn jr_event_core(value: std.json.Value) -> GitHubReviewEvent {
+    let reviewer = jr_opt_value(jr_field(value, "reviewer"))
+    GitHubReviewEvent {
+        repository: jr_str_or_empty(value, "repository"),
+        repositoryID: jr_num_or_zero(value, "repositoryID"),
+        pullNumber: jr_num_or_zero(value, "pullNumber"),
+        baseBranch: jr_str_or_empty(value, "baseBranch"),
+        baseRepositoryID: jr_num_or_zero(value, "baseRepositoryID"),
+        headSHA: jr_str_or_empty(value, "headSHA"),
+        draft: jr_bool_or_false(value, "draft"),
+        labels: jr_labels(value, "labels"),
+        state: jr_str_or_empty(value, "state"),
+        reviewer: GitHubReviewer {
+            kind: jr_str_or_empty(reviewer, "kind"),
+            id: jr_num_or_zero(reviewer, "id"),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enqueue / skip decisions and plans
+
+pub fn github_review_journal_enqueue_decision_value(document: std.json.Value) -> Option<std.json.Value> {
+    let journal = match jr_field(document, "journal") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    if jr_opt_truthy(jr_field(document, "occurrence")) {
+        return .Some(jr_action_value("ack"))
+    }
+    let rule = jr_opt_value(jr_field(journal, "rule"))
+    if !jr_truthy(rule) { return .Some(jr_action_value("ack")) }
+    let delivery = jr_opt_value(jr_field(document, "delivery"))
+    let event = jr_opt_value(jr_field(delivery, "event"))
+    let enabled = jr_opt_truthy(jr_field(rule, "enabled"))
+    let matched = match_review(jr_rule_core(rule), jr_event_core(event))
+    if !enabled || !matched.matched {
+        let reason: str = if !enabled { JR_SKIP_PAUSED.clone() } else { matched.reason.clone() }
+        let out = jr_action_value("skip")
+        return .Some(jr_object_set(out, "reason", .Str { value: reason }))
+    }
+    let pending = jr_list_field(journal, "pending")
+    if pending.len() >= JR_QUEUE_LIMIT {
+        return .Some(jr_action_value("busy"))
+    }
+    .Some(jr_action_value("enqueue"))
+}
+
+pub fn github_review_journal_record_skip_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let journal = match jr_field(document, "journal") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    let receipt = jr_opt_value(jr_field(document, "receipt"))
+    let reason = jr_opt_value(jr_field(document, "reason"))
+    let receipt_rule = jr_field(receipt, "ruleID")
+    let receipt_delivery = jr_field(receipt, "deliveryID")
+    let recent = jr_list_field(journal, "recent")
+    for i in 0..recent.len() {
+        let run = recent[i].clone()
+        if jr_same(jr_field(run, "ruleID"), receipt_rule) &&
+            jr_same(jr_field(run, "deliveryID"), receipt_delivery) {
+            return .Some(jr_object_set(jr_empty_object(), "changed", .Bool { value: false }))
+        }
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    jr_spread_into(receipt, mut keys, mut values)
+    jr_set_field(mut keys, mut values, "status", .Str { value: "skipped" })
+    jr_set_field(mut keys, mut values, "reason", reason)
+    let skipped = std.json.Value.Object { keys, values }
+    let new_recent = jr_prepend_recent(recent, skipped)
+    let updated = jr_object_set(journal, "recent", .List { items: new_recent })
+    let out = jr_object_set(jr_empty_object(), "changed", .Bool { value: true })
+    .Some(jr_object_set(out, "journal", updated))
+}

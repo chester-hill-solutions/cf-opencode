@@ -1,0 +1,472 @@
+namespace aboiteau.backend
+
+// Pure publication-route decisions from src/conversation/workspace-publish.ts.
+//
+// Retained-metadata validation, publication request/route plans, binding and
+// remote-head fences, publish/resume/reconcile/stage plans, receipt assembly,
+// evidence selection/composition/update plans and exact refusal response bodies
+// live here. Storage/DO reads and writes, Request/Response and GitHub I/O,
+// runtime control calls, clocks, error classes and orchestration stay in TS.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or wrong top-level shape
+// returns -2, a too-small output buffer returns -1).
+
+pub const WP_PUBLICATION_KEY: str = "workspacePublication"
+pub const WP_JOURNAL_KEY: str = "workspacePublicationJournal"
+pub const WP_EVIDENCE_KEY: str = "workspaceReviewEvidence"
+pub const WP_HISTORY_LIMIT: u64 = 8
+pub const WP_NO_STORE: str = "no-store"
+
+pub const WP_INVALID_CODE: str = "INVALID_PUBLICATION"
+pub const WP_NOT_BOUND_CODE: str = "WORKSPACE_NOT_BOUND"
+pub const WP_REVIEW_REQUIRED_CODE: str = "WORKSPACE_PUBLICATION_REVIEW_REQUIRED"
+pub const WP_NOTHING_CODE: str = "WORKSPACE_NOTHING_TO_PUBLISH"
+pub const WP_CONFLICT_CODE: str = "WORKSPACE_PUBLICATION_CONFLICT"
+pub const WP_PENDING_CODE: str = "WORKSPACE_PUBLICATION_PENDING"
+pub const WP_STALE_CODE: str = "WORKSPACE_PUBLICATION_STALE"
+pub const WP_BINDING_CHANGED_CODE: str = "WORKSPACE_REVIEW_BINDING_CHANGED"
+pub const WP_RESTORE_UNAVAILABLE_CODE: str = "WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE"
+pub const WP_GITHUB_UNAVAILABLE_CODE: str = "GITHUB_UNAVAILABLE"
+pub const WP_BUSY_CODE: str = "WORKSPACE_BUSY"
+pub const WP_CREDENTIAL_CODE: str = "GITHUB_CREDENTIAL_UNAVAILABLE"
+
+pub const WP_INVALID_ERROR: str = "Publication metadata is invalid."
+pub const WP_NOT_BOUND_ERROR: str = "Publish a reviewed revision from a materialized repository binding."
+pub const WP_REVIEW_REQUIRED_ERROR: str = "New publication requires the reviewed binding, base, commit, tree and expected remote head."
+pub const WP_NOTHING_ERROR: str = "The reviewed commit equals the repository base."
+pub const WP_CONFLICT_ERROR: str = "This request ID belongs to another publication."
+pub const WP_PENDING_ERROR: str = "Publication is pending. Retry this request to verify the working branch and pull request."
+pub const WP_RESTORE_PENDING_ERROR: str = "The workspace could not be restored for publication. Retry this request after recovery."
+pub const WP_STALE_ERROR: str = "The bound checkout or remote head no longer matches the reviewed revision. Refresh Review before publishing."
+pub const WP_STALE_POSSIBLE: str = "The remote branch changed while publication was unresolved. Inspect GitHub for partial effects before starting a new publication."
+pub const WP_STALE_BRANCH: str = "The reviewed remote head was verified but the branch has since changed. Inspect GitHub before starting a new publication."
+pub const WP_STALE_PR: str = "The pull request was verified, then the branch changed. Inspect the pull request on GitHub before publishing again."
+pub const WP_UNSUPPORTED_ERROR: str = "The runtime image does not support reviewed publication. Upgrade the runtime, then retry this request."
+pub const WP_REMOTE_UNAVAILABLE_ERROR: str = "The remote working branch could not be verified. Retry the same request."
+pub const WP_BINDING_CHANGED_ERROR: str = "The repository binding changed. Refresh Review before publishing."
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct WpMethodIn {
+    method: str
+}
+
+@derive(std.Json)
+pub struct WpReplyOut {
+    status: f64
+    cacheControl: str
+    body: str
+}
+
+@derive(std.Json)
+pub struct WpRequestPlanOut {
+    action: str
+    status: f64
+    message: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WpErrorPlanIn {
+    kind: str
+    requestID: Option<str> = .None
+    effect: Option<str> = .None
+    blocked: Option<str> = .None
+    restoreUnavailable: bool = false
+}
+
+@derive(std.Json)
+pub struct WpStatusReplyIn {
+    selection: std.json.Value = .Null
+    pending: std.json.Value = .Null
+    publication: std.json.Value = .Null
+    blocked: Option<str> = .None
+    evidence: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpPublicationReplyIn {
+    receipt: std.json.Value = .Null
+    evidence: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpMetadataIn {
+    key: str
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpBindingIn {
+    present: bool = false
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpBindingOut {
+    kind: str
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpPairIn {
+    left: std.json.Value = .Null
+    right: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpEntryBindingIn {
+    entry: std.json.Value = .Null
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpAccessIn {
+    idle: bool = false
+    token: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WpAccessOut {
+    blocked: Option<str> = .None
+    error: str
+    token: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WpSelectionIn {
+    binding: std.json.Value = .Null
+    head: std.json.Value = .Null
+    remoteKnown: bool = false
+    remote: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WpSelectionOut {
+    kind: str
+    selection: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct WpReviewProjectionIn {
+    saved: std.json.Value = .Null
+    legacy: std.json.Value = .Null
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpReviewProjectionOut {
+    pending: std.json.Value
+    publication: std.json.Value
+    stale: std.json.Value
+    publicationPresent: bool
+}
+
+@derive(std.Json)
+pub struct WpRecordsIn {
+    saved: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpRecordsOut {
+    records: Vec<ReviewEvidenceRecordOut>
+}
+
+@derive(std.Json)
+pub struct WpEvidenceSummaryIn {
+    receipt: std.json.Value = .Null
+    records: Vec<ReviewEvidenceRecordOut> = []
+}
+
+@derive(std.Json)
+pub struct WpEvidenceSummaryOut {
+    found: bool
+    summary: Option<ReviewEvidenceSummaryOut> = .None
+}
+
+@derive(std.Json)
+pub struct WpEvidenceSelectionIn {
+    records: Vec<ReviewEvidenceRecordOut> = []
+    receipt: std.json.Value = .Null
+    revision: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpEvidenceSelectionOut {
+    existingFound: bool
+    existing: Option<ReviewEvidenceRecordOut> = .None
+    reusable: bool
+    delivered: bool
+    deliveredSummary: Option<ReviewEvidenceSummaryOut> = .None
+}
+
+@derive(std.Json)
+pub struct WpEvidenceRecordMatchIn {
+    record: std.json.Value = .Null
+    receipt: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpEvidenceBindingIn {
+    binding: std.json.Value = .Null
+    receipt: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpEvidenceCheckIn {
+    check: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpEvidenceCheckOut {
+    ok: bool
+    check: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpComposeEvidenceIn {
+    receipt: std.json.Value = .Null
+    revision: std.json.Value = .Null
+    retainedPresent: bool = false
+    retained: Vec<std.json.Value> = []
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WpEvidenceRecordPlanOut {
+    ok: bool
+    record: Option<ReviewEvidenceRecordOut> = .None
+}
+
+@derive(std.Json)
+pub struct WpEvidenceAttemptIn {
+    record: ReviewEvidenceRecordOut
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WpEvidenceDeliveryIn {
+    record: ReviewEvidenceRecordOut
+    delivered: bool = false
+    commentID: Option<f64> = .None
+    commentURL: Option<str> = .None
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WpEvidenceSaveIn {
+    records: Vec<ReviewEvidenceRecordOut> = []
+    record: ReviewEvidenceRecordOut
+}
+
+@derive(std.Json)
+pub struct WpPublishPlanIn {
+    history: Vec<std.json.Value> = []
+    binding: std.json.Value = .Null
+    input: std.json.Value = .Null
+    legacy: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpPublishPlanOut {
+    action: str
+    requestID: str
+    prior: std.json.Value = .Null
+    publication: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpJournalRecordIn {
+    history: Vec<std.json.Value> = []
+    entry: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpHistoryOut {
+    history: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+pub struct WpStartPlanIn {
+    history: Vec<std.json.Value> = []
+    binding: std.json.Value = .Null
+    input: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpStartPlanOut {
+    action: str
+    requestID: str
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpRemotePlanIn {
+    intent: std.json.Value = .Null
+    remoteKnown: bool = false
+    remote: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WpRemotePlanOut {
+    action: str
+    requestID: str
+    effect: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WpResumePlanIn {
+    prior: std.json.Value = .Null
+    input: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpResumePlanOut {
+    action: str
+    requestID: str
+    effect: Option<str> = .None
+    binding: std.json.Value = .Null
+    revision: std.json.Value = .Null
+    receipt: std.json.Value = .Null
+    intent: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpMatchesRequestIn {
+    saved: std.json.Value = .Null
+    input: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpEntryStageIn {
+    entry: std.json.Value = .Null
+    stage: str
+    effect: Option<str> = .None
+    receipt: std.json.Value = .Null
+    hasReceipt: bool = false
+}
+
+@derive(std.Json)
+pub struct WpEntryOut {
+    entry: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpControlPushIn {
+    status: f64 = 0.0
+    ok: bool = false
+    commit: str
+    body: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpKindOut {
+    kind: str
+}
+
+@derive(std.Json)
+pub struct WpPushResultIn {
+    intent: std.json.Value = .Null
+    result: str
+}
+
+@derive(std.Json)
+pub struct WpPushResultOut {
+    action: str
+    requestID: str
+    effect: Option<str> = .None
+    restoreUnavailable: bool = false
+    recordEntry: std.json.Value = .Null
+    hasRecord: bool = false
+}
+
+@derive(std.Json)
+pub struct WpConfirmGateIn {
+    commit: str
+    remoteKnown: bool = false
+    remote: Option<str> = .None
+    effect: str
+}
+
+@derive(std.Json)
+pub struct WpConfirmGateOut {
+    action: str
+    effect: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WpPullRequestIn {
+    binding: std.json.Value = .Null
+    input: std.json.Value = .Null
+    revision: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpPullRequestOut {
+    repository: str
+    branch: str
+    baseBranch: str
+    commit: str
+    title: str
+    body: str
+}
+
+@derive(std.Json)
+pub struct WpReceiptIn {
+    binding: std.json.Value = .Null
+    input: std.json.Value = .Null
+    revision: std.json.Value = .Null
+    pullRequest: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WpReceiptOut {
+    schemaVersion: f64
+    requestID: str
+    repository: str
+    branch: str
+    baseBranch: str
+    commit: str
+    pullRequest: std.json.Value
+    publishedAt: f64
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+priv fn wp_is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn wp_is_null(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn wp_text(value: std.json.Value, key: str) -> Option<str> {
+    match json_property(value, key) {
+        .Some(v) => match v {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wp_number(value: std.json.Value, key: str) -> Option<f64> {
+    match json_property(value, key) {
+        .Some(v) => match v {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}

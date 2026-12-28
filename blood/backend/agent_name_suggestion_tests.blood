@@ -1,0 +1,50 @@
+namespace aboiteau.backend
+
+test "suggestion credentials and strict submissions" {
+    assert suggest_credential(1, 1) == 1
+    assert suggest_credential(0, 1) == 0
+    assert suggest_credential(1, 2) == 0
+    assert suggest_submission(suggest_method(std.bytes.of_str("PUT")), 1) == 2
+    assert suggest_submission(suggest_method(std.bytes.of_str("POST")), 1) == 1
+    assert suggest_submission(3, 0) == 0
+}
+
+test "suggestion quota read, approval and failure precedence" {
+    assert suggest_quota(1, 1, 1) == 1
+    assert suggest_quota(2, 0, 0) == 3
+    assert suggest_quota(3, 1, 0) == 503
+    assert suggest_quota(3, 1, 1) == 2
+    assert suggest_result(1, 0, 429, 1) == 503
+    assert suggest_result(2, 0, 409, 0) == 409
+    assert suggest_result(3, 0, 429, 1) == 429
+    assert suggest_result(2, 1, 200, 0) == 1
+    assert suggest_result(3, 1, 204, 1) == 2
+    assert suggest_result(0, 1, 204, 0) == 503
+}
+
+test "suggestion exact completion and one or two letter-led words" {
+    assert suggest_completion(1, 1, 1) == 1
+    assert suggest_completion(2, 1, 1) == 0
+    assert suggest_completion(1, 0, 1) == 0
+    assert suggest_completion(1, 1, 0) == 0
+    assert suggest_words(std.bytes.of_str("LML LM"), 0) == 1
+    assert suggest_words(std.bytes.of_str("L"), 1) == 0
+    for bad in ["", "M", "L M", "L ", "L L L", "L!", "L  L"] {
+        assert suggest_words(std.bytes.of_str(bad), 0) == 0
+    }
+}
+
+test "suggestion payload keeps Luna effort before messages and quota errors distinct" {
+    let out: [u8; 512] = [0; 512]
+    let n = suggest_payload(std.bytes.of_str("gpt-6-luna"), mut out)
+    assert n > 0
+    let luna = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    assert luna.starts_with("{\"model\":\"gpt-6-luna\",\"max_completion_tokens\":16,\"stream\":false,\"reasoning_effort\":\"none\",\"messages\":[{\"role\":\"user\",\"content\":")
+    let size = suggest_payload(std.bytes.of_str("gpt-4o-mini"), mut out)
+    assert size > 0
+    let mini = std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+    assert mini == luna.replace("gpt-6-luna", "gpt-4o-mini").replace(",\"reasoning_effort\":\"none\"", "")
+    let length = suggest_error(429, mut out)
+    assert length > 0
+    assert (std.text.from_utf8_slice(out[0..length.to_u64()]) ?? "") == "Daily suggestion limit reached."
+}

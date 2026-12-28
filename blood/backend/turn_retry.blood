@@ -1,0 +1,501 @@
+namespace aboiteau.backend
+
+// Same-turn retry decisions from src/conversation/turn-retry.ts.
+//
+// Active retry selection, resume/backoff decisions, retry eligibility gates,
+// retry scheduling plans (patch, counter, event, log and job payload),
+// delivery prompt plans and success/failure patch plans live here. Reuses
+// failure_policy.blood for retryability, reason, backoff and attempt limit.
+// Store/turn lookups, runtime prompt calls, delivery counts/events,
+// job scheduling, logging, clocks, error extraction and orchestration stay in
+// TypeScript.
+//
+// ABI exports (UTF-8/JSON in, UTF-8/JSON out; malformed JSON or invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   turn_retry_active                 {"state": ConversationState}
+//                                     -> retry record | null
+//   turn_retry_resume_plan            {"state": ConversationState, "now": number}
+//                                     -> {action, retry, baseline}
+//   turn_retry_gate                   {"state": ConversationState,
+//                                      "failure": TurnFailure}
+//                                     -> {proceed, turnID}
+//   turn_retry_schedule_plan          {"conversationID": str,
+//                                      "state": ConversationState,
+//                                      "failure": TurnFailure,
+//                                      "messages": MessageInfo[],
+//                                      "cancellationRequested": bool,
+//                                      "now": number}
+//                                     -> {action, failure, patch, nextAttemptAt,
+//                                         counter, event, log, job}
+//   turn_retry_delivery_plan          {"state": ConversationState, "retry": record}
+//                                     -> {action, sessionID, reservationID, text,
+//                                         delivery}
+//   turn_retry_delivery_success_plan  {"retry": record, "now": number}
+//                                     -> {patch}
+//   turn_retry_delivery_failure_plan  {"conversationID": str,
+//                                      "state": ConversationState,
+//                                      "retry": record, "now": number}
+//                                     -> {promptFailures, limitReached, patch,
+//                                         event, log}
+
+const TR_PROMPT_FAILURE_DELAY_MS: f64 = 300_000.0
+const TR_EXHAUSTED_SUFFIX: str = " (automatic retries exhausted)"
+const TR_RESUME_FAILED_MESSAGE: str = "The turn could not be resumed after a transient failure; its reservation is retained for an operator."
+const TR_COUNTER: str = "turn.retry"
+const TR_LOG_EVENT: str = "turn.retry"
+const TR_DELIVERY_LOG_EVENT: str = "turn.retry.delivery_failed"
+
+struct TrOverride {
+    key: str
+    value: std.json.Value
+}
+
+priv fn trr_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn trr_string(document: std.json.Value, key: str) -> Option<str> {
+    match trr_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn trr_number(document: std.json.Value, key: str) -> Option<f64> {
+    match trr_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn trr_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn trr_nullable_string(value: Option<str>) -> str {
+    match value {
+        .Some(text) => std.json.encode<str>(text),
+        .None => "null",
+    }
+}
+
+priv fn trr_number_value(n: f64) -> std.json.Value {
+    if std.f64.is_finite(n) {
+        return .Number { value: std.json.Number { text: js_number_to_string(n) } }
+    }
+    .Null
+}
+
+priv fn trr_override(key: str, value: std.json.Value) -> TrOverride {
+    TrOverride { key: key.clone(), value: value.clone() }
+}
+
+// Replicates JS object spread with later override fields: existing keys keep
+// their original order and receive the override, new keys append in order.
+priv fn trr_spread_object(original: std.json.Value, overrides: Vec<TrOverride>) -> Option<str> {
+    let (keys, values) = match original {
+        .Object { keys, values } => (keys.clone(), values.clone()),
+        _ => { return .None }
+    }
+    let builder = std.json.object()
+    let applied: Vec<str> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        for j in 0..overrides.len() {
+            if !applied.contains(overrides[j].key.clone()) && overrides[j].key == key {
+                value = overrides[j].value.clone()
+                applied.push(overrides[j].key.clone())
+            }
+        }
+        builder.push(key, value)
+    }
+    for j in 0..overrides.len() {
+        if !applied.contains(overrides[j].key.clone()) {
+            builder.push(overrides[j].key.clone(), overrides[j].value.clone())
+        }
+    }
+    .Some(std.json.encode<std.json.Value>(builder.finish()))
+}
+
+priv fn trr_active_retry(state: std.json.Value) -> Option<std.json.Value> {
+    let retry = match trr_field(state, "turnRetry") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !json_truthy(retry) { return .None }
+    let retry_turn = trr_string(retry, "turnID")
+    let state_turn = trr_string(state, "turnID")
+    let same = match retry_turn {
+        .Some(a) => match state_turn {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match state_turn {
+            .None => true,
+            .Some(_) => false,
+        },
+    }
+    if !same { return .None }
+    .Some(retry)
+}
+
+priv fn trr_has_prompted_at(retry: std.json.Value) -> bool {
+    match trr_field(retry, "promptedAt") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn trr_baseline(state: std.json.Value, active: Option<std.json.Value>) -> Option<str> {
+    match active {
+        .Some(retry) => match trr_field(retry, "afterMessageID") {
+            .Some(.Str { value }) => .Some(value),
+            _ => trr_string(state, "turnBaseline"),
+        },
+        .None => trr_string(state, "turnBaseline"),
+    }
+}
+
+pub fn turn_retry_active_value(document: std.json.Value) -> Option<str> {
+    let state = match trr_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    match trr_active_retry(state) {
+        .Some(retry) => .Some(std.json.encode<std.json.Value>(retry)),
+        .None => .Some("null"),
+    }
+}
+
+pub fn turn_retry_resume_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match trr_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let now = match trr_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let active = trr_active_retry(state)
+    let baseline = trr_baseline(state, active)
+    let retry_json = match active.clone() {
+        .Some(retry) => std.json.encode<std.json.Value>(retry),
+        .None => "null",
+    }
+    let action: str = match active {
+        .Some(retry) => {
+            if !trr_has_prompted_at(retry) {
+                let next_at = match trr_number(retry, "nextAttemptAt") {
+                    .Some(value) => value,
+                    .None => 0.0,
+                }
+                if now < next_at { "wait" } else { "deliver" }
+            } else { "resume" }
+        },
+        .None => "resume",
+    }
+    .Some("{\"action\":\"${action}\",\"retry\":${retry_json},\"baseline\":${trr_nullable_string(baseline)}}")
+}
+
+pub fn turn_retry_gate_value(document: std.json.Value) -> Option<str> {
+    let state = match trr_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let failure = match trr_field(document, "failure") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() || !failure.is_object() { return .None }
+    let message = match trr_string(failure, "message") {
+        .Some(value) => value,
+        .None => ""
+    }
+    let turn_id: Option<str> = match trr_string(state, "turnID") {
+        .Some(value) => if value.len() > 0 { .Some(value) } else { .None },
+        .None => .None,
+    }
+    let proceed = is_retryable_failure(message) && turn_id.is_some()
+    .Some("{\"proceed\":${trr_bool_text(proceed)},\"turnID\":${trr_nullable_string(turn_id)}}")
+}
+
+priv fn trr_fail_plan(failure_json: str) -> str {
+    "{\"action\":\"fail\",\"failure\":${failure_json},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+}
+
+priv fn trr_last_message_id(document: std.json.Value) -> Option<str> {
+    let messages = match trr_field(document, "messages") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    if messages.len() == 0 { return .None }
+    let last = messages[messages.len() - 1].clone()
+    if !last.is_object() { return .None }
+    trr_string(last, "id")
+}
+
+pub fn turn_retry_schedule_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match trr_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let failure = match trr_field(document, "failure") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() || !failure.is_object() { return .None }
+    let now = match trr_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let message = match trr_string(failure, "message") {
+        .Some(value) => value,
+        .None => ""
+    }
+    let turn_id: Option<str> = match trr_string(state, "turnID") {
+        .Some(value) => if value.len() > 0 { .Some(value) } else { .None },
+        .None => .None,
+    }
+    let cancellation_requested = match trr_field(document, "cancellationRequested") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    if !is_retryable_failure(message) || turn_id.is_none() || cancellation_requested {
+        return .Some(trr_fail_plan(std.json.encode<std.json.Value>(failure)))
+    }
+    let attempts: f64 = match trr_active_retry(state) {
+        .Some(retry) => match trr_number(retry, "attempts") {
+            .Some(value) => value,
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+    let reason = turn_retry_reason(message)
+    if attempts >= TURN_RETRY_LIMIT {
+        let exhausted = "${reason}${TR_EXHAUSTED_SUFFIX}"
+        let spread = match trr_spread_object(failure, [trr_override("message", .Str { value: exhausted })]) {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        return .Some(trr_fail_plan(spread))
+    }
+    let failure_id: Option<str> = match trr_field(failure, "id") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    let after: Option<str> = match failure_id {
+        .Some(value) => .Some(value),
+        .None => trr_last_message_id(document),
+    }
+    let after_text = match after {
+        .Some(value) => if value.len() > 0 { value } else { return .Some(trr_fail_plan(std.json.encode<std.json.Value>(failure))) },
+        .None => { return .Some(trr_fail_plan(std.json.encode<std.json.Value>(failure))) }
+    }
+    let turn_id_text = match turn_id {
+        .Some(value) => value,
+        .None => { return .Some(trr_fail_plan(std.json.encode<std.json.Value>(failure))) }
+    }
+    let attempts_next = attempts + 1.0
+    let next_attempt_at = now + turn_retry_delay(attempts_next)
+    let session_id = trr_string(state, "sessionID")
+    let reservation_id: Option<str> = match trr_field(state, "budgetReservation") {
+        .Some(budget) if budget.is_object() => trr_string(budget, "reservationID"),
+        _ => .None,
+    }
+    let reservation_date: Option<str> = match trr_field(state, "budgetReservation") {
+        .Some(budget) if budget.is_object() => trr_string(budget, "date"),
+        _ => .None,
+    }
+    let conversation_id = match trr_string(document, "conversationID") {
+        .Some(value) => value,
+        .None => ""
+    }
+    let patch_retry = "{\"turnID\":${std.json.encode<str>(turn_id_text)},\"attempts\":${js_number_to_string(attempts_next)},\"afterMessageID\":${std.json.encode<str>(after_text)},\"nextAttemptAt\":${js_number_to_string(next_attempt_at)},\"reason\":${std.json.encode<str>(reason)}}"
+    let event_message = "Transient failure; retrying automatically (${js_number_to_string(attempts_next)}/${js_number_to_string(TURN_RETRY_LIMIT)})."
+    let event_json = "{\"type\":\"error\",\"message\":${std.json.encode<str>(event_message)}}"
+    let log_fields = "{\"conversationID\":${std.json.encode<str>(conversation_id)},\"sessionID\":${trr_nullable_string(session_id)},\"attempt\":${js_number_to_string(attempts_next)},\"nextAttemptAt\":${js_number_to_string(next_attempt_at)}}"
+    let log_json = "{\"event\":\"${TR_LOG_EVENT}\",\"fields\":${log_fields}}"
+    let payload_json = "{\"reservationID\":${trr_nullable_string(reservation_id)},\"reservationDate\":${trr_nullable_string(reservation_date)},\"sessionID\":${trr_nullable_string(session_id)},\"reason\":\"turn-retry\"}"
+    let job_json = "{\"kind\":\"turn:observe\",\"at\":${js_number_to_string(next_attempt_at)},\"payload\":${payload_json}}"
+    .Some("{\"action\":\"schedule\",\"failure\":null,\"patch\":{\"turnRetry\":${patch_retry}},\"nextAttemptAt\":${js_number_to_string(next_attempt_at)},\"counter\":\"${TR_COUNTER}\",\"event\":${event_json},\"log\":${log_json},\"job\":${job_json}}")
+}
+
+pub fn turn_retry_delivery_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match trr_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let retry = match trr_field(document, "retry") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() || !retry.is_object() { return .None }
+    let session_id: Option<str> = match trr_string(state, "sessionID") {
+        .Some(value) => if value.len() > 0 { .Some(value) } else { .None },
+        .None => .None,
+    }
+    let session = match session_id {
+        .Some(value) => value,
+        .None => { return .Some("{\"action\":\"skip\",\"sessionID\":null,\"reservationID\":null,\"text\":null,\"delivery\":null}") }
+    }
+    let reservation_id = match trr_field(state, "budgetReservation") {
+        .Some(budget) if budget.is_object() => match trr_string(budget, "reservationID") {
+            .Some(value) => value,
+            .None => ""
+        },
+        _ => ""
+    }
+    let reason = match trr_string(retry, "reason") {
+        .Some(value) => value,
+        .None => ""
+    }
+    let text = "The previous step ended with a transient failure (${reason}). Continue the original task from where it stopped. Do not repeat completed work."
+    .Some("{\"action\":\"prompt\",\"sessionID\":${std.json.encode<str>(session)},\"reservationID\":${std.json.encode<str>(reservation_id)},\"text\":${std.json.encode<str>(text)},\"delivery\":\"queue\"}")
+}
+
+pub fn turn_retry_delivery_success_plan_value(document: std.json.Value) -> Option<str> {
+    let retry = match trr_field(document, "retry") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !retry.is_object() { return .None }
+    let now = match trr_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let spread = match trr_spread_object(retry, [trr_override("promptedAt", trr_number_value(now))]) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    .Some("{\"patch\":{\"turnRetry\":${spread}}}")
+}
+
+pub fn turn_retry_delivery_failure_plan_value(document: std.json.Value) -> Option<str> {
+    let retry = match trr_field(document, "retry") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !retry.is_object() { return .None }
+    let state = match trr_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let now = match trr_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let existing_failures = match trr_number(retry, "promptFailures") {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+    let prompt_failures = existing_failures + 1.0
+    let limit_reached = prompt_failures == TURN_RETRY_LIMIT
+    let next_attempt_at = now + TR_PROMPT_FAILURE_DELAY_MS
+    let spread = match trr_spread_object(retry, [
+        trr_override("promptFailures", trr_number_value(prompt_failures)),
+        trr_override("nextAttemptAt", trr_number_value(next_attempt_at)),
+    ]) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let conversation_id = match trr_string(document, "conversationID") {
+        .Some(value) => value,
+        .None => ""
+    }
+    let session_id = trr_string(state, "sessionID")
+    let event_json = if limit_reached {
+        "{\"type\":\"error\",\"message\":${std.json.encode<str>(TR_RESUME_FAILED_MESSAGE)}}"
+    } else { "null" }
+    let log_json = "{\"event\":\"${TR_DELIVERY_LOG_EVENT}\",\"fields\":{\"conversationID\":${std.json.encode<str>(conversation_id)},\"sessionID\":${trr_nullable_string(session_id)},\"attempts\":${js_number_to_string(prompt_failures)}}}"
+    .Some("{\"promptFailures\":${js_number_to_string(prompt_failures)},\"limitReached\":${trr_bool_text(limit_reached)},\"patch\":{\"turnRetry\":${spread}},\"event\":${event_json},\"log\":${log_json}}")
+}
+
+pub fn turn_retry_active_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_retry_active_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("turn_retry_active")
+pub fn wasm_turn_retry_active(input: [u8], mut out: [u8]) -> i32 {
+    turn_retry_active_abi(input, mut out)
+}
+
+pub fn turn_retry_resume_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_retry_resume_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("turn_retry_resume_plan")
+pub fn wasm_turn_retry_resume_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_retry_resume_plan_abi(input, mut out)
+}
+
+pub fn turn_retry_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_retry_gate_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("turn_retry_gate")
+pub fn wasm_turn_retry_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_retry_gate_abi(input, mut out)
+}
+
+pub fn turn_retry_schedule_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_retry_schedule_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("turn_retry_schedule_plan")
+pub fn wasm_turn_retry_schedule_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_retry_schedule_plan_abi(input, mut out)
+}
+
+pub fn turn_retry_delivery_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_retry_delivery_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("turn_retry_delivery_plan")
+pub fn wasm_turn_retry_delivery_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_retry_delivery_plan_abi(input, mut out)
+}
+
+pub fn turn_retry_delivery_success_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_retry_delivery_success_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("turn_retry_delivery_success_plan")
+pub fn wasm_turn_retry_delivery_success_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_retry_delivery_success_plan_abi(input, mut out)
+}
+
+pub fn turn_retry_delivery_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match turn_retry_delivery_failure_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("turn_retry_delivery_failure_plan")
+pub fn wasm_turn_retry_delivery_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_retry_delivery_failure_plan_abi(input, mut out)
+}

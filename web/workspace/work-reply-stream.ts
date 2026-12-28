@@ -1,5 +1,6 @@
-import { WORK_REPLY_CURSOR_HEADER } from "../../src/events"
-import { createSseParser, type SseMessage } from "../../src/sse"
+import { WORK_REPLY_CURSOR_HEADER } from "../shared/contracts/events"
+import type { SseMessage } from "../../src/sse"
+import { createSseParser } from "../shared/contracts/sse"
 import { apiResponse } from "../shared/api"
 import { conversationPath } from "./work-data"
 

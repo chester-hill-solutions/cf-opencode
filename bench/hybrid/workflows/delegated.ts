@@ -1,3 +1,4 @@
+import { decisionFiles } from "./blood"
 import ts from "typescript"
 import type { Entry, Read } from "./discover"
 
@@ -18,10 +19,10 @@ const groups: Group[] = [
   ["trigger", "ticket-intake-webhook", "handleTicketWebhook", "POST", "/api/webhooks/github/tickets"],
   ["account", "auth-config", "AUTH_CONFIG_PATH", "GET", "/api/auth/config"],
   ["account", "auth-routes", "AUTH_ROUTE_PREFIX", "prefix", "/api/auth/"],
-  ["account", "auth-email", "SIGN_UP_PATH", "POST", "/api/auth/sign-up/email /api/auth/sign-in/email /api/auth/request-password-reset /api/auth/reset-password /api/auth/send-verification-email"],
+  ["account", "auth-email", "emailPolicy.route(", "POST", "/api/auth/sign-up/email /api/auth/sign-in/email /api/auth/request-password-reset /api/auth/reset-password /api/auth/send-verification-email"],
   ["account", "auth-email", "handleEmailAuthRoute", "POST", "/api/auth/sign-out"],
-  ["account", "auth-email", "VERIFY_EMAIL_PATH", "GET", "/api/auth/verify-email"],
-  ["account", "auth-slack", "SLACK_ROUTE", "GET", "/api/auth/slack /api/auth/slack/start /api/auth/slack/callback"],
+  ["account", "auth-email", "emailPolicy.route(", "GET", "/api/auth/verify-email"],
+  ["account", "auth-slack", "signIn.route(", "GET", "/api/auth/slack /api/auth/slack/start /api/auth/slack/callback"],
   ["account", "request-middleware", "browserSessionContext", "GET", "/api/session"],
   ["account", "agent-access", "switchAgent", "POST", "/api/session/agent"],
   ["operate", "quota-limits-route", "limitsApiRoute", "GET", "/api/limits"],
@@ -31,7 +32,7 @@ const groups: Group[] = [
   ["admin", "tenancy-admin", "tenantsCollectionRoute", "GET POST", "/api/tenants"],
   ["admin", "tenancy-admin", "agentsRoute", "GET POST", "/api/agents"],
   ["admin", "tenancy-admin", "channels", "GET PUT DELETE", "/api/agents/:id/channels"],
-  ["admin", "tenancy-admin", "tenantDetailRoute", "POST", "/api/tenants/:id/secrets /api/tenants/:id/owner/password-reset"],
+  ["admin", "tenancy-admin", "tenantsRoute(", "POST", "/api/tenants/:id/secrets /api/tenants/:id/owner/password-reset"],
   ["admin", "tenancy-admin", "agentBudgetRoute", "GET PUT", "/api/tenants/:id/agents/:agent/budget"],
   ["admin", "agent-internet-route", "operatorInternetRoute", "GET PUT", "/api/tenants/:id/agents/:agent/internet"],
   ["admin", "agent-access-grant", "adminGrantRoute", "GET PUT DELETE", "/api/tenants/default/agents/default/browser-access"],
@@ -39,17 +40,17 @@ const groups: Group[] = [
   ["keys", "api-key-routes", "KEY_PATH", "GET DELETE", "/api/tenants/:id/keys/:key"],
   ["keys", "api-key-routes", "KEY_PATH", "POST", "/api/tenants/:id/keys/:key/rotate"],
   ["keys", "api-key-routes", "KEY_PATH", "POST DELETE", "/api/tenants/:id/keys/:key/revoke"],
-  ["transfer", "work-run-transfer-route", "routeFor", "POST", "/api/work-run-transfers/preview /api/work-run-transfers/offers /api/work-run-transfers/offers/:id/claim"],
-  ["transfer", "work-run-transfer-route", "routeFor", "GET", "/api/work-run-transfers/results /api/work-run-transfers/offers/:id /api/work-run-transfers/results/:id"],
+  ["transfer", "work-run-transfer-route", "backend.workRunTransferRoutePlan(", "POST", "/api/work-run-transfers/preview /api/work-run-transfers/offers /api/work-run-transfers/offers/:id/claim"],
+  ["transfer", "work-run-transfer-route", "backend.workRunTransferRoutePlan(", "GET", "/api/work-run-transfers/results /api/work-run-transfers/offers/:id /api/work-run-transfers/results/:id"],
   ["admin", "workspace-team-route", "bootstrapRoute", "GET DELETE", "/api/tenants/:id/workspace/members"],
   ["admin", "workspace-team-route", "bootstrapRoute", "POST DELETE", "/api/tenants/:id/workspace/invitations"],
   ["settings", "workspace-team-route", "slackRoute", "GET PUT", "/api/agent/slack-access"],
   ["settings", "browser-work-scope", "scopedPreferences", "browser:GET browser:PUT", "/api/agent/preferences"],
   ["keyPreferences", "api-key-http", "apiKeyPreferencesRoute", "GET PUT", "/api/agent/preferences"],
-  ["catalog", "agent-provider-route", "providerPathParts", "GET", "/api/agent/models /api/agent/integrations"],
+  ["catalog", "agent-provider-route", "backend.agentProviderPlan(", "GET", "/api/agent/models /api/agent/integrations"],
   ["settings", "agent-provider-route", "submission", "POST", "/api/agent/integrations/:id/connect/key /api/agent/integrations/:id/connect/oauth /api/agent/integrations/:id/connect/oauth/:attempt/complete"],
-  ["settings", "agent-provider-route", "existing", "POST DELETE", "/api/agent/integrations/:id/connect/oauth/:attempt"],
-  ["settings", "agent-provider-route", "existing", "DELETE", "/api/agent/integrations/:id/connections/:connection"],
+  ["settings", "agent-provider-route", "backend.agentProviderPlan(", "POST DELETE", "/api/agent/integrations/:id/connect/oauth/:attempt"],
+  ["settings", "agent-provider-route", "backend.agentProviderPlan(", "DELETE", "/api/agent/integrations/:id/connections/:connection"],
   ["settings", "provider-channel/keys", "keyPath", "GET POST DELETE", "/api/agent/provider-keys"],
   ["settings", "agent-github", "githubPermission", "GET POST PUT DELETE", "/api/agent/connections/github /api/agent/connections/github/code"],
   ["settings", "agent-github", "githubStartPath", "POST", "/api/agent/connections/github/start"],
@@ -64,13 +65,13 @@ const groups: Group[] = [
   ["trigger", "github-review-webhook", "handleGitHubReviewWebhook", "POST", "/api/webhooks/github/:key/:rule"],
   ["trigger", "automation-webhook-route", "webhookIngress", "POST", "/api/automations/webhooks/:token"],
   ["trigger", "automation-webhook-route", "webhookManagement", "GET POST", "@/workspace/automation/webhook"],
-  ["trigger", "conversation/automations", "/workspace/automation", "GET PUT DELETE", "@/workspace/automation"],
-  ["trigger", "conversation/automations", "/workspace/automation/index", "GET", "@/workspace/automation/index"],
+  ["trigger", "conversation/automations", "backend.automationsRoute(", "GET PUT DELETE", "@/workspace/automation"],
+  ["trigger", "conversation/automations", "indexSummary(", "GET", "@/workspace/automation/index"],
   ["trigger", "conversation/automations", "manualRunRequest", "POST", "@/workspace/automation/run"],
   ["occurrence", "conversation/automation-receipts", "lookupManualRun", "POST", "@/workspace/automation/run?lookup=1"],
   ["trigger", "conversation/automations", "previewReview", "POST", "@/workspace/automation/preview @/workspace/automation/github/preview @/workspace/automation/slack-destination/verify"],
-  ["trigger", "conversation/github-review-automation", "RULE_PATH", "GET PUT", "@/workspace/automation/github/review"],
-  ["trigger", "conversation/github-review-automation", "CONNECTION_PATH", "GET", "@/workspace/automation/github/review/connection"],
+  ["trigger", "conversation/github-review-automation", "githubReviewAutomationBackend.githubReviewAutomationRoute(", "GET PUT", "@/workspace/automation/github/review"],
+  ["trigger", "conversation/github-review-automation", "githubReviewAutomationBackend.githubReviewAutomationRoute(", "GET", "@/workspace/automation/github/review/connection"],
   ["sync", "conversation/workspace-sync", "request.method", "GET PUT POST", "@/workspace/sync"],
   ["publish", "conversation/workspace-publish", "workspacePublishRoute", "GET POST", "@/workspace/publish"],
   ["check", "conversation/workspace-checks", "segments.length", "POST", "@/workspace/checks"],
@@ -148,6 +149,9 @@ export function routingSignatures(load: Read) {
     }
     visit(ast)
     result[file] = new Bun.CryptoHasher("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 24)
+  }
+  for (const file of decisionFiles) {
+    result[file] = new Bun.CryptoHasher("sha256").update(load(file)).digest("hex").slice(0, 24)
   }
   return result
 }

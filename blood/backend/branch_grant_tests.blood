@@ -1,0 +1,517 @@
+namespace aboiteau.backend
+
+// Blood tests for blood/backend/branch_grant.blood (src/branch-grant.ts).
+
+priv fn bg_find(text: str, needle: str) -> u64 {
+    try { text.find_from(needle, 0)? } catch { std.NotFound { .. } => 0 }
+}
+
+priv fn bg_first_working(value: std.json.Value) -> str {
+    let branches = json_get(value, "branches") ?? .Null
+    match branches {
+        .List { items } => {
+            if items.len() == 0 { return "" }
+            let first = items[0].clone()
+            bg_str(bg_field(first, "selection"), "workingBranch")
+        },
+        _ => "",
+    }
+}
+
+priv fn bg_status(has: bool, failed: bool, authorized: bool, tenancy: bool, mode: Option<str>, belongs: bool) -> i32 {
+    resolve_branch_scope_status_value(ResolveBranchScopeStatusIn {
+        hasGrants: has,
+        failed,
+        authorized,
+        tenancyPresent: tenancy,
+        tenancyMode: mode.clone(),
+        agentBelongs: belongs,
+    })
+}
+
+priv fn bg_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn bg_str(value: std.json.Value, key: str) -> str {
+    match json_get(value, key) {
+        .Some(field) => match field {
+            .Str { value: text } => text,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn bg_bool(value: std.json.Value, key: str) -> bool {
+    match json_get(value, key) {
+        .Some(field) => match field {
+            .Bool { value: flag } => flag,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn bg_field(value: std.json.Value, key: str) -> std.json.Value {
+    json_get(value, key) ?? .Null
+}
+
+priv fn bg_full(token: str, expires: str, run: str, tenant: str, agent: str, repository: str, base: str, commit: str, slots_json: str) -> str {
+    r#"{"tokenSHA256":__TOKEN__,"expiresAt":__EXPIRES__,"runID":__RUN__,"tenantID":__TENANT__,"agentID":__AGENT__,"repository":__REPO__,"baseBranch":__BASE__,"expectedBaseCommit":__COMMIT__,"slots":__SLOTS__}"#
+        .replace("__TOKEN__", std.json.encode<str>(token))
+        .replace("__EXPIRES__", std.json.encode<str>(expires))
+        .replace("__RUN__", std.json.encode<str>(run))
+        .replace("__TENANT__", std.json.encode<str>(tenant))
+        .replace("__AGENT__", std.json.encode<str>(agent))
+        .replace("__REPO__", std.json.encode<str>(repository))
+        .replace("__BASE__", std.json.encode<str>(base))
+        .replace("__COMMIT__", std.json.encode<str>(commit))
+        .replace("__SLOTS__", slots_json)
+}
+
+priv fn bg_valid_grant() -> str {
+    bg_full(
+        "a".repeat(64), "2026-12-23T12:34:56.789Z",
+        "11111111-1111-4111-8111-111111111111", "tenant", "agent",
+        "https://github.com/Example/Project.git", "main", "a".repeat(40),
+        r#"["tests","docs"]"#)
+}
+
+priv fn bg_target_only() -> str {
+    r#"{"runID":"11111111-1111-4111-8111-111111111111","tenantID":"tenant","agentID":"agent","repository":"https://github.com/Example/Project.git","baseBranch":"main","expectedBaseCommit":"__COMMIT__","slots":["tests","docs"]}"#
+        .replace("__COMMIT__", "a".repeat(40))
+}
+
+priv fn bg_call(op: str, input: [u8], mut out: [u8]) -> i32 {
+    if op == "slot" { return branch_grant_slot_abi(input, mut out) }
+    if op == "parse" { return branch_grant_parse_abi(input, mut out) }
+    if op == "same_run" { return branch_grant_same_run_abi(input, mut out) }
+    if op == "targets" { return branch_grant_targets_abi(input, mut out) }
+    if op == "scope" { return branch_grant_scope_abi(input, mut out) }
+    if op == "bearer" { return branch_grant_bearer_token_abi(input, mut out) }
+    if op == "allowed" { return branch_grant_token_allowed_abi(input, mut out) }
+    if op == "status" { return branch_grant_resolve_status_abi(input, mut out) }
+    -99
+}
+
+priv fn bg_out(op: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = bg_call(op, std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn bg_bytes_out(op: str, input: [u8]) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = bg_call(op, input, mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn bg_code(op: str, input: str) -> i32 {
+    let out: [u8; 32768] = [0; 32768]
+    bg_call(op, std.bytes.of_str(input), mut out)
+}
+
+priv fn bg_tiny_code(op: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    bg_call(op, std.bytes.of_str(input), mut out)
+}
+
+priv fn bg_target_out(input: str) -> std.json.Value {
+    bg_value(bg_out("targets", input))
+}
+
+priv fn bg_scope_out(input: str) -> std.json.Value {
+    bg_value(bg_out("scope", input))
+}
+
+// --- branchSlot ---
+
+test "branch_grant slot validation matches the exact pattern and length bounds" {
+    let valid: [str; 9] = [
+        "a", "z", "tests", "docs", "a-b", "a--b", "a0", "a1234567890123456789012345",
+        "c".repeat(28),
+    ]
+    for slot in valid {
+        assert branch_slot_valid_text(slot)
+        assert bg_out("slot", std.json.encode<str>(slot)) == "true"
+    }
+    let invalid: [str; 14] = [
+        "", "A", "1a", "-a", "a_b", "a.b", "a/b", "a b", "tests ", " tests",
+        "a-b!", "é", "a".repeat(29), "a".repeat(30),
+    ]
+    for slot in invalid {
+        assert !branch_slot_valid_text(slot)
+        assert bg_out("slot", std.json.encode<str>(slot)) == "false"
+    }
+}
+
+// --- branchGrant parsing ---
+
+test "branch_grant parses the strict nine-field grant and returns all values" {
+    let out = bg_value(bg_out("parse", bg_valid_grant()))
+    assert bg_bool(out, "ok")
+    assert bg_str(out, "error") == ""
+    let value = bg_field(out, "value")
+    assert bg_str(value, "tokenSHA256") == "a".repeat(64)
+    assert bg_str(value, "expiresAt") == "2026-12-23T12:34:56.789Z"
+    assert bg_str(value, "runID") == "11111111-1111-4111-8111-111111111111"
+    assert bg_str(value, "tenantID") == "tenant"
+    assert bg_str(value, "agentID") == "agent"
+    assert bg_str(value, "repository") == "https://github.com/Example/Project.git"
+    assert bg_str(value, "baseBranch") == "main"
+    assert bg_str(value, "expectedBaseCommit") == "a".repeat(40)
+    match json_get(value, "slots") {
+        .Some(.List { items }) => {
+            assert items.len() == 2
+            let first_value = match items[0].clone() { .Str { value } => value, _ => "" }
+            let second_value = match items[1].clone() { .Str { value } => value, _ => "" }
+            assert first_value == "tests"
+            assert second_value == "docs"
+        },
+        _ => { assert false }
+    }
+}
+
+test "branch_grant rejects every invalid field with the explicit failure envelope" {
+    let run = "11111111-1111-4111-8111-111111111111"
+    let commit = "a".repeat(40)
+    let cases: Vec<str> = [
+        bg_full("A".repeat(64), "2026-12-23T12:34:56Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(63), "2026-12-23T12:34:56Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("g".repeat(64), "2026-12-23T12:34:56Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-12-23T12:34:56", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-12-23T12:34:56+00:00", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-12-23T12:34:56z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-12-23 12:34:56Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-12-23T12:34Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-02-29T12:34:56Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-13-01T12:34:56Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-32T12:34:56Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T24:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:60:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:60Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00.Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", "00000000-0000-0000-0000-000000000001", "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", "11111111-1111-9111-8111-111111111111", "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", "11111111-1111-4111-7111-111111111111", "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "bad id", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "a".repeat(65), "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "", "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "a".repeat(65), "https://github.com/o/r", "main", commit, r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", "0".repeat(40), r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", "A".repeat(40), r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", "a".repeat(41), r#"["tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, "[]"),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests","tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["Tests"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"[1]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["a","b","c","d","e","f","g","h","i"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#""tests""#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["a_b"]"#),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, "[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]"),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#).replace("}",
+            ",\"extra\":true}"),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#).replace("\"agentID\":\"agent\",", ""),
+        bg_full("a".repeat(64), "2026-01-01T00:00:00Z", run, "tenant", "agent", "https://github.com/o/r", "main", commit, r#"["tests"]"#).replace("\"repository\":\"https://github.com/o/r\",", "\"repository\":5,"),
+    ]
+    for value in cases {
+        let out = bg_value(bg_out("parse", value))
+        assert !bg_bool(out, "ok")
+        assert bg_str(out, "error") == "Branch grant metadata is invalid."
+        assert json_get(out, "value") is .Some(.Null)
+    }
+}
+
+test "branch_grant accepts z.uuid sentinel values and valid leap dates and arbitrary repository strings" {
+    let run_zero = "00000000-0000-0000-0000-000000000000"
+    let run_max = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    let run_upper = "AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA"
+    let valid: [str; 3] = [
+        bg_full("a".repeat(64), "2024-02-29T00:00:00Z", run_zero, "tenant", "agent", "", "", "a".repeat(64), r#"["a"]"#),
+        bg_full("a".repeat(64), "2024-02-29T23:59:59.000Z", run_max, "a".repeat(64), "b".repeat(64), "not a repo", "not a branch", "a".repeat(40), r#"["a"]"#),
+        bg_full("a".repeat(64), "2026-12-23T12:34:56Z", run_upper, "TENANT-1", "AGENT_2", "https://github.com/o/r", "main", "b".repeat(40), r#"["a"]"#),
+    ]
+    for value in valid {
+        let out = bg_value(bg_out("parse", value))
+        assert bg_bool(out, "ok")
+    }
+}
+
+test "branch_grant ABI refuses malformed JSON, invalid UTF-8 and small buffers" {
+    let out: [u8; 64] = [0; 64]
+    for text in ["{", "", "[1,", "\"unterminated"] {
+        assert branch_grant_parse_abi(std.bytes.of_str(text), mut out) == -2
+        assert branch_grant_slot_abi(std.bytes.of_str(text), mut out) == -2
+        assert branch_grant_same_run_abi(std.bytes.of_str(text), mut out) == -2
+        assert branch_grant_targets_abi(std.bytes.of_str(text), mut out) == -2
+        assert branch_grant_scope_abi(std.bytes.of_str(text), mut out) == -2
+        assert branch_grant_bearer_token_abi(std.bytes.of_str(text), mut out) == -2
+        assert branch_grant_token_allowed_abi(std.bytes.of_str(text), mut out) == -2
+        assert branch_grant_resolve_status_abi(std.bytes.of_str(text), mut out) == -2
+    }
+    let bad_utf8: [u8; 2] = [0xff, 0xfe]
+    assert branch_grant_parse_abi(bad_utf8, mut out) == -2
+    assert branch_grant_slot_abi(bad_utf8, mut out) == -2
+    assert branch_grant_same_run_abi(bad_utf8, mut out) == -2
+    assert branch_grant_targets_abi(bad_utf8, mut out) == -2
+    assert branch_grant_scope_abi(bad_utf8, mut out) == -2
+    assert branch_grant_bearer_token_abi(bad_utf8, mut out) == -2
+    assert branch_grant_token_allowed_abi(bad_utf8, mut out) == -2
+    assert branch_grant_resolve_status_abi(bad_utf8, mut out) == -2
+
+    let tiny: [u8; 4] = [0; 4]
+    assert branch_grant_parse_abi(std.bytes.of_str(bg_valid_grant()), mut tiny) == -1
+    let tiny_one: [u8; 1] = [0; 1]
+    assert branch_grant_slot_abi(std.bytes.of_str(r#""tests""#), mut tiny_one) == -1
+    assert branch_grant_same_run_abi(std.bytes.of_str(r#"{"left":{},"right":{}}"#), mut tiny_one) == -1
+    assert branch_grant_targets_abi(std.bytes.of_str(bg_target_only()), mut tiny) == -1
+    assert branch_grant_scope_abi(std.bytes.of_str(bg_valid_grant()), mut tiny) == -1
+    assert branch_grant_bearer_token_abi(std.bytes.of_str(r#""Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#), mut tiny) == -1
+    assert branch_grant_token_allowed_abi(std.bytes.of_str(r#"{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#), mut tiny_one) == -1
+    assert branch_grant_resolve_status_abi(std.bytes.of_str(r#"{"hasGrants":false,"failed":false,"authorized":false,"tenancyPresent":false,"tenancyMode":null,"agentBelongs":false}"#), mut tiny_one) == -1
+
+    assert branch_grant_slot_abi(std.bytes.of_str("123"), mut out) == -2
+    assert branch_grant_same_run_abi(std.bytes.of_str(r#"{"left":{},"right":{}}"#), mut out) > 0
+    assert branch_grant_same_run_abi(std.bytes.of_str(r#"{"left":null,"right":{}}"#), mut out) == -2
+    assert branch_grant_same_run_abi(std.bytes.of_str(r#"{"left":{}}"#), mut out) == -2
+    assert branch_grant_bearer_token_abi(std.bytes.of_str("5"), mut out) == -2
+}
+
+// --- sameRun ---
+
+test "branch_grant sameRun compares exactly the six run fields and ignores token, expiry and slots" {
+    let base = bg_value(bg_out("parse", bg_valid_grant()))
+    let grant = bg_field(base, "value")
+    let grant_json = std.json.encode<std.json.Value>(grant.clone())
+    assert bg_out("same_run", "{\"left\":${grant_json},\"right\":${grant_json}}") == "true"
+
+    let mutations: [str; 6] = [
+        grant_json.replace("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"),
+        grant_json.replace("\"tenantID\":\"tenant\"", "\"tenantID\":\"other\""),
+        grant_json.replace("\"agentID\":\"agent\"", "\"agentID\":\"other\""),
+        grant_json.replace("https://github.com/Example/Project.git", "https://github.com/Example/Other.git"),
+        grant_json.replace("\"baseBranch\":\"main\"", "\"baseBranch\":\"develop\""),
+        grant_json.replace("a".repeat(40), "b".repeat(40)),
+    ]
+    for changed in mutations {
+        assert bg_out("same_run", "{\"left\":${grant_json},\"right\":${changed}}") == "false"
+    }
+
+    let ignored_token = grant_json.replace("a".repeat(64), "b".repeat(64))
+    let ignored_expiry = grant_json.replace("2026-12-23T12:34:56.789Z", "2027-01-01T00:00:00Z")
+    let ignored_slots = grant_json.replace(r#"["tests","docs"]"#, r#"["docs"]"#)
+    assert bg_out("same_run", "{\"left\":${grant_json},\"right\":${ignored_token}}") == "true"
+    assert bg_out("same_run", "{\"left\":${grant_json},\"right\":${ignored_expiry}}") == "true"
+    assert bg_out("same_run", "{\"left\":${grant_json},\"right\":${ignored_slots}}") == "true"
+}
+
+test "branch_grant sameRun handles absent and non-string fields without trapping" {
+    assert bg_out("same_run", r#"{"left":{},"right":{}}"#) == "true"
+    assert bg_out("same_run", r#"{"left":{"runID":"x"},"right":{}}"#) == "false"
+    assert bg_out("same_run", r#"{"left":{"runID":"x"},"right":{"runID":"x"}}"#) == "true"
+    assert bg_out("same_run", r#"{"left":{"runID":1},"right":{"runID":1}}"#) == "false"
+    assert bg_out("same_run", r#"{"left":{"runID":"x"},"right":{"runID":1}}"#) == "false"
+    assert bg_out("same_run", r#"{"left":{"runID":null},"right":{}}"#) == "false"
+    assert bg_out("same_run", r#"{"left":{"runID":"x","tenantID":"t"},"right":{"runID":"x"}}"#) == "false"
+}
+
+// --- branchTargets ---
+
+test "branch_grant branch_targets derives canonical repository, scope and per-slot branches" {
+    let out = bg_target_out(bg_target_only())
+    assert bg_bool(out, "ok")
+    assert bg_str(out, "error") == ""
+    let value = bg_field(out, "value")
+    let scope = "7e95a42dd3d2032b91268061c99e2be34c2e622ed0443e5cf7c84ccf617f5eae"
+    assert bg_str(value, "runID") == "11111111-1111-4111-8111-111111111111"
+    assert bg_str(value, "repository") == "https://github.com/example/project"
+    assert bg_str(value, "baseBranch") == "main"
+    assert bg_str(value, "expectedBaseCommit") == "a".repeat(40)
+    match json_get(value, "branches") {
+        .Some(.List { items }) => {
+            assert items.len() == 2
+            let first = items[0].clone()
+            assert bg_str(first, "slot") == "tests"
+            assert bg_str(first, "key") == "tenant:tenant:agent:agent:branch:${scope}:tests"
+            let selection = bg_field(first, "selection")
+            assert bg_str(selection, "repository") == "https://github.com/example/project"
+            assert bg_str(selection, "baseBranch") == "main"
+            assert bg_str(selection, "workingBranch") == "aboiteau/${scope}/tests"
+            assert bg_str(selection, "expectedBaseCommit") == "a".repeat(40)
+            let second = items[1].clone()
+            assert bg_str(second, "slot") == "docs"
+            let second_selection = bg_field(second, "selection")
+            assert bg_str(second_selection, "workingBranch") == "aboiteau/${scope}/docs"
+        },
+        _ => { assert false }
+    }
+}
+
+test "branch_grant branch_targets changes scope for repository, branch, tenant, agent or run and ignores expectedBaseCommit in scope" {
+    let base = bg_target_out(bg_target_only())
+    let base_value = bg_field(base, "value")
+    let base_working = bg_first_working(base_value)
+    let variants: [str; 5] = [
+        bg_target_only().replace("main", "develop"),
+        bg_target_only().replace("https://github.com/Example/Project.git", "https://github.com/example/other.git"),
+        bg_target_only().replace("\"tenant\"", "\"other\""),
+        bg_target_only().replace("\"agent\"", "\"other\""),
+        bg_target_only().replace("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"),
+    ]
+    for variant in variants {
+        let out = bg_target_out(variant)
+        assert bg_bool(out, "ok")
+        let value = bg_field(out, "value")
+        let working = bg_first_working(value)
+        assert working != base_working
+    }
+    let expected_change = bg_target_out(bg_target_only().replace("a".repeat(40), "b".repeat(40)))
+    assert bg_bool(expected_change, "ok")
+    assert bg_first_working(bg_field(expected_change, "value")) == base_working
+    let changed_scope = bg_value(bg_out("targets", bg_target_only().replace("a".repeat(40), "b".repeat(40))))
+    let changed_first = match json_get(bg_field(changed_scope, "value"), "branches") {
+        .Some(.List { items }) => if items.len() > 0 { items[0].clone() } else { std.json.Value.Null },
+        _ => std.json.Value.Null,
+    }
+    let changed_selection = bg_field(changed_first, "selection")
+    assert bg_str(changed_selection, "expectedBaseCommit") == "b".repeat(40)
+}
+
+test "branch_grant branch_targets accepts a full grant and reports repository or grant failures" {
+    let full = bg_target_out(bg_valid_grant())
+    assert bg_bool(full, "ok")
+    let bad_repo = bg_target_out(bg_target_only().replace("https://github.com/Example/Project.git", "https://user:SECRET@github.com/o/r"))
+    assert !bg_bool(bad_repo, "ok")
+    assert bg_str(bad_repo, "error") == "Workspace repository metadata is invalid or unsupported."
+    assert !bg_str(bad_repo, "error").contains("SECRET")
+    let bad_branch = bg_target_out(bg_target_only().replace("\"main\"", "\"refs/heads/main\""))
+    assert !bg_bool(bad_branch, "ok")
+    assert bg_str(bad_branch, "error") == "Workspace repository metadata is invalid or unsupported."
+    let same_branch = bg_target_out(bg_target_only().replace("\"main\"", "\"aboiteau/11111111-1111-4111-8111-111111111111/tests\""))
+    assert !bg_bool(same_branch, "ok")
+    assert bg_str(same_branch, "error") == "Workspace repository metadata is invalid or unsupported."
+    let extra = bg_target_out(bg_target_only().replace("}", ",\"extra\":1}"))
+    assert !bg_bool(extra, "ok")
+    assert bg_str(extra, "error") == "Branch grant metadata is invalid."
+    let bad_tenant = bg_target_out(bg_target_only().replace("\"tenant\"", "\"bad id\""))
+    assert !bg_bool(bad_tenant, "ok")
+    assert bg_str(bad_tenant, "error") == "Branch grant metadata is invalid."
+}
+
+// --- branchScope ---
+
+test "branch_grant branch_scope adds expiresAt after the targets and requires a complete valid grant" {
+    let out = bg_scope_out(bg_valid_grant())
+    assert bg_bool(out, "ok")
+    let value = bg_field(out, "value")
+    assert bg_str(value, "expiresAt") == "2026-12-23T12:34:56.789Z"
+    assert bg_str(value, "repository") == "https://github.com/example/project"
+    assert bg_str(value, "runID") == "11111111-1111-4111-8111-111111111111"
+    assert bg_str(value, "expectedBaseCommit") == "a".repeat(40)
+    let text = bg_out("scope", bg_valid_grant())
+    assert text.contains("\"expiresAt\"")
+    let branches_at = bg_find(text, "\"branches\"")
+    let expires_at = bg_find(text, "\"expiresAt\"")
+    assert expires_at > branches_at
+
+    let missing_token = bg_scope_out(bg_target_only())
+    assert !bg_bool(missing_token, "ok")
+    assert bg_str(missing_token, "error") == "Branch grant metadata is invalid."
+    let invalid_repo = bg_scope_out(bg_valid_grant().replace("https://github.com/Example/Project.git", "https://github.com/o/r.git.git"))
+    assert !bg_bool(invalid_repo, "ok")
+    assert bg_str(invalid_repo, "error") == "Workspace repository metadata is invalid or unsupported."
+}
+
+// --- resolveBranchScope pure decisions ---
+
+test "branch_grant branch bearer token extraction matches the anchored Bearer pattern and length bounds" {
+    let valid32 = "Bearer ${"a".repeat(32)}"
+    let valid128 = "Bearer ${"A".repeat(64)}${"z".repeat(32)}${"0".repeat(32)}"
+    let valid_chars = "Bearer Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-"
+    let valid: [str; 3] = [valid32.clone(), valid128.clone(), valid_chars]
+    for header in valid {
+        assert branch_bearer_token_text(.Some(header.clone())) is .Some
+    }
+    let decoded = bg_value(bg_out("bearer", std.json.encode<str>(valid32)))
+    assert bg_str(decoded, "token") == "a".repeat(32)
+    let decoded128 = bg_value(bg_out("bearer", std.json.encode<str>(valid128)))
+    assert bg_str(decoded128, "token") == "${"A".repeat(64)}${"z".repeat(32)}${"0".repeat(32)}"
+    assert bg_out("bearer", "null") == r#"{"token":null}"#
+
+    let invalid: [str; 14] = [
+        "", "Bearer ", "Bearer ${"a".repeat(31)}", "Bearer ${"a".repeat(129)}",
+        "bearer ${"a".repeat(32)}", "Bearer  ${"a".repeat(32)}",
+        "Bearer ${"a".repeat(32)} ", " Bearer ${"a".repeat(32)}",
+        "Bearer ${"a".repeat(31)}!", "Bearer ${"a".repeat(31)}.", "Bearer ${"a".repeat(31)}é",
+        "Basic ${"a".repeat(32)}", "Bearer", "Bearer ${"a".repeat(32)}\n",
+    ]
+    for header in invalid {
+        assert branch_bearer_token_text(.Some(header.clone())) is .None
+    }
+}
+
+test "branch_grant branch token exclusion rejects configured API and MCP tokens and invalid headers" {
+    let token = "a".repeat(32)
+    let header = "Bearer ${token}"
+    assert branch_token_allowed_value(.Some(header.clone()), .None, .None)
+    assert branch_token_allowed_value(.Some(header.clone()), .Some("b".repeat(32)), .Some("c".repeat(32)))
+    assert branch_token_allowed_value(.Some(header.clone()), .Some(""), .Some(""))
+    assert !branch_token_allowed_value(.Some(header.clone()), .Some(token.clone()), .None)
+    assert !branch_token_allowed_value(.Some(header.clone()), .None, .Some(token.clone()))
+    assert !branch_token_allowed_value(.Some(header.clone()), .Some(token.clone()), .Some(token.clone()))
+    assert !branch_token_allowed_value(.None, .None, .None)
+    assert !branch_token_allowed_value(.Some("Bearer short"), .None, .None)
+
+    assert bg_out("allowed", r#"{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","apiToken":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","mcpToken":null}"#) == "true"
+    assert bg_out("allowed", r#"{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","apiToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mcpToken":null}"#) == "false"
+    assert bg_out("allowed", r#"{"authorization":"Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mcpToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#) == "false"
+    assert bg_out("allowed", r#"{"authorization":null}"#) == "false"
+    let out: [u8; 32] = [0; 32]
+    assert branch_grant_token_allowed_abi(std.bytes.of_str(r#"{"authorization":5}"#), mut out) == -2
+    assert branch_grant_token_allowed_abi(std.bytes.of_str(r#"{"authorization":"x","extra":1}"#), mut out) == -2
+    assert branch_grant_token_allowed_abi(std.bytes.of_str(r#"{"apiToken":"x"}"#), mut out) == -2
+}
+
+test "branch_grant resolve_branch_scope_status follows the exact 404/503/401/503/503/403/200 order" {
+    // missing grants wins over everything
+    assert bg_status(false, true, false, false, .None, false) == 404
+    assert bg_status(false, false, false, false, .None, false) == 404
+    // thrown work is 503, before authorized
+    assert bg_status(true, true, false, true, .Some("strict"), true) == 503
+    assert bg_status(true, true, true, true, .Some("strict"), true) == 503
+    // rejected authorize is 401
+    assert bg_status(true, false, false, true, .Some("strict"), true) == 401
+    // missing or legacied tenancy is 503
+    assert bg_status(true, false, true, false, .None, true) == 503
+    assert bg_status(true, false, true, true, .Some("legacy"), true) == 503
+    assert bg_status(true, false, true, true, .Some("LEGACY"), true) == 200
+    assert bg_status(true, false, true, true, .Some("nonsense"), true) == 200
+    assert bg_status(true, false, true, true, .None, true) == 200
+    // agent outside tenant is 403
+    assert bg_status(true, false, true, true, .Some("strict"), false) == 403
+    // all clear
+    assert bg_status(true, false, true, true, .Some("strict"), true) == 200
+    assert bg_status(true, false, true, true, .None, true) == 200
+
+    assert bg_out("status", r#"{"hasGrants":false,"failed":false,"authorized":false,"tenancyPresent":false,"tenancyMode":null,"agentBelongs":false}"#) == "404"
+    assert bg_out("status", r#"{"hasGrants":true,"failed":false,"authorized":false,"tenancyPresent":true,"tenancyMode":"strict","agentBelongs":true}"#) == "401"
+    assert bg_out("status", r#"{"hasGrants":true,"failed":false,"authorized":true,"tenancyPresent":true,"tenancyMode":"strict","agentBelongs":false}"#) == "403"
+    assert bg_out("status", r#"{"hasGrants":true,"failed":false,"authorized":true,"tenancyPresent":true,"tenancyMode":"strict","agentBelongs":true}"#) == "200"
+    let out: [u8; 32] = [0; 32]
+    assert branch_grant_resolve_status_abi(std.bytes.of_str(r#"{"hasGrants":true}"#), mut out) == -2
+    assert branch_grant_resolve_status_abi(std.bytes.of_str(r#"{"hasGrants":true,"failed":false,"authorized":true,"tenancyPresent":true,"tenancyMode":5,"agentBelongs":true}"#), mut out) == -2
+    assert branch_grant_resolve_status_abi(std.bytes.of_str(r#"{"hasGrants":true,"failed":false,"authorized":true,"tenancyPresent":true,"tenancyMode":null,"agentBelongs":true,"extra":1}"#), mut out) == -2
+}
+
+test "branch authorization requires one match before testing inclusive expiry" {
+    assert branch_unique_match(0) == 0
+    assert branch_unique_match(1) == 1
+    assert branch_unique_match(2) == 0
+    assert branch_grant_expired(1.0, 2.0) == 1
+    assert branch_grant_expired(2.0, 2.0) == 1
+    assert branch_grant_expired(3.0, 2.0) == 0
+}

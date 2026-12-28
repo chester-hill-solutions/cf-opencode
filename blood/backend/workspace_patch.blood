@@ -1,0 +1,185 @@
+namespace aboiteau.backend
+
+// Workspace patch metadata from src/workspace-patch.ts.
+
+pub const WORKSPACE_PATCH_MAX_BYTES: u64 = 4_194_304
+pub const WORKSPACE_PATCH_HEADER_MAX_BYTES: u64 = 1024
+pub const PATCH_TITLE: str = "Aboiteau workspace patch v1\n"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PatchRevisionOut {
+    base: str
+    commit: str
+    tree: str
+}
+
+/// 0 ok, 1 no metadata, 2 different repository, 3 too large, 4 byte count mismatch, 5 bad revision, 6 bad header encoding.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PatchParseOut {
+    code: i32
+    base: str
+    commit: str
+    tree: str
+    diff_offset: f64
+}
+
+@derive(std.Json)
+pub struct PatchHeaderInput {
+    repository: str
+    base: str
+    commit: str
+    tree: str
+    diffBytes: Option<f64> = .None
+}
+
+priv fn patch_failed(code: i32) -> PatchParseOut {
+    PatchParseOut { code, base: "", commit: "", tree: "", diff_offset: 0.0 }
+}
+
+/// Full 40- or 64-char lowercase hex IDs of equal length.
+pub fn parse_revision_values(base: Option<str>, commit: Option<str>, tree: Option<str>) -> Option<PatchRevisionOut> {
+    let b = match base { .Some(v) => v.clone(), .None => { return .None } }
+    let c = match commit { .Some(v) => v.clone(), .None => { return .None } }
+    let t = match tree { .Some(v) => v.clone(), .None => { return .None } }
+    if !is_publication_commit(b) || !is_publication_commit(c) || !is_publication_commit(t) { return .None }
+    if t.len() != b.len() || c.len() != b.len() { return .None }
+    .Some(PatchRevisionOut { base: b, commit: c, tree: t })
+}
+
+pub fn workspace_patch_filename(commit: str) -> str {
+    let prefix: str = if commit.len() >= 12 { commit[0..12].clone() } else { commit.clone() }
+    "aboiteau-${prefix}.patch"
+}
+
+pub fn workspace_patch_header_value(input: PatchHeaderInput) -> str {
+    let out: str = PATCH_TITLE.clone()
+    out.push("{\"repository\":")
+    out.push(std.json.encode<str>(input.repository))
+    out.push(",\"base\":")
+    out.push(std.json.encode<str>(input.base))
+    out.push(",\"commit\":")
+    out.push(std.json.encode<str>(input.commit))
+    out.push(",\"tree\":")
+    out.push(std.json.encode<str>(input.tree))
+    match input.diffBytes {
+        .Some(value) => {
+            out.push(",\"diffBytes\":")
+            out.push(format_number(value))
+        },
+        .None => {}
+    }
+    out.push("}\n\n")
+    out
+}
+
+pub fn parse_patch_bytes(bytes: [u8], expected_repository: Option<str>) -> PatchParseOut {
+    let search_end: u64 = if bytes.len() < WORKSPACE_PATCH_HEADER_MAX_BYTES { bytes.len() } else { WORKSPACE_PATCH_HEADER_MAX_BYTES }
+    let end: i64 = -1
+    for i in PATCH_TITLE.len()..search_end {
+        if bytes[i] == 10 {
+            end = i.to_i64()
+            break
+        }
+    }
+    if end < 0 { return patch_failed(1) }
+    let header_end = end.to_u64()
+    if header_end < PATCH_TITLE.len() { return patch_failed(1) }
+    if header_end + 1 >= bytes.len() || bytes[header_end + 1] != 10 { return patch_failed(1) }
+    for i in 0..PATCH_TITLE.len() {
+        if bytes[i] != PATCH_TITLE.byte(i) { return patch_failed(1) }
+    }
+    let header_bytes = bytes[0..header_end]
+    if !std.bytes.is_valid_utf8(header_bytes) { return patch_failed(6) }
+    let json_bytes = bytes[PATCH_TITLE.len()..header_end]
+    let root = std.json.Cursor.new(json_bytes)
+    let kind: Option<std.json.Kind> = try { .Some(root.kind()?) } catch { std.json.Bad { .. } => .None }
+    let actual_kind = match kind {
+        .Some(v) => v,
+        .None => { return patch_failed(1) }
+    }
+    if actual_kind != .Object { return patch_failed(1) }
+    let repository = cursor_string(root, "repository")
+    let base = cursor_string(root, "base")
+    let commit = cursor_string(root, "commit")
+    let tree = cursor_string(root, "tree")
+    let diff_bytes_kind: i32 = 0
+    let diff_bytes_value: f64 = 0.0
+    match cursor_field(root, "diffBytes") {
+        .Some(field) => match field.kind() ?? .Null {
+            .Number => match cursor_as_number(field) {
+                .Some(v) => {
+                    diff_bytes_kind = 1
+                    diff_bytes_value = v
+                },
+                .None => { diff_bytes_kind = 2 }
+            },
+            _ => { diff_bytes_kind = 2 }
+        },
+        .None => {}
+    }
+    match expected_repository {
+        .Some(expected) => {
+            match repository {
+                .Some(actual) => if actual != expected { return patch_failed(2) },
+                .None => { return patch_failed(2) }
+            }
+        },
+        .None => {}
+    }
+    let diff_offset = header_end + 2
+    let diff_len = bytes.len - diff_offset
+    if diff_len > WORKSPACE_PATCH_MAX_BYTES { return patch_failed(3) }
+    if diff_bytes_kind == 2 { return patch_failed(4) }
+    if diff_bytes_kind == 1 && diff_bytes_value != diff_len.to_f64() { return patch_failed(4) }
+    let revision = match parse_revision_values(base, commit, tree) {
+        .Some(v) => v,
+        .None => { return patch_failed(5) }
+    }
+    PatchParseOut { code: 0, base: revision.base, commit: revision.commit, tree: revision.tree, diff_offset: diff_offset.to_f64() }
+}
+
+@export("workspace_patch_max_bytes")
+pub fn wasm_workspace_patch_max_bytes() -> f64 { WORKSPACE_PATCH_MAX_BYTES.to_f64() }
+
+@export("workspace_patch_header_max_bytes")
+pub fn wasm_workspace_patch_header_max_bytes() -> f64 { WORKSPACE_PATCH_HEADER_MAX_BYTES.to_f64() }
+
+@export("parse_workspace_patch_revision")
+pub fn wasm_parse_workspace_patch_revision(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let items = match document {
+        .List { items } => items,
+        _ => { return -2 }
+    }
+    if items.len() != 3 { return -2 }
+    let base: Option<str> = match items[0] { .Str { value } => .Some(value.clone()), _ => .None }
+    let commit: Option<str> = match items[1] { .Str { value } => .Some(value.clone()), _ => .None }
+    let tree: Option<str> = match items[2] { .Str { value } => .Some(value.clone()), _ => .None }
+    let revision = match parse_revision_values(base, commit, tree) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<PatchRevisionOut>(revision), mut out)
+}
+
+@export("workspace_patch_filename")
+pub fn wasm_workspace_patch_filename(commit: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(commit) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_patch_filename(text), mut out)
+}
+
+@export("workspace_patch_header")
+pub fn wasm_workspace_patch_header(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: PatchHeaderInput = try { std.json.decode_bytes<PatchHeaderInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(workspace_patch_header_value(parsed), mut out)
+}
+
+@export("parse_workspace_patch")
+pub fn wasm_parse_workspace_patch(bytes: [u8], expected: [u8], expected_present: bool, mut out: [u8]) -> i32 {
+    let expected_text: Option<str> = if expected_present { read_text(expected) } else { .None }
+    if expected_present && expected_text is .None { return -2 }
+    let result = parse_patch_bytes(bytes, expected_text)
+    write_text(std.json.encode<PatchParseOut>(result), mut out)
+}

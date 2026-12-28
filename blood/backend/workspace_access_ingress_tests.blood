@@ -1,0 +1,457 @@
+namespace aboiteau.backend
+
+// Tests for src/workspace-access-ingress.ts ported to
+// blood/backend/workspace_access_ingress.blood.
+
+priv fn wai_cap() -> str { "a".repeat(64) }
+priv fn wai_turn() -> str { "turn_11111111-1111-4111-8111-111111111111" }
+priv fn wai_key_a() -> str { "C1:dm" }
+priv fn wai_agent_a() -> str { r#"{"tenantID":"tenant-a","agentID":"agent-a"}"# }
+priv fn wai_agent_b() -> str { r#"{"tenantID":"tenant-b","agentID":"agent-b"}"# }
+priv fn wai_key_ns_a() -> str { "tenant:tenant-a:agent:agent-a:C1:dm" }
+priv fn wai_key_ns_b() -> str { "tenant:tenant-b:agent:agent-b:C1:dm" }
+
+priv fn wai_payload(value_json: str, user: str, team: str, channel: str) -> str {
+    let value_field = std.json.encode<str>(value_json)
+    let user_field = std.json.encode<str>(user)
+    let team_field = std.json.encode<str>(team)
+    let channel_field = std.json.encode<str>(channel)
+    "{\"user\":{\"id\":${user_field}},\"team\":{\"id\":${team_field}},\"channel\":{\"id\":${channel_field}},\"actions\":[{\"action_id\":\"connect_workspace\",\"value\":${value_field}}]}"
+}
+
+priv fn wai_button_value(key: str, turn: str) -> str {
+    let key_json = std.json.encode<str>(key)
+    let turn_json = std.json.encode<str>(turn)
+    "{\"key\":${key_json},\"turnID\":${turn_json}}"
+}
+
+priv fn wai_payload_raw(value_expr: str) -> str {
+    "{\"user\":{\"id\":\"U1\"},\"team\":{\"id\":\"T1\"},\"channel\":{\"id\":\"C1\"},\"actions\":[{\"value\":${value_expr}}]}"
+}
+
+priv fn wai_out(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n: i32 = if kind == "is_action" { workspace_access_ingress_is_action_abi(std.bytes.of_str(input)) }
+    else if kind == "plan" { workspace_access_ingress_action_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "owns" { workspace_access_ingress_channel_owns_abi(std.bytes.of_str(input)) }
+    else if kind == "refusal" { workspace_access_ingress_link_refusal_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "path" { workspace_access_ingress_target_path_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "link_message" { workspace_access_ingress_link_message_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "page" { workspace_access_ingress_page_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "type" { workspace_access_ingress_submission_type_abi(std.bytes.of_str(input)) }
+    else if kind == "submission" { workspace_access_ingress_submission_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { workspace_access_ingress_connect_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "forward" { workspace_access_ingress_forward_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "submit_payload" { workspace_access_ingress_submit_payload_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "link_payload" { workspace_access_ingress_link_payload_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if kind == "is_action" || kind == "owns" || kind == "type" {
+        if n < 0 { return "REFUSED:${n}" }
+        if n == 1 { return "1" }
+        return "0"
+    }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wai_tiny(kind: str, input: str) -> i32 {
+    let tiny: [u8; 1] = [0; 1]
+    if kind == "plan" { return workspace_access_ingress_action_plan_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "refusal" { return workspace_access_ingress_link_refusal_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "path" { return workspace_access_ingress_target_path_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "link_message" { return workspace_access_ingress_link_message_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "page" { return workspace_access_ingress_page_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "submission" { return workspace_access_ingress_submission_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "route" { return workspace_access_ingress_connect_route_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "forward" { return workspace_access_ingress_forward_plan_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "submit_payload" { return workspace_access_ingress_submit_payload_abi(std.bytes.of_str(input), mut tiny) }
+    if kind == "link_payload" { return workspace_access_ingress_link_payload_abi(std.bytes.of_str(input), mut tiny) }
+    -99
+}
+
+test "workspace access ingress action classification follows optional chaining" {
+    let action = wai_payload("{\"key\":\"xC1:dm\",\"turnID\":\"${wai_turn()}\"}", "U1", "T1", "C1")
+    assert wai_out("is_action", "{\"payload\":${action}}") == "1"
+    assert wai_out("is_action", r#"{"payload":{"actions":[{"action_id":"connect_workspace"}]}}"#) == "1"
+    assert wai_out("is_action", r#"{"payload":{"actions":{"0":{"action_id":"connect_workspace"}}}}"#) == "1"
+    assert wai_out("is_action", r#"{"payload":{"actions":[{"action_id":"other"}]}}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":{"actions":[]}}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":{}}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":null}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":[]}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":"connect_workspace"}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":{"actions":"connect_workspace"}}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":{"actions":{"0":null}}}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":{"actions":[{"action_id":"Connect_workspace"}]}}"#) == "0"
+    assert wai_out("is_action", r#"{"payload":{"actions":[{"action_id":null}]}}"#) == "0"
+    assert wai_out("is_action", "{}") == "0"
+    for bad in ["{", "", "[]", "null"] {
+        assert wai_out("is_action", bad) == "REFUSED:-2"
+    }
+}
+
+test "workspace access ingress action plan validates actor, button JSON and targets" {
+    let inner = "{\"key\":\"${wai_key_a()}\",\"turnID\":\"${wai_turn()}\"}"
+    let payload = wai_payload(inner, "U1", "T1", "C1")
+    let expected = "{\"proceed\":true,\"actor\":{\"user\":\"U1\",\"team\":\"T1\",\"channel\":\"C1\"},\"target\":{\"key\":\"${wai_key_a()}\",\"turnID\":\"${wai_turn()}\"}}"
+    assert wai_out("plan", "{\"payload\":${payload},\"botTokenPresent\":true}") == expected
+    // Extra payload fields and JSON whitespace are ignored; actor ids use exact boundaries.
+    let padded = "  { \"turnID\" : \"${wai_turn()}\", \"key\": \"${wai_key_a()}\", \"extra\": 1 }  "
+    let boundary_actor = wai_payload(padded, "AB", "A0", "Z9")
+    assert wai_out("plan", "{\"payload\":${boundary_actor},\"botTokenPresent\":true}") ==
+        "{\"proceed\":true,\"actor\":{\"user\":\"AB\",\"team\":\"A0\",\"channel\":\"Z9\"},\"target\":{\"key\":\"${wai_key_a()}\",\"turnID\":\"${wai_turn()}\"}}"
+
+    let refused = r#"{"proceed":false,"actor":null,"target":null}"#
+    assert wai_out("plan", "{\"payload\":${payload},\"botTokenPresent\":false}") == refused
+    assert wai_out("plan", "{\"payload\":null,\"botTokenPresent\":true}") == refused
+    assert wai_out("plan", "{\"payload\":false,\"botTokenPresent\":true}") == refused
+    assert wai_out("plan", "{\"payload\":0,\"botTokenPresent\":true}") == refused
+    assert wai_out("plan", "{\"payload\":\"\",\"botTokenPresent\":true}") == refused
+    assert wai_out("plan", "{\"payload\":{},\"botTokenPresent\":true}") == refused
+    assert wai_out("plan", "{\"payload\":${payload}}") == refused
+    assert wai_out("plan", "{}") == refused
+
+    // Actor validation: 2..64 chars, leading uppercase letter, then A-Z/0-9.
+    for bad_actor in ["", "A", "a1", "1A", "A-", "A_", "A1 ", "${"A".repeat(64)}a"] {
+        let bad = wai_payload(inner, bad_actor, "T1", "C1")
+        assert wai_out("plan", "{\"payload\":${bad},\"botTokenPresent\":true}") == refused
+    }
+    assert wai_out("plan", "{\"payload\":${wai_payload(inner, "A".repeat(64), "T1", "C1")},\"botTokenPresent\":true}") != refused
+    assert wai_out("plan", "{\"payload\":${wai_payload(inner, "U1", "", "C1")},\"botTokenPresent\":true}") == refused
+    assert wai_out("plan", r#"{"payload":{"user":{"id":"U1"},"team":{"id":"T1"},"actions":[{"value":"x"}]},"botTokenPresent":true}"#) == refused
+    assert wai_out("plan", r#"{"payload":{"user":{"id":1},"team":{"id":"T1"},"channel":{"id":"C1"},"actions":[{"value":"x"}]},"botTokenPresent":true}"#) == refused
+    assert wai_out("plan", r#"{"payload":{"user":null,"team":{"id":"T1"},"channel":{"id":"C1"},"actions":[{"value":"x"}]},"botTokenPresent":true}"#) == refused
+    assert wai_out("plan", r#"{"payload":{"user":"U1","team":{"id":"T1"},"channel":{"id":"C1"},"actions":[{"value":"x"}]},"botTokenPresent":true}"#) == refused
+
+    // Button JSON parsing: malformed, non-object and invalid target fields.
+    for bad_value in [
+        "\"not json\"",
+        "\"null\"",
+        "\"[]\"",
+        "\"\\\"text\\\"\"",
+        "{}",
+        "null",
+        "42",
+        "true",
+        "\"{\\\"key\\\":\\\"bad key\\\",\\\"turnID\\\":\\\"${wai_turn()}\\\"}\"",
+        "\"{\\\"key\\\":\\\"${"k".repeat(257)}\\\",\\\"turnID\\\":\\\"${wai_turn()}\\\"}\"",
+        "\"{\\\"key\\\":\\\"${wai_key_a()}\\\",\\\"turnID\\\":\\\"turn_11111111-1111-4111-8111-11111111111G\\\"}\"",
+        "\"{\\\"key\\\":\\\"${wai_key_a()}\\\",\\\"turnID\\\":\\\"turn_11111111-1111-4111-8111-11111111111\\\"}\"",
+        "\"{\\\"key\\\":\\\"${wai_key_a()}\\\",\\\"turnID\\\":\\\"${wai_turn()}x\\\"}\"",
+        "\"{\\\"key\\\":\\\"${wai_key_a()}\\\"}\"",
+        "\"{\\\"turnID\\\":\\\"${wai_turn()}\\\"}\"",
+    ] {
+        let bad_payload = wai_payload_raw(bad_value)
+        assert wai_out("plan", "{\"payload\":${bad_payload},\"botTokenPresent\":true}") == refused
+    }
+    let valid_value = std.json.encode<str>(inner)
+    assert wai_out("plan", "{\"payload\":${wai_payload_raw(valid_value)},\"botTokenPresent\":true}") == expected
+    // Key pattern boundary: 256 chars accepted, allowed punctuation accepted.
+    let key_256 = "A${"b".repeat(249)}T:._\\-" // 256 ASCII bytes inside KEY_PATTERN
+    assert key_256.len() == 256
+    let max_inner = wai_button_value(key_256, wai_turn())
+    assert wai_out("plan", "{\"payload\":${wai_payload(max_inner, "U1", "T1", "C1")},\"botTokenPresent\":true}").contains("\"proceed\":true")
+
+    for bad in ["{", "", "[]", "null"] {
+        assert wai_out("plan", bad) == "REFUSED:-2"
+    }
+    assert wai_tiny("plan", "{\"payload\":null}") == -1
+}
+
+test "workspace access ingress channel ownership decisions preserve tenancy precedence" {
+    let resolved = "{\"key\":\"${wai_key_ns_a()}\",\"resolutionState\":\"resolved\",\"resolutionAgent\":${wai_agent_a()},\"tenancyPresent\":true}"
+    assert wai_out("owns", resolved) == "1"
+    assert wai_out("owns", "{\"key\":\"${wai_key_ns_a()}\",\"resolutionState\":\"resolved\",\"resolutionAgent\":${wai_agent_b()},\"tenancyPresent\":true}") == "0"
+    assert wai_out("owns", "{\"key\":\"${wai_key_ns_b()}\",\"resolutionState\":\"resolved\",\"resolutionAgent\":${wai_agent_b()},\"tenancyPresent\":true}") == "1"
+    assert wai_out("owns", "{\"key\":\"${wai_key_a()}\",\"resolutionState\":\"resolved\",\"resolutionAgent\":${wai_agent_a()},\"tenancyPresent\":true}") == "0"
+    assert wai_out("owns", "{\"key\":null,\"resolutionState\":\"resolved\",\"resolutionAgent\":${wai_agent_a()},\"tenancyPresent\":true}") == "0"
+    assert wai_out("owns", "{\"key\":42,\"resolutionState\":\"resolved\",\"resolutionAgent\":${wai_agent_a()},\"tenancyPresent\":true}") == "0"
+    assert wai_out("owns", "{\"key\":\"${wai_key_ns_a()}\",\"resolutionState\":\"resolved\",\"resolutionAgent\":null,\"tenancyPresent\":true}") == "0"
+    assert wai_out("owns", "{\"key\":\"${wai_key_ns_a()}\",\"resolutionState\":\"resolved\",\"resolutionAgent\":${wai_agent_a()},\"tenancyPresent\":false,\"tenancyMode\":\"strict\"}") == "1"
+    assert wai_out("owns", "{\"key\":\"${wai_key_ns_a()}\",\"resolutionState\":\"resolved\",\"resolutionAgent\":${wai_agent_a()},\"tenancyPresent\":false,\"tenancyMode\":\"legacy\"}") == "1"
+
+    // Unbound: only explicit legacy mode accepts a legacy key; namespaced keys never match.
+    assert wai_out("owns", "{\"key\":\"${wai_key_a()}\",\"resolutionState\":\"unbound\",\"tenancyPresent\":true,\"tenancyMode\":\"legacy\"}") == "1"
+    assert wai_out("owns", "{\"key\":\"${wai_key_ns_a()}\",\"resolutionState\":\"unbound\",\"tenancyPresent\":true,\"tenancyMode\":\"legacy\"}") == "0"
+    assert wai_out("owns", "{\"key\":\"${wai_key_a()}\",\"resolutionState\":\"unbound\",\"tenancyPresent\":true,\"tenancyMode\":\"strict\"}") == "0"
+    assert wai_out("owns", "{\"key\":\"${wai_key_a()}\",\"resolutionState\":\"unbound\",\"tenancyPresent\":true}") == "0"
+    assert wai_out("owns", "{\"key\":\"${wai_key_a()}\",\"resolutionState\":\"unbound\",\"tenancyPresent\":false,\"tenancyMode\":null}") == "1"
+    assert wai_out("owns", "{\"key\":\"${wai_key_a()}\",\"resolutionState\":\"unbound\",\"tenancyPresent\":false,\"tenancyMode\":\"strict\"}") == "0"
+    assert wai_out("owns", "{\"key\":null,\"resolutionState\":\"unbound\",\"tenancyPresent\":true,\"tenancyMode\":\"legacy\"}") == "1"
+    assert wai_out("owns", "{\"key\":\"tenant:bad\",\"resolutionState\":\"unbound\",\"tenancyPresent\":true,\"tenancyMode\":\"legacy\"}") == "1"
+
+    // Legacy state ignores the mode and never matches a namespaced key.
+    assert wai_out("owns", "{\"key\":\"${wai_key_a()}\",\"resolutionState\":\"legacy\"}") == "1"
+    assert wai_out("owns", "{\"key\":\"${wai_key_ns_a()}\",\"resolutionState\":\"legacy\"}") == "0"
+    assert wai_out("owns", "{\"key\":null,\"resolutionState\":\"legacy\"}") == "1"
+    assert wai_out("owns", "{\"key\":42,\"resolutionState\":\"legacy\"}") == "1"
+    assert wai_out("owns", "{\"key\":\"tenant:bad\",\"resolutionState\":\"legacy\"}") == "1"
+
+    // Invalid/unavailable/unknown resolution states fail closed.
+    for state in ["invalid", "unavailable", "other", ""] {
+        assert wai_out("owns", "{\"key\":\"${wai_key_a()}\",\"resolutionState\":\"${state}\",\"tenancyPresent\":true,\"tenancyMode\":\"legacy\"}") == "0"
+        assert wai_out("owns", "{\"key\":\"${wai_key_ns_a()}\",\"resolutionState\":\"${state}\",\"resolutionAgent\":${wai_agent_a()}}") == "0"
+    }
+    for bad in ["{", "", "[]", "null"] {
+        assert wai_out("owns", bad) == "REFUSED:-2"
+    }
+}
+
+test "workspace access ingress link refusal, path and message projections" {
+    assert wai_out("refusal", r#"{"status":403}"#) == "Only the person who requested this workspace request can connect it."
+    assert wai_out("refusal", r#"{"status":403.0}"#) == "Only the person who requested this workspace request can connect it."
+    for status in [0.0f64, 200.0f64, 401.0f64, 404.0f64, 410.0f64, 422.0f64, 500.0f64, 403.5f64] {
+        assert wai_out("refusal", "{\"status\":${status}}") == "This workspace access request is unavailable. Try again from the original Slack thread."
+    }
+    assert wai_out("refusal", "{}") == "This workspace access request is unavailable. Try again from the original Slack thread."
+
+    assert wai_out("path", "{\"key\":\"C1:dm\",\"turnID\":\"${wai_turn()}\"}") ==
+        "/connect/workspace/C1%3Adm/${wai_turn()}"
+    assert wai_out("path", "{\"key\":\"A\\\\B._-\",\"turnID\":\"turn_x\"}") == "/connect/workspace/A%5CB._-/turn_x"
+    assert wai_out("path", "{\"key\":\"é\",\"turnID\":\"t\"}") == "/connect/workspace/%C3%A9/t"
+    assert wai_out("path", "{\"key\":\"a b\",\"turnID\":\"t\"}") == "/connect/workspace/a%20b/t"
+    assert wai_out("path", "{\"key\":\"\",\"turnID\":\"t\"}") == "/connect/workspace//t"
+    assert wai_out("path", "{\"key\":\"k\"}") == "/connect/workspace/k/"
+    assert wai_out("link_message", r#"{"href":"https://harness.test/connect/workspace/C1%3Adm/turn_x#cap"}"#) ==
+        "<https://harness.test/connect/workspace/C1%3Adm/turn_x#cap|Enter the workspace API key>\nThis private link expires in 10 minutes."
+    assert wai_out("link_message", "{}") == "<|Enter the workspace API key>\nThis private link expires in 10 minutes."
+
+    for kind in ["refusal", "path", "link_message"] {
+        for bad in ["{", "", "[]", "null"] {
+            assert wai_out(kind, bad) == "REFUSED:-2"
+        }
+    }
+    assert wai_tiny("refusal", r#"{"status":403}"#) == -1
+    assert wai_tiny("path", r#"{"key":"k","turnID":"t"}"#) == -1
+    assert wai_tiny("link_message", r#"{"href":"x"}"#) == -1
+}
+
+test "workspace access ingress connect page renders exact form and security headers" {
+    let without = wai_out("page", r#"{"status":404,"message":"Missing.","nonce":"abc123"}"#)
+    assert without.contains(r#""status":404.0"#)
+    assert without.contains(r#"<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n    <title>Connect workspace</title>\n    <style nonce=\"abc123\">\n"#)
+    assert without.contains(r#"<p id=\"intro\">Missing.</p></main></html>"#)
+    assert !without.contains("<form")
+    assert !without.contains("location.hash")
+    let headers = "\"headers\":[{\"name\":\"content-type\",\"value\":\"text/html; charset=utf-8\"},{\"name\":\"cache-control\",\"value\":\"no-store\"},{\"name\":\"referrer-policy\",\"value\":\"same-origin\"},{\"name\":\"x-content-type-options\",\"value\":\"nosniff\"},{\"name\":\"x-robots-tag\",\"value\":\"noindex, nofollow\"},{\"name\":\"content-security-policy\",\"value\":\"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'nonce-abc123'; style-src 'nonce-abc123'\"}]"
+    assert without.contains(headers)
+
+    let with_target = wai_out("page", "{\"status\":200,\"message\":\"Enter a key.\",\"target\":{\"key\":\"C1:dm\",\"turnID\":\"turn_11111111-1111-4111-8111-111111111111\"},\"nonce\":\"deadbeef\"}")
+    assert with_target.contains(r#"<p id=\"intro\">Enter a key.</p><form action=\"/connect/workspace/C1%3Adm/turn_11111111-1111-4111-8111-111111111111\" method=\"post\">\n    <div id=\"private-link-field\">\n"#)
+    assert with_target.contains(r#"      <input id=\"private-link\" name=\"link\" type=\"password\" required maxlength=\"1024\" autocomplete=\"off\">\n"#)
+    assert with_target.contains(r#"    <input id=\"api-key\" name=\"key\" type=\"password\" required maxlength=\"2048\" autocomplete=\"off\" aria-describedby=\"intro\">\n"#)
+    assert with_target.contains(r#"    <button type=\"submit\">Connect and continue</button>\n  </form>\n  <script nonce=\"deadbeef\">\n    const token = location.hash.slice(1)\n    if (/^[a-f0-9]{64}$/.test(token)) {\n"#)
+    assert with_target.contains(r#"      document.getElementById('private-link-field').hidden = true\n      history.replaceState(null, '', location.pathname)\n    }\n  </script></main></html>"#)
+    assert with_target.contains("script-src 'nonce-deadbeef'; style-src 'nonce-deadbeef'")
+    assert with_target.contains(r#"style nonce=\"deadbeef\""#)
+    assert with_target.contains(r#""status":200.0"#)
+    // Message and nonce are inserted verbatim.
+    let injected = wai_out("page", r#"{"status":410,"message":"a & <b>","nonce":"n"}"#)
+    assert injected.contains(r#"><p id=\"intro\">a & <b></p>"#)
+
+    for bad in ["{", "", "[]", "null"] {
+        assert wai_out("page", bad) == "REFUSED:-2"
+    }
+    assert wai_tiny("page", r#"{"status":200,"message":"x","nonce":"n"}"#) == -1
+}
+
+test "workspace access ingress submission content type matches anchored case-insensitive prefix" {
+    for good in [
+        "application/x-www-form-urlencoded",
+        "application/x-www-form-urlencoded; charset=utf-8",
+        "APPLICATION/X-WWW-FORM-URLENCODED",
+        "Application/X-Www-Form-Urlencoded;charset=UTF-8",
+        "application/x-www-form-urlencoded ;x=1",
+        "application/x-www-form-urlencoded\t; x",
+        "application/x-www-form-urlencoded\n; x",
+        "application/x-www-form-urlencoded ;x",
+    ] {
+        assert wai_out("type", "{\"contentType\":${std.json.encode<str>(good)}}") == "1"
+    }
+    for bad in [
+        "",
+        "application/x-www-form-urlencoded ",
+        "application/x-www-form-urlencoded\n",
+        "application/x-www-form-urlencodedx",
+        "application/x-www-form-urlencoded2; x",
+        " application/x-www-form-urlencoded",
+        "application/json",
+        "application/x-www-form-urlencoded;;",
+        "application/x-www-form-urlencoded;",
+    ] {
+        let expected = if bad == "application/x-www-form-urlencoded;;" || bad == "application/x-www-form-urlencoded;" { "1" } else { "0" }
+        assert wai_out("type", "{\"contentType\":${std.json.encode<str>(bad)}}") == expected
+    }
+    assert wai_out("type", "{}") == "0"
+    assert wai_out("type", r#"{"contentType":null}"#) == "0"
+    assert wai_out("type", r#"{"contentType":42}"#) == "REFUSED:-2"
+    for bad in ["{", "", "[]", "null"] {
+        assert wai_out("type", bad) == "REFUSED:-2"
+    }
+}
+
+test "workspace access ingress submission normalizes link hash and api key fields" {
+    let cap = wai_cap()
+    let valid = "link=${cap}&key=12345678"
+    assert wai_out("submission", "{\"body\":\"${valid}\"}") ==
+        "{\"ok\":true,\"capability\":\"${cap}\",\"key\":\"12345678\"}"
+    let prefixed = "link=%20ignored%23${cap}%20&key=%2012345678%09"
+    assert wai_out("submission", "{\"body\":\"${prefixed}\"}") ==
+        "{\"ok\":true,\"capability\":\"${cap}\",\"key\":\"12345678\"}"
+    assert wai_out("submission", "{\"body\":\"link=ignored#${cap}&key=12345678\"}") ==
+        "{\"ok\":true,\"capability\":\"${cap}\",\"key\":\"12345678\"}"
+    assert wai_out("submission", "{\"body\":\"&&li%6Ek=${cap}&&key=12345678&&\"}") ==
+        "{\"ok\":true,\"capability\":\"${cap}\",\"key\":\"12345678\"}"
+    assert wai_out("submission", "{\"body\":\"key=${cap}&link=${cap}\"}") ==
+        "{\"ok\":true,\"capability\":\"${cap}\",\"key\":\"${cap}\"}"
+    // First matching field wins; duplicate later values are ignored.
+    assert wai_out("submission", "{\"body\":\"link=bad&link=${cap}&key=12345678\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=short&key=12345678\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    // Trimming uses JavaScript whitespace; internal spaces remain invalid.
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=a+b+cdefg\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=a%20bcdefg\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    let long_key = "k".repeat(2048)
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=${long_key}\"}") ==
+        "{\"ok\":true,\"capability\":\"${cap}\",\"key\":\"${long_key}\"}"
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=${"k".repeat(2049)}\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=1234567\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=!~*'()=a\"}") ==
+        "{\"ok\":true,\"capability\":\"${cap}\",\"key\":\"!~*'()=a\"}"
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=12345678%7F\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=12345678%C3%A9\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    // Capability must be exactly 64 lowercase hex digits.
+    assert wai_out("submission", "{\"body\":\"link=${"A".repeat(64)}&key=12345678\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=${"a".repeat(63)}&key=12345678\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=${"a".repeat(65)}&key=12345678\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    // Link tail is used after the last '#'; empty tail fails. Raw '=' stays in value.
+    assert wai_out("submission", "{\"body\":\"link=${cap}%23&key=12345678\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=%23${cap}#tail&key=12345678\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    // Malformed escapes stay literal, as URLSearchParams does.
+    assert wai_out("submission", "{\"body\":\"link=%ZZ&key=12345678\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key=12345678%ZZ\"}") ==
+        "{\"ok\":true,\"capability\":\"${cap}\",\"key\":\"12345678%ZZ\"}"
+    assert wai_out("submission", "{\"body\":\"link=${cap}&key\"}") ==
+        r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{\"body\":\"\"}") == r#"{"ok":false,"capability":"","key":""}"#
+    assert wai_out("submission", "{}") == r#"{"ok":false,"capability":"","key":""}"#
+    for bad in ["{", "", "[]", "null"] {
+        assert wai_out("submission", bad) == "REFUSED:-2"
+    }
+    assert wai_tiny("submission", "{\"body\":\"link=${cap}&key=12345678\"}") == -1
+}
+
+test "workspace access ingress connect route orders target, protocol, method and origin" {
+    let turn = wai_turn()
+    let get = "{\"method\":\"GET\",\"pathname\":\"/connect/workspace/C1%3Adm/${turn}\",\"protocol\":\"https:\",\"originHeader\":null,\"urlOrigin\":\"https://harness.test\"}"
+    assert wai_out("route", get) ==
+        "{\"action\":\"page\",\"page\":{\"status\":200.0,\"message\":\"Enter a workspace API key with read access. The agent will continue in the Slack thread where you asked.\",\"target\":{\"key\":\"C1:dm\",\"turnID\":\"${turn}\"}},\"target\":null}"
+    let post = "{\"method\":\"POST\",\"pathname\":\"/connect/workspace/C1:dm/${turn}\",\"protocol\":\"https:\",\"originHeader\":\"https://harness.test\",\"urlOrigin\":\"https://harness.test\"}"
+    assert wai_out("route", post) ==
+        "{\"action\":\"submission\",\"page\":{\"status\":400.0,\"message\":\"Open your private Slack link again and enter a valid workspace API key.\",\"target\":null},\"target\":{\"key\":\"C1:dm\",\"turnID\":\"${turn}\"}}"
+    // Origin is required for POST and compared exactly.
+    let bad_origin = "{\"method\":\"POST\",\"pathname\":\"/connect/workspace/C1:dm/${turn}\",\"protocol\":\"https:\",\"originHeader\":\"https://other.test\",\"urlOrigin\":\"https://harness.test\"}"
+    let forbidden = "{\"action\":\"page\",\"page\":{\"status\":403.0,\"message\":\"Open the private link from Slack to submit the key.\",\"target\":null},\"target\":null}"
+    assert wai_out("route", bad_origin) == forbidden
+    assert wai_out("route", "{\"method\":\"POST\",\"pathname\":\"/connect/workspace/C1:dm/${turn}\",\"protocol\":\"https:\",\"originHeader\":null,\"urlOrigin\":\"https://harness.test\"}") == forbidden
+    assert wai_out("route", "{\"method\":\"POST\",\"pathname\":\"/connect/workspace/C1:dm/${turn}\",\"protocol\":\"https:\",\"originHeader\":\"HTTPS://HARNESS.TEST\",\"urlOrigin\":\"https://harness.test\"}") == forbidden
+    for method in ["get", "post", "HEAD", "PUT", "DELETE", "OPTIONS", ""] {
+        assert wai_out("route", "{\"method\":\"${method}\",\"pathname\":\"/connect/workspace/C1:dm/${turn}\",\"protocol\":\"https:\",\"originHeader\":\"https://harness.test\",\"urlOrigin\":\"https://harness.test\"}") == forbidden
+    }
+    // GET ignores origin; protocol/target failures precede method/origin.
+    assert wai_out("route", "{\"method\":\"GET\",\"pathname\":\"/connect/workspace/C1:dm/${turn}\",\"protocol\":\"http:\",\"originHeader\":\"https://harness.test\",\"urlOrigin\":\"http://harness.test\"}") ==
+        r#"{"action":"page","page":{"status":404.0,"message":"Open the private link from Slack to connect the workspace.","target":null},"target":null}"#
+    assert wai_out("route", "{\"method\":\"GET\",\"pathname\":\"/connect/workspace/C1:dm/${turn}\",\"protocol\":\"ftp:\"}") ==
+        r#"{"action":"page","page":{"status":404.0,"message":"Open the private link from Slack to connect the workspace.","target":null},"target":null}"#
+
+    let not_found = r#"{"action":"page","page":{"status":404.0,"message":"Open the private link from Slack to connect the workspace.","target":null},"target":null}"#
+    for pathname in [
+        "/connect/workspace",
+        "/connect/workspace/",
+        "/connect/workspace/C1:dm",
+        "/connect/workspace/C1:dm/${turn}/",
+        "/connect/workspace/C1:dm/${turn}/extra",
+        "/connect/workspace/bad%20key/${turn}",
+        "/connect/workspace/bad%ZZkey/${turn}",
+        "/connect/workspace/bad%2Fkey/${turn}",
+        "/connect/workspace/C1:dm/turn_11111111-1111-4111-8111-11111111111G",
+        "/connect/workspace/C1:dm/turn_short",
+        "/connect/workspace/${"k".repeat(257)}/${turn}",
+        "/elsewhere",
+        "",
+    ] {
+        assert wai_out("route", "{\"method\":\"GET\",\"pathname\":\"${pathname}\",\"protocol\":\"https:\"}") == not_found
+    }
+    // Percent-decoded key accepts encoded colon and leaves dots/hyphens intact; slice starts at 18 UTF-16 units.
+    assert wai_out("route", "{\"method\":\"GET\",\"pathname\":\"/connect/workspace/C1%3Adm%2E%5F%2D/${turn}\",\"protocol\":\"https:\"}").contains("\"key\":\"C1:dm._-\"")
+    assert wai_out("route", "{\"method\":\"GET\",\"pathname\":\"/connect/workspace/a%5Cb/${turn}\",\"protocol\":\"https:\"}").contains("\"key\":\"a\\\\b\"")
+    assert wai_out("route", "{\"method\":\"POST\",\"pathname\":\"/connect/workspace/C1:dm/${turn}\",\"protocol\":\"https:\",\"originHeader\":\"\",\"urlOrigin\":\"\"}") ==
+        "{\"action\":\"submission\",\"page\":{\"status\":400.0,\"message\":\"Open your private Slack link again and enter a valid workspace API key.\",\"target\":null},\"target\":{\"key\":\"C1:dm\",\"turnID\":\"${turn}\"}}"
+    for bad in ["{", "", "[]", "null"] {
+        assert wai_out("route", bad) == "REFUSED:-2"
+    }
+    assert wai_tiny("route", get) == -1
+}
+
+test "workspace access ingress forward plan maps statuses with ok precedence" {
+    assert wai_out("forward", r#"{"ok":true,"status":200}"#) ==
+        r#"{"status":200.0,"message":"Workspace access confirmed. Return to Slack while the agent continues your request."}"#
+    assert wai_out("forward", r#"{"ok":true,"status":410}"#).contains(r#""status":200.0"#)
+    assert wai_out("forward", r#"{"ok":false,"status":410}"#) ==
+        r#"{"status":410.0,"message":"This link has expired or was already used. Return to Slack to check the request or get a fresh link."}"#
+    assert wai_out("forward", r#"{"ok":false,"status":422}"#) ==
+        r#"{"status":422.0,"message":"The service refused access. Check that the key can read this workspace, then reopen your private link."}"#
+    let unavailable = r#"{"status":503.0,"message":"Workspace access could not be checked right now. Reopen your private Slack link to try again."}"#
+    for status in [0.0f64, 200.0f64, 201.0f64, 204.0f64, 301.0f64, 400.0f64, 401.0f64, 403.0f64, 404.0f64, 409.0f64, 429.0f64, 500.0f64, 501.0f64, 502.0f64, 504.0f64] {
+        assert wai_out("forward", "{\"ok\":false,\"status\":${status}}") == unavailable
+    }
+    assert wai_out("forward", "{}") == unavailable
+    assert wai_out("forward", r#"{"ok":true}"#) .contains(r#""status":200.0"#)
+    for bad in ["{", "", "[]", "null"] {
+        assert wai_out("forward", bad) == "REFUSED:-2"
+    }
+    assert wai_tiny("forward", r#"{"ok":true,"status":200}"#) == -1
+}
+
+test "workspace access ingress payload plans keep exact field order" {
+    let submit_input = r#"{"turnID":"turn_x","origin":"https://harness.test","key":"k<&>","capability":"cap"}"#
+    assert wai_out("submit_payload", submit_input) ==
+        r#"{"capability":"cap","key":"k<&>","origin":"https://harness.test","turnID":"turn_x"}"#
+    assert wai_out("submit_payload", "{}") ==
+        r#"{"capability":"","key":"","origin":"","turnID":""}"#
+    let link_input = r#"{"turnID":"turn_x","channel":"C1","team":"T1","user":"U1"}"#
+    assert wai_out("link_payload", link_input) ==
+        r#"{"user":"U1","team":"T1","channel":"C1","turnID":"turn_x"}"#
+    assert wai_out("link_payload", "{}") ==
+        r#"{"user":"","team":"","channel":"","turnID":""}"#
+    for kind in ["submit_payload", "link_payload"] {
+        for bad in ["{", "", "[]", "null"] {
+            assert wai_out(kind, bad) == "REFUSED:-2"
+        }
+    }
+    assert wai_tiny("submit_payload", submit_input) == -1
+    assert wai_tiny("link_payload", link_input) == -1
+}
+test "private reply requires a credential and both acknowledgements" {
+    let out: [u8; 512] = [0; 512]
+    let n = wasm_workspace_private_reply(false, mut out)
+    assert n > 0
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "invalid") == r#"{"error":"Slack delivery is unavailable"}"#
+    assert wasm_workspace_private_reply(true, mut out) > n
+    assert wasm_workspace_private_reply_ack(std.bytes.of_str(r#"{"httpOK":false,"acknowledged":true}"#)) == 0
+    assert wasm_workspace_private_reply_ack(std.bytes.of_str(r#"{"httpOK":true,"acknowledged":1}"#)) == 0
+    assert wasm_workspace_private_reply_ack(std.bytes.of_str(r#"{"httpOK":true,"acknowledged":true}"#)) == 1
+}

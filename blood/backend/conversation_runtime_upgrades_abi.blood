@@ -1,0 +1,289 @@
+namespace aboiteau.backend
+
+pub fn conversation_runtime_upgrade_pending_lookup_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_pending_lookup_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_pending_lookup")
+pub fn wasm_conversation_runtime_upgrade_pending_lookup(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_pending_lookup_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_has_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let present = match cru_field_bool(root, "present") { .Some(v) => v, .None => { return -2 } }
+    write_text(if present { "true" } else { "false" }, mut out)
+}
+
+@export("conversation_runtime_upgrade_has_pending")
+pub fn wasm_conversation_runtime_upgrade_has_pending(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_has_pending_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_live_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_live_gate_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_live_gate")
+pub fn wasm_conversation_runtime_upgrade_live_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_live_gate_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_preview_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_preview_pending_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_preview_pending")
+pub fn wasm_conversation_runtime_upgrade_preview_pending(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_preview_pending_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_resume_blocked_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_resume_blocked_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_resume_blocked")
+pub fn wasm_conversation_runtime_upgrade_resume_blocked(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_resume_blocked_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_plan_blockers_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_plan_blockers_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_plan_blockers")
+pub fn wasm_conversation_runtime_upgrade_plan_blockers(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_plan_blockers_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_local_snapshot_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_local_snapshot_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_local_snapshot_payload")
+pub fn wasm_conversation_runtime_upgrade_local_snapshot_payload(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_local_snapshot_payload_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_plan_core_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_plan_core_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_plan_core_payload")
+pub fn wasm_conversation_runtime_upgrade_plan_core_payload(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_plan_core_payload_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_plan_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_plan")
+pub fn wasm_conversation_runtime_upgrade_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_plan_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_proof_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_proof_check_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_proof_check")
+pub fn wasm_conversation_runtime_upgrade_proof_check(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_proof_check_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_runtime_availability_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_runtime_availability_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_runtime_availability")
+pub fn wasm_conversation_runtime_upgrade_runtime_availability(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_runtime_availability_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_quiescence_proof_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_quiescence_proof_gate_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_quiescence_proof_gate")
+pub fn wasm_conversation_runtime_upgrade_quiescence_proof_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_quiescence_proof_gate_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_after_checkpoint_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_after_checkpoint_gate_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_after_checkpoint_gate")
+pub fn wasm_conversation_runtime_upgrade_after_checkpoint_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_after_checkpoint_gate_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_preview_draft_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_preview_draft_response_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_preview_draft_response")
+pub fn wasm_conversation_runtime_upgrade_preview_draft_response(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_preview_draft_response_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_preview_error_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_preview_error_response_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_preview_error_response")
+pub fn wasm_conversation_runtime_upgrade_preview_error_response(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_preview_error_response_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_error_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_error_response_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_error_response")
+pub fn wasm_conversation_runtime_upgrade_error_response(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_error_response_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_apply_plan_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_apply_plan_decision_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_apply_plan_decision")
+pub fn wasm_conversation_runtime_upgrade_apply_plan_decision(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_apply_plan_decision_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_apply_replay_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_apply_replay_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_apply_replay")
+pub fn wasm_conversation_runtime_upgrade_apply_replay(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_apply_replay_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_apply_pending_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_apply_pending_decision_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_apply_pending_decision")
+pub fn wasm_conversation_runtime_upgrade_apply_pending_decision(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_apply_pending_decision_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_apply_container_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_apply_container_gate_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_apply_container_gate")
+pub fn wasm_conversation_runtime_upgrade_apply_container_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_apply_container_gate_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_apply_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_apply_receipt_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_apply_receipt")
+pub fn wasm_conversation_runtime_upgrade_apply_receipt(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_apply_receipt_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_apply_error_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_apply_error_response_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_apply_error_response")
+pub fn wasm_conversation_runtime_upgrade_apply_error_response(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_apply_error_response_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_checkpoint_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_checkpoint_gate_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_checkpoint_gate")
+pub fn wasm_conversation_runtime_upgrade_checkpoint_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_checkpoint_gate_abi(input, mut out)
+}
+
+pub fn conversation_runtime_upgrade_quiescence_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    let text = match conversation_runtime_upgrade_quiescence_failure_text(root) { .Some(v) => v, .None => { return -2 } }
+    write_text(text, mut out)
+}
+
+@export("conversation_runtime_upgrade_quiescence_failure")
+pub fn wasm_conversation_runtime_upgrade_quiescence_failure(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_upgrade_quiescence_failure_abi(input, mut out)
+}

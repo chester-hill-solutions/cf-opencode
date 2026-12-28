@@ -1,0 +1,68 @@
+namespace aboiteau.backend
+
+// Model reference validation (src/turn-model.ts).
+
+priv fn is_alpha_num(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_first_segment_char(c: u8) -> bool {
+    is_alpha_num(c) || c == '.' || c == '_' || c == '-'
+}
+
+priv fn is_segment_char(c: u8) -> bool {
+    is_first_segment_char(c) || c == ':'
+}
+
+priv fn segment_ok(text: str, allow_colon: bool) -> bool {
+    if text.len() == 0 { return false }
+    let first = text.byte(0)
+    if !is_alpha_num(first) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let ok = if allow_colon { is_segment_char(c) } else { is_first_segment_char(c) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Matches
+/// ^[A-Za-z0-9][A-Za-z0-9._-]*/segment(?:/segment)*(?:#[A-Za-z0-9][A-Za-z0-9._-]*)?$
+/// where segment is [A-Za-z0-9][A-Za-z0-9._:-]*.
+pub fn valid_turn_model_text(value: str) -> bool {
+    if utf16_length(value) > 192 { return false }
+    if value.trim() != value { return false }
+    if value.len() == 0 { return false }
+    // Optional fragment: at most one '#'.
+    let hash: i64 = -1
+    for i in 0..value.len() {
+        if value.byte(i) == '#' {
+            if hash >= 0 { return false }
+            hash = i.to_i64()
+        }
+    }
+    let path_end: u64 = if hash >= 0 { hash.to_u64() } else { value.len() }
+    if hash >= 0 {
+        let fragment: str = value[hash.to_u64() + 1..value.len()].clone()
+        if !segment_ok(fragment, false) { return false }
+    }
+    let path: str = value[0..path_end].clone()
+    if path.len() == 0 { return false }
+    let parts = path.split("/")
+    if parts.len() < 2 { return false }
+    if !segment_ok(parts[0], false) { return false }
+    for i in 1..parts.len() {
+        if !segment_ok(parts[i], true) { return false }
+    }
+    true
+}
+
+@export("is_turn_model")
+pub fn wasm_is_turn_model(input: [u8]) -> bool {
+    let value = match read_json(input) { .Some(v) => v, .None => { return false } }
+    let text = match value {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    valid_turn_model_text(text)
+}

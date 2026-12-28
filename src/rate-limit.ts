@@ -1,3 +1,4 @@
+import { workBackend as backend } from "./blood/api-work"
 import { sha256Hex } from "./control-auth"
 
 /**
@@ -20,7 +21,7 @@ export const RATE_LIMIT_WINDOW_SECONDS = 60
 
 /** Cloudflare's authoritative client IP, or a shared unknown bucket. */
 export function clientKey(request: Request): string {
-  return request.headers.get("cf-connecting-ip") || "unknown"
+  return backend.clientKey(request.headers.get("cf-connecting-ip") ?? "", "", "")
 }
 
 // Only verified identities cross this boundary. Do not include bearer material or session secrets.

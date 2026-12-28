@@ -1,0 +1,194 @@
+namespace aboiteau.backend
+
+test "stale action timing rules" {
+    let now: f64 = 1_000_000_000.0
+    assert stale_action_value(StaleInput { phase: .Some("running"), run_started_at: .Some(0.0), now, pumping: true }) == 0
+    assert stale_action_value(StaleInput { phase: .Some("admitting"), now, pumping: false }) == 1
+    assert stale_action_value(StaleInput { phase: .Some("settling"), run_started_at: .Some(now - STALE_SETTLE_MS - 1.0), now, pumping: false }) == 2
+    assert stale_action_value(StaleInput { phase: .Some("settling"), run_started_at: .Some(now - STALE_SETTLE_MS + 1_000.0), now, pumping: false }) == 0
+    assert stale_action_value(StaleInput { phase: .Some("running"), run_started_at: .Some(now - TURN_TIMEOUT_MS - 1.0), now, pumping: false }) == 3
+    assert stale_action_value(StaleInput { phase: .Some("running"), run_started_at: .Some(now - TURN_TIMEOUT_MS + 1_000.0), now, pumping: false }) == 0
+    assert stale_action_value(StaleInput { phase: .Some("running"), run_started_at: .None, now, pumping: false }) == 0
+    assert stale_action_value(StaleInput { phase: .Some("idle"), now, pumping: false }) == 0
+    assert stale_action_value(StaleInput { phase: .Some("queued"), now, pumping: false }) == 0
+    assert stale_action_value(StaleInput { now, pumping: false }) == 0
+    assert stale_action_value(StaleInput { phase: .Some("settling"), run_started_at: .Some(0.0), now, pumping: false }) == 0
+}
+
+test "workspace sync guards" {
+    assert valid_sync_mode("manual")
+    assert valid_sync_mode("keep-synced")
+    assert !valid_sync_mode("auto")
+    assert !valid_sync_mode("")
+    assert valid_sync_commit("a".repeat(40))
+    assert valid_sync_commit("a".repeat(64))
+    assert !valid_sync_commit("a".repeat(39))
+    assert !valid_sync_commit("A".repeat(40))
+    assert !valid_sync_commit("")
+    let outcomes: Vec<str> = ["synced", "current", "no-branch", "local-ahead", "diverged", "dirty", "changed", "unavailable"]
+    for outcome in outcomes {
+        assert valid_sync_outcome(outcome)
+    }
+    assert !valid_sync_outcome("unknown")
+    assert !valid_sync_outcome("")
+}
+
+test "onboarding proxy allowlist and connections" {
+    assert is_onboarding_proxy_path("/integrations", "GET")
+    assert is_onboarding_proxy_path("/models", "GET")
+    assert is_onboarding_proxy_path("/models", "HEAD")
+    assert is_onboarding_proxy_path("/integrations/github:main/connect/oauth", "POST")
+    assert is_onboarding_proxy_path("/integrations/github:main/connect/oauth/attempt1", "GET")
+    assert is_onboarding_proxy_path("/integrations/github:main/connect/oauth/attempt1/complete", "POST")
+    assert is_onboarding_proxy_path("/integrations/github:main/connect/key", "POST")
+    let control: Vec<str> = ["/configure", "/start", "/restore", "/seed-state", "/checkpoint", "/state-checkpoint", "/health", "/usage"]
+    for path in control {
+        assert !is_onboarding_proxy_path(path, "POST")
+    }
+    assert !is_onboarding_proxy_path("/integrations/a/connect/oauth", "GET")
+    assert !is_onboarding_proxy_path("/integrations/a/connect/key", "GET")
+    assert !is_onboarding_proxy_path("/integrations/../configure", "POST")
+    assert !is_onboarding_proxy_path("/integrations/a/connect/oauth/../complete", "POST")
+    assert !is_onboarding_proxy_path("/integrations/", "GET")
+    assert !is_onboarding_proxy_path("integrations", "GET")
+    assert !is_onboarding_proxy_path("/integrations", "POST")
+    assert !is_onboarding_proxy_path("/integrations", "DELETE")
+
+    assert !has_connected_provider_value(b"[]")
+    assert !has_connected_provider_value(b"[{}]")
+    assert !has_connected_provider_value(b"[{\"connections\":[]}]")
+    assert has_connected_provider_value(b"[{\"connections\":[{}]}]")
+    assert !has_connected_provider_value(b"[{\"connections\":null}]")
+    assert has_connected_provider_value(b"[{\"connections\":[]},{\"connections\":[1]}]")
+}
+
+test "native execution summaries" {
+    let pending = summarize_native_execution_value(NativeExecutionInput { state: "pending" })
+    assert pending.state == "pending" && pending.starts == .None && pending.activeMs == .None && pending.costUSD == .None
+    let not_started = summarize_native_execution_value(NativeExecutionInput { state: "not_started" })
+    assert not_started.state == "not_started" && not_started.starts == .Some(0.0) && not_started.activeMs == .Some(0.0) && not_started.costUSD == .Some(0.0)
+    let measured = summarize_native_execution_value(NativeExecutionInput { state: "measured", startedAt: .Some(100.0), stoppedAt: .Some(250.0) })
+    assert measured.state == "measured" && measured.starts == .Some(1.0) && measured.activeMs == .Some(150.0) && measured.costUSD == .None
+}
+
+test "code chat text conversion" {
+    let comment = "<!-- issue-triage:v1 -->\n## Triage\n\n**Summary** Status stays pending.\n\n### Relevant code\n\n- [`app/a.ts:1-2`](https://github.com/acme/widget/blob/sha/app/a.ts#L1-L2) — holds the write\n\n### Suggested next step\n\nTrace the write."
+    let text = code_chat_text(comment)
+    assert !text.contains("<!--")
+    assert text.starts_with("*Triage*")
+    assert text.contains("*Summary* Status stays pending.")
+    assert text.contains("*Relevant code*")
+    assert text.contains("<${"https://github.com/acme/widget/blob/sha/app/a.ts#L1-L2"}|`app/a.ts:1-2`>")
+    assert code_chat_text("**a** and **b**") == "*a* and *b*"
+    assert code_chat_text("****") == "****"
+    assert code_chat_text("[x](https://e.test) [y z](https://f.test)") == "<https://e.test|x> <https://f.test|y z>"
+    assert code_chat_text("[broken](no url)") == "[broken](no url)"
+    assert code_chat_text("  padded  ") == "padded"
+    assert code_chat_text("<!-- multi\nline -->after") == "after"
+    assert code_chat_text("## H\r\nbody") == "*H*\r\nbody"
+    assert truncate_message("short") == "short"
+    let long = truncate_message("x".repeat(4000))
+    assert utf16_length(long) == 3500
+    assert long.ends_with("…")
+}
+
+test "code chat channel classification" {
+    assert code_chat_channel_kind("C0123456789") == 1
+    assert code_chat_channel_kind("G123456") == 1
+    assert code_chat_channel_kind("G12345") == 0
+    assert code_chat_channel_kind("code-chat") == 2
+    assert code_chat_channel_kind("code.chat_1") == 2
+    assert code_chat_channel_kind("a".repeat(80)) == 2
+    assert code_chat_channel_kind("a".repeat(81)) == 0
+    assert code_chat_channel_kind("#code-chat") == 0
+    assert code_chat_channel_kind("code chat") == 0
+    assert code_chat_channel_kind("C0123456789x") == 0
+    assert code_chat_channel_kind("") == 0
+}
+
+test "automation delivery text and advice" {
+    let entries = advice_entries()
+    assert entries.len() == 15
+    assert entries[0].key == "webhook_paused"
+    assert entries[14].key == "delivery_failed"
+    assert advice_for("budget_denied").found
+    assert !advice_for("mystery").found
+    assert automation_reason_text_value(.Some("mystery")) == DEFAULT_REASON
+    assert automation_reason_text_value(.None) == DEFAULT_REASON
+    assert automation_reason_text_value(.Some("event_filtered")) == "The event did not match this webhook."
+
+    let queued = format_automation_slack_delivery_value(AutomationDeliveryInput {
+        run: AutomationRunInput { trigger: "scheduled", status: "queued", ruleRevision: 3.0, turnID: .Some("33333333-3333-4333-8333-333333333333") },
+        resultText: .Some("All green"),
+    })
+    assert queued == "*Scheduled run complete*\nScheduled · rule revision 3 · turn `33333333`\n\nAll green"
+    let long = format_automation_slack_delivery_value(AutomationDeliveryInput {
+        run: AutomationRunInput { trigger: "scheduled", status: "queued", ruleRevision: 3.0, turnID: .Some("33333333-3333-4333-8333-333333333333") },
+        resultText: .Some("x".repeat(5000)),
+    })
+    assert long.len() < 3400
+    assert long.contains("full result is in Work")
+    let no_result = format_automation_slack_delivery_value(AutomationDeliveryInput {
+        run: AutomationRunInput { trigger: "manual", status: "queued", ruleRevision: 1.0 },
+    })
+    assert no_result == "*Manual run complete*\nRun now · rule revision 1\n\nThe run finished in Work. Open Work for the result."
+    let filtered = format_automation_slack_delivery_value(AutomationDeliveryInput {
+        run: AutomationRunInput { trigger: "webhook", status: "skipped", reason: .Some("event_filtered"), ruleRevision: 3.0 },
+    })
+    assert filtered == "*Webhook run skipped*\nWebhook · rule revision 3\nThe event did not match this webhook.\nNext: Check the event filter and test a sample."
+    let blocked = format_automation_slack_delivery_value(AutomationDeliveryInput {
+        run: AutomationRunInput { trigger: "scheduled", status: "blocked", reason: .Some("budget_denied"), ruleRevision: 2.0 },
+    })
+    assert blocked.contains("*Scheduled run blocked*")
+    assert blocked.contains("daily budget")
+    assert blocked.contains("Next:")
+    let unknown = format_automation_slack_delivery_value(AutomationDeliveryInput {
+        run: AutomationRunInput { trigger: "scheduled", status: "blocked", reason: .Some("mystery"), ruleRevision: 2.0 },
+    })
+    assert unknown == "*Scheduled run blocked*\nScheduled · rule revision 2\nThis run could not start.\nNext: Open this run in Work for details."
+    let missing_reason = format_automation_slack_delivery_value(AutomationDeliveryInput {
+        run: AutomationRunInput { trigger: "scheduled", status: "blocked", ruleRevision: 2.0 },
+    })
+    assert missing_reason == unknown
+}
+
+priv fn inspect_request(json: str) -> InspectionRequestOut {
+    let bytes = std.bytes.of_str(json)
+    repository_inspection_request_value(std.json.Cursor.new(bytes))
+}
+
+test "repository inspection path and request" {
+    assert repository_inspection_path_text(".") == .Some(".")
+    assert repository_inspection_path_text("src/app.ts") == .Some("src/app.ts")
+    assert repository_inspection_path_text("café/file.ts") == .Some("café/file.ts")
+    assert repository_inspection_path_text("src/a..b.ts") == .Some("src/a..b.ts")
+    assert repository_inspection_path_text("") == .None
+    assert repository_inspection_path_text("/etc/passwd") == .None
+    assert repository_inspection_path_text("a/../b") == .None
+    assert repository_inspection_path_text("a/./b") == .None
+    assert repository_inspection_path_text("a//b") == .None
+    assert repository_inspection_path_text("a/b/") == .None
+    assert repository_inspection_path_text(".git/config") == .None
+    assert repository_inspection_path_text("x/.ENV") == .None
+    assert repository_inspection_path_text("node_modules/x") == .None
+    assert repository_inspection_path_text("a\\b") == .None
+    assert repository_inspection_path_text("a\u{7f}b") == .None
+    assert repository_inspection_path_text("a\u{200b}b") == .None
+    assert repository_inspection_path_text("a\u{00ad}b") == .None
+    assert repository_inspection_path_text("a".repeat(512)) == .Some("a".repeat(512))
+    assert repository_inspection_path_text("a".repeat(513)) == .None
+
+    let ok = inspect_request(r#"{"action":"repository_inspection","resources":["src/a.ts"],"metadata":{"operation":"read"}}"#)
+    assert ok.ok && ok.path == "src/a.ts" && ok.operation == "read"
+    for op in ["read", "list", "search"] {
+        let valid = inspect_request("{\"action\":\"repository_inspection\",\"resources\":[\"src/a.ts\"],\"metadata\":{\"operation\":\"${op}\"}}")
+        assert valid.ok
+    }
+    assert !inspect_request(r#"{"action":"other","resources":["src/a.ts"],"metadata":{"operation":"read"}}"#).ok
+    assert !inspect_request(r#"{"action":"repository_inspection","resources":["src/a.ts","src/b.ts"],"metadata":{"operation":"read"}}"#).ok
+    assert !inspect_request(r#"{"action":"repository_inspection","resources":[],"metadata":{"operation":"read"}}"#).ok
+    assert !inspect_request(r#"{"action":"repository_inspection","resources":[5],"metadata":{"operation":"read"}}"#).ok
+    assert !inspect_request(r#"{"action":"repository_inspection","resources":["src/a.ts"],"metadata":{"operation":"write"}}"#).ok
+    assert !inspect_request(r#"{"action":"repository_inspection","resources":["src/a.ts"]}"#).ok
+    assert !inspect_request(r#"{"action":"repository_inspection","resources":["/etc/passwd"],"metadata":{"operation":"read"}}"#).ok
+}

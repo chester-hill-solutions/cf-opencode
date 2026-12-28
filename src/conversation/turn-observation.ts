@@ -1,5 +1,5 @@
 import type { ConversationState, ConversationStore } from "../state"
-import { staleAction } from "../lifecycle"
+import { conversationTurnObservationBackend as backend } from "../blood/api-conversation-turn-observation"
 import { logEvent } from "../log"
 import type { HarnessSettings } from "../settings"
 import type { PersistedTurnTimeout } from "../turn-observation"
@@ -8,15 +8,10 @@ import { MISSING_SESSION_UNVERIFIED } from "./missing-session"
 import { claimRecheck, finishRecheck } from "./session-recheck"
 import { hasTurnDeadlineClock } from "./turn-deadline-clock"
 
-/** The phases in which a provider outcome is still expected. */
-const OBSERVED_PHASES = new Set(["running", "settling"])
-
 /** One poll of a dispatched turn; `rescheduleAt` means the turn still owes work. */
 export type TurnObservationOutcome = { rescheduleAt: number } | undefined
 
 const POLL_MS = 2_000
-/** A live stream already delivers text, so its poll is only a fallback. */
-const STREAMING_POLL_MS = 30_000
 
 export interface TurnObservationOptions {
   conversationID: string
@@ -59,10 +54,11 @@ export class ConversationTurnObservation {
 
   async run(payload: ConversationJobPayload): Promise<TurnObservationOutcome> {
     if (await this.shouldSkip(payload)) return undefined
-    if (this.busy()) return { rescheduleAt: Date.now() + POLL_MS }
+    const busy = this.busyPlan()
+    if (busy.busy) return { rescheduleAt: Date.now() + busy.delayMs }
     if (payload.reason !== "runtime-recheck-expiry") await this.resumeDispatchedPhase()
     const state = await this.options.store.recoveryState()
-    if (this.payloadFencesAnotherTurn(payload, state) || !expectsProviderOutcome(state, payload.reason)) return undefined
+    if (this.skipState(payload, state)) return undefined
     if (payload.epoch === undefined) return undefined
     // Claim before handling a late timeout, which can itself schedule another observation.
     const check = await claimRecheck(this.options, state, payload.epoch, payload.reason)
@@ -70,6 +66,20 @@ export class ConversationTurnObservation {
     if (typeof check === "object") return this.recheck(state, payload.epoch, check.sessionID)
     if (await this.reconcileStale(state)) return undefined
     return this.pollCurrent(state, payload)
+  }
+
+  private busyPlan() {
+    // Read host getters in the original short-circuit order; Blood applies the busy policy.
+    const recoveryActive = this.options.recoveryActive()
+    let admissionActive = false
+    let isPumping = false
+    if (!recoveryActive) {
+      admissionActive = this.options.admissions.active
+      if (!admissionActive) isPumping = this.options.turnExecution.isPumping
+    }
+    return backend.conversationTurnObservationBusyPlan({
+      recoveryActive, admissionActive, isPumping,
+    })
   }
 
   private async recheck(state: ConversationState, epoch: number, sessionID: string): Promise<TurnObservationOutcome> {
@@ -90,7 +100,8 @@ export class ConversationTurnObservation {
       return await this.poll()
     } catch (error) {
       if (!await this.options.scheduler.isCurrent(payload)) return undefined
-      if (!await this.options.settleMissingSession(error, state, payload.epoch)) throw error
+      const handled = await this.options.settleMissingSession(error, state, payload.epoch)
+      if (backend.conversationTurnObservationRunError({ settledMissingSession: handled }).action === "throw") throw error
       return undefined
     }
   }
@@ -99,95 +110,80 @@ export class ConversationTurnObservation {
   private async shouldSkip(payload: ConversationJobPayload): Promise<boolean> {
     if (await this.payloadIsStale(payload)) return true
     const state = await this.options.store.get()
-    if (this.payloadFencesAnotherTurn(payload, state)) return true
-    return !expectsProviderOutcome(state, payload.reason)
+    return this.skipState(payload, state)
+  }
+
+  private skipState(payload: ConversationJobPayload, state: ConversationState): boolean {
+    if (payload.reason === "settlement-paused" && state.settlementProgress?.exhausted &&
+      state.settlementError === MISSING_SESSION_UNVERIFIED) return true
+    return backend.conversationTurnObservationShouldSkip({ payload, state })
   }
 
   private async payloadIsStale(payload: ConversationJobPayload): Promise<boolean> {
-    if (!(await this.options.scheduler.isCurrent(payload))) return true
-    return this.options.runtimeUpgrades.hasPending()
-  }
-
-  /** A fenced payload belongs to the dispatch that scheduled it, not to a newer turn. */
-  private payloadFencesAnotherTurn(payload: ConversationJobPayload, state: ConversationState): boolean {
-    if (!payload.reservationID) return false
-    const reservation = state.budgetReservation
-    return !reservation?.dispatched || reservation.reservationID !== payload.reservationID ||
-      reservation.date !== payload.reservationDate
-  }
-
-  private busy(): boolean {
-    return this.options.recoveryActive() || this.options.admissions.active || this.options.turnExecution.isPumping
+    const current = await this.options.scheduler.isCurrent(payload)
+    const pending = current ? await this.options.runtimeUpgrades.hasPending() : false
+    return backend.conversationTurnObservationPayloadStale({ current, upgradesPending: pending })
   }
 
   /** A dispatched turn whose phase drifted must go back to running before polling. */
   private async resumeDispatchedPhase(): Promise<void> {
     const state = await this.options.store.get()
-    const phase = state.phase ?? "idle"
-    if (state.budgetReservation?.dispatched && phase !== "running" && phase !== "settling") {
+    if (backend.conversationTurnObservationResumeDispatched({ state })) {
       await this.options.admissions.resumeDispatched(false)
     }
   }
 
   /** Returns true when a stale turn was closed and there is nothing left to poll. */
   private async reconcileStale(state: ConversationState): Promise<boolean> {
-    const action = staleAction(this.observationAge(state), Date.now(), false)
-    if (action === "settlement") return this.closeStaleSettlement(state)
-    if (action === "timeout") {
-      // A configured dispatch owns its own deadlines; legacy close must not pre-empt it.
-      if (await hasTurnDeadlineClock(this.options.storage, state)) return false
+    const plan = backend.conversationTurnObservationStalePlan({ state, now: Date.now() })
+    if (plan.action === "settlement") return this.closeStaleSettlement(state)
+    if (plan.action === "timeout" && !await hasTurnDeadlineClock(this.options.storage, state)) {
       return this.closeStaleTimeout(state)
     }
     return false
   }
 
-  /** Fresh tool work extends the running turn's observation window, not its accounting. */
-  private observationAge(state: ConversationState): ConversationState {
-    const turn = activeObservationTurn(state)
-    const activity = turn?.lastToolActivityAt
-    return hasFreshToolActivity(state, activity) ? { ...state, runStartedAt: activity } : state
-  }
-
   private async closeStaleSettlement(state: ConversationState): Promise<boolean> {
-    logEvent("settlement.stale", {
-      ...(state.runStartedAt ? { durationMs: Date.now() - state.runStartedAt } : {}),
-    })
-    if (state.budgetReservation?.dispatched) {
-      await this.options.store.patch({ phase: "running" })
-      return false
+    const plan = backend.conversationTurnObservationSettlementPlan({ state, now: Date.now() })
+    logEvent(plan.log.event, plan.log.fields)
+    if (plan.patch) {
+      await this.options.store.patch(plan.patch)
+      return plan.stop
     }
-    await this.options.store.advance("idle")
-    return true
+    if (plan.advance) await this.options.store.advance(plan.advance)
+    return plan.stop
   }
 
   private async closeStaleTimeout(state: ConversationState): Promise<boolean> {
     const reported = await this.options.storage.get<PersistedTurnTimeout>("turnTimeout")
-    if (!reported || reported.sessionID !== state.sessionID || reported.runStartedAt !== state.runStartedAt) {
-      await this.options.storage.put("turnTimeout", {
-        sessionID: state.sessionID,
-        runStartedAt: state.runStartedAt,
-        observedAt: Date.now(),
-      })
-      await this.options.count("turn.timedout")
-      logEvent("turn.timedout", {
+    const plan = backend.conversationTurnObservationTimeoutPlan({
+      state,
+      reported: reported ?? null,
+      conversationID: this.options.conversationID,
+      now: Date.now(),
+    })
+    if (plan.report) {
+      await this.options.storage.put("turnTimeout", plan.timeout)
+      await this.options.count(plan.counter)
+      const log = backend.conversationTurnObservationTimeoutLog({
+        state,
         conversationID: this.options.conversationID,
-        sessionID: state.sessionID,
-        ...(state.runStartedAt ? { durationMs: Date.now() - state.runStartedAt } : {}),
+        now: Date.now(),
       })
+      logEvent(log.event, log.fields)
     }
-    if (state.budgetReservation?.dispatched) {
-      await this.options.turnExecution.pauseSettlement(
-        "turn exceeded its time limit; dispatched reservation retained while context is checked",
-      )
+    if (plan.action === "pause") {
+      await this.options.turnExecution.pauseSettlement(plan.pauseMessage)
       return false
     }
-    await this.options.turnExecution.finishTimedOutTurn(state, state.lastReply ?? "", { message: "turn timed out" })
+    await this.options.turnExecution.finishTimedOutTurn(state, plan.reply, plan.failure)
     return true
   }
 
   private async poll(): Promise<TurnObservationOutcome> {
     const settled = await this.options.turnExecution.pumpOnce()
-    if (settled) return this.settledOutcome()
+    const branch = backend.conversationTurnObservationPumpBranch({ settled })
+    if (branch.action === "settled") return this.settledOutcome()
     await this.options.resumeDeferredStop()
     return this.nextPoll()
   }
@@ -195,61 +191,54 @@ export class ConversationTurnObservation {
   /** A settled turn keeps observing only while it still holds a dispatch. */
   private async settledOutcome(): Promise<TurnObservationOutcome> {
     const after = await this.options.store.get()
-    if (after.closedTurn) return undefined
-    return after.budgetReservation?.dispatched ? this.nextPoll() : undefined
+    const outcome = backend.conversationTurnObservationSettledOutcome({ state: after })
+    if (outcome.action === "poll") return this.nextPoll()
+    return undefined
   }
 
   private async nextPoll(): Promise<TurnObservationOutcome> {
+    // A pending resume has its own backoff; polling at the ordinary cadence
+    // would only re-read the same failed step.
     const state = await this.options.store.get().catch(() => undefined)
-    const pending = pendingRetryDelay(state)
-    if (pending) return pending
-    const settings = await this.options.settings().catch(() => undefined)
-    return {
-      rescheduleAt: Date.now() + (this.options.turnExecution.isStreaming
-        ? STREAMING_POLL_MS
-        : (settings?.pollSeconds ?? 2) * 1000),
+    const pending = backend.conversationTurnObservationPendingRetryPlan({ state: state ?? null, now: Date.now() })
+    const retry = state?.turnRetry
+    if (pending.action === "retry" && retry?.delivery === undefined && retry?.supersededAt === undefined) {
+      return { rescheduleAt: pending.rescheduleAt }
     }
+    const settings = await this.options.settings().catch(() => undefined)
+    const plan = backend.conversationTurnObservationPollPlan({
+      settings: settings ? { pollSeconds: settings.pollSeconds } : null,
+      streaming: this.options.turnExecution.isStreaming,
+      now: Date.now(),
+    })
+    return { rescheduleAt: plan.rescheduleAt }
   }
 }
 
-/** A pending resume has its own backoff; ambiguous or superseded retries poll normally. */
-function pendingRetryDelay(state: ConversationState | undefined): { rescheduleAt: number } | undefined {
-  const retry = state?.turnRetry
-  if (!retry || retry.turnID !== state.turnID || retry.promptedAt !== undefined ||
-    retry.supersededAt !== undefined || retry.delivery !== undefined) return undefined
-  return { rescheduleAt: Math.max(Date.now() + 1_000, retry.nextAttemptAt) }
+type StopObservationIntent = {
+  turnID?: string
+  sessionID: string
+  runStartedAt?: number
+  reservationID?: string
+  status: string
+  requestedAt: number
 }
 
-function activeObservationTurn(state: ConversationState) {
-  if ((state.phase ?? "idle") !== "running" || !state.turnID || !state.sessionID) return undefined
-  const turn = state.turns?.find((candidate) => candidate.id === state.turnID)
-  if (!turn || (turn.state !== "running" && turn.state !== "dispatched")) return undefined
-  return turn.sessionID === state.sessionID ? turn : undefined
+type StopObservation = StopObservationIntent & {
+  current: boolean
+  requested: boolean
+  observedStop: null
+  settled: boolean | null
 }
 
-function hasFreshToolActivity(state: ConversationState, activity: number | undefined): activity is number {
-  return typeof state.runStartedAt === "number" && typeof activity === "number" && Number.isFinite(activity) &&
-    activity > state.runStartedAt && activity <= Date.now()
-}
-
-/** Whether this turn still expects a provider outcome worth polling. */
-function expectsProviderOutcome(state: ConversationState, reason?: string): boolean {
-  if (state.closedTurn) return false
-  // A timeout can queue this wake before ownership fails. Explicit recovery still gets a fresh poll.
-  if (reason === "settlement-paused" && state.settlementProgress?.exhausted && state.settlementError === MISSING_SESSION_UNVERIFIED) return false
-  return state.budgetReservation?.dispatched === true || OBSERVED_PHASES.has(state.phase ?? "idle")
-}
-
-export async function readStopObservation(storage: DurableObjectStorage, store: ConversationStore) {
-  const intent = await storage.get<{ turnID?: string; sessionID: string; runStartedAt?: number; reservationID?: string; status: string; requestedAt: number }>("interruptIntent")
+export async function readStopObservation(
+  storage: DurableObjectStorage,
+  store: ConversationStore,
+): Promise<StopObservation | null> {
+  const intent = await storage.get<StopObservationIntent>("interruptIntent")
   if (!intent) return null
   const state = await store.get()
-  const current = intent.sessionID === state.sessionID && intent.runStartedAt === (state.runStartedAt ?? null)
-  const settled = current && closedWithUsage(state, intent.turnID)
-  return { ...intent, current, requested: true, observedStop: null, settled: settled ? true : null }
-}
-
-function closedWithUsage(state: ConversationState, turnID?: string) {
-  const cancellation = state.turns?.find(turn => turn.id === turnID)?.cancellation
-  return !state.budgetReservation && cancellation?.settled !== false && (state.phase === "idle" || state.phase === "queued")
+  const observation = backend.conversationTurnObservationStop<StopObservation>({ intent, state })
+  const cancellation = state.turns?.find(turn => turn.id === intent.turnID)?.cancellation
+  return cancellation?.settled === false ? { ...observation, settled: null } : observation
 }

@@ -1,0 +1,31 @@
+namespace aboiteau.backend
+
+// Embedded session owner marker from src/conversation/session-owner.ts.
+
+pub const SESSION_OWNER_KEY: str = "conversation:session-owner"
+
+/// True only for { "schemaVersion": 1, "owner": "embedded" } with no other fields.
+pub fn embedded_marker_cursor(root: std.json.Cursor) -> bool {
+    if (root.kind() ?? .Null) != .Object { return false }
+    if cursor_field_count(root) != 2 { return false }
+    match cursor_field(root, "schemaVersion") {
+        .Some(v) => if (cursor_as_number(v) ?? 0.0) != 1.0 { return false },
+        .None => { return false }
+    }
+    match cursor_string(root, "owner") {
+        .Some(v) => v == "embedded",
+        .None => false
+    }
+}
+
+@export("is_embedded_marker")
+pub fn wasm_is_embedded_marker(input: [u8]) -> bool {
+    embedded_marker_cursor(std.json.Cursor.new(input))
+}
+
+@export("is_embedded_session_owner_metadata")
+pub fn wasm_is_embedded_session_owner_metadata(key: [u8], value: [u8]) -> bool {
+    let key_text = match read_text(key) { .Some(v) => v, .None => { return false } }
+    if key_text != SESSION_OWNER_KEY { return false }
+    embedded_marker_cursor(std.json.Cursor.new(value))
+}

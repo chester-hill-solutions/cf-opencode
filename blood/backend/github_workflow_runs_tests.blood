@@ -1,0 +1,288 @@
+namespace aboiteau.backend
+
+// Regression tests for blood/backend/github_workflow_runs.blood
+// (src/github-workflow-runs.ts).
+
+priv fn gwrt_out(kind: str, input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { github_workflow_runs_constants_abi(bytes, mut out) }
+    else if kind == "plan" { github_workflow_runs_request_plan_abi(bytes, mut out) }
+    else if kind == "result" { github_workflow_runs_result_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn gwrt_gate(input: str) -> i32 {
+    github_workflow_runs_repository_gate_abi(std.bytes.of_str(input))
+}
+
+priv fn gwrt_plan_raw(input_json: str) -> str {
+    gwrt_out("plan", "{\"input\":${input_json}}")
+}
+
+priv fn gwrt_plan_value(repository: str, commit: str, token_extra: str) -> str {
+    "{\"repository\":${std.json.encode<str>(repository)},\"commit\":${std.json.encode<str>(commit)}${token_extra}}"
+}
+
+priv fn gwrt_slug() -> str { "chester-hill-solutions/aboiteau" }
+priv fn gwrt_url() -> str { "https://github.com/chester-hill-solutions/aboiteau" }
+priv fn gwrt_commit() -> str { "a".repeat(40) }
+priv fn gwrt_token() -> str { "fixture-github-token" }
+priv fn gwrt_repo() -> str { "{\"id\":421,\"full_name\":\"${gwrt_slug()}\"}" }
+
+priv fn gwrt_run(id: str, attempt: str, updated: str) -> str {
+    "{\"id\":${id},\"run_attempt\":${attempt},\"workflow_id\":77,\"name\":\"CI\",\"event\":\"push\",\"head_sha\":\"${gwrt_commit()}\",\"status\":\"completed\",\"conclusion\":\"success\",\"updated_at\":${std.json.encode<str>(updated)},\"repository\":${gwrt_repo()},\"head_repository\":${gwrt_repo()},\"pull_requests\":[]}"
+}
+
+priv fn gwrt_page(rows: str, total: str) -> str {
+    "{\"total_count\":${total},\"workflow_runs\":[${rows}]}"
+}
+
+priv fn gwrt_result_page(rows: str, total: str) -> str {
+    gwrt_out("result", "{\"value\":${gwrt_page(rows, total)},\"repositoryID\":421,\"slug\":\"${gwrt_slug()}\",\"commit\":\"${gwrt_commit()}\"}")
+}
+
+priv fn gwrt_result_value(value: str, repository_id: str) -> str {
+    gwrt_out("result", "{\"value\":${value},\"repositoryID\":${repository_id},\"slug\":\"${gwrt_slug()}\",\"commit\":\"${gwrt_commit()}\"}")
+}
+
+priv fn gwrt_failure() -> str { "{\"ok\":false,\"value\":null}" }
+
+priv fn gwrt_valid_result(repository_id: str, runs: str) -> str {
+    "{\"ok\":true,\"value\":{\"repositoryID\":${repository_id},\"runs\":[${runs}],\"truncated\":false}}"
+}
+
+priv fn gwrt_valid_run(id: str, attempt: str, updated: str) -> str {
+    "{\"runID\":${id},\"attempt\":${attempt},\"workflowID\":77,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"updatedAt\":${updated},\"url\":\"${gwrt_url()}/actions/runs/${id}/attempts/${attempt}\"}"
+}
+
+test "github_workflow_runs constants pin error identity, limits and GitHub request headers" {
+    let expected = "{\"errorName\":\"GitHubWorkflowRunsError\",\"errorMessage\":\"GitHub Actions workflow runs are unavailable or invalid.\",\"maxResponseBytes\":1048576,\"requestTimeoutMs\":15000,\"pageSize\":8,\"apiOrigin\":\"https://api.github.com\",\"accept\":\"application/vnd.github+json\",\"apiVersion\":\"2022-11-28\",\"userAgent\":\"aboiteau\"}"
+    assert gwrt_out("constants", "{}") == expected
+    assert gwrt_out("constants", "{") == expected
+}
+
+test "github_workflow_runs request plan validates repository, commit and token and builds exact endpoint" {
+    let commit = gwrt_commit()
+    let valid_input = gwrt_plan_value(gwrt_url(), commit, ",\"token\":\"${gwrt_token()}\"")
+    let expected = "{\"ok\":true,\"slug\":\"${gwrt_slug()}\",\"url\":\"https://api.github.com/repos/${gwrt_slug()}/actions/runs?head_sha=${commit}&event=push&per_page=8&exclude_pull_requests=true\",\"method\":\"GET\",\"accept\":\"application/vnd.github+json\",\"apiVersion\":\"2022-11-28\",\"userAgent\":\"aboiteau\",\"authorization\":\"Bearer ${gwrt_token()}\",\"redirect\":\"manual\",\"timeoutMs\":15000,\"maxResponseBytes\":1048576}"
+    assert gwrt_plan_raw(valid_input) == expected
+    assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), commit, "")) ==
+        expected.replace("\"authorization\":\"Bearer ${gwrt_token()}\"", "\"authorization\":null")
+    assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), commit, ",\"token\":\" \"")) ==
+        expected.replace("Bearer ${gwrt_token()}", "Bearer  ")
+    assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), commit, ",\"token\":\"\"")) == "{\"ok\":false}"
+    assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), commit, ",\"token\":null")) == "{\"ok\":false}"
+    assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), commit, ",\"token\":4")) == "{\"ok\":false}"
+    assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), commit, ",\"token\":false")) == "{\"ok\":false}"
+    assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), commit, ",\"token\":[]")) == "{\"ok\":false}"
+    // Unknown input keys are ignored, matching input property reads.
+    assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), commit, ",\"extra\":1")) ==
+        expected.replace("\"authorization\":\"Bearer ${gwrt_token()}\"", "\"authorization\":null")
+
+    for repository in [
+        gwrt_url(), "https://github.com/a/b", "https://github.com/a/foo_",
+        "https://github.com/octo-org/.github", "https://github.com/a/b-c_d.e",
+        "https://github.com/${"a".repeat(39)}/${"r".repeat(100)}",
+    ] {
+        let output = gwrt_plan_raw(gwrt_plan_value(repository, commit, ""))
+        assert output.starts_with("{\"ok\":true,\"slug\":\"")
+    }
+    for repository in [
+        "http://github.com/a/b", "https://github.com/a/b/", "https://github.com/a/b/c",
+        "https://github.com/a/.git", "https://github.com/a/b.git", "https://github.com/a/b.",
+        "https://github.com/a/.", "https://github.com/a/..", "https://github.com/a--b/c",
+        "https://github.com/-a/b", "https://github.com/a-/b", "https://github.com/a/b ",
+        "https://github.com/a/b?x", "HTTPS://github.com/a/b", "github.com/a/b",
+        "https://github.com/${"a".repeat(40)}/${"r".repeat(100)}",
+        "https://github.com/a/${"r".repeat(101)}",
+        "https://github.com/a/\u{212A}", "https://github.com/A/b", "https://github.com/a/B",
+        "https://github.com//b", "https://github.com/a/", "https://github.com",
+    ] {
+        assert gwrt_plan_raw(gwrt_plan_value(repository, commit, "")) == "{\"ok\":false}"
+    }
+    assert gwrt_plan_raw("{\"repository\":5,\"commit\":\"${commit}\"}") == "{\"ok\":false}"
+    assert gwrt_plan_raw("{\"repository\":null,\"commit\":\"${commit}\"}") == "{\"ok\":false}"
+    assert gwrt_plan_raw("{\"commit\":\"${commit}\"}") == "{\"ok\":false}"
+
+    for bad_commit in [
+        "A".repeat(40), "a".repeat(39), "a".repeat(41), "a".repeat(64),
+        "g".repeat(40), "", "${"0".repeat(39)}G", " ${commit}",
+    ] {
+        assert gwrt_plan_raw(gwrt_plan_value(gwrt_url(), bad_commit, "")) == "{\"ok\":false}"
+    }
+    assert gwrt_plan_raw("{\"repository\":\"${gwrt_url()}\",\"commit\":5}") == "{\"ok\":false}"
+    assert gwrt_plan_raw("{\"repository\":\"${gwrt_url()}\"}") == "{\"ok\":false}"
+    for raw in ["null", "[]", "\"text\"", "5", "true"] {
+        assert gwrt_plan_raw(raw) == "{\"ok\":false}"
+    }
+    assert gwrt_out("plan", "{") == "REFUSED:-2"
+    assert gwrt_out("plan", "[]") == "REFUSED:-2"
+    assert gwrt_out("plan", "{}") == "{\"ok\":false}"
+}
+
+test "github_workflow_runs repository identity gate requires exact slug and positive safe integer id" {
+    let doc = "{\"repository\":\"${gwrt_slug()}\",\"repositoryID\":421,\"slug\":\"${gwrt_slug()}\"}"
+    assert gwrt_gate(doc) == 1
+    assert gwrt_gate(doc.replace("\"repositoryID\":421", "\"repositoryID\":9007199254740991")) == 1
+    assert gwrt_gate(doc.replace("\"repository\":\"${gwrt_slug()}\"", "\"repository\":\"other/repo\"")) == 0
+    assert gwrt_gate(doc.replace("\"repository\":\"${gwrt_slug()}\"", "\"repository\":421")) == 0
+    assert gwrt_gate(doc.replace("\"repository\":\"${gwrt_slug()}\"", "\"repository\":null")) == 0
+    for id_json in ["0", "-1", "1.5", "9007199254740992", "\"421\"", "null", "true", "[]"] {
+        assert gwrt_gate(doc.replace("\"repositoryID\":421", "\"repositoryID\":${id_json}")) == 0
+    }
+    assert gwrt_gate("{\"repository\":\"${gwrt_slug()}\",\"slug\":\"${gwrt_slug()}\"}") == 0
+    assert github_workflow_runs_repository_gate_abi(std.bytes.of_str("{")) == -2
+    assert github_workflow_runs_repository_gate_abi(std.bytes.of_str("[]")) == -2
+}
+
+test "github_workflow_runs result projects valid push runs in order and preserves page order" {
+    let single = gwrt_result_page(gwrt_run("1001", "2", "2026-12-10T10:11:12Z"), "1")
+    assert single == "{\"ok\":true,\"value\":{\"repositoryID\":421,\"runs\":[{\"runID\":1001,\"attempt\":2,\"workflowID\":77,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"updatedAt\":1796897472000,\"url\":\"${gwrt_url()}/actions/runs/1001/attempts/2\"}],\"truncated\":false}}"
+    let two = gwrt_result_page(
+        "${gwrt_run("1002", "2", "2026-12-10T10:11:12Z")},${gwrt_run("1001", "2", "2026-12-10T10:11:12Z")}",
+        "2",
+    )
+    assert two == "{\"ok\":true,\"value\":{\"repositoryID\":421,\"runs\":[${gwrt_valid_run("1002", "2", "1796897472000")},${gwrt_valid_run("1001", "2", "1796897472000")}],\"truncated\":false}}"
+    let in_progress = gwrt_run("1002", "2", "2026-12-10T10:11:12Z")
+        .replace("\"status\":\"completed\",\"conclusion\":\"success\"", "\"status\":\"in_progress\",\"conclusion\":null")
+    let mixed = gwrt_result_page("${gwrt_run("1001", "2", "2026-12-10T10:11:12Z")},${in_progress}", "2")
+    assert mixed.contains("\"runID\":1001")
+    assert mixed.contains("\"runID\":1002,\"attempt\":2,\"workflowID\":77,\"name\":\"CI\",\"status\":\"in_progress\",\"conclusion\":null")
+    assert mixed.contains("\"truncated\":false")
+
+    // Repository full_name comparison is ASCII case-insensitive.
+    let upper = gwrt_run("1001", "2", "2026-12-10T10:11:12Z").replace("\"full_name\":\"${gwrt_slug()}\"", "\"full_name\":\"CHester-Hill-SOLUTIONS/ABOITEAU\"")
+    assert gwrt_result_page(upper, "1") == gwrt_result_page(gwrt_run("1001", "2", "2026-12-10T10:11:12Z"), "1")
+    // Run name is trimmed by the shared workspace GitHub CI schema projection.
+    let padded_name = gwrt_run("1001", "2", "2026-12-10T10:11:12Z").replace("\"name\":\"CI\"", "\"name\":\"  Release CI  \"")
+    assert gwrt_result_page(padded_name, "1").contains("\"name\":\"Release CI\"")
+}
+
+test "github_workflow_runs result normalizes ISO updated_at timestamps like JS Date.parse" {
+    let cases = [
+        ("2026-12-10T10:11:12Z", "1796897472000"),
+        ("2026-12-10T10:11:12.1Z", "1796897472100"),
+        ("2026-12-10T10:11:12.123456Z", "1796897472123"),
+        ("2026-12-10T10:11:12+02:30", "1796888472000"),
+        ("2026-12-10T10:11:12-02:30", "1796906472000"),
+        ("2026-12-10T24:00:00Z", "1796947200000"),
+        ("2026-12-10T24:00:00.000Z", "1796947200000"),
+        ("2026-02-29T00:00:00Z", "1772323200000"),
+        ("2024-02-30T00:00:00Z", "1709251200000"),
+        ("2026-04-31T00:00:00Z", "1777593600000"),
+        ("1970-01-01T00:00:00Z", "0"),
+        ("9999-12-31T23:59:59Z", "253402300799000"),
+        ("2026-12-10T10:11:12.${"1".repeat(43)}Z", "1796897472111"),
+    ]
+    for (timestamp, expected) in cases {
+        let output = gwrt_result_page(gwrt_run("1001", "2", timestamp), "1")
+        assert output.contains("\"updatedAt\":${expected}")
+    }
+    for timestamp in [
+        "", "not-a-date", "2026-12-10T10:11:12", "2026-12-10", "2026-12-10T10:11:12z",
+        "2026-13-01T00:00:00Z", "2026-00-01T00:00:00Z", "2026-12-00T00:00:00Z",
+        "2026-12-32T00:00:00Z", "2026-12-10T25:00:00Z", "2026-12-10T24:01:00Z",
+        "2026-12-10T24:00:00.001Z", "2026-12-10T24:00:00.0009Z",
+        "2026-12-10T10:60:00Z", "2026-12-10T10:11:60Z", "2026-12-10T10:11:12+24:00",
+        "2026-12-10T10:11:12+00:60", "2026-12-10T10:11:12+2:30",
+        "2026-12-10T10:11:12.123Zx", "2026-12-10T10:11:12.Z",
+        "2026-12-10T10:11:12.${"1".repeat(44)}Z", "0000-01-01T00:00:00Z",
+        "0000-01-01T00:00:00+23:59",
+    ] {
+        let output = gwrt_result_page(gwrt_run("1001", "2", timestamp), "1")
+        assert output == gwrt_failure()
+    }
+    // Non-string updated_at is rejected.
+    assert gwrt_result_page(gwrt_run("1001", "2", "2026-12-10T10:11:12Z").replace("\"updated_at\":\"2026-12-10T10:11:12Z\"", "\"updated_at\":1796897472000"), "1") == gwrt_failure()
+    assert gwrt_result_page(gwrt_run("1001", "2", "2026-12-10T10:11:12Z").replace("\"updated_at\":\"2026-12-10T10:11:12Z\",", ""), "1") == gwrt_failure()
+}
+
+test "github_workflow_runs result filters non-matching or malformed rows but keeps total truncation" {
+    let base = gwrt_run("1001", "2", "2026-12-10T10:11:12Z")
+    let valid = gwrt_valid_run("1001", "2", "1796897472000")
+    let invalid_runs = [
+        base.replace("\"head_sha\":\"${gwrt_commit()}\"", "\"head_sha\":\"${"b".repeat(40)}\"") ,
+        base.replace("\"event\":\"push\"", "\"event\":\"pull_request\""),
+        base.replace("\"head_repository\":${gwrt_repo()}", "\"head_repository\":{\"id\":422,\"full_name\":\"fork/aboiteau\"}"),
+        base.replace("\"repository\":${gwrt_repo()}", "\"repository\":{\"id\":422,\"full_name\":\"${gwrt_slug()}\"}"),
+        base.replace("\"repository\":${gwrt_repo()}", "\"repository\":{\"id\":421,\"full_name\":\"other/repo\"}"),
+        base.replace("\"repository\":${gwrt_repo()}", "\"repository\":{\"id\":\"421\",\"full_name\":\"${gwrt_slug()}\"}"),
+        base.replace("\"repository\":${gwrt_repo()}", "\"repository\":[]"),
+        base.replace("\"pull_requests\":[]", "\"pull_requests\":[{\"number\":1}]"),
+        base.replace("\"pull_requests\":[]", "\"pull_requests\":{}"),
+        base.replace(",\"pull_requests\":[]", ""),
+        base.replace("\"id\":1001", "\"id\":0"),
+        base.replace("\"id\":1001", "\"id\":-1"),
+        base.replace("\"id\":1001", "\"id\":1.5"),
+        base.replace("\"id\":1001", "\"id\":\"1001\""),
+        base.replace("\"id\":1001", "\"id\":9007199254740992"),
+        base.replace("\"run_attempt\":2", "\"run_attempt\":0"),
+        base.replace("\"run_attempt\":2", "\"run_attempt\":2.5"),
+        base.replace("\"workflow_id\":77", "\"workflow_id\":0"),
+        base.replace("\"workflow_id\":77", "\"workflow_id\":1.5"),
+        base.replace("\"workflow_id\":77", "\"workflow_id\":\"77\""),
+        base.replace("\"status\":\"completed\",\"conclusion\":\"success\"", "\"status\":\"completed\",\"conclusion\":null"),
+        base.replace("\"status\":\"completed\",\"conclusion\":\"success\"", "\"status\":\"in_progress\",\"conclusion\":\"success\""),
+        base.replace("\"status\":\"completed\"", "\"status\":\"done\""),
+        base.replace("\"conclusion\":\"success\"", "\"conclusion\":\"unknown\""),
+        base.replace("\"status\":\"completed\",\"conclusion\":\"success\"", "\"status\":\"in_progress\""),
+        base.replace(", \"conclusion\":\"success\"", "").replace(",\"conclusion\":\"success\"", ""),
+        base.replace("\"name\":\"CI\"", "\"name\":\"   \""),
+        base.replace("\"name\":\"CI\"", "\"name\":\"a\\u200bb\""),
+        base.replace("\"name\":\"CI\"", "\"name\":\"${"a".repeat(161)}\""),
+        "null", "[]", "\"row\"", "5",
+    ]
+    for row in invalid_runs {
+        assert gwrt_result_page(row, "1") == gwrt_failure()
+    }
+
+    // Invalid rows are omitted; total still drives truncation.
+    let filtered = gwrt_result_page("${base},${invalid_runs[0]}", "2")
+    assert filtered == "{\"ok\":true,\"value\":{\"repositoryID\":421,\"runs\":[${valid}],\"truncated\":true}}"
+    let empty_page = gwrt_result_page("", "0")
+    assert empty_page == "{\"ok\":true,\"value\":{\"repositoryID\":421,\"runs\":[],\"truncated\":false}}"
+    assert gwrt_result_page(base, "0") == gwrt_failure()
+    assert gwrt_result_page(invalid_runs[0], "1") == gwrt_failure()
+    // All eight matching rows can be returned; a ninth provider row fails page validation.
+    let eight: Vec<str> = []
+    for i in 1..9 { eight.push(gwrt_run(format_number((2000 + i).to_f64()), "2", "2026-12-10T10:11:12Z")) }
+    let eight_doc = gwrt_result_page(std.text.join(eight, ","), "9")
+    assert eight_doc.contains("\"runID\":2001") && eight_doc.contains("\"runID\":2008")
+    assert eight_doc.contains("\"truncated\":true")
+    assert gwrt_result_page("${std.text.join(eight, ",")},${gwrt_run("3000", "2", "2026-12-10T10:11:12Z")}", "9") == gwrt_failure()
+    // Duplicate valid run IDs fail; a duplicate-looking invalid row is filtered first.
+    assert gwrt_result_page("${base},${base}", "2") == gwrt_failure()
+    let duplicate_pair = gwrt_result_page("${base},${base.replace("\"event\":\"push\"", "\"event\":\"pull_request\"")}", "2")
+    assert duplicate_pair == "{\"ok\":true,\"value\":{\"repositoryID\":421,\"runs\":[${valid}],\"truncated\":true}}"
+}
+
+test "github_workflow_runs result rejects malformed provider pages and identity arguments" {
+    let base = gwrt_run("1001", "2", "2026-12-10T10:11:12Z")
+    for page in [
+        "null", "[]", "\"page\"", "5", "{}",
+        "{\"total_count\":1}",
+        "{\"workflow_runs\":[]}",
+        "{\"total_count\":-1,\"workflow_runs\":[]}",
+        "{\"total_count\":1.5,\"workflow_runs\":[]}",
+        "{\"total_count\":\"1\",\"workflow_runs\":[]}",
+        "{\"total_count\":null,\"workflow_runs\":[]}",
+        "{\"total_count\":9007199254740992,\"workflow_runs\":[]}",
+        "{\"total_count\":1,\"workflow_runs\":null}",
+        "{\"total_count\":1,\"workflow_runs\":{}}",
+        "{\"total_count\":0,\"workflow_runs\":[${base}]}",
+        "{\"total_count\":2,\"workflow_runs\":[${base},${base},${base}]}",
+    ] {
+        assert gwrt_result_value(page, "421") == gwrt_failure()
+    }
+    assert gwrt_result_value(gwrt_page(base, "1"), "421") != gwrt_failure()
+    for repository_id in ["0", "-1", "1.5", "9007199254740992"] {
+        assert gwrt_result_value(gwrt_page(base, "1"), repository_id) == gwrt_failure()
+    }
+    let huge_base = base.replace("\"repository\":{\"id\":421", "\"repository\":{\"id\":9007199254740991").replace("\"head_repository\":{\"id\":421", "\"head_repository\":{\"id\":9007199254740991")
+    assert gwrt_result_value(gwrt_page(huge_base, "1"), "9007199254740991") != gwrt_failure()
+    assert gwrt_out("result", "{") == "REFUSED:-2"
+    assert gwrt_out("result", "[]") == "REFUSED:-2"
+}

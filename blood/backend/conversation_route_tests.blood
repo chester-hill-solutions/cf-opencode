@@ -1,0 +1,90 @@
+namespace aboiteau.backend
+
+priv fn cv_test(input: str) -> str {
+    let out: [u8; 1024] = [0; 1024]
+    let n = conversation_route_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "conversation probes account and workspace before lifecycle" {
+    assert cv_test(r#"{"stage":"fetch"}"#) == r#"["identity","account","passive"]"#
+    assert cv_test(r#"{"stage":"passive","path":"/workspace-access/migrate"}"#) == r#"["access","read"]"#
+    assert cv_test(r#"{"stage":"passive","path":"/workspace/review/source-checkpoint"}"#) == r#"["checkpoint"]"#
+    assert cv_test(r#"{"stage":"passive","path":"/workspace/profile"}"#) == r#"["native","workspace"]"#
+    assert cv_test(r#"{"stage":"unhandled"}"#) == r#"["migrate","lifecycle"]"#
+}
+
+test "conversation separates method reads and pending gates" {
+    assert cv_test(r#"{"stage":"getMethod","path":"/recovery","method":"POST"}"#) == r#"["postMethod"]"#
+    assert cv_test(r#"{"stage":"postMethod","path":"/recovery","method":"POST"}"#) == r#"["recover"]"#
+    assert cv_test(r#"{"stage":"command","yes":false}"#) == r#"["discardBlocked"]"#
+    assert cv_test(r#"{"stage":"snapshot","yes":true}"#) == r#"["invalidate","ok"]"#
+    assert cv_test(r#"{"stage":"active","path":"/onboarding-any"}"#) == r#"["onboarding"]"#
+    assert cv_test(r#"{"stage":"closing"}"#).contains("503")
+    assert cv_test("{}") == "refused"
+    let out: [u8; 1] = [0; 1]
+    assert conversation_route_abi(std.bytes.of_str(r#"{"stage":"ok"}"#), mut out) == -1
+}
+
+test "conversation protects access after identity and preserves operator validation order" {
+    assert cv_test(r#"{"stage":"request"}"#) == r#"["identity","protected"]"#
+    assert cv_test(r#"{"stage":"protected"}"#) == r#"["access","active"]"#
+    assert cv_test(r#"{"stage":"upgrade","yes":true}"#) == r#"["singleField"]"#
+    assert cv_test(r#"{"stage":"singleField","yes":false}"#) == r#"["badPlan"]"#
+    assert cv_test(r#"{"stage":"cutover","yes":true}"#) == r#"["checkPlan"]"#
+    assert cv_test(r#"{"stage":"checkPlan","yes":true}"#) == r#"["apply"]"#
+    assert cv_test(r#"{"stage":"repairPending","yes":true}"#) == r#"["repairBlocked"]"#
+    assert cv_test(r#"{"stage":"active","path":false}"#) == "refused"
+    assert cv_test(r#"{"stage":"snapshot","yes":"true"}"#) == "refused"
+    assert cv_test(r#"{"stage":"unknown"}"#) == "refused"
+}
+
+test "cleanup requires confirmed stop and release before archive removal" {
+    assert cv_test(r#"{"stage":"cleanupStop","yes":false}"#) == r#"["stopFailed"]"#
+    assert cv_test(r#"{"stage":"cleanupRelease","yes":false}"#) == r#"["releaseFailed"]"#
+    assert cv_test(r#"{"stage":"cleanupRelease","yes":true}"#) == r#"["continue"]"#
+    assert cv_test(r#"{"stage":"cleanupRemove"}"#) == r#"["archives","checks","dispatcher","repair","repliesAndAccess","sync","automation","scheduler","finish"]"#
+    assert cv_test(r#"{"stage":"cleanupCheck","yes":true}"#) == r#"["checkUnresolved"]"#
+    assert cv_test(r#"{"stage":"workUnresolved"}"#).contains("409")
+}
+
+test "conversation boundary distinguishes absent, conflicting and bound keys" {
+    assert conversation_boundary(10, false) == 13
+    assert conversation_boundary(11, false) == 13
+    assert conversation_boundary(12, false) == 1
+    assert conversation_boundary(15, false) == 1
+    assert conversation_boundary(16, true) == 0
+    assert conversation_boundary(17, true) == 2
+    assert cv_test(r#"{"stage":"identityMismatch"}"#).contains("400")
+}
+
+test "conversation boundary stops at existing intent or renewal" {
+    assert conversation_boundary(23, true) == 0
+    assert conversation_boundary(25, false) == 0
+    assert conversation_boundary(26, true) == 0
+    assert conversation_boundary(27, true) == 0
+    assert conversation_boundary(27, false) == 4
+}
+
+test "conversation boundary separates context, turn fallback, copy and Slack" {
+    assert conversation_boundary(30, false) == 6
+    assert cv_test(r#"{"stage":"noSession"}"#).contains("404")
+    assert cv_test(r#"{"stage":"contextFailed"}"#).contains("502")
+    assert conversation_boundary(40, true) == 7
+    assert conversation_boundary(41, false) == 0
+    assert conversation_boundary(41, true) == 8
+    assert conversation_boundary(42, true) == 0
+    assert conversation_boundary(42, false) == 9
+}
+
+test "conversation command failures and steering outcomes" {
+    assert conversation_boundary(50, true) == 54
+    assert conversation_boundary(50, false) == 55
+    assert conversation_boundary(51, true) == 56
+    assert conversation_boundary(51, false) == 52
+    assert conversation_boundary(52, true) == 57
+    assert conversation_boundary(52, false) == 53
+    assert conversation_boundary(53, true) == 58
+    assert conversation_boundary(53, false) == 59
+}

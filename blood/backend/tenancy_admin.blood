@@ -1,0 +1,96 @@
+namespace aboiteau.backend
+
+// Authorize before decoding. Delegated routes own their method checks.
+pub fn admin_step(stage: str, text: str, n: f64, flag: bool) -> str {
+    match stage {
+        "scope" => match text {
+            "api/tenants" => "tenants",
+            "api/agents" => "agents",
+            _ => "",
+        },
+        "tenants" if n == 2.0 => "collection",
+        "tenants" if text == "default/agents/default/browser-access" => "grant",
+        "tenants" => "decode",
+        "tenant" if !flag => "invalidTenant",
+        "tenant" if text == "workspace" => "workspace",
+        "tenant" if text == "agents" && n == 6.0 => "agent",
+        "tenant" if text == "secrets" && n == 4.0 => "secret",
+        "tenant" if text == "owner" && n == 5.0 => "owner",
+        "tenant" => "missing",
+        "owner" => if text == "password-reset" { "reset" } else { "missing" },
+        "agent" if !flag => "invalidAgent",
+        "agent" if text == "internet" || text == "budget" => text.clone(),
+        "agent" => "missing",
+        "agents" => if n == 2.0 { "collection" } else { "decode" },
+        "channel" => if flag && n == 4.0 && text == "channels" { "channels" } else { "missing" },
+        "collection" => match text { "GET" => "list", "POST" => "create", _ => "GET, POST" },
+        "channels" => match text {
+            "GET" => "list", "PUT" => "bind", "DELETE" => "unbind", _ => "GET, PUT, DELETE",
+        },
+        "budget" => match text { "GET" => "read", "PUT" => "update", _ => "GET, PUT" },
+        "secret" | "reset" => if text == "POST" { "write" } else { "POST" },
+        "filter" if !flag => "invalidFilter",
+        "id" if !flag => "invalidID",
+        "default" if !flag => "tooLong",
+        "team" if !flag => "teamRequired",
+        "binding" if !flag => "channelRequired",
+        "tenantID" if !flag => "tenantRequired",
+        "name" if n < 1.0 || n > 200.0 => "nameRequired",
+        "optional" if n < 1.0 || (n > 512.0 && text == "workspaceRepo") ||
+            (n > 256.0 && text == "workspaceBranch") || (n > 200.0 && text == "model") => "optionalFields",
+        "credential" if !flag => "forbidden",
+        "credential" if n < 1.0 || n > 2048.0 => "secretLength",
+        "limit" if !flag || !(n >= 0.0 && n <= 100000.0) => "limitRequired",
+        "ceiling" if !flag => "operatorDailyBudgetUSD",
+        _ => "",
+    }
+}
+
+@export("tenancy_admin_step")
+pub fn wasm_admin_step(key: [u8], value: [u8], n: f64, flag: bool, mut out: [u8]) -> i32 {
+    let .Some(stage) = read_text(key) else { return -2 }
+    let .Some(text) = read_text(value) else { return -2 }
+    write_text(admin_step(stage, text, n, flag), mut out)
+}
+
+// Ordered projections and replay comparisons. Keep original JS values on the host.
+@export("tenancy_admin_layout")
+pub fn wasm_admin_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{
+      "tenant":[["id","id"],["slack_team_id","slackTeamID"],["name","name"],["created_at","createdAt"]],
+      "agent":[["id","id"],["tenant_id","tenantID"],["name","name"],["workspace_repo","workspaceRepo",true],["workspace_branch","workspaceBranch",true],["model","model",true],["created_at","createdAt"]],
+      "channel":[["slack_team_id","slackTeamID"],["channel_id","channelID"],["agent_id","agentID"],["created_at","createdAt"]],
+      "replay":[["tenant_id","tenantID"],["name","name"],["workspace_repo","workspaceRepo"],["workspace_branch","workspaceBranch"],["model","model"]],
+      "errors":{
+        "database":[503,"tenancy database is not configured"],
+        "failed":[503,"tenancy database operation failed"],
+        "missing":[404,"not found"],
+        "invalidTenant":[400,"invalid tenant id"],
+        "invalidAgent":[400,"invalid agent id"],
+        "invalidFilter":[400,"invalid tenantID"],
+        "settings":[503,"settings unavailable"],
+        "budgetUnavailable":[503,"agent budget unavailable"],
+        "invalidBudget":[503,"invalid agent budget"],
+        "limitRequired":[400,"Supply only dailyBudgetUSD as a number between 0 and 100000."],
+        "forbidden":[403,"secret key is not writable by the operator"],
+        "secretLength":[400,"value must be a non-empty string of at most 2048 characters"],
+        "defaultAgent":[409,"tenant has no default agent"],
+        "storage":[503,"settings storage is not configured"],
+        "writeFailed":[503,"secret write failed"],
+        "owner":[409,"tenant has no owner"],
+        "auth":[503,"auth is not configured"],
+        "invalidID":[400,"id must match ^[a-z0-9][a-z0-9_-]{0,63}$"],
+        "tooLong":[400,"id must be at most 56 characters so its default agent id fits"],
+        "teamRequired":[400,"slackTeamID is required"],
+        "nameRequired":[400,"name is required"],
+        "tenantConflict":[409,"tenant id or Slack team already exists"],
+        "tenantRequired":[400,"tenantID must match ^[a-z0-9][a-z0-9_-]{0,63}$"],
+        "optionalFields":[400,"optional fields must be non-empty strings"],
+        "noTenant":[404,"tenant not found"],
+        "agentConflict":[409,"agent id already exists"],
+        "channelRequired":[400,"channelID is required"],
+        "noTeam":[409,"tenant has no Slack team"],
+        "channelConflict":[409,"Slack channel binding changed or belongs to another agent"]
+      }
+    }"#, mut out)
+}

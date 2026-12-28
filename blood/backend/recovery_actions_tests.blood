@@ -1,0 +1,95 @@
+namespace aboiteau.backend
+
+priv fn rca_test_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = if kind == "orphan" { recovery_orphan_free_state_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "constants" { recovery_missing_session_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "plan" { recovery_missing_session_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "report" { recovery_missing_session_report_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "gate" { recovery_action_gate_impl(std.bytes.of_str(input), mut out) }
+    else if kind == "fence" { recovery_action_fence_impl(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "recovery_actions projects orphan-free pending and permission state" {
+    assert rca_test_out("orphan", "{\"state\":{\"sessionID\":\"ses_1\",\"pending\":{\"a\":\"ses_1\",\"b\":\"ses_2\",\"c\":\"ses_1\"},\"permissionNotifications\":{\"a\":{\"id\":1},\"b\":{\"id\":2},\"d\":{\"id\":4}}}}") == "{\"pending\":{\"b\":\"ses_2\"},\"permissionNotifications\":{\"b\":{\"id\":2}}}"
+    assert rca_test_out("orphan", "{\"state\":{\"sessionID\":\"ses_1\",\"pending\":{\"a\":1,\"b\":null,\"c\":\"ses_1\"},\"permissionNotifications\":{\"a\":{\"id\":1},\"b\":{\"id\":2}}}}") == "{\"pending\":{\"a\":1,\"b\":null},\"permissionNotifications\":{\"a\":{\"id\":1},\"b\":{\"id\":2}}}"
+    assert rca_test_out("orphan", "{\"state\":{\"sessionID\":\"ses_1\",\"pending\":null,\"permissionNotifications\":null}}") == "{\"pending\":{},\"permissionNotifications\":{}}"
+    assert rca_test_out("orphan", "{\"state\":{\"pending\":{\"a\":\"ses_1\"}}}") == "{\"pending\":{\"a\":\"ses_1\"},\"permissionNotifications\":{}}"
+}
+
+test "recovery_actions plans missing-session settlement and reports" {
+    assert rca_test_out("constants", "{}") == "{\"failed\":\"the runtime no longer knows this session, so the turn cannot be observed\",\"retained\":\"runtime no longer knows this session; reservation retained for operator reconciliation\"}"
+    assert rca_test_out("plan", "{\"now\":1234,\"state\":{\"sessionID\":\"ses_1\",\"pending\":{\"a\":\"ses_1\",\"b\":\"ses_2\"},\"permissionNotifications\":{\"b\":{\"id\":2},\"x\":{\"id\":3}}}}") == "{\"reservationRetained\":false,\"transition\":null,\"ops\":[{\"key\":\"phase\",\"value\":\"idle\",\"clear\":false},{\"key\":\"runStartedAt\",\"value\":null,\"clear\":true},{\"key\":\"settlementError\",\"value\":null,\"clear\":true},{\"key\":\"turnRetry\",\"value\":null,\"clear\":true},{\"key\":\"closedTurn\",\"value\":null,\"clear\":true},{\"key\":\"turnID\",\"value\":null,\"clear\":true},{\"key\":\"lastTurnError\",\"value\":\"the runtime no longer knows this session, so the turn cannot be observed\",\"clear\":false},{\"key\":\"reportedError\",\"value\":\"session_missing\",\"clear\":false},{\"key\":\"pending\",\"value\":{\"b\":\"ses_2\"},\"clear\":false},{\"key\":\"permissionNotifications\",\"value\":{\"b\":{\"id\":2}},\"clear\":false}]}"
+    assert rca_test_out("plan", "{\"now\":999,\"state\":{\"sessionID\":\"ses_1\",\"turnID\":\"turn_9\",\"budgetReservation\":{\"reservationID\":\"r\",\"dispatched\":true},\"pending\":{\"p\":\"ses_1\"},\"permissionNotifications\":{\"p\":{\"id\":1}}}}") == "{\"reservationRetained\":true,\"transition\":{\"turnID\":\"turn_9\",\"patch\":{\"state\":\"failed\",\"finishedAt\":999}},\"ops\":[{\"key\":\"phase\",\"value\":\"idle\",\"clear\":false},{\"key\":\"runStartedAt\",\"value\":null,\"clear\":true},{\"key\":\"settlementError\",\"value\":\"runtime no longer knows this session; reservation retained for operator reconciliation\",\"clear\":false},{\"key\":\"turnRetry\",\"value\":null,\"clear\":true},{\"key\":\"closedTurn\",\"value\":{\"at\":999,\"reason\":\"session_missing\",\"sessionID\":\"ses_1\"},\"clear\":false},{\"key\":\"turnID\",\"value\":null,\"clear\":true},{\"key\":\"lastTurnError\",\"value\":\"the runtime no longer knows this session, so the turn cannot be observed\",\"clear\":false},{\"key\":\"reportedError\",\"value\":\"session_missing\",\"clear\":false},{\"key\":\"pending\",\"value\":{},\"clear\":false},{\"key\":\"permissionNotifications\",\"value\":{},\"clear\":false}]}"
+    assert rca_test_out("plan", "{\"now\":5,\"state\":{\"turnID\":\"turn_1\",\"budgetReservation\":{\"dispatched\":true},\"pending\":{},\"permissionNotifications\":{}}}") == "{\"reservationRetained\":true,\"transition\":{\"turnID\":\"turn_1\",\"patch\":{\"state\":\"failed\",\"finishedAt\":5}},\"ops\":[{\"key\":\"phase\",\"value\":\"idle\",\"clear\":false},{\"key\":\"runStartedAt\",\"value\":null,\"clear\":true},{\"key\":\"settlementError\",\"value\":\"runtime no longer knows this session; reservation retained for operator reconciliation\",\"clear\":false},{\"key\":\"turnRetry\",\"value\":null,\"clear\":true},{\"key\":\"closedTurn\",\"value\":{\"at\":5,\"reason\":\"session_missing\"},\"clear\":false},{\"key\":\"turnID\",\"value\":null,\"clear\":true},{\"key\":\"lastTurnError\",\"value\":\"the runtime no longer knows this session, so the turn cannot be observed\",\"clear\":false},{\"key\":\"reportedError\",\"value\":\"session_missing\",\"clear\":false},{\"key\":\"pending\",\"value\":{},\"clear\":false},{\"key\":\"permissionNotifications\",\"value\":{},\"clear\":false}]}"
+    assert rca_test_out("plan", "{\"now\":7,\"state\":{\"sessionID\":\"ses_1\",\"turnID\":\"\",\"budgetReservation\":{\"dispatched\":false},\"pending\":{},\"permissionNotifications\":{}}}") == "{\"reservationRetained\":false,\"transition\":null,\"ops\":[{\"key\":\"phase\",\"value\":\"idle\",\"clear\":false},{\"key\":\"runStartedAt\",\"value\":null,\"clear\":true},{\"key\":\"settlementError\",\"value\":null,\"clear\":true},{\"key\":\"turnRetry\",\"value\":null,\"clear\":true},{\"key\":\"closedTurn\",\"value\":null,\"clear\":true},{\"key\":\"turnID\",\"value\":null,\"clear\":true},{\"key\":\"lastTurnError\",\"value\":\"the runtime no longer knows this session, so the turn cannot be observed\",\"clear\":false},{\"key\":\"reportedError\",\"value\":\"session_missing\",\"clear\":false},{\"key\":\"pending\",\"value\":{},\"clear\":false},{\"key\":\"permissionNotifications\",\"value\":{},\"clear\":false}]}"
+    assert rca_test_out("report", "{\"stopped\":true,\"released\":true}") == "{\"counter\":\"turn.session_missing\",\"message\":\"This turn's session no longer exists in the runtime, so it was closed. Send a follow-up to continue in a new session.\"}"
+    assert rca_test_out("report", "{\"stopped\":true,\"released\":false}") == "{\"counter\":\"turn.session_missing.runtime_retained\",\"message\":\"This turn's session no longer exists in the runtime, and its container could not be stopped yet.\"}"
+    assert rca_test_out("report", "{\"stopped\":false,\"released\":false}") == "{\"counter\":\"turn.session_missing.runtime_retained\",\"message\":\"This turn's session no longer exists in the runtime, and its container could not be stopped yet.\"}"
+}
+
+test "recovery action fences distinguish stale snapshots, blocked actions and owner drift" {
+    assert rca_test_out("fence", r#"{"stage":"entry","snapshot":false,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed"}}"#
+    assert rca_test_out("fence", r#"{"stage":"entry","snapshot":true,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery action is blocked"}}"#
+    assert rca_test_out("fence", r#"{"stage":"force","snapshot":true,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed"}}"#
+    assert rca_test_out("fence", r#"{"stage":"sealed","snapshot":true,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed"}}"#
+    assert rca_test_out("fence", r#"{"stage":"cancel","snapshot":false,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed or action is blocked"}}"#
+    assert rca_test_out("fence", r#"{"stage":"retry","snapshot":true,"allowed":true,"owner":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed or retry owner is no longer current"}}"#
+    assert rca_test_out("fence", r#"{"stage":"retry","snapshot":true,"allowed":true,"owner":true}"#) == "null"
+    assert rca_test_out("fence", r#"{"stage":"retry","snapshot":true,"allowed":true}"#) == "REFUSED:-2"
+}
+
+test "recovery action gates retain status and retryability" {
+    assert rca_test_out("gate", r#"{"stage":"stop","fact":false}"#) == r#"{"status":503,"body":{"error":"container stop or lease release was not confirmed","retryable":true}}"#
+    assert rca_test_out("gate", r#"{"stage":"authority","digest":"bad"}"#) == r#"{"status":503,"body":{"error":"Settings authority snapshot is unavailable"}}"#
+    assert rca_test_out("gate", r#"{"stage":"authority","digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#) == "null"
+    assert rca_test_out("gate", r#"{"stage":"receipt","fact":false}"#) == r#"{"status":502,"body":{"error":"Settings returned an invalid cancellation receipt"}}"#
+    assert rca_test_out("gate", r#"{"stage":"scheduled"}"#) == r#"{"status":202,"body":{"ok":true,"scheduled":true}}"#
+    assert rca_test_out("gate", r#"{"stage":"busy","fact":false}"#) == "null"
+    assert rca_test_out("gate", r#"{"stage":"busy","fact":0}"#) == "REFUSED:-2"
+    assert recovery_response_status_impl(0, 409.0) == 1
+    assert recovery_response_status_impl(1, 202.0) == 2
+    assert recovery_response_status_impl(2, 399.0) == 3
+    assert recovery_response_status_impl(2, 400.0) == 4
+    assert recovery_response_status_impl(3, 200.0) == 1
+    assert recovery_response_status_impl(3, 202.0) == 0
+}
+
+
+test "recovery transaction refusal preserves the failed check" {
+    let out: [u8; 64] = [0; 64]
+    assert recovery_transaction_refusal_impl(true, true, mut out) == 0
+    assert recovery_transaction_refusal_impl(false, true, mut out) == 0
+    let epoch = recovery_transaction_refusal_impl(true, false, mut out)
+    assert epoch > 0
+    assert bytes_equal_text(out[0..epoch.to_u64()], "recovery epoch changed")
+    let owner = recovery_transaction_refusal_impl(false, false, mut out)
+    assert owner > 0
+    assert bytes_equal_text(out[0..owner.to_u64()], "recovery owner changed")
+}
+
+
+priv fn rca_probe(key: str, receipt: bool, fact: bool, text: str) -> str {
+    let out: [u8; 32] = [0; 32]
+    let n = recovery_retirement_next_impl(std.bytes.of_str(key), std.bytes.of_str(text), receipt, fact, mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "recovery retirement probes short circuit reasons, time and date" {
+    assert rca_probe("conversation", false, false, "") == "reject"
+    assert rca_probe("cancelReason", false, false, "cancelled_before_dispatch") == "accept"
+    assert rca_probe("cancelReason", true, false, "released") == "releaseReason"
+    assert rca_probe("releaseReason", true, false, "released") == "numericTime"
+    assert rca_probe("finiteTime", true, false, "") == "reject"
+    assert rca_probe("hasDate", true, false, "") == "capturedDate"
+    assert rca_probe("day", true, false, "2026-99-88") == "capturedDate"
+    assert rca_probe("day", true, false, "2026-01-1a") == "reject"
+    assert rca_probe("day", true, false, "2026/01/12") == "reject"
+    assert rca_probe("capturedDate", true, false, "") == "accept"
+    assert rca_probe("comparable", true, false, "") == "accept"
+    assert rca_probe("sameDate", true, false, "") == "reject"
+}

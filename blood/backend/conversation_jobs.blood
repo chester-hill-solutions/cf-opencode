@@ -1,0 +1,233 @@
+namespace aboiteau.backend
+
+// Pure conversation-job schedule and dispatch decisions from
+// src/conversation/jobs.ts.
+//
+// Schedule validation (known kind before timestamp fence), safe-integer epoch
+// time check, owner-coalesced effective deadline, payload spread with dueAt
+// fence and the durable Lifecycle job push body live here. Dispatch
+// classification (known function -> kind/handler) and payload normalization
+// for onJob/onJobError live here too. Reuses job_descriptors.blood for the
+// kind/function tables, payload parser and coalescing policy,
+// conversation_admissions.blood for ordered-object/JSON field helpers and
+// abi.blood for UTF-8/JSON input helpers.
+//
+// TypeScript retains LifecycleCapability installation, SDK queue schema
+// initialization (jobs.list), prior-row reads (jobs.get), push/cancel RPC,
+// host-context hops, handler dispatch, host task/alarm work tracking and
+// error throwing.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   conversation_jobs_schedule_validate
+//     {"kind":str,"time":number}
+//     -> {"ok":true,"id":str,"fn":str}
+//        | {"ok":false,"error":str}
+//   conversation_jobs_schedule_plan
+//     {"kind":str,"time":number,"payload"?:obj,"prior"?:Job|null,"now"?:number}
+//     -> {"ok":true,"job":{id,fn,time,payload,singleflight,recoveryLoop,retry}}
+//        | {"ok":false,"error":str}
+//   conversation_jobs_dispatch_plan
+//     {"fn":str,"payload":any}
+//     -> {"matched":false}
+//        | {"matched":true,"kind":str,"handler":str,"payload":JobPayload}
+
+const CJ_TIME_ERROR: str = "conversation job time must be an epoch millisecond"
+const CJ_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv fn cj_number_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: ca_num_json(value) } }
+}
+
+priv fn cj_error_plan(error: str) -> str {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: false })
+    let out = ca_set(out, "error", .Str { value: error.clone() })
+    std.json.encode<std.json.Value>(out)
+}
+
+priv fn cj_invalid_kind_error(kind: str) -> str {
+    "Unknown conversation job kind: ${kind}"
+}
+
+/// Number.isSafeInteger(value) && value >= 0, with nonfinite/absent as invalid.
+priv fn cj_time_valid(time: f64) -> bool {
+    if !std.f64.is_finite(time) { return false }
+    if std.f64.floor(time) != time { return false }
+    if std.f64.abs(time) > CJ_MAX_SAFE_INTEGER { return false }
+    time >= 0.0
+}
+
+priv fn cj_time_value(document: std.json.Value) -> f64 {
+    match ca_opt_field(document, "time") {
+        .Some(.Number { value }) => number_as_f64(value) ?? std.f64.NAN,
+        _ => std.f64.NAN,
+    }
+}
+
+/// Validate descriptor first (matching conversationJobDescriptor before the
+/// timestamp check), then the epoch-millisecond fence.
+pub fn conversation_jobs_schedule_validation_value(document: std.json.Value) -> Option<str> {
+    let kind = match ca_field_string(document, "kind") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let fn_name = match job_fn(kind) {
+        .Some(value) => value,
+        .None => { return .Some(cj_error_plan(cj_invalid_kind_error(kind))) }
+    }
+    if !cj_time_valid(cj_time_value(document)) {
+        return .Some(cj_error_plan(CJ_TIME_ERROR))
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "id", .Str { value: kind.clone() })
+    let out = ca_set(out, "fn", .Str { value: fn_name })
+    .Some(std.json.encode<std.json.Value>(out))
+}
+
+priv fn cj_prior_option(document: std.json.Value) -> Option<PriorJobInput> {
+    let prior = match ca_opt_field(document, "prior") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !prior.is_object() { return .None }
+    let fn_name = match ca_field_string(prior, "fn") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let time = match ca_field_number(prior, "time") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let payload: std.json.Value = match ca_opt_field(prior, "payload") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    .Some(PriorJobInput { fn_name, time, payload })
+}
+
+pub fn conversation_jobs_schedule_plan_value(document: std.json.Value) -> Option<str> {
+    let kind = match ca_field_string(document, "kind") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let fn_name = match job_fn(kind) {
+        .Some(value) => value,
+        .None => { return .Some(cj_error_plan(cj_invalid_kind_error(kind))) }
+    }
+    let time = cj_time_value(document)
+    if !cj_time_valid(time) {
+        return .Some(cj_error_plan(CJ_TIME_ERROR))
+    }
+    let payload = match ca_opt_field(document, "payload") {
+        .Some(value) => if value.is_object() { value } else { ca_empty_object() },
+        .None => ca_empty_object(),
+    }
+    let now = match ca_field_number(document, "now") {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+    let coalesced = coalesced_time_value(CoalesceInput {
+        prior: cj_prior_option(document),
+        next: NextJobInput { fn_name: fn_name.clone(), time, payload: payload.clone() },
+        now,
+    })
+    // JS object spread: existing keys keep position, new dueAt appends.
+    let job_payload = ca_set(payload, "dueAt", cj_number_value(coalesced))
+    let retry = ca_empty_object()
+    let retry = ca_set(retry, "maxAttempts", cj_number_value(1.0))
+    let retry = ca_set(retry, "baseDelayMs", cj_number_value(100.0))
+    let retry = ca_set(retry, "maxDelayMs", cj_number_value(1000.0))
+    let job = ca_empty_object()
+    let job = ca_set(job, "id", .Str { value: kind.clone() })
+    let job = ca_set(job, "fn", .Str { value: fn_name })
+    let job = ca_set(job, "time", cj_number_value(coalesced))
+    let job = ca_set(job, "payload", job_payload)
+    let job = ca_set(job, "singleflight", .Bool { value: true })
+    let job = ca_set(job, "recoveryLoop", .Bool { value: true })
+    let job = ca_set(job, "retry", retry)
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "job", job)
+    .Some(std.json.encode<std.json.Value>(out))
+}
+
+/// Project a parsed payload exactly as parseConversationJobPayload does:
+/// supported present fields in fixed order, null/absent options omitted.
+priv fn cj_payload_plan(payload: JobPayloadOut) -> str {
+    let out: std.json.Value = ca_empty_object()
+    match payload.epoch { .Some(value) => { out = ca_set(out, "epoch", cj_number_value(value)) }, .None => {} }
+    match payload.idleID.clone() { .Some(value) => { out = ca_set(out, "idleID", .Str { value }) }, .None => {} }
+    match payload.claimID.clone() { .Some(value) => { out = ca_set(out, "claimID", .Str { value }) }, .None => {} }
+    match payload.admissionID.clone() { .Some(value) => { out = ca_set(out, "admissionID", .Str { value }) }, .None => {} }
+    match payload.queueID.clone() { .Some(value) => { out = ca_set(out, "queueID", .Str { value }) }, .None => {} }
+    match payload.reservationID.clone() { .Some(value) => { out = ca_set(out, "reservationID", .Str { value }) }, .None => {} }
+    match payload.reservationDate.clone() { .Some(value) => { out = ca_set(out, "reservationDate", .Str { value }) }, .None => {} }
+    match payload.sessionID.clone() { .Some(value) => { out = ca_set(out, "sessionID", .Str { value }) }, .None => {} }
+    match payload.runtimeGeneration.clone() { .Some(value) => { out = ca_set(out, "runtimeGeneration", .Str { value }) }, .None => {} }
+    match payload.automationRuleID.clone() { .Some(value) => { out = ca_set(out, "automationRuleID", .Str { value }) }, .None => {} }
+    match payload.automationRevision { .Some(value) => { out = ca_set(out, "automationRevision", cj_number_value(value)) }, .None => {} }
+    match payload.dueAt { .Some(value) => { out = ca_set(out, "dueAt", cj_number_value(value)) }, .None => {} }
+    match payload.reason.clone() { .Some(value) => { out = ca_set(out, "reason", .Str { value }) }, .None => {} }
+    std.json.encode<std.json.Value>(out)
+}
+
+pub fn conversation_jobs_dispatch_plan_value(document: std.json.Value) -> Option<str> {
+    let fn_name = match ca_field_string(document, "fn") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let payload_value: std.json.Value = match ca_opt_field(document, "payload") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let kind = match job_kind_for_fn(fn_name) {
+        .Some(value) => value,
+        .None => { return .Some("{\"matched\":false}") }
+    }
+    let handler = match job_fn(kind) {
+        .Some(value) => value,
+        .None => { return .Some("{\"matched\":false}") }
+    }
+    let payload_text = std.json.encode<std.json.Value>(payload_value)
+    let normalized = payload_from_cursor(std.json.Cursor.new(std.bytes.of_str(payload_text)))
+    let payload_json = cj_payload_plan(normalized)
+    .Some("{\"matched\":true,\"kind\":${std.json.encode<str>(kind)},\"handler\":${std.json.encode<str>(handler)},\"payload\":${payload_json}}")
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn conversation_jobs_schedule_validate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    let result = match conversation_jobs_schedule_validation_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_jobs_schedule_validate")
+pub fn wasm_conversation_jobs_schedule_validate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_jobs_schedule_validate_abi(input, mut out)
+}
+
+pub fn conversation_jobs_schedule_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    let result = match conversation_jobs_schedule_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_jobs_schedule_plan")
+pub fn wasm_conversation_jobs_schedule_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_jobs_schedule_plan_abi(input, mut out)
+}
+
+pub fn conversation_jobs_dispatch_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    let result = match conversation_jobs_dispatch_plan_value(document) { .Some(value) => value, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_jobs_dispatch_plan")
+pub fn wasm_conversation_jobs_dispatch_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_jobs_dispatch_plan_abi(input, mut out)
+}

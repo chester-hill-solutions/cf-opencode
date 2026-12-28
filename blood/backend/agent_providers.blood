@@ -1,0 +1,772 @@
+namespace aboiteau.backend
+
+// Pure provider-account policy from src/conversation/agent-providers.ts.
+//
+// The Durable Object class keeps its store/cache objects, queue/flight state,
+// OpenCode/provider network I/O, clocks (Date.now), crypto.randomUUID, URL
+// parsing, Response construction and async orchestration. Everything decided
+// here is pure: fetch/route gates, browse-command classification, queue
+// release and failure replies, page readiness, catalogue/model projection and
+// completeness, renew gates/backoff, handle action precedence, read/connect/
+// OAuth/poll/status/commit plans, and exact error/reply bodies. Existing Blood
+// modules reuse: provider_catalog_cache.blood credential parsing and number
+// formatting, turn_model.blood model-reference validation,
+// conversation_admissions.blood JSON/ordered-object/strict-equality helpers,
+// and abi.blood JSON/UTF-8 helpers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   agent_providers_fetch_gate {pathname,method,providerPath}
+//     -> {action:"reply"|"continue",status,body}
+//   agent_providers_browse_command {command}
+//     -> boolean flag (1/0) or -2
+//   agent_providers_queue_after {queued,hasAttempt}
+//     -> {queued,release}
+//   agent_providers_failure_reply {}
+//     -> {status,body}
+//   agent_providers_page_ready {kind,data}
+//     -> boolean flag (1/0) or -2
+//   agent_providers_project_catalogue {data,credentials}
+//     -> {ok,error,data}
+//   agent_providers_project_models {data}
+//     -> {ok,error,models}
+//   agent_providers_load_gate {command,now,retryAfter}
+//     -> boolean flag (renew) or -2
+//   agent_providers_renew_retry_at {now}
+//     -> {retryAfter}
+//   agent_providers_handle_plan {command,snapshot,now,attempt}
+//     -> {action,status,body,attempt,integrationID,pendingLabel,
+//         checkEncryption,clearAttemptAfterSave}
+//   agent_providers_read_plan {command,hasAttempt}
+//     -> {action,status,body,kind}
+//   agent_providers_connect_plan {command,catalogue}
+//     -> {action,status,body,clearAttempt}
+//   agent_providers_oauth_result
+//     {command,attempt,protocol,username,password,now,label}
+//     -> {ok,error,status,body,attempt}
+//   agent_providers_poll_plan {command,snapshot,now,attempt,completed}
+//     -> {action,status,body,integrationID,pending,completed,clearAttempt}
+//   agent_providers_poll_status {status,pending,now}
+//     -> {commit,setCompleted,completed,clearAttempt,status,body}
+//   agent_providers_commit_plan {entries,id,label,type}
+//     -> {ok,error,credential}
+
+const AP_PROVIDER_PATH: str = "/agent-providers"
+const AP_FORBIDDEN_BODY: str = "{\"error\":\"Forbidden.\"}"
+const AP_CONFLICT_BODY: str = "{\"error\":\"The provider connection changed. Refresh before trying again.\"}"
+const AP_METHOD_UNAVAILABLE_BODY: str = "{\"error\":\"Provider method unavailable.\"}"
+const AP_SIGN_IN_PENDING_BODY: str = "{\"error\":\"Finish signing in before refreshing.\"}"
+const AP_QUEUE_FAILURE_BODY: str = "{\"error\":\"Could not confirm the provider state. Refresh and retry.\"}"
+const AP_OK_BODY: str = "{\"ok\":true}"
+const AP_COMPLETE_STATUS_BODY: str = "{\"status\":\"complete\"}"
+const AP_EXPIRED_STATUS_BODY: str = "{\"status\":\"expired\"}"
+const AP_ERROR_INCOMPLETE_CATALOGUE: str = "incomplete provider catalogue"
+const AP_ERROR_INCOMPLETE_MODELS: str = "incomplete model catalogue"
+const AP_ERROR_INVALID_LINK: str = "invalid sign-in link"
+const AP_ERROR_CREDENTIAL_MISSING: str = "OpenCode credential missing"
+pub const AP_CONSOLE_SERVER: str = "https://opencode.ai/console"
+const AP_RENEW_RETRY_MS: f64 = 60_000.0
+const AP_COMPLETED_RECEIPT_MS: f64 = 300_000.0
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct ApFetchGateIn {
+    pathname: str = ""
+    method: str = ""
+    providerPath: str = AP_PROVIDER_PATH
+}
+
+@derive(std.Json)
+pub struct ApGateOut {
+    action: str
+    status: f64
+    body: str
+}
+
+@derive(std.Json)
+pub struct ApCommandIn {
+    command: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct ApQueueAfterIn {
+    queued: f64 = 0.0
+    hasAttempt: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct ApQueueAfterOut {
+    queued: f64
+    release: bool
+}
+
+@derive(Copy, std.Json)
+pub struct ApEmptyIn {}
+
+@derive(std.Json)
+pub struct ApReplyOut {
+    status: f64
+    body: str
+}
+
+@derive(std.Json)
+pub struct ApPageReadyIn {
+    kind: str = ""
+    data: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ApProjectCatalogueIn {
+    data: std.json.Value = .Null
+    credentials: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ApProjectCatalogueOut {
+    ok: bool
+    error: str
+    data: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ApProjectModelsIn {
+    data: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ApProjectModelsOut {
+    ok: bool
+    error: str
+    models: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ApLoadGateIn {
+    command: std.json.Value = .Null
+    now: f64 = 0.0
+    retryAfter: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct ApRenewRetryIn {
+    now: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct ApRenewRetryOut {
+    retryAfter: f64
+}
+
+@derive(std.Json)
+pub struct ApHandleIn {
+    command: std.json.Value = .Null
+    snapshot: std.json.Value = .Null
+    now: f64 = 0.0
+    attempt: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ApHandleOut {
+    action: str
+    status: f64
+    body: str
+    attempt: std.json.Value
+    integrationID: str
+    pendingLabel: Option<str> = .None
+    checkEncryption: bool
+    clearAttemptAfterSave: bool
+}
+
+@derive(std.Json)
+pub struct ApReadIn {
+    command: std.json.Value = .Null
+    hasAttempt: bool = false
+}
+
+@derive(std.Json)
+pub struct ApReadOut {
+    action: str
+    status: f64
+    body: str
+    kind: str
+}
+
+@derive(std.Json)
+pub struct ApConnectIn {
+    command: std.json.Value = .Null
+    catalogue: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ApConnectOut {
+    action: str
+    status: f64
+    body: str
+    clearAttempt: bool
+}
+
+@derive(std.Json)
+pub struct ApOauthIn {
+    command: std.json.Value = .Null
+    attempt: std.json.Value = .Null
+    protocol: str = ""
+    username: str = ""
+    password: str = ""
+    now: f64 = 0.0
+    label: str = ""
+}
+
+@derive(std.Json)
+pub struct ApOauthOut {
+    ok: bool
+    error: str
+    status: f64
+    body: str
+    attempt: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ApPollIn {
+    command: std.json.Value = .Null
+    snapshot: std.json.Value = .Null
+    now: f64 = 0.0
+    attempt: std.json.Value = .Null
+    completed: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ApPollOut {
+    action: str
+    status: f64
+    body: str
+    integrationID: str
+    pending: std.json.Value
+    completed: std.json.Value
+    clearAttempt: bool
+}
+
+@derive(std.Json)
+pub struct ApPollStatusIn {
+    status: std.json.Value = .Null
+    pending: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ApPollStatusOut {
+    commit: bool
+    setCompleted: bool
+    completed: std.json.Value
+    clearAttempt: bool
+    status: f64
+    body: str
+}
+
+@derive(std.Json)
+pub struct ApCommitIn {
+    entries: std.json.Value = .Null
+    id: str = ""
+    label: str = ""
+    type: str = ""
+}
+
+@derive(std.Json)
+pub struct ApCommitOut {
+    ok: bool
+    error: str
+    credential: std.json.Value
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+priv fn ap_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn ap_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn ap_truthy_field(document: std.json.Value, key: str) -> bool {
+    ca_truthy_field(document, key)
+}
+
+priv fn ap_copy_field(out: std.json.Value, source: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(source, key) {
+        .Some(value) => ca_set(out, key, value),
+        .None => out,
+    }
+}
+
+priv fn ap_field_string_or(document: std.json.Value, key: str, fallback: str) -> str {
+    match ca_opt_field(document, key) {
+        .Some(.Str { value }) => value,
+        _ => fallback,
+    }
+}
+
+pub fn ap_str_eq_field(document: std.json.Value, key: str, expected: str) -> bool {
+    match ca_opt_field(document, key) {
+        .Some(.Str { value }) => value == expected,
+        _ => false,
+    }
+}
+
+priv fn ap_strict_bool_field(document: std.json.Value, key: str) -> bool {
+    match ca_opt_field(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn ap_empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items }
+}
+
+priv fn ap_optional_object(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Null => .None,
+        .Object { .. } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn ap_expired(attempt: std.json.Value, now: f64) -> bool {
+    match ca_opt_field(attempt, "expires") {
+        .Some(.Number { value }) => match number_as_f64(value) {
+            .Some(expires) => expires <= now,
+            .None => false,
+        },
+        .Some(.Null) => 0.0 <= now,
+        _ => false,
+    }
+}
+
+priv fn ap_same_attempt_fields(current: std.json.Value, command: std.json.Value) -> bool {
+    ca_strict_option_eq(ca_opt_field(current, "owner"), ca_opt_field(command, "owner")) &&
+        ca_strict_option_eq(ca_opt_field(current, "integrationID"), ca_opt_field(command, "integrationID")) &&
+        ca_strict_option_eq(ca_opt_field(current, "attemptID"), ca_opt_field(command, "attemptID"))
+}
+
+priv fn ap_find_credential(
+    credentials: buf<std.json.Value>,
+    target_integration: Option<std.json.Value>
+) -> Option<std.json.Value> {
+    for i in 0..credentials.len() {
+        let item = credentials[i].clone()
+        if !item.is_object() { continue }
+        if ca_strict_option_eq(ca_opt_field(item, "integrationID"), target_integration) {
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Fetch gate, browse classification, queue completion and failure reply
+
+pub fn agent_providers_fetch_gate_value(input: ApFetchGateIn) -> ApGateOut {
+    if input.pathname != input.providerPath || input.method != "POST" {
+        return ApGateOut {
+            action: "reply",
+            status: 403.0,
+            body: AP_FORBIDDEN_BODY.clone(),
+        }
+    }
+    ApGateOut { action: "continue", status: 0.0, body: "" }
+}
+
+pub fn agent_providers_browse_command_value(input: ApCommandIn) -> Option<bool> {
+    if !input.command.is_object() { return .None }
+    let is_list = ap_str_eq_field(input.command, "operation", "models") ||
+        ap_str_eq_field(input.command, "operation", "integrations")
+    .Some(is_list && ap_truthy_field(input.command, "owner"))
+}
+
+pub fn agent_providers_queue_after_value(input: ApQueueAfterIn) -> ApQueueAfterOut {
+    let next = input.queued - 1.0
+    ApQueueAfterOut {
+        queued: next,
+        release: next == 0.0 && !input.hasAttempt,
+    }
+}
+
+pub fn agent_providers_failure_reply_value() -> ApReplyOut {
+    ApReplyOut { status: 503.0, body: AP_QUEUE_FAILURE_BODY.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Readiness, catalogue and model projection
+
+priv fn ap_catalogue_ready_item(item: std.json.Value) -> bool {
+    if !item.is_object() { return false }
+    if !ap_str_eq_field(item, "id", "opencode") { return false }
+    let methods = match ca_opt_field(item, "methods") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    for i in 0..methods.len() {
+        let method = methods[i].clone()
+        if ap_str_eq_field(method, "type", "oauth") && ap_str_eq_field(method, "id", "device") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn agent_providers_page_ready_value(input: ApPageReadyIn) -> bool {
+    if input.kind == "models" {
+        return match input.data {
+            .List { items } => items.len() > 0,
+            _ => false,
+        }
+    }
+    if input.kind != "integrations" && input.kind != "catalogue" { return false }
+    let items = match input.data {
+        .List { items } => items,
+        _ => { return false }
+    }
+    for i in 0..items.len() {
+        if ap_catalogue_ready_item(items[i].clone()) { return true }
+    }
+    false
+}
+
+priv fn ap_method_form_requires_input(method: std.json.Value) -> bool {
+    let form = match ca_opt_field(method, "form") {
+        .None => { return false }
+        .Some(.Null) => { return false }
+        .Some(.List { items }) => items,
+        .Some(_) => { return false }
+    }
+    for i in 0..form.len() {
+        let field = form[i].clone()
+        if !field.is_object() { continue }
+        let has_required = ca_opt_field(field, "required").is_some()
+        let has_default = ca_opt_field(field, "default").is_some()
+        if has_required && ap_truthy_field(field, "required") && !has_default {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ap_standard_methods(methods_value: std.json.Value, id_is_opencode: bool) -> Option<std.json.Value> {
+    let methods = match methods_value {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..methods.len() {
+        let method = methods[i].clone()
+        if !method.is_object() { return .None }
+        let is_key = ap_str_eq_field(method, "type", "key")
+        let is_oauth = ap_str_eq_field(method, "type", "oauth")
+        if !is_key && !is_oauth { continue }
+        if ap_method_form_requires_input(method) { continue }
+        if is_key {
+            let label: std.json.Value = match ca_opt_field(method, "label") {
+                .Some(.Null) => ap_str("API key"),
+                .None => ap_str("API key"),
+                .Some(value) => value,
+            }
+            let item = ca_empty_object()
+            let item = ca_set(item, "type", ap_str("key"))
+            let item = ca_set(item, "id", ap_str("key"))
+            let item = ca_set(item, "label", label)
+            out.push(item)
+        } else {
+            let item = ca_empty_object()
+            let item = ca_set(item, "type", ap_str("oauth"))
+            let item = ap_copy_field(item, method, "id")
+            let item = ap_copy_field(item, method, "label")
+            if id_is_opencode && ap_str_eq_field(method, "id", "device") {
+                out.push(item)
+            }
+        }
+    }
+    .Some(.List { items: out })
+}
+
+priv fn ap_methods_have_device(methods_value: std.json.Value) -> bool {
+    match methods_value {
+        .List { items } => {
+            for i in 0..items.len() {
+                if ap_str_eq_field(items[i].clone(), "id", "device") { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ap_connections_flag(
+    integration: std.json.Value,
+    entry: Option<std.json.Value>
+) -> Option<bool> {
+    let connections = match ca_opt_field(integration, "connections") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let entry_id: Option<std.json.Value> = match entry {
+        .Some(value) => ca_opt_field(value, "id"),
+        .None => .None,
+    }
+    for i in 0..connections.len() {
+        let connection = connections[i].clone()
+        if !connection.is_object() { return .None }
+        if !ap_str_eq_field(connection, "type", "credential") { continue }
+        if !ca_strict_option_eq(ca_opt_field(connection, "id"), entry_id) { continue }
+        match ca_opt_field(connection, "status") {
+            .Some(status) => if ap_str_eq_field(status, "status", "needs_auth") { return .Some(true) },
+            .None => {}
+        }
+    }
+    .Some(false)
+}
+
+pub fn agent_providers_project_catalogue_value(input: ApProjectCatalogueIn) -> Option<ApProjectCatalogueOut> {
+    let integrations = match input.data {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let credentials = match input.credentials {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let projected: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let complete: bool = false
+    for i in 0..integrations.len() {
+        let integration = integrations[i].clone()
+        if !integration.is_object() { return .None }
+        let id_is_opencode = ap_str_eq_field(integration, "id", "opencode")
+        let methods = match ap_standard_methods(ca_opt_field(integration, "methods") ?? .Null, id_is_opencode) {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        if id_is_opencode && ap_methods_have_device(methods) { complete = true }
+        let entry = ap_find_credential(credentials, ca_opt_field(integration, "id"))
+        let flagged = match ap_connections_flag(integration, entry) {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let info = ca_empty_object()
+        let info = ap_copy_field(info, integration, "id")
+        let info = ap_copy_field(info, integration, "name")
+        let info = ca_set(info, "methods", methods)
+        let info = ca_set(info, "needsAuth", .Bool { value: flagged })
+        projected.push(info)
+    }
+    if !complete {
+        return .Some(ApProjectCatalogueOut {
+            ok: false,
+            error: AP_ERROR_INCOMPLETE_CATALOGUE.clone(),
+            data: ap_empty_list(),
+        })
+    }
+    .Some(ApProjectCatalogueOut {
+        ok: true,
+        error: "",
+        data: .List { items: projected },
+    })
+}
+
+priv fn ap_model_option(ref: str, item: std.json.Value, enabled: bool) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ref", ap_str(ref))
+    let out = ap_copy_field(out, item, "name")
+    let out = ap_copy_field(out, item, "id")
+    let out = ap_copy_field(out, item, "providerID")
+    ca_set(out, "enabled", .Bool { value: enabled })
+}
+
+pub fn agent_providers_project_models_value(input: ApProjectModelsIn) -> Option<ApProjectModelsOut> {
+    let items = match input.data {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let options: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if !item.is_object() { return .None }
+        if ap_truthy_field(item, "type") && !ap_str_eq_field(item, "type", "chat") { continue }
+        let provider_text = ca_js_string_option(ca_opt_field(item, "providerID"))
+        let id_text = ca_js_string_option(ca_opt_field(item, "id"))
+        let ref = "${provider_text}/${id_text}"
+        let enabled = ap_strict_bool_field(item, "enabled")
+        if valid_turn_model_text(ref) {
+            options.push(ap_model_option(ref, item, enabled))
+        }
+        let variants = match ca_opt_field(item, "variants") {
+            .None => std.buf.new<std.json.Value>(),
+            .Some(.Null) => std.buf.new<std.json.Value>(),
+            .Some(.List { items }) => items,
+            .Some(_) => { return .None }
+        }
+        for v in 0..variants.len() {
+            let variant = variants[v].clone()
+            if !variant.is_object() { return .None }
+            let variant_id = ca_js_string_option(ca_opt_field(variant, "id"))
+            let variant_ref = "${ref}#${variant_id}"
+            if valid_turn_model_text(variant_ref) {
+                options.push(ap_model_option(variant_ref, item, enabled))
+            }
+        }
+    }
+    if options.len() == 0 {
+        return .Some(ApProjectModelsOut {
+            ok: false,
+            error: AP_ERROR_INCOMPLETE_MODELS.clone(),
+            models: ap_empty_list(),
+        })
+    }
+    .Some(ApProjectModelsOut {
+        ok: true,
+        error: "",
+        models: .List { items: options },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Load gate and renew backoff
+
+pub fn agent_providers_load_gate_value(input: ApLoadGateIn) -> Option<bool> {
+    if !input.command.is_object() { return .None }
+    let has_integration = ca_opt_field(input.command, "integrationID").is_some()
+    let blocked = input.now < input.retryAfter
+    .Some(!has_integration && !blocked)
+}
+
+pub fn agent_providers_renew_retry_at_value(input: ApRenewRetryIn) -> ApRenewRetryOut {
+    ApRenewRetryOut { retryAfter: input.now + AP_RENEW_RETRY_MS }
+}
+
+// ---------------------------------------------------------------------------
+// Handle, read, connect and OAuth plans
+
+priv fn ap_handle_out(
+    action: str,
+    status: f64,
+    body: str,
+    attempt: std.json.Value,
+    integration_id: str,
+    pending_label: Option<str>,
+    check_encryption: bool,
+    clear_after_save: bool
+) -> ApHandleOut {
+    ApHandleOut {
+        action: action.clone(),
+        status,
+        body: body.clone(),
+        attempt: attempt.clone(),
+        integrationID: integration_id.clone(),
+        pendingLabel: pending_label.clone(),
+        checkEncryption: check_encryption,
+        clearAttemptAfterSave: clear_after_save,
+    }
+}
+
+pub fn agent_providers_handle_plan_value(input: ApHandleIn) -> Option<ApHandleOut> {
+    if !input.command.is_object() || !input.snapshot.is_object() { return .None }
+    let command = input.command
+    let snapshot = input.snapshot
+    if ap_str_eq_field(command, "operation", "refresh") {
+        let reply = ca_empty_object()
+        let reply = ap_copy_field(reply, snapshot, "revision")
+        return .Some(ap_handle_out(
+            "refresh",
+            200.0,
+            std.json.encode<std.json.Value>(reply),
+            input.attempt,
+            "",
+            .None,
+            false,
+            false,
+        ))
+    }
+    let attempt_opt = ap_optional_object(input.attempt)
+    let active_attempt: std.json.Value = match attempt_opt {
+        .Some(attempt) => if ap_expired(attempt, input.now) { .Null } else { attempt },
+        .None => .Null,
+    }
+    if ca_opt_field(command, "attemptID").is_some() {
+        return .Some(ap_handle_out(
+            "poll",
+            0.0,
+            "",
+            active_attempt,
+            ap_field_string_or(command, "integrationID", ""),
+            .None,
+            false,
+            false,
+        ))
+    }
+    if ca_opt_field(command, "integrationID").is_some() {
+        let credentials = match ca_opt_field(snapshot, "credentials") {
+            .Some(.List { items }) => items,
+            _ => { return .None }
+        }
+        let integration_id = ap_field_string_or(command, "integrationID", "")
+        let old = ap_find_credential(credentials, ca_opt_field(command, "integrationID"))
+        let old_id: Option<std.json.Value> = match old {
+            .Some(value) => ca_opt_field(value, "id"),
+            .None => .None,
+        }
+        let replace = ca_opt_field(command, "replace")
+        if !ca_strict_option_eq(old_id, replace) {
+            return .Some(ap_handle_out(
+                "conflict",
+                409.0,
+                AP_CONFLICT_BODY.clone(),
+                active_attempt,
+                integration_id,
+                .None,
+                false,
+                false,
+            ))
+        }
+        if ap_str_eq_field(command, "operation", "disconnect") {
+            return .Some(ap_handle_out(
+                "disconnect",
+                200.0,
+                AP_OK_BODY.clone(),
+                active_attempt,
+                integration_id,
+                .None,
+                true,
+                true,
+            ))
+        }
+        let pending_label: Option<str> = match ap_optional_object(active_attempt) {
+            .Some(attempt) => match ca_opt_field(attempt, "label") {
+                .Some(.Str { value }) => .Some(value),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        return .Some(ap_handle_out(
+            "connect",
+            0.0,
+            "",
+            active_attempt,
+            integration_id,
+            pending_label,
+            true,
+            false,
+        ))
+    }
+    .Some(ap_handle_out(
+        "catalogue",
+        0.0,
+        "",
+        active_attempt,
+        "",
+        .None,
+        false,
+        false,
+    ))
+}

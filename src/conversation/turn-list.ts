@@ -1,28 +1,19 @@
+import { turnsBackend as backend } from "../blood/api-turns"
 import type { ConversationState } from "../conversation-state"
-import { publicTurn, reconcileLostQueueTurn } from "../turns"
+import { applyTurnEvidence, type PublicTurn } from "../turns"
 import { conversationProgress } from "../work-progress"
 import { sourceCheckpointStatus } from "./source-checkpoint"
 import type { TurnDeadlinePreview } from "../turn-deadline"
 
-const RECENT_TURNS = 20
+type ListedTurn = PublicTurn & { queuePosition: number | null }
 
-/** Live queue entries stay visible beyond the history window. */
-function listedTurns(state: ConversationState, queue: NonNullable<ConversationState["queue"]>) {
-  const positions = new Map(queue.map((entry, index) => [entry.turnID, index + 1]))
-  const records = state.turns ?? []
-  const recent = new Set(records.slice(-RECENT_TURNS).map((turn) => turn.id))
-  const completion = state.turnCompletion
-  return records.filter(({ id }) => recent.has(id) || id === state.turnID || positions.has(id))
-    .reverse()
-    .map((turn) => ({
-      ...publicTurn(reconcileLostQueueTurn(state, turn), {
-        activeReservationID: state.budgetReservation?.reservationID,
-        ...(completion?.turnID === turn.id
-          ? { completion: { at: completion.at, outcome: completion.outcome } }
-          : {}),
-      }),
-      queuePosition: positions.get(turn.id) ?? null,
-    }))
+/** Blood selects recent and live turns; match the same evidence as exact-turn reads. */
+function listedTurns(state: ConversationState) {
+  const records = new Map(state.turns?.map(turn => [turn.id, turn]))
+  return backend.turnListTurns<ListedTurn[]>(state).map(view => {
+    const turn = records.get(view.id)
+    return turn ? applyTurnEvidence(turn, view) : view
+  })
 }
 
 /** A bounded view of work from one stored state record. */
@@ -38,7 +29,7 @@ export function turnList(state: ConversationState, deadline?: TurnDeadlinePrevie
     slackConnected: slackConnected(state),
     ...conversationProgress(state),
     ...(deadline ? { deadline } : {}),
-    turns: listedTurns(state, state.queue ?? []),
+    turns: listedTurns(state),
   }
 }
 

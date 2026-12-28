@@ -1,4 +1,4 @@
-import { messageTextError } from "./fetch-router"
+import { grantAction, ingress, publicMessageError } from "./blood/api-message-pipeline"
 import type { Env } from "./env"
 import type { MessageRequest } from "./conversation"
 import { parseNativeCheckGrant, type NativeCheckGrantRequest } from "./conversation/requests"
@@ -8,18 +8,14 @@ import { parseMessageWorkOrder } from "./work-order"
 import { parseDelegationSubmission } from "./delegation"
 
 export function publicNativeCheckGrant(value: unknown): { valid: true; grant?: NativeCheckGrantRequest } | { valid: false } {
-  if (value === undefined) return { valid: true }
+  if (grantAction(false, value) === 0) return { valid: true }
   const grant = parseNativeCheckGrant(value)
   return grant ? { valid: true, grant } : { valid: false }
 }
 
 export function slackIntakeRoute(request: Request, env: Env, key: string): Promise<Response> {
-  if (request.method !== "GET") return Promise.resolve(new Response("method not allowed", { status: 405, headers: { allow: "GET" } }))
-  return slackIntakeStub(env, key).fetch(`https://settings${SLACK_INTAKE_PATH}?key=${encodeURIComponent(key)}`)
-}
-
-function browserGrantDenied(browser: boolean, body: Record<string, unknown>): boolean {
-  return browser && body.nativeCheckGrant !== undefined
+  if (request.method !== ingress.intake) return Promise.resolve(new Response(ingress.methodError, { status: ingress.methodStatus, headers: { allow: ingress.intake } }))
+  return slackIntakeStub(env, key).fetch(`${ingress.settings}${SLACK_INTAKE_PATH}?key=${encodeURIComponent(key)}`)
 }
 
 export async function messageRoute(
@@ -32,16 +28,17 @@ export async function messageRoute(
   } = {},
 ): Promise<Response> {
   const parsed = await parseObjectJson(request)
-  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: ingress.bad })
   const body = parsed.value
-  if (browserGrantDenied(browser, body)) return Response.json({ error: "operator authorization required" }, { status: 403 })
+  if (grantAction(browser, body.nativeCheckGrant) === 2) return Response.json({ error: ingress.operator }, { status: ingress.forbidden })
   const nativeCheckGrant = publicNativeCheckGrant(body.nativeCheckGrant)
   const error = messageError(body, nativeCheckGrant)
-  if (error) return Response.json({ error }, { status: 400 })
-  if (!replayOnly) recordConversation?.()
+  if (error) return Response.json({ error }, { status: ingress.bad })
+  const route = ingress.routes[replayOnly ? 1 : 0]
+  if (route.record) recordConversation?.()
   const message = messageFromBody(body, nativeCheckGrant)
   bindCreator(message, { browser, replayOnly, creator })
-  const res = await conversation.fetch(`https://conversation/message${replayOnly ? "/replay" : ""}`, messageInit(message, callerHeaders, consentHeaders))
+  const res = await conversation.fetch(route.url, messageInit(message, callerHeaders, consentHeaders))
   return new Response(res.body, { status: res.status, headers: res.headers })
 }
 
@@ -52,7 +49,7 @@ function messageInit(
 ): RequestInit {
   const headers = { ...callerHeaders, ...consentHeaders }
   return {
-    method: "POST",
+    method: ingress.method,
     body: JSON.stringify(message),
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
   }
@@ -66,12 +63,17 @@ function bindCreator(message: MessageRequest, { browser, replayOnly, creator }: 
 }
 
 function messageError(body: Record<string, unknown>, grant: ReturnType<typeof publicNativeCheckGrant>): string | undefined {
-  return messageIdentityError(body, grant) ?? messageTextError(body) ?? messageDeliveryError(body) ??
-    parseMessageWorkOrder(body, String(body.text)).error ?? parseDelegationSubmission({
-      text: String(body.text), delegation: body.delegation, workOrder: body.workOrder, delivery: body.delivery,
-      replaceQueue: body.replaceQueue, revision: body.revision, nativeCheckGrant: body.nativeCheckGrant,
-      idempotencyKey: body.idempotencyKey,
-    }).error
+  // Empty keys used to mean absent. Preserve user and grant validation precedence.
+  if (body.idempotencyKey === "" && grant.valid && (body.user === undefined || typeof body.user === "string")) {
+    return "invalid idempotencyKey"
+  }
+  const error = publicMessageError(body, grant.valid)
+  if (error) return error
+  return parseMessageWorkOrder(body, String(body.text)).error ?? parseDelegationSubmission({
+    text: String(body.text), delegation: body.delegation, workOrder: body.workOrder, delivery: body.delivery,
+    replaceQueue: body.replaceQueue, revision: body.revision, nativeCheckGrant: body.nativeCheckGrant,
+    idempotencyKey: body.idempotencyKey,
+  }).error
 }
 
 function messageFromBody(
@@ -84,31 +86,11 @@ function messageFromBody(
     text: body.text as string,
     workOrder: body.workOrder,
     ...(body.delegation !== undefined ? { delegation: body.delegation } : {}),
-    transport: "http",
+    transport: ingress.transport,
     revision: body.revision,
     model: body.model,
     ...(body.user ? { user: body.user as string } : {}),
     ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey as string } : {}),
     ...(grant.valid && grant.grant ? { nativeCheckGrant: grant.grant } : {}),
   }
-}
-
-function messageIdentityError(
-  body: Record<string, unknown>,
-  grant: ReturnType<typeof publicNativeCheckGrant>,
-): string | undefined {
-  if (body.user !== undefined && typeof body.user !== "string") return "invalid user"
-  if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== "string") return "invalid idempotencyKey"
-  if (!grant.valid) return "invalid nativeCheckGrant"
-  if (typeof body.idempotencyKey === "string" && !/^[A-Za-z0-9:_-]{1,128}$/.test(body.idempotencyKey)) {
-    return "invalid idempotencyKey"
-  }
-  return undefined
-}
-
-function messageDeliveryError(body: Record<string, unknown>): string | undefined {
-  if (body.delivery !== undefined && !["queue", "steer", "interrupt"].includes(body.delivery as string)) return "invalid delivery options"
-  if (body.replaceQueue !== undefined && typeof body.replaceQueue !== "boolean") return "invalid delivery options"
-  if (body.delivery === "steer" && body.replaceQueue !== undefined) return "invalid delivery options"
-  return undefined
 }

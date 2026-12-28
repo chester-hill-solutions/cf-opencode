@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { browserDockerArgs, browserHostSpec } from "../src/browser-host"
+import { browserDockerArgs, browserHostSpec, browserStatusArgs, browserStopArgs } from "../src/browser-host"
 
 const base = {
   conversation: "conv_01",
@@ -74,5 +74,38 @@ describe("browser host spec", () => {
     expect(() => browserHostSpec({ ...base, image: "bad image" })).toThrow("image reference")
     expect(() => browserHostSpec({ ...base, memory: "4gb" })).toThrow("memory")
     expect(() => browserHostSpec({ ...base, cpus: "0" })).toThrow("cpus")
+  })
+
+  test("retains argument order, duplicate normalized origins and literal host text", () => {
+    const spec = browserHostSpec({
+      ...base, root: "/tmp/{uid}/$&", mode: "headed", uid: 1, gid: 2147483647, pidsLimit: 1e21,
+      allowedSensitive: ["HTTPS://EXAMPLE.COM:443/", "https://example.com?#"],
+      identity: { proxy: "socks4://host/path?#", userAgent: "🙂".repeat(256), timezone: "Etc/GMT+5", locale: "fr-CA" },
+    })
+    expect(Object.isFrozen(spec)).toBe(true)
+    const args = browserDockerArgs(spec)
+    expect(args).toContain("/tmp/{uid}/$&/conv_01:/data:rw")
+    expect(args).toContain("1:2147483647")
+    expect(args).toContain("1e+21")
+    expect(args.slice(-13)).toEqual([
+      "--allow-sensitive", "https://example.com", "--allow-sensitive", "https://example.com",
+      "--locale", "fr-CA", "--timezone", "Etc/GMT+5", "--user-agent", "🙂".repeat(256),
+      "--proxy", "socks4://host/path?#", "--headed",
+    ])
+    expect(browserStopArgs(spec)).toEqual(["rm", "-f", spec.containerName])
+    expect(browserStatusArgs(spec)).toEqual(["inspect", "--format", "{{.State.Status}}", spec.containerName])
+  })
+
+  test("rejects in read order and preserves native exceptions", () => {
+    const failure = new TypeError("identity getter")
+    const identity = { get proxy(): string { throw failure } }
+    expect(() => browserHostSpec({ ...base, root: "/", identity })).toThrow(failure)
+    expect(() => browserHostSpec({ ...base, root: "/", identity, allowedSensitive: ["bad"] }))
+      .toThrow("browser sensitive origin is invalid: bad")
+    expect(() => browserHostSpec({ ...base, root: "/" })).toThrow("browser support directory escaped its root")
+    expect(() => browserHostSpec({ ...base, identity: { userAgent: "🙂".repeat(256) + "a" } }))
+      .toThrow("browser user agent is invalid")
+    expect(() => browserHostSpec({ ...base, identity: { proxy: "http://u:p@host" } }))
+      .toThrow(/^browser proxy must not contain inline credentials$/)
   })
 })

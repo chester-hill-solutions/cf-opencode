@@ -1,0 +1,354 @@
+namespace aboiteau.backend
+
+pub fn lc_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<LcConstantsOut>(lc_constants_value()), mut out)
+}
+
+pub fn lc_parse_update_abi(input: [u8], mut out: [u8]) -> i32 {
+    write_text(std.json.encode<LcUpdateParseOut>(lc_parse_update_text(input)), mut out)
+}
+
+pub fn lc_update_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcUpdateDecisionIn = try { std.json.decode_bytes<LcUpdateDecisionIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcUpdateDecisionOut>(lc_update_decision(parsed)), mut out)
+}
+
+pub fn lc_profile_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcProfileIn = try { std.json.decode_bytes<LcProfileIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcStatusOut>(lc_profile_check(parsed)), mut out)
+}
+
+pub fn lc_new_profile_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcNewProfileIn = try { std.json.decode_bytes<LcNewProfileIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WorkspaceProfileOut>(lc_new_profile(parsed)), mut out)
+}
+
+pub fn lc_profile_view_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcProfileViewIn = try { std.json.decode_bytes<LcProfileViewIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WorkspaceProfileOut>(lc_profile_view(parsed)), mut out)
+}
+
+pub fn lc_parse_discard_abi(input: [u8], mut out: [u8]) -> i32 {
+    write_text(std.json.encode<LcDiscardParseOut>(lc_parse_discard_text(input)), mut out)
+}
+
+pub fn lc_parse_legacy_abi(input: [u8], mut out: [u8]) -> i32 {
+    write_text(std.json.encode<LcLegacyParseOut>(lc_parse_legacy_text(input)), mut out)
+}
+
+pub fn lc_legacy_intent_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcLegacyIntentIn = try { std.json.decode_bytes<LcLegacyIntentIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcLegacyParseOut>(lc_legacy_intent(parsed)), mut out)
+}
+
+pub fn lc_legacy_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcLegacyCheckIn = try { std.json.decode_bytes<LcLegacyCheckIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcStatusOut>(lc_legacy_check(parsed)), mut out)
+}
+
+pub fn lc_canonical_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcCanonicalCheckIn = try { std.json.decode_bytes<LcCanonicalCheckIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcCanonicalCheckOut>(lc_canonical_check(parsed)), mut out)
+}
+
+pub fn lc_record_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcRecordCheckIn = try { std.json.decode_bytes<LcRecordCheckIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcRecordCheckOut>(lc_record_check(parsed)), mut out)
+}
+
+pub fn lc_pending_id_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcPendingIdCheckIn = try { std.json.decode_bytes<LcPendingIdCheckIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcPendingIdCheckOut>(lc_pending_id_check(parsed)), mut out)
+}
+
+pub fn lc_pending_record_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcPendingRecordCheckIn = try { std.json.decode_bytes<LcPendingRecordCheckIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcStatusOut>(lc_pending_record_check(parsed)), mut out)
+}
+
+pub fn lc_discard_get_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcDiscardGetPlanIn = try { std.json.decode_bytes<LcDiscardGetPlanIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcDiscardGetPlanOut>(lc_discard_get_plan(parsed)), mut out)
+}
+
+pub fn lc_discard_previous_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcDiscardPreviousIn = try { std.json.decode_bytes<LcDiscardPreviousIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcDiscardPreviousOut>(lc_discard_previous(parsed)), mut out)
+}
+
+pub fn lc_discard_current_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcDiscardCurrentIn = try { std.json.decode_bytes<LcDiscardCurrentIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcStatusOut>(lc_discard_current_check(parsed)), mut out)
+}
+
+pub fn lc_discard_legacy_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcLegacyPresentIn = try { std.json.decode_bytes<LcLegacyPresentIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcStatusOut>(lc_discard_legacy_check(parsed)), mut out)
+}
+
+pub fn lc_discard_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcNewDiscardIn = try { std.json.decode_bytes<LcNewDiscardIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<DiscardRecordOut>(lc_discard_record(parsed)), mut out)
+}
+
+pub fn lc_discard_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcDiscardPendingIn = try { std.json.decode_bytes<LcDiscardPendingIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcDiscardPendingOut>(lc_discard_pending(parsed)), mut out)
+}
+
+pub fn lc_before_cleanup_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcBeforeCleanupIn = try { std.json.decode_bytes<LcBeforeCleanupIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcBeforeCleanupOut>(lc_before_cleanup(parsed)), mut out)
+}
+
+pub fn lc_saved_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcSavedCheckIn = try { std.json.decode_bytes<LcSavedCheckIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcStatusOut>(lc_saved_check(parsed)), mut out)
+}
+
+pub fn lc_discard_completion_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcCompletionIn = try { std.json.decode_bytes<LcCompletionIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcCompletionOut>(lc_discard_completion(parsed)), mut out)
+}
+
+pub fn lc_alias_completion_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcAliasCompletionIn = try { std.json.decode_bytes<LcAliasCompletionIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcAliasCompletionOut>(lc_alias_completion(parsed)), mut out)
+}
+
+pub fn lc_pending_value_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcPendingValueIn = try { std.json.decode_bytes<LcPendingValueIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let text = if lc_pending_value_matches(parsed) { "true" } else { "false" }
+    write_text(text, mut out)
+}
+
+pub fn lc_pending_fence_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcPendingValueIn = try { std.json.decode_bytes<LcPendingValueIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcStatusOut>(lc_pending_fence(parsed)), mut out)
+}
+
+pub fn lc_discard_pending_guard_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcLegacyPresentIn = try { std.json.decode_bytes<LcLegacyPresentIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcStatusOut>(lc_discard_pending_guard(parsed)), mut out)
+}
+
+pub fn lc_fetch_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcErrorInput = try { std.json.decode_bytes<LcErrorInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcErrorResponseOut>(lc_error_response(LC_FETCH_ERROR_MESSAGE, parsed)), mut out)
+}
+
+pub fn lc_legacy_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcErrorInput = try { std.json.decode_bytes<LcErrorInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcErrorResponseOut>(lc_error_response(LC_LEGACY_ERROR_MESSAGE, parsed)), mut out)
+}
+
+pub fn lc_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: LcRouteIn = try { std.json.decode_bytes<LcRouteIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<LcRouteOut>(lc_route(parsed)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported ABI wrappers.
+
+@export("workspace_lifecycle_constants")
+pub fn wasm_workspace_lifecycle_constants(input: [u8], mut out: [u8]) -> i32 {
+    lc_constants_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_parse_update")
+pub fn wasm_workspace_lifecycle_parse_update(input: [u8], mut out: [u8]) -> i32 {
+    lc_parse_update_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_update_decision")
+pub fn wasm_workspace_lifecycle_update_decision(input: [u8], mut out: [u8]) -> i32 {
+    lc_update_decision_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_profile_check")
+pub fn wasm_workspace_lifecycle_profile_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_profile_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_new_profile")
+pub fn wasm_workspace_lifecycle_new_profile(input: [u8], mut out: [u8]) -> i32 {
+    lc_new_profile_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_profile_view")
+pub fn wasm_workspace_lifecycle_profile_view(input: [u8], mut out: [u8]) -> i32 {
+    lc_profile_view_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_parse_discard")
+pub fn wasm_workspace_lifecycle_parse_discard(input: [u8], mut out: [u8]) -> i32 {
+    lc_parse_discard_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_parse_legacy")
+pub fn wasm_workspace_lifecycle_parse_legacy(input: [u8], mut out: [u8]) -> i32 {
+    lc_parse_legacy_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_legacy_intent")
+pub fn wasm_workspace_lifecycle_legacy_intent(input: [u8], mut out: [u8]) -> i32 {
+    lc_legacy_intent_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_legacy_check")
+pub fn wasm_workspace_lifecycle_legacy_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_legacy_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_canonical_check")
+pub fn wasm_workspace_lifecycle_canonical_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_canonical_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_record_check")
+pub fn wasm_workspace_lifecycle_discard_record_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_record_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_pending_id_check")
+pub fn wasm_workspace_lifecycle_pending_id_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_pending_id_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_has_pending_record_check")
+pub fn wasm_workspace_lifecycle_has_pending_record_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_pending_record_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_get_plan")
+pub fn wasm_workspace_lifecycle_discard_get_plan(input: [u8], mut out: [u8]) -> i32 {
+    lc_discard_get_plan_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_previous")
+pub fn wasm_workspace_lifecycle_discard_previous(input: [u8], mut out: [u8]) -> i32 {
+    lc_discard_previous_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_current_check")
+pub fn wasm_workspace_lifecycle_discard_current_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_discard_current_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_legacy_check")
+pub fn wasm_workspace_lifecycle_discard_legacy_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_discard_legacy_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_record")
+pub fn wasm_workspace_lifecycle_discard_record(input: [u8], mut out: [u8]) -> i32 {
+    lc_discard_record_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_pending")
+pub fn wasm_workspace_lifecycle_discard_pending(input: [u8], mut out: [u8]) -> i32 {
+    lc_discard_pending_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_before_cleanup")
+pub fn wasm_workspace_lifecycle_before_cleanup(input: [u8], mut out: [u8]) -> i32 {
+    lc_before_cleanup_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_saved_check")
+pub fn wasm_workspace_lifecycle_discard_saved_check(input: [u8], mut out: [u8]) -> i32 {
+    lc_saved_check_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_completion")
+pub fn wasm_workspace_lifecycle_discard_completion(input: [u8], mut out: [u8]) -> i32 {
+    lc_discard_completion_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_alias_completion")
+pub fn wasm_workspace_lifecycle_alias_completion(input: [u8], mut out: [u8]) -> i32 {
+    lc_alias_completion_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_pending_value_matches")
+pub fn wasm_workspace_lifecycle_pending_value_matches(input: [u8], mut out: [u8]) -> i32 {
+    lc_pending_value_matches_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_pending_fence")
+pub fn wasm_workspace_lifecycle_pending_fence(input: [u8], mut out: [u8]) -> i32 {
+    lc_pending_fence_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_discard_pending_guard")
+pub fn wasm_workspace_lifecycle_discard_pending_guard(input: [u8], mut out: [u8]) -> i32 {
+    lc_discard_pending_guard_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_fetch_error")
+pub fn wasm_workspace_lifecycle_fetch_error(input: [u8], mut out: [u8]) -> i32 {
+    lc_fetch_error_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_legacy_error")
+pub fn wasm_workspace_lifecycle_legacy_error(input: [u8], mut out: [u8]) -> i32 {
+    lc_legacy_error_abi(input, mut out)
+}
+
+@export("workspace_lifecycle_route")
+pub fn wasm_workspace_lifecycle_route(input: [u8], mut out: [u8]) -> i32 {
+    lc_route_abi(input, mut out)
+}

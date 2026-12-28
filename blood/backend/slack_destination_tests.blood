@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+test "Slack destination ASCII fences" {
+    assert destination_host("1.slack.com")
+    assert destination_host("a--9.slack.com")
+    assert !destination_host("-a.slack.com")
+    assert !destination_host("a-.slack.com")
+    assert !destination_host("a.b.slack.com")
+    assert !destination_host("A.slack.com")
+    assert destination_timestamp("0000000000.000000")
+    assert !destination_timestamp("0000000000.00000x")
+    assert destination_id("BC1", "B")
+    assert !destination_id("Bc1", "B")
+}
+
+priv fn destination_test(fields: str) -> str {
+    let out = Vec.filled<u8>(256, 0)
+    let size = slack_destination(std.bytes.of_str("{${fields}}"), mut out.items.slice_mut(0, 256))
+    assert size > 0
+    std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+}
+
+test "Slack destination requires explicit binding even for a null scope binding" {
+    let config = r#""step":"config","fields":7,"key":"a","conversationKey":"a","profileLength":256,"profileID":"p","scope":{"profileID":"p","bindingID":null},"teamID":"T01","workspaceHost":"a.slack.com","channelID":"C01","rootTs":"0000000000.000000""#
+    assert destination_test(config) == "false"
+    assert destination_test("${config},\"bindingID\":null") == "true"
+    assert destination_test("${config},\"bindingID\":\"x\",\"bindingLength\":1") == "false"
+}
+
+test "Slack destination checks exact bot and permalink" {
+    let auth = r#""step":"identity","ok":true,"team":"T01","teamID":"T01","workspaceHost":"a.slack.com","url":"https://a.slack.com/","bot":"B01","user":"x""#
+    assert destination_test(auth) == "true"
+    assert destination_test("${auth},\"expectedUser\":\"y\"") == "false"
+    let link = r#""step":"permalink","ok":true,"channel":"C01","channelID":"C01","workspaceHost":"a.slack.com","rootTs":"1.2.3""#
+    assert destination_test("${link},\"permalink\":\"https://a.slack.com/archives/C01/p12.3\"") == "true"
+    assert destination_test("${link},\"permalink\":\"https://a.slack.com/archives/C01/p123\"") == "false"
+}
+
+test "Slack destination expectation accepts only complete request shapes" {
+    assert destination_expectation(5, 1.0, -1.0, -1.0, -1.0, 0.0)
+    assert destination_expectation(5, 256.0, 1.0, 256.0, 9007199254740991.0, 512.0)
+    assert !destination_expectation(6, 1.0, -1.0, -1.0, -1.0, 0.0)
+    assert !destination_expectation(5, 0.0, -1.0, -1.0, -1.0, 0.0)
+    assert !destination_expectation(5, 1.0, -2.0, -1.0, -1.0, 0.0)
+    assert !destination_expectation(5, 1.0, -1.0, -1.0, 0.5, 0.0)
+    assert !destination_expectation(5, 1.0, -1.0, -1.0, 9007199254740992.0, 0.0)
+    assert !destination_expectation(5, 1.0, -1.0, -1.0, -1.0, 513.0)
+}

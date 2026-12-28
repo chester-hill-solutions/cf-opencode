@@ -19,27 +19,27 @@ const mutations = [
   ["src/agent-credential-consent.ts", '"/api/agent/credential-consent"', '"/api/agent/new-consent"', "agent:/api/agent/new-consent"],
   ["src/conversation/workspace-file-tools.ts", 'discard: "workspace_discard_edit"', 'discard: "workspace_erase_edit"', "tool:workspace_erase_edit"],
   ["src/branch-status-app.ts", 'server.registerResource("branch-status"', 'server.registerResource("unreviewed"', "resource:unreviewed"],
-  ["src/workspace-team-route.ts", '"GET members":', '"GET guests": "guests", "GET members":', "GET:/api/workspace/guests"],
+  ["blood/backend/workspace_team_route.blood", '"GET members" =>', '"GET guests" => "guests", "GET members" =>', "GET:/api/workspace/guests"],
   ["src/slack-workspace-commands.ts", 'if (args === "discard")', 'if (args === "erase")', "slack:workspace:erase"],
-  ["src/conversation/native-check-tools.ts", '"native_writer"', '"new_writer"', "tool:new_writer_start"],
-  ["src/index.ts", 'if (parts[1] === "health"', 'if (parts[1] === "health" && request.method === "DELETE") return healthCheck(env); if (parts[1] === "health"', "DELETE:/api/health"],
-  ["src/index.ts", 'suffix.join("/") === "debug/messages"', 'suffix.join("/") === "debug/other"', "GET:/api/conversations/:key/debug/other"],
-  ["src/index.ts", '"workspace/automation/run",', '"workspace/automation/new", "workspace/automation/run",', "admission:workspace/automation/new"],
-  ["src/worker-routes.ts", 'parts[1] !== "alerts"', 'parts[1] !== "notices"', "GET:/api/notices"],
-  ["src/index-messages.ts", '["queue", "steer", "interrupt"]', '["queue", "steer", "interrupt", "hold"]', "delivery:http:hold"],
+  ["blood/backend/native_check_tools.blood", '"native_writer_start"', '"new_writer_start"', "tool:new_writer_start"],
+  ["blood/backend/worker_routes.blood", '"health" | "usage"', '"health" => r#"{"action":"health","method":"DELETE"}"#,\n            "usage"', "DELETE:/api/health"],
+  ["blood/backend/worker_routes.blood", 'value == "/debug/messages"', 'value == "/debug/other"', "GET:/api/conversations/:key/debug/other"],
+  ["blood/backend/worker_routes.blood", "value == AM_MANUAL_RUN_PATH", 'value == "/workspace/automation/new" || value == AM_MANUAL_RUN_PATH', "admission:workspace/automation/new"],
+  ["blood/backend/worker_routes.blood", '"alerts" => if value == "alerts"', '"alerts" => if value == "notices"', "GET:/api/notices"],
+  ["blood/backend/message_pipeline.blood", 'mode != "interrupt"', 'mode != "interrupt" && mode != "hold"', "delivery:http:hold"],
   ["src/mcp.ts", '["queue", "steer", "interrupt"]', '["queue", "steer", "interrupt", "hold"]', "delivery:mcp:hold"],
   ["src/request-middleware.ts", '"/api/session/agent"', '"/api/session/agent2"', "entry:/api/session/agent2"],
-  ["src/provider-channel/routes.ts", "POST /v1/chat/completions", "POST /v1/extra", "POST:/v1/extra"],
+  ["blood/backend/channel_routes.blood", "POST /v1/chat/completions", "POST /v1/extra", "POST:/v1/extra"],
   ["src/agent-tool-route.ts", '"/api/agent/triage"', '"/api/agent/new", "/api/agent/triage"', "agent:/api/agent/new"],
   ["src/browser-work-scope.ts", "context|events|questions", "context|events|questions|history", "browser:GET:history"],
   ["tools/cli/main.ts", 'case "submit":', 'case "next": case "submit":', "cli:next"],
   ["src/mcp.ts", 'mcp.registerTool("submit"', 'mcp.registerTool("new", {}, async () => ({})); mcp.registerTool("submit"', "mcp:new"],
   ["scripts/build-ui.ts", 'output: "chat/index.html"', 'output: "new/index.html"', "web:new/index.html"],
   ["src/slack-commands.ts", "help: replyHelp,", "help: replyHelp, extra: replyHelp,", "slack:extra"],
-  ["src/conversation/job-descriptors.ts", '"turn:observe":', '"turn:later": { id: "turn:later", fn: "later" }, "turn:observe":', "job:turn:later/later"],
-  ["src/conversation/job-descriptors.ts", 'fn: "turnObserve"', 'fn: "later"', "job:turn:observe/later"],
+  ["blood/backend/job_descriptors.blood", 'if kind == "turn:observe"', 'if kind == "turn:later" { return .Some("later") }\n    if kind == "turn:observe"', "job:turn:later/later"],
+  ["blood/backend/job_descriptors.blood", 'return .Some("turnObserve")', 'return .Some("later")', "job:turn:observe/later"],
   ["src/conversation/workspace-file-tools.ts", 'head: "workspace_head"', 'new: "workspace_new", head: "workspace_head"', "tool:workspace_new"],
-  ["src/conversation/native-check-tools.ts", 'prefix + "_start"', 'prefix + "_restart"', "tool:native_writer_restart"],
+  ["blood/backend/native_check_tools.blood", '"native_writer_start"', '"native_writer_restart"', "tool:native_writer_restart"],
   ["runtime/opencode/agent-capabilities/server.ts", 'name: "commit_workspace"', 'name: "preview_workspace"', "tool:preview_workspace"],
   ["src/workspace-features.ts", "pinnedStarts: env.", "newCapability: true, pinnedStarts: env.", "rollout:newCapability"],
   ["README.md", "GET /api/agent/models", "GET /api/agent/models\nGET /api/agent/new", "GET:/api/agent/new"],
@@ -113,7 +113,8 @@ test("branch MCP and its tools require explicit rollout, even for reads", () => 
   expect(branch.map(entry => entry.id)).toContain("resource:branch-status")
   expect(branch.every(entry => entry.status === "disabled")).toBe(true)
   expect(report.workflows.find(row => row.id === "branch")?.status).toBe("disabled")
-  expect(() => inventory(flows, change("src/branch-mcp.ts", 'env.WORKSPACE_PINNED_STARTS !== "true"', "false"))).toThrow("Review branch")
+  expect(() => inventory(flows, change("src/branch-mcp.ts", "env.WORKSPACE_PINNED_STARTS !== branchMcp.enabled", "false"))).toThrow("Review branch")
+  expect(() => inventory(flows, change("blood/backend/branch_mcp.blood", 'enabled: "true"', 'enabled: "false"'))).toThrow("Review branch")
 })
 
 test("qualification keeps JSON parseable and explains blocked outcomes on stderr", () => {
@@ -134,10 +135,10 @@ test("provider keys scope models, retrieval and cancellation independently", () 
   expect(routes.get("GET:/v1/models/:alias")).toBe("providerModels")
   expect(routes.get("GET:/v1/responses/:id")).toBe("providerRetained")
   expect(routes.get("POST:/v1/responses/:id/cancel")).toBe("providerRetained")
-  const file = "src/provider-channel/routes.ts"
-  expect(() => inventory(flows, change(file, '"/v1/models/" + grant.alias', '"/v1/catalog/" + grant.alias'))).toThrow('Unmapped provider model alias')
-  expect(() => inventory(flows, change(file, "\\/responses\\/", "\\/other\\/"))).toThrow("Unmapped provider response route")
-  expect(() => inventory(flows, change(file, "\\/cancel", "\\/stop"))).toThrow("Unmapped provider response route")
+  const file = "blood/backend/channel_routes.blood"
+  expect(() => inventory(flows, change("src/blood/api-channel-routes.ts", 'defaults.modelsPath + "/" + grant.alias', '"/v1/catalog/" + grant.alias'))).toThrow("Unmapped provider model alias")
+  expect(() => inventory(flows, change(file, "/v1/responses/resp_", "/v1/other/resp_"))).toThrow("Unmapped provider response route")
+  expect(() => inventory(flows, change(file, 'text.ends_with("/cancel")', 'text.ends_with("/stop")'))).toThrow("Unmapped provider response route")
 })
 
 const delegatedMutations = [
@@ -146,9 +147,9 @@ const delegatedMutations = [
   ["src/agent-credential-consent.ts", 'case "discover":', 'case "enumerate":'],
   ["src/provider-channel/modes.ts", 'value === "brokered-both"', 'value === "off"'],
   ["src/provider-channel/modes.ts", 'env.PROVIDER_CHANNEL_MODES === "brokered-agent"', 'env.PROVIDER_CHANNEL_MODES !== "brokered-agent"'],
-  ["src/provider-channel/keys.ts", "enabledModes(env)[key.mode]", "true"],
-  ["src/provider-channel/keys.ts", "!body.enabled[mode]", "false"],
-  ["src/provider-channel/keys.ts", "body.brokered = brokerEnabled(env)", "body.brokered = false"],
+  ["blood/backend/provider_keys.blood", '"access" => if !pk_enabled(f)', '"access" => if false'],
+  ["blood/backend/provider_keys.blood", "if !pk_enabled(f) { return pk_error", "if false { return pk_error"],
+  ["blood/backend/provider_keys.blood", "action: if pk_isolated(f)", "action: if false"],
   ["src/provider-channel/modes.ts", 'both || value === "model"', "true"],
   ["src/provider-channel/routes.ts", "await authenticateProvider(env, request)", "null"],
   ["src/api-key-http.ts", 'capabilities.includes("settings:write")', 'capabilities.includes("usage:read")'],
@@ -157,15 +158,15 @@ const delegatedMutations = [
   ["src/browser-work-scope.ts", '!can(workspace, "agent.configure")', 'false'],
   ["src/conversation.ts", "target.channel === env.CHECK_SLACK_CHANNEL_ID", "true"],
   ["src/slack-workspace-commands.ts", 'args === "now"', 'args === "bypass"'],
-  ["src/work-run-transfer-route.ts", 'action === "claim"', 'action === "export"'],
+  ["blood/backend/work_run_transfer_route.blood", 'parts[2] == "claim"', 'parts[2] == "export"'],
   ["src/objective-route.ts", "(dispatch|result|review|settle)", "(dispatch|result|review|settle|approve)"],
-  ["src/onboarding.ts", 'parts[3] === "oauth"', 'parts[3] === "other"'],
-  ["src/conversation/automations.ts", 'if (path === "/workspace/automation/index")', 'if (path === "/workspace/automation/extra") return this.indexSummary(); if (path === "/workspace/automation/index")'],
-  ["src/conversation/github-review-automation.ts", "`${RULE_PATH}/connection`", "`${RULE_PATH}/extra`"],
+  ["blood/backend/onboarding.blood", 'parts[3] == "oauth"', 'parts[3] == "other"'],
+  ["blood/backend/automations.blood", "path == AM_INDEX_PATH", 'path == "/workspace/automation/extra" || path == AM_INDEX_PATH'],
+  ["blood/backend/github_review_automation.blood", '"/workspace/automation/github/review/connection"', '"/workspace/automation/github/review/extra"'],
   ["src/conversation/workspace-checks.ts", 'operation !== "freshness"', 'operation !== "freshness" && operation !== "other"'],
   ["src/conversation/workspace-sync.ts", 'request.method === "PUT"', 'request.method === "PATCH"'],
   ["src/conversation/source-checkpoint.ts", "`${WORKSPACE_SOURCE_CHECKPOINT}/patch`", "`${WORKSPACE_SOURCE_CHECKPOINT}/raw`"],
-  ["src/workspace-check-collector.ts", "source|freshness|complete|reconcile", "source|freshness|complete|reconcile|other"],
+  ["blood/backend/workspace_check_collector.blood", 'operation != "source" && operation != "freshness"', 'operation != "other" && operation != "source" && operation != "freshness"'],
   ["src/index.ts", 'url.searchParams.get("lookup")', 'url.searchParams.get("repeat")'],
   ["src/api-key-scope.ts", '"messages/replay": "conversations:read"', '"messages/replay": "conversations:submit"'],
   ["src/api-key-scope.ts", '"workspace/automation/github/preview": "conversations:read"', '"workspace/automation/github/preview": "settings:write"'],

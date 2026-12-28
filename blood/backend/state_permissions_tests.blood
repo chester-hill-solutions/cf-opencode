@@ -1,0 +1,35 @@
+namespace aboiteau.backend
+
+test "permission batch and current snapshot short circuits" {
+    assert state_permission_step(2, true) == 0
+    assert state_permission_step(2, false) == 1
+    assert state_permission_step(3, false) == 0
+    assert state_permission_step(3, true) == 4
+    assert state_permission_step(4, false) == 1
+    assert state_permission_step(4, true) == 5
+    assert state_permission_step(5, false) == 1
+    assert state_permission_step(5, true) == 6
+    assert state_permission_step(6, true) == 0
+    assert state_permission_step(6, false) == 1
+}
+
+test "permission update and row reuse require matching owners" {
+    assert state_permission_step(7, false) == 0
+    assert state_permission_step(7, true) == 8
+    assert state_permission_step(8, false) == 0
+    assert state_permission_step(8, true) == 9
+    assert state_permission_step(9, false) == 0
+    assert state_permission_step(9, true) == 1
+}
+
+test "permission clear checks scope before either presence" {
+    assert state_permission_step(10, false) == 12
+    assert state_permission_step(10, true) == 11
+    assert state_permission_step(11, false) == 0
+    assert state_permission_step(11, true) == 12
+    assert state_permission_step(12, true) == 1
+    assert state_permission_step(12, false) == 13
+    assert state_permission_step(13, false) == 0
+    assert state_permission_step(13, true) == 1
+    assert state_permission_step(99, true) == 0
+}

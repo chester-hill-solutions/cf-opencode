@@ -1,0 +1,21 @@
+namespace aboiteau.backend
+
+// Each static plan is evaluated lazily in order. The host supplies only
+// presence facts and performs the trusted-origin check via CHS.
+@export("auth_config_plans")
+pub fn auth_config_plans(mut out: [u8]) -> i32 {
+    write_text(r#"{"signup":["enabled","sender","from"],"configured":["database","origin","secret","length","trusted"],"public":{"slack":["client","redirect"],"signup":["signup","configured"]},"disabled":"false","method":"GET","failure":{"body":{"error":"method not allowed"},"init":{"status":405,"headers":{"allow":"GET"}}},"success":{"headers":{"cache-control":"no-store"}}}"#, mut out)
+}
+
+@export("auth_config_length")
+pub fn auth_config_length(units: f64) -> bool {
+    !(units < 32.0)
+}
+
+/// WHATWG URL canonicalization happens before the host passes the hostname.
+@export("auth_local_origin")
+pub fn auth_local_origin(http: bool, hostname: [u8]) -> bool {
+    if !http { return false }
+    let .Some(host) = read_text(hostname) else { return false }
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}

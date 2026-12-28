@@ -1,0 +1,73 @@
+namespace aboiteau.backend
+
+// A scalar ABI preserves positive fractions, infinities and NaN without
+// JSON rounding. Zero signals an invalid timeout to the caller.
+pub fn runtime_quiescence_timeout(value: f64) -> f64 {
+    if value >= 10000.0 { return 10000.0 }
+    if value > 0.0 { return value }
+    0.0
+}
+
+@export("runtime_quiescence_timeout")
+pub fn wasm_runtime_quiescence_timeout(value: f64) -> f64 {
+    runtime_quiescence_timeout(value)
+}
+
+priv fn rq_invalid(stage: str) -> str {
+    match stage {
+        "start" => "session id is required",
+        "timeout" => "invalid quiescence timeout",
+        "generation" => "runtime generation is unavailable",
+        "stable" => "runtime generation changed during quiescence check",
+        "session" => "session response did not match the requested session",
+        "context" => "session context was unreadable",
+        "inbox" => "session inbox was unreadable",
+        "permissions" => "pending permissions were unreadable",
+        "permission" => "pending permission record was unreadable",
+        "forms" => "session forms were unreadable",
+        "form" => "session form record was unreadable",
+        "detail" => "session form status was unreadable",
+        "json" => "session context was not valid JSON",
+        _ => "",
+    }
+}
+
+priv fn rq_error(stage: str, doc: std.json.Value) -> Option<str> {
+    if stage == "failure" {
+        if ca_truthy_field(doc, "aborted") { return .Some("quiescence check timed out or was cancelled") }
+        if ca_truthy_field(doc, "known") { return .Some("") }
+        return .Some("native quiescence evidence could not be verified")
+    }
+    let invalid = rq_invalid(stage)
+    if invalid == "" { return .None }
+    if !ca_truthy_field(doc, "valid") { return .Some(invalid) }
+    if stage == "inbox" && ca_truthy_field(doc, "occupied") { return .Some("session inbox is not empty") }
+    if stage == "permission" && ca_truthy_field(doc, "matches") {
+        return .Some("session has a pending permission request")
+    }
+    if stage == "form" && !ca_truthy_field(doc, "stringID") { return .Some(invalid) }
+    if stage == "detail" {
+        if !ca_truthy_field(doc, "sameSession") || !ca_truthy_field(doc, "hasState") { return .Some(invalid) }
+        if ca_truthy_field(doc, "pending") { return .Some("session has a pending form") }
+        if !ca_truthy_field(doc, "answered") && !ca_truthy_field(doc, "cancelled") { return .Some(invalid) }
+    }
+    .Some("")
+}
+
+pub fn runtime_quiescence_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let stage = ca_field_string(doc, "stage") ?? ""
+    if stage == "proof" {
+        // The host fills these slots in place after hashing the private context.
+        let proof = QuiescenceOut { sessionID: "", runtimeGeneration: "", contextDigest: "",
+            waited: true, inboxEmpty: true, permissionsEmpty: true, formsEmpty: true }
+        return write_text(std.json.encode<QuiescenceOut>(proof), mut out)
+    }
+    let .Some(message) = rq_error(stage, doc) else { return -2 }
+    write_text(ca_str_json(message), mut out)
+}
+
+@export("runtime_quiescence")
+pub fn wasm_runtime_quiescence(input: [u8], mut out: [u8]) -> i32 {
+    runtime_quiescence_abi(input, mut out)
+}

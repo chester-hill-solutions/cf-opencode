@@ -1,3 +1,4 @@
+import { messageRoute } from "../src/index-messages"
 import { beforeAll, describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
@@ -461,4 +462,47 @@ describe("worker surface", () => {
     })
     expect(res.status).toBe(404)
   })
+})
+
+describe("public message forwarding", () => {
+  it("checks browser authority before the envelope and identity before text", async () => {
+    const conversation = { fetch: async () => { throw new Error("unexpected fetch") } }
+    for (const [body, browser, status, error] of [
+      [{ nativeCheckGrant: null, user: false }, true, 403, "operator authorization required"],
+      [{ nativeCheckGrant: null, user: false }, false, 400, "invalid user"],
+      [{ nativeCheckGrant: null, idempotencyKey: "!" }, false, 400, "invalid nativeCheckGrant"],
+      [{ text: "x", idempotencyKey: "" }, false, 400, "invalid idempotencyKey"],
+      [{ text: "x", delivery: null }, false, 400, "invalid delivery options"],
+    ] as const) {
+      const request = new Request("https://example.org", { method: "POST", body: JSON.stringify(body) })
+      const result = await messageRoute(request, conversation, undefined, { browser })
+      expect(result.status).toBe(status)
+      expect(await result.json()).toEqual({ error })
+    }
+  })
+  it("replay preserves field order, whitespace and false without recording", async () => {
+    const trace: unknown[] = []
+    const conversation = { fetch: async (url: string, init?: RequestInit) => {
+      trace.push(url, init?.body)
+      return new Response(null, { status: 202 })
+    } }
+    const request = new Request("https://example.org", { method: "POST",
+      body: JSON.stringify({ text: " x ", delivery: "queue", replaceQueue: false, user: "" }) })
+    const result = await messageRoute(request, conversation, () => trace.push("record"), { replayOnly: true })
+    expect(result.status).toBe(202)
+    expect(trace).toEqual(["https://conversation/message/replay", '{"delivery":"queue","replaceQueue":false,"text":" x ","transport":"http"}'])
+  })
+})
+
+it("validates the permission decision before counting UTF-16 note units", async () => {
+  const send = (decision: string, message: unknown) => SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(defaultConversationKey("demo"))}/permissions/req`, {
+    method: "POST", headers: TENANT, body: JSON.stringify({ decision, message }),
+  })
+  const long = "😀".repeat(251)
+  expect(await (await send("unknown", long)).json()).toEqual({ error: "decision is required" })
+  for (const note of [long, null]) {
+    const response = await send("reject", note)
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({ error: "message must be at most 500 characters" })
+  }
 })

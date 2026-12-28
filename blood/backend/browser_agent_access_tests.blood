@@ -1,0 +1,36 @@
+namespace aboiteau.backend
+
+test "browser session admission precedes scope freshness" {
+    assert !wasm_browser_session_allowed(0, 0, 1)
+    assert wasm_browser_session_allowed(1, 0, 0)
+    assert !wasm_browser_session_allowed(1, 1, 0)
+    assert wasm_browser_session_allowed(1, 1, 1)
+    assert wasm_browser_session_current(0, 0)
+    assert !wasm_browser_session_current(1, 0)
+    assert wasm_browser_session_current(1, 1)
+    assert wasm_browser_scope_current(1, 1, 0)
+    assert !wasm_browser_scope_current(0, 1, 1)
+    assert !wasm_browser_scope_current(1, 0, 0)
+    assert wasm_browser_scope_current(1, 0, 1)
+}
+
+test "browser projection requires both home identifiers and an active selection" {
+    assert !wasm_browser_home_binding(0, 1, 1)
+    assert !wasm_browser_home_binding(1, 0, 1)
+    assert !wasm_browser_home_binding(1, 1, 0)
+    assert wasm_browser_home_binding(1, 1, 1)
+    assert wasm_browser_defer_tenant(std.bytes.of_str("tenant:t:agent:a:work"))
+    assert !wasm_browser_defer_tenant(std.bytes.of_str("tenant:t:agent::work"))
+    assert !wasm_browser_defer_tenant(std.bytes.of_str("work"))
+}
+
+test "browser failures carry cache and scope controls" {
+    let tiny: [u8; 1] = [0; 1]
+    assert wasm_browser_access_constants(mut tiny) == -1
+    let out: [u8; 512] = [0; 512]
+    let size = wasm_browser_access_constants(mut out)
+    assert size > 0
+    let text = std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+    assert text.contains("private, no-store")
+    assert text.contains("agent_scope_changed")
+}

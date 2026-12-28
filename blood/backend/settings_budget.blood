@@ -1,0 +1,76 @@
+namespace aboiteau.backend
+
+// Legacy holds occur in both scans. Only the day scan needs a reserved flag
+// read and only after ruling out a legacy key.
+priv fn budget_include(key: str, day: bool) -> bool {
+    sr_legacy_owner_text(key).is_some() != day
+}
+
+@export("settings_budget_include")
+priv fn wasm_settings_budget_include(key: [u8], day: bool) -> bool {
+    budget_include(read_text(key) ?? { return false }, day)
+}
+
+@export("settings_budget_valid")
+priv fn wasm_settings_budget_valid(value: f64) -> bool {
+    sul_valid_amount_number(value)
+}
+
+// Fold one item at a time, continuing the same reserved sum across both scans.
+priv fn budget_add(total: f64, cost: f64) -> f64 {
+    total + sr_positive_number(cost)
+}
+
+@export("settings_budget_add")
+priv fn wasm_settings_budget_add(total: f64, cost: f64) -> f64 {
+    budget_add(total, cost)
+}
+
+@export("settings_budget_admitted")
+priv fn wasm_settings_budget_admitted(actual: f64, reserved: f64) -> f64 {
+    actual + reserved
+}
+
+// Negative sentinel represents a disabled budget. Keep overflow and NaN on
+// the scalar ABI: JSON would erase them before the response is constructed.
+priv fn budget_remaining(budget: f64, admitted: f64) -> f64 {
+    if !(budget > 0.0) { return -1.0 }
+    let remaining = budget - admitted
+    if remaining <= 0.0 { 0.0 } else { remaining }
+}
+
+@export("settings_budget_remaining")
+priv fn wasm_settings_budget_remaining(budget: f64, admitted: f64) -> f64 {
+    budget_remaining(budget, admitted)
+}
+
+priv fn budget_blockers(day: bool, hold: bool) -> str {
+    let blockers: Vec<str> = []
+    if hold { blockers.push("malformed_current_budget_hold") }
+    if day { blockers.push("malformed_current_day_usage") }
+    std.json.encode<Vec<str>>(blockers)
+}
+
+@export("settings_budget_blockers")
+priv fn wasm_settings_budget_blockers(day: bool, hold: bool, mut out: [u8]) -> i32 {
+    write_text(budget_blockers(day, hold), mut out)
+}
+
+// Daily counters retain the JS fallback for zero and NaN. Infinity is a
+// truthy increment and must survive the scalar call.
+@export("settings_counter_delta")
+pub fn settings_counter_delta(value: f64) -> f64 {
+    if value == 0.0 || std.f64.is_nan(value) { 1.0 } else { value }
+}
+
+// 0 = complete, 1 = unreconciled, 2/3 = inspect warnings without/with an opening.
+@export("settings_usage_history")
+pub fn settings_usage_history(opening: i32, unknown: f64) -> i32 {
+    if unknown > 0.0 { return 1 }
+    if opening == 1 { 3 } else { 2 }
+}
+
+@export("settings_daily_plan")
+pub fn settings_daily_plan(mut out: [u8]) -> i32 {
+    write_text(r#"{"unknown":"acknowledged_unknown","warnings":"operator-reconciliation:overlap:","lease":"lease:","errors":{"name":"name is required","id":"id is required"},"status":400,"alertWrites":["mark","receipt"]}"#, mut out)
+}
