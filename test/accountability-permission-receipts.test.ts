@@ -40,14 +40,17 @@ function readOnly<T extends AccountabilityReadStorage>(storage: T, reject: () =>
   })
 }
 
-async function verifiedMetadata(input: AccountabilityExportInput, unresolvedHoldCount: 0 | 1) {
+async function verifiedMetadata(input: AccountabilityExportInput, stage: "active" | "paused" | "settled") {
   const envelope = await exportAccountabilityBundle(input)
   const verified = await verifyAccountabilityBundle(envelope, {
-    expected: input.scope, canaries: ["CANARY_", "Lost permission acknowledgement"],
+    expected: input.scope, canaries: ["CANARY_", "Lost permission acknowledgement", "terminal current-turn assistant usage"],
   })
   expect(verified.ok).toBe(true)
   expect(envelope.bundle.complete).toBe(true)
-  expect(envelope.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount, unreconciledFlag: false })
+  // Without a usage row there is no nullable cost to count. The paused hold is unreconciled.
+  expect(envelope.bundle.unknowns).toEqual({
+    unknownCostCount: 0, unresolvedHoldCount: stage === "settled" ? 0 : 1, unreconciledFlag: stage === "paused",
+  })
   return envelope
 }
 
@@ -384,11 +387,13 @@ describe("permission decision receipts", () => {
   })
 
   it.each([
-    { reply: "once", outcome: "sent", reasonCode: "operator_allow_once", suffix: "export" },
-    { reply: "once", outcome: "unknown", reasonCode: "dispatch_unknown", suffix: "lost-ack" },
-    { reply: "reject", outcome: "sent", reasonCode: "operator_deny", suffix: "deny" },
-    { reply: "reject", outcome: "unknown", reasonCode: "dispatch_unknown", suffix: "deny-lost-ack" },
-  ])("exports API $reply outcome $outcome with its active hold after abrupt Conversation restart", async ({ reply, outcome, reasonCode, suffix }) => {
+    { reply: "once", outcome: "sent", reasonCode: "operator_allow_once", suffix: "export", unpriced: false },
+    { reply: "once", outcome: "unknown", reasonCode: "dispatch_unknown", suffix: "lost-ack", unpriced: false },
+    { reply: "reject", outcome: "sent", reasonCode: "operator_deny", suffix: "deny", unpriced: false },
+    { reply: "reject", outcome: "unknown", reasonCode: "dispatch_unknown", suffix: "deny-lost-ack", unpriced: false },
+    { reply: "reject", outcome: "sent", reasonCode: "operator_deny", suffix: "deny-unpriced", unpriced: true },
+    { reply: "reject", outcome: "unknown", reasonCode: "dispatch_unknown", suffix: "deny-unpriced-lost-ack", unpriced: true },
+  ])("exports API $reply outcome $outcome with its active hold after abrupt Conversation restart ($suffix)", async ({ reply, outcome, reasonCode, suffix, unpriced }) => {
     const now = usePermissionClock()
     const lost = outcome === "unknown"
     const expectedDecision = reply === "reject" ? "deny" : "allow_once"
@@ -404,7 +409,8 @@ describe("permission decision receipts", () => {
     const permission = { id: "req_export", sessionID: "ses_1", action: "CANARY_ACTION", resources: ["CANARY_PRIVATE_PATH"] }
     const replies: unknown[] = []
     const finalAnswer = {
-      id: "answer", type: "assistant", finish: "stop", cost: 0.01, tokens: { input: 2, output: 1 },
+      id: "answer", type: "assistant", finish: "stop", tokens: { input: 2, output: 1 },
+      ...(unpriced ? {} : { cost: 0.01 }),
       content: [{ type: "text", text: "CANARY_PRIVATE_FINAL" }],
     }
     let terminal = false
@@ -508,7 +514,7 @@ describe("permission decision receipts", () => {
         readSettingsAccountabilitySource(tx, { conversationID, now })))
       const envelope = await verifiedMetadata({
         scope, conversation, settings: central, now, exportID: ACCOUNTABILITY_EXPORT_ID,
-      }, 1)
+      }, "active")
       const records = (kind: string) => envelope.records.filter(record => record.kind === kind)
       expect(records("decision.permission")).toMatchObject([{
         actor, occurredAt: timestamp, recordedAt: timestamp, payload: { ...decision, receiptID: receipt.receiptID, action: null },
@@ -529,28 +535,47 @@ describe("permission decision receipts", () => {
       assertNoReplay()
       if (reply !== "reject") return
 
-      // Only the later terminal observation can account for the charge and release the hold.
+      // A missing price in the terminal context pauses settlement before durable usage replay.
       const prior = structuredClone(envelope)
       terminal = true
-      const settled = await runInDurableObject(stub, async (instance, runtime) => {
+      const observed = await runInDurableObject(stub, async (instance, runtime) => {
         instance.transport = sdk.transport
         await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
         const state = await new ConversationStore(runtime.storage).get()
         expect(state.pending).toEqual({})
-        expect(state.budgetReservation).toBeUndefined()
-        expect(state.settlementError).toBeUndefined()
-        expect(state.turns).toMatchObject([{ id: turnID, sessionID: permission.sessionID, reservationID, state: "completed" }])
+        if (unpriced) {
+          expect(state.phase).toBe("settling")
+          expect(state.turnCompletion).toMatchObject({
+            turnID, sessionID: permission.sessionID, outcome: "completed", assistantMessageID: finalAnswer.id,
+          })
+          expect(state.turns).toMatchObject([{ id: turnID, sessionID: permission.sessionID, reservationID, state: "running" }])
+          expect(state.budgetReservation).toEqual(reservation)
+          expect(state.settlementError).toContain("terminal current-turn assistant usage is unavailable")
+          expect(state.settlementProgress).toMatchObject({ pausedAt: now, lastAttemptAt: now, attempts: 1 })
+          expect(state.settlementProgress?.nextRetryAt).toBeGreaterThan(now)
+        } else {
+          expect(state.budgetReservation).toBeUndefined()
+          expect(state.settlementError).toBeUndefined()
+          expect(state.turns).toMatchObject([{ id: turnID, sessionID: permission.sessionID, reservationID, state: "completed" }])
+        }
         expect(await storedReceipts(runtime)).toEqual([receipt])
         return state
       })
-      const paid = await ledger()
-      expect(paid.size).toBe(3)
-      expect(qualificationLedger(paid, owner, "settled", permission.sessionID)).toEqual({
-        phase: "settled", date, heldUSD: 0, costUSD: 0.01,
-      })
+      const afterObservation = await ledger()
+      if (unpriced) {
+        assertNoAccountingWrite(before, afterObservation)
+        expect(qualificationLedger(afterObservation, owner, "held")).toEqual({
+          phase: "held", date, heldUSD: 0.1, costUSD: null,
+        })
+      } else {
+        expect(afterObservation.size).toBe(3)
+        expect(qualificationLedger(afterObservation, owner, "settled", permission.sessionID)).toEqual({
+          phase: "settled", date, heldUSD: 0, costUSD: 0.01,
+        })
+      }
 
       await restart()
-      const rejectWrite = vi.fn((): never => { throw new Error("Unexpected write or prompt during settled export") })
+      const rejectWrite = vi.fn((): never => { throw new Error("Unexpected write or prompt during export") })
       const block = vi.spyOn(Settings.prototype, "fetch").mockImplementation(rejectWrite)
       try {
         const fresh = await runInDurableObject(stub, async (instance, { storage }) => {
@@ -560,7 +585,7 @@ describe("permission decision receipts", () => {
           try {
             const reader = readOnly(storage, rejectWrite)
             const state = await new ConversationStore(reader).get()
-            expect(isDeepStrictEqual(state, settled)).toBe(true)
+            expect(isDeepStrictEqual(state, observed)).toBe(true)
             return await readConversationAccountabilitySource(reader, state, { accountingConversationID: conversationID, now })
           } finally {
             submit.mockRestore()
@@ -571,29 +596,48 @@ describe("permission decision receipts", () => {
           readSettingsAccountabilitySource(readOnly(tx, rejectWrite), { conversationID, now })))
         const after = await verifiedMetadata({
           scope, conversation: fresh, settings: reread, now, exportID: "11111111-2222-4333-8444-555555555555",
-        }, 0)
+        }, unpriced ? "paused" : "settled")
         const rows = (kind: string) => after.records.filter(record => record.kind === kind)
-        expect(after.records).toHaveLength(6)
         expect(rows("decision.permission")).toEqual(records("decision.permission"))
         expect(rows("policy.snapshot")).toEqual(records("policy.snapshot"))
-        expect(rows("turn.lifecycle")).toMatchObject([{
-          payload: { turnID, sessionID: permission.sessionID, reservationID, state: "completed" },
-        }])
-        expect(rows("usage.retirement")).toMatchObject([{ payload: { ...owner, released: true, reason: "released" } }])
-        // Source usage identifies the session and event. The aggregate covers the conversation day.
-        const amounts = { costUSD: 0.01, input: 2, output: 1 }
-        expect(rows("usage.model_call")).toMatchObject([{ payload: {
-          conversationID, date, sessionID: permission.sessionID, assistantMessageID: "answer",
-          sourceID: "evt_answer", sourceKind: "native", ...amounts,
-        } }])
-        expect(rows("usage.aggregate")).toMatchObject([{ payload: { conversationID, date, sourced: true, ...amounts } }])
-        expect(rows("usage.hold")).toEqual([])
-        expect(rows("usage.settlement")).toEqual([])
+        if (unpriced) {
+          expect(after.records).toHaveLength(5)
+          expect(rows("turn.lifecycle")).toEqual(records("turn.lifecycle"))
+          expect(rows("usage.hold")).toEqual(records("usage.hold"))
+          expect(rows("usage.settlement")).toMatchObject([{
+            payload: {
+              turnID, sessionID: permission.sessionID, reservationID, state: "paused", holdActive: true, holdDispatched: true,
+              progress: { attempts: 1, exhausted: false, pausedAt: timestamp, lastAttemptAt: timestamp,
+                nextRetryAt: new Date(observed.settlementProgress?.nextRetryAt ?? 0).toISOString() },
+              operatorReconciliation: null,
+            },
+            redactions: [{ field: "settlement.reason", class: "content", rule: "omit_freeform_reason", omitted: true }],
+          }])
+          expect(rows("usage.model_call")).toEqual([])
+          expect(rows("usage.aggregate")).toEqual([])
+          expect(rows("usage.retirement")).toEqual([])
+          expect(rows("usage.reconciliation")).toEqual([])
+        } else {
+          expect(after.records).toHaveLength(6)
+          expect(rows("turn.lifecycle")).toMatchObject([{
+            payload: { turnID, sessionID: permission.sessionID, reservationID, state: "completed" },
+          }])
+          expect(rows("usage.retirement")).toMatchObject([{ payload: { ...owner, released: true, reason: "released" } }])
+          // Source usage identifies the session and event. The aggregate covers the conversation day.
+          const amounts = { costUSD: 0.01, input: 2, output: 1 }
+          expect(rows("usage.model_call")).toMatchObject([{ payload: {
+            conversationID, date, sessionID: permission.sessionID, assistantMessageID: "answer",
+            sourceID: "evt_answer", sourceKind: "native", ...amounts,
+          } }])
+          expect(rows("usage.aggregate")).toMatchObject([{ payload: { conversationID, date, sourced: true, ...amounts } }])
+          expect(rows("usage.hold")).toEqual([])
+          expect(rows("usage.settlement")).toEqual([])
+        }
         expect(isDeepStrictEqual(envelope, prior)).toBe(true)
-        assertNoAccountingWrite(paid, await ledger())
+        assertNoAccountingWrite(afterObservation, await ledger())
         await runInDurableObject(stub, async (_, runtime) => {
           expect(await storedReceipts(runtime)).toEqual([receipt])
-          expect(isDeepStrictEqual(await new ConversationStore(runtime.storage).get(), settled)).toBe(true)
+          expect(isDeepStrictEqual(await new ConversationStore(runtime.storage).get(), observed)).toBe(true)
         })
         assertNoReplay()
         expect(rejectWrite).not.toHaveBeenCalled()

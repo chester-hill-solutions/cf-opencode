@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import type { ConversationAdmissions } from "../src/conversation/admissions"
-import { ConversationStore } from "../src/state"
+import type { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
+import { ConversationStore, type SlackTarget } from "../src/state"
 import { newTurn, turnDigest } from "../src/turns"
 import { usageLogResponse } from "./helpers/usage-log"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
@@ -114,13 +115,15 @@ describe("simultaneous admissions", () => {
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, runtime) => {
       const fake = fakeContainer()
       instance.transport = fake.transport
-      const { slackAdapter } = instance as unknown as { slackAdapter: { slack: () => Promise<unknown> } }
+      const slackAdapter: ConversationSlackAdapter = Reflect.get(instance, "slackAdapter")
       slackAdapter.slack = async () => ({ ok: true, messages: [
         { ts: "0.9", user: "U1", text: "<@UOLD> !remember revoked-dm" },
         { ts: "0.7", user: "U1", text: "!rem<@UOLD>ember revoked-dm-token" },
         { ts: "0.6", user: "U1", text: "!remember<@UOLD> team revoked-dm-boundary" },
         { ts: "0.8", user: "U1", text: "<@UOLD> valid context" },
       ] })
+      const replies: { target: SlackTarget; text: string }[] = []
+      slackAdapter.postFinalReply = async (target, text) => { replies.push({ target, text }) }
       const dm = async (text: string, ts: string) => (await instance.fetch(new Request("https://conversation/slack", {
         method: "POST", body: JSON.stringify({ eventID: "event-" + ts,
           event: { type: "message", user: "U1", channel: "D454", channel_type: "im", ts, text } }),
@@ -131,7 +134,8 @@ describe("simultaneous admissions", () => {
       expect(fake.prompts[0]).toContain("valid context")
       expect(fake.prompts[0]).not.toMatch(/foreign-454|revoked-dm/)
       expect(await dm("follow up", "2")).toMatchObject({ queued: true })
-      const stored = await runtime.storage.get<{ queue: { text: string }[] }>("state")
+      const stored = await runtime.storage.get<{ turnID: string; queue: { text: string }[] }>("state")
+      expect(stored?.turnID).toBeTruthy()
       const queued = stored?.queue[0]?.text
       expect(queued).toContain("follow up")
       expect(await memory.forget({ scope: "team", index: 1, expectedId: shared.entry.id })).toMatchObject({ ok: true })
@@ -140,7 +144,14 @@ describe("simultaneous admissions", () => {
       expect((await memory.context("U2")).user).toMatchObject([{ text: "foreign-454" }])
       fake.answer()
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      if (!replies.length) await driveConversationJobs(instance, runtime.storage, ["reply:deliver"])
+      expect(replies).toEqual([{ target: { channel: "D454" }, text: "done" }])
+      const rows = await runtime.storage.list({ prefix: "finalReply:" })
+      expect([...rows.values()]).toMatchObject([{
+        turnID: stored?.turnID, sessionID: "ses_1", status: "delivered", attempts: 0, nextChunk: 1,
+      }])
       await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      expect(replies).toHaveLength(1)
       expect(fake.prompts[1]).toContain("follow up")
       expect(fake.prompts[1]).not.toMatch(/(?:owner|shared|foreign)-454|revoked-dm/)
       expect(queued).not.toMatch(/(?:owner|shared|foreign)-454|revoked-dm/)

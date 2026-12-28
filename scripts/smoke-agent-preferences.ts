@@ -224,6 +224,7 @@ async function chooseModel(page: Page, ref: string) {
   const option = page.getByRole("option").filter({ hasText: ref }).first()
   await option.waitFor()
   await option.click()
+  await selected(page).and(page.getByText(ref, { exact: true })).waitFor()
   assert.equal(await selected(page).textContent(), ref)
 }
 
