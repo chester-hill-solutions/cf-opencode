@@ -12,6 +12,11 @@ committed backend. No service, credentials or inference required.
   must save 30% on this fixture. Use a quiet host; shared CI enforces deterministic
   allocation, artifact and memory limits independently of elapsed time.
 - `bun bench/blood-startup.ts`: one process sample; repeat in fresh processes.
+- `bun bench/offline-turns.ts`: 30 alternating pairs after five warmups.
+  Measures the deployed SSE reader against local queue, replay and settlement
+  fixtures with 1 or 128 synthetic 64-byte events per new conversation.
+  The receipt follows settlement; POST duration has no dispatch meaning.
+  See [Worker 586 qualification](RESULTS.md#worker-586-qualification).
 - `bun bench/blood-fragments.ts`: unfinished SSE frames and complete batches.
 - `bun bench/blood-portals.ts`: stored JSON decoding and real turn decisions.
 - `bun bench/blood-endurance.ts 2500`: overlapping admissions from four
