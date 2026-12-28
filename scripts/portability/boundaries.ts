@@ -6,6 +6,9 @@ import { sourceEdges } from "./edges"
 const entries = {
   worker: ["src/index.ts", "bench/hybrid/harness/worker.ts", "bench/hybrid/storage/worker.js"],
   portable: [
+    // The builder names the CLI by path. Fetch imports neither entry.
+    "scripts/standalone-install/build.ts", "scripts/standalone-install/cli.ts",
+    "scripts/standalone-idle-service.ts", "scripts/standalone-disposable-supervisor.ts",
     "scripts/standalone-fetch.ts",
     "scripts/standalone-workspace-ledger.ts", "scripts/standalone-conversation-storage.ts",
     "src/memory.ts", "src/vault.ts", "scripts/portability/vector/smoke.ts",
@@ -27,12 +30,14 @@ const guidance = {
   admission: "Keep Worker bindings out of the admission implementation and declarations",
 }
 
-const workerOnly = /^(?:Worker global |cloudflare:|@cloudflare\/|agents(?:\/|$)|@chester-hill-solutions\/auth-d1(?:\/|$))/
+const workerOnly = /^(?:Worker global |(?:cloudflare|workerd):|@cloudflare\/|agents(?:\/|$)|@chester-hill-solutions\/auth-d1(?:\/|$))/
+const workerPackages = /^(?:cloudflare|workerd|miniflare|wrangler|@opencode\/sdk\/workerd|@opencode\/ai\/providers\/cloudflare-(?:ai-gateway|workers-ai))(?:\/|$)/
 const controllerOnly = /(?:^|\/)(?:@electric-sql\/pglite[^/]*|pglite|nodefs|(?:bun|node):sqlite|standalone|private-services?|host-credentials?)(?:[-/.]|$)/i
 const trusted = /^(?:@chester-hill-solutions\/(?:auth|vault|credential-catalog|credential-broker)|src\/(?:vault|credentials?|settings|tenant|auth|private|env)|runtime\/opencode\/secret-request)(?:[-/.]|$)/
 
-function forbidden(profile: Profile, target: string) {
-  if (profile !== "worker" && workerOnly.test(target)) return true
+function forbidden(profile: Profile, target: string, specifier: string) {
+  // Match package names before resolution: ./workerd/local is a checkout path.
+  if (profile !== "worker" && (workerOnly.test(target) || workerPackages.test(specifier))) return true
   if ((profile === "guest" || profile === "worker") && controllerOnly.test(target)) return true
   return profile === "guest" && trusted.test(target)
 }
@@ -64,7 +69,7 @@ function safeSpecifier(name: string) {
 
 function dependency(target: string | undefined, profile: Profile, specifier: string) {
   if (!inside(target)) return { error: "use a resolvable literal in this checkout" }
-  if (forbidden(profile, target)) return { error: guidance[profile] }
+  if (forbidden(profile, target, specifier)) return { error: guidance[profile] }
   if (specifier.startsWith(".") && !target.endsWith(".json")) return { file: target }
   return {}
 }

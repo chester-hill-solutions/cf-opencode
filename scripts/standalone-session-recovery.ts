@@ -1,4 +1,4 @@
-import { acceptedPrompt } from "../src/blood/api-session-host"
+import { acceptedPrompt, observationPlan, ObservationPlan, observationPollReason } from "../src/blood/api-session-host"
 import { parseConversationKey } from "../src/tenancy"
 import type { ScopedProviderCall } from "../src/provider-channel/scoped-provider-call"
 import type { ConversationUsage, UsageCutoverLedger } from "../src/conversation/usage"
@@ -278,15 +278,9 @@ export async function repairLeaseWakes(tx: KeyValueStorage, state: ConversationS
   if (queued && supportedHead(queued) && waitingRetryOwner(state, queued.id) && !pending.some(wake => wake.kind === "admission:retry")) {
     await jobs.schedule("admission:retry", queued.nextAttemptAt ?? Date.now(), { queueID: queued.id })
   }
-  const owner = repairableObservation(state)
-  if (owner && !pending.some(wake => wake.kind === "turn:observe")) await jobs.observe(Date.now(), owner)
-}
-
-function repairableObservation(state: ConversationState) {
-  if (state.phase !== "running" && state.phase !== "settling") return
-  if (!state.budgetReservation?.dispatched || state.closedTurn || state.settlementError) return
-  const owner = observationOwner(state)
-  return owner.sessionID && owner.reservationID && owner.reservationDate ? owner : undefined
+  if (observationPlan(state) !== ObservationPlan.Skip && !pending.some(wake => wake.kind === "turn:observe")) {
+    await jobs.observe(Date.now(), observationOwner(state))
+  }
 }
 
 function observationOwner(state: ConversationState) {
@@ -297,17 +291,14 @@ function observationOwner(state: ConversationState) {
   }
 }
 
-const pollReasons = new Set(["turn-started", "accepted-turn-bookkeeping-recovery", "queued-prompt-dispatched", "dispatch-reconciled"])
-
 export function isObservationPoll(job: StandaloneSessionWake) {
-  return job.kind === "turn:observe" && pollReasons.has(job.payload.reason ?? "")
+  return job.kind === "turn:observe" && observationPollReason(job.payload.reason)
 }
 
 function matchesTerminal(state: ConversationState, due: StandaloneSessionWake) {
-  if (!state.turnID || state.phase !== "running" || state.turnRetry || !consistentOwner(state)) return false
+  if (observationPlan(state) !== ObservationPlan.RepairAndExpedite || !state.turnID || !consistentOwner(state)) return false
   if (turnByID(state, state.turnID)?.cancellation?.requested) return false
-  const owner = repairableObservation(state)
-  return owner && sameConversationJobOwner(due.payload, owner)
+  return sameConversationJobOwner(due.payload, observationOwner(state))
 }
 
 // The normal sweep retires this superseded admission before the poll.

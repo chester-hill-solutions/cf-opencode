@@ -1,8 +1,19 @@
 # Private Linux service contract (#475)
 
-Staging inputs only. The [#751 adapter at 0c65ef7](https://github.com/chester-hill-solutions/cf-opencode/blob/0c65ef78d61a1f594cf89165e2d6d77297927670/scripts/standalone-fetch.ts)
-is a Fetch factory. Its script entry probes health in process and exits.
-**Hold activation until the release supplies and verifies this contract:**
+The [Linux installer](../../scripts/standalone-install/build.ts) packages a
+private **rehearsal** profile. It can install, reopen SQLite state, upgrade
+and roll back without a Cloudflare account or service. The default profile
+supports health, maintenance and a synthetic rate-limit check. The loopback
+rehearsal adds a synthetic conversation for authenticated HTTP, event streams
+and restart checks. It has no live tenants, model provider or executor.
+
+Use the [offline rehearsal](../../docs/runbook.md#private-offline-installation-rehearsal-475)
+for the packaged commands and [clean-host checklist](../../docs/clean-host-acceptance.md)
+for a separate host assessment. The [exit map](../../docs/sovereignty-exit-map.md)
+tracks the remaining Cloudflare dependencies. Keep production activation
+on hold pending [standalone qualification](../../docs/roadmap.md#hybrid-execution).
+
+## Service requirements
 
 - `/opt/aboiteau/current/bin/aboiteau`, no arguments, foreground, no shell,
   downloads, automatic `.env` loading or external services. Resolve state from

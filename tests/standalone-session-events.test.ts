@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { openStandaloneSessionAdmission } from "../scripts/standalone-session-admission"
 import { standaloneSessionJobs } from "../scripts/standalone-session-jobs"
-import { expediteObservation } from "../scripts/standalone-session-recovery"
+import { expediteObservation, isObservationPoll, repairLeaseWakes } from "../scripts/standalone-session-recovery"
 import { standaloneSettingsHandle, toRequest } from "../scripts/standalone-settings-authority"
 import { makeClient } from "../src/opencode"
 import { ConversationStore } from "../src/state"
@@ -177,6 +177,69 @@ test("a silent event stream leaves the scheduled observation intact", () => run(
   expect(f.reasons).toEqual(["turn-started"])
   expect(stream.signal.aborted).toBe(true)
 }), 8_000)
+
+test("only ordinary observation polls can be expedited by a terminal event", () => run("events", async f => {
+  await f.submit()
+  await f.suspend()
+  const due = await f.observation()
+  for (const reason of ["turn-started", "accepted-turn-bookkeeping-recovery", "queued-prompt-dispatched", "dispatch-reconciled"]) {
+    expect(isObservationPoll({ ...due, payload: { reason } })).toBe(true)
+    expect(isObservationPoll({ ...due, kind: "recovery:wake", payload: { reason } })).toBe(false)
+  }
+  for (const reason of ["", "turn-retry", "execution-terminal", "dispatch-outcome-unknown", "turn-started\0", "x".repeat(500)]) {
+    expect(isObservationPoll({ ...due, payload: { reason } })).toBe(false)
+  }
+  expect(isObservationPoll({ ...due, payload: {} })).toBe(false)
+}))
+
+test("lease repair restores a missing owner wake without reviving unresolved or closed work", () => run("events", async f => {
+  await f.submit()
+  await f.suspend()
+  const due = await f.observation()
+  const state = await f.store.get()
+  const hold = state.budgetReservation
+  if (!hold || !state.turnID) throw Error("missing dispatched turn")
+  const repair = (snapshot: typeof state) => f.storage.transaction(tx => repairLeaseWakes(tx, snapshot))
+  await repair(state)
+  expect(await f.observation()).toEqual(due)
+  expect(await f.jobs.acknowledge(due.kind, due.token)).toBe(true)
+  const remaining = await f.jobs.pending()
+  expect(remaining.some(job => job.kind === "turn:observe")).toBe(false)
+  for (const invalid of [
+    { ...state, phase: "admitting" as const }, { ...state, sessionID: "" },
+    { ...state, budgetReservation: { ...hold, dispatched: false } },
+    { ...state, budgetReservation: { ...hold, reservationID: "" } },
+    { ...state, budgetReservation: { ...hold, date: "" } },
+    { ...state, settlementError: "interrupted" },
+    { ...state, closedTurn: { at: 1, reason: "quota_stopped" as const } },
+  ]) {
+    await repair(invalid)
+    expect(await f.jobs.pending()).toEqual(remaining)
+  }
+  await repair({ ...state, phase: "settling" })
+  const restored = await f.observation()
+  expect(restored.payload).toMatchObject({ sessionID, reservationID: hold.reservationID, reservationDate: hold.date })
+  expect(restored.token).not.toBe(due.token)
+  expect(isObservationPoll(restored)).toBe(false)
+}))
+
+test("a persisted retry blocks a terminal hint even when the wake still says turn-started", () => run("events", async f => {
+  await f.submit()
+  await f.suspend()
+  const due = await f.observation()
+  expect(isObservationPoll(due)).toBe(true)
+  const { turnID } = await f.store.get()
+  if (!turnID) throw Error("Missing turn")
+  const hint = () => expediteObservation(f.storage, due, Date.now(), new AbortController().signal)
+  await f.store.patch({ turnRetry: {
+    turnID, attempts: 1, afterMessageID: "msg_failed", nextAttemptAt: due.time + 1, reason: "transient",
+  } })
+  expect(await hint()).toBe(false)
+  expect(await f.observation()).toEqual(due)
+  await f.store.patch({ turnRetry: undefined })
+  expect(await hint()).toBe(true)
+  expect((await f.observation()).payload.reason).toBe("execution-terminal")
+}))
 
 test("a failed execution notification cannot replace a retry or a different reservation", () => run("events", async f => {
   await f.submit()

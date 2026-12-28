@@ -9,6 +9,22 @@ supporting material. Do not maintain another plan or task list. The proposed
 Aboiteau trial (WP-12-REGISTER) uses synthetic items only. Continue updating
 `TODO.md` until a verified, approved cutover replaces it with a pointer.
 
+## Vendor-neutral, Blood-first core
+
+Follow [PORT-G](docs/roadmap.md#standalone-host-and-cutover-retained-port-scope).
+Keep fresh install, ordinary use, data export and transfer, backup, restore,
+upgrade and rollback possible without a Cloudflare account, SDK, registry
+or service. Keep Cloudflare supported as an optional adapter. No hosted
+vendor may be mandatory. Isolate GitHub, AI provider, storage and platform
+APIs behind replaceable adapters; keep their types out of core contracts.
+
+Put portable decisions and state transitions in Blood. Prefer native Blood
+where practical; use portable Wasm when the host requires it. Keep host code
+narrow. Document why each exception needs the host and which boundary it
+serves. Preserve strict tenancy, trust boundaries, safety gates and billing
+controls across adapters. Add each independently loaded portable entry to
+`scripts/portability/boundaries.ts` and test both rejected and allowed imports.
+
 ## Each contributor updates the register
 
 1. **At pickup**, read the [delivery order](docs/roadmap.md#product-work-order)

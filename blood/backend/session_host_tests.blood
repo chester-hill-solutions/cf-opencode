@@ -151,3 +151,40 @@ test "session history refuses unknown states and contradictory markers" {
     assert session_host_history(4, -1, false) == 0
     assert session_host_history(6, 3, true) == 0
 }
+
+test "observation repair requires all owner fields and an open active turn" {
+    for owner in 0..15 {
+        assert session_host_observation(1, owner.to_i32(), 4) == 0
+    }
+    let invalid_phases: [i32; 3] = [0, 3, -1]
+    for phase in invalid_phases {
+        assert session_host_observation(phase, 15, 4) == 0
+    }
+    let invalid_turns: [i32; 10] = [1, 2, 5, 6, 7, 13, 14, 15, 16, -1]
+    for turn in invalid_turns {
+        assert session_host_observation(1, 15, turn) == 0
+        assert session_host_observation(2, 15, turn) == 0
+    }
+    assert session_host_observation(1, 31, 4) == 0
+}
+
+test "settling, retries and missing turn IDs allow repair only" {
+    assert session_host_observation(1, 15, 4) == 2
+    assert session_host_observation(2, 15, 4) == 1
+    let repair_only: [i32; 3] = [0, 8, 12]
+    for turn in repair_only {
+        assert session_host_observation(1, 15, turn) == 1
+        assert session_host_observation(2, 15, turn) == 1
+    }
+}
+
+test "terminal hints advance known poll reasons only" {
+    for reason in ["turn-started", "accepted-turn-bookkeeping-recovery", "queued-prompt-dispatched", "dispatch-reconciled"] {
+        assert session_host_poll_reason(std.bytes.of_str(reason))
+    }
+    for reason in ["", "turn-retry", "execution-terminal", "dispatch-outcome-unknown", "turn-started "] {
+        assert !session_host_poll_reason(std.bytes.of_str(reason))
+    }
+    let invalid: [u8; 1] = [255]
+    assert !session_host_poll_reason(invalid)
+}
