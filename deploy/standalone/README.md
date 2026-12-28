@@ -7,6 +7,16 @@ supports health, maintenance and a synthetic rate-limit check. The loopback
 rehearsal adds a synthetic conversation for authenticated HTTP, event streams
 and restart checks. It has no live tenants, model provider or executor.
 
+In loopback mode the installed process admits one keyed turn through Settings.
+Between processes the rehearsal checks its unresolved hold, indexed observation
+and mock prompt count. It replays the request after restart and on a private
+copy of the stopped SQLite database with fresh fixture credentials. The harness
+refuses to launch a replay on inconsistent evidence. Only the synthetic binding
+records mock deliveries; no prompt text is stored in that counter.
+
+This is a same-host, clean-stop test. It does not qualify machine loss,
+independent custody, production accounting recovery or CH-24.
+
 Use the [offline rehearsal](../../docs/runbook.md#private-offline-installation-rehearsal-475)
 for the packaged commands and [clean-host checklist](../../docs/clean-host-acceptance.md)
 for a separate host assessment. The [exit map](../../docs/sovereignty-exit-map.md)

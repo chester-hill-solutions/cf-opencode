@@ -12,7 +12,7 @@ import { openStandaloneHostStorage } from "../standalone-host-storage"
 import { openStandaloneFetch, principalLimit } from "../standalone-fetch"
 import { sseHeartbeatIntervalMs } from "../standalone-fetch-host"
 import {
-  fixtureAgent, fixtureEnvironment, fixtureLocalName, readFixtureProfile, type FixtureProfile,
+  fixtureAgent, fixtureConversationKey, fixtureEnvironment, fixtureLocalName, readFixtureProfile, type FixtureProfile,
 } from "./fixture"
 
 const authority = "127.0.0.1:8787"
@@ -132,7 +132,7 @@ function fixtureObservationClient() {
   return client as unknown as ReturnType<typeof makeClient>
 }
 
-function fixtureSession(directory: string) {
+function fixtureSession(directory: string, ledger: Awaited<ReturnType<typeof openStandaloneHostStorage>>) {
   return {
     stateDirectory: directory,
     workspaceDirectory: directory,
@@ -144,7 +144,14 @@ function fixtureSession(directory: string) {
       async createSession() { return { id: "ses_rehearsal" } },
       async getSession(id: string) { return { id } },
       async context() { return [] },
-      async prompt() { return { accepted: true } },
+      async prompt(sessionID: string, _text: string, { id }: { id: string }) {
+        // Count mock deliveries across process exits without storing prompt text.
+        await ledger.conversation(fixtureConversationKey()).transaction(async tx => {
+          const prior = await tx.get<{ count: number }>("fixture:prompt")
+          await tx.put("fixture:prompt", { count: (prior?.count ?? 0) + 1, sessionID, id })
+        })
+        return { accepted: true }
+      },
     },
     async beforeDispatch() {},
     recovery: {
@@ -180,7 +187,7 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
       bindings: [{
         agent: fixtureAgent, localName: fixtureLocalName,
         developerToken: profile.developerToken, readerToken: profile.readerToken,
-        session: { ...fixtureSession(directory), hostStorage: ledger },
+        session: { ...fixtureSession(directory, ledger), hostStorage: ledger },
       }],
     })
   } catch (error) {
