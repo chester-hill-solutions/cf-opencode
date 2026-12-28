@@ -4,7 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import {
-  openStandaloneConversationStorage, provisionStandaloneConversationStorage, type StandaloneConversationStorage,
+  openStandaloneConversationStorage, openStandaloneConversationStorageOwner,
+  provisionStandaloneConversationStorage, type StandaloneConversationStorage,
 } from "../scripts/standalone-conversation-storage"
 import { compareCodeUnits } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
@@ -13,14 +14,19 @@ import {
   type PermissionDecisionStorage,
 } from "../src/accountability/permission-receipts"
 import type { AccountabilityGap } from "../src/accountability/schema"
-import { readConversationAccountabilitySource, type AccountabilityConversationSnapshot } from "../src/accountability/sources"
+import {
+  readConversationAccountabilitySource, readSettingsAccountabilitySource, type AccountabilityConversationSnapshot,
+} from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
+import { ConversationStore } from "../src/state"
 import {
   checkParityRows, executionGap, publicationGap, verifyCheckParity, verifyCheckRecovery, type CheckGap,
 } from "./accountability-check-parity"
+import { combinedNow, combinedSettingsRows, guard, seedCombinedConversation, verifyCombined } from "./accountability-combined-parity"
 import { accountabilityFixture, ACCOUNTABILITY_ID, ACCOUNTABILITY_T0 } from "./accountability-fixture"
 import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "./accountability-receipt-recovery"
 import { verifyReceiptRetention, writeRetentionReceipts } from "./accountability-receipt-retention"
+import { settingsParityScope } from "./accountability-settings-parity"
 
 const now = ACCOUNTABILITY_T0 + 1000
 const page = { prefix: PERMISSION_DECISION_PREFIX, limit: 1000 }
@@ -107,6 +113,51 @@ function receiptStorage(store: StandaloneConversationStorage): PermissionDecisio
     },
   }
 }
+
+async function combinedSQLite(seed: boolean) {
+  const owner = await openStandaloneConversationStorageOwner(directory)
+  const attempts: string[] = []
+  function reject(effect: string): never {
+    attempts.push(effect)
+    throw new Error("Unexpected SQLite export effect")
+  }
+  try {
+    const local = owner.scope(ACCOUNTABILITY_ID)
+    const central = owner.scope(settingsParityScope)
+    const rows = combinedSettingsRows()
+    if (seed) {
+      await seedCombinedConversation(receiptStorage(local))
+      await central.transaction(async tx => {
+        for (const [key, value] of rows) await tx.put(key, value)
+      })
+    }
+    const snapshot = async () => ({
+      local: await local.transaction(tx => tx.list()),
+      central: await central.transaction(tx => tx.list()),
+    })
+    const before = await snapshot()
+    expect(isDeepStrictEqual(before.central, rows)).toBe(true)
+    const conversation = await local.transaction(async tx => {
+      const reader = guard(tx, reject)
+      const state = await new ConversationStore(reader).get()
+      return readConversationAccountabilitySource(reader, state, { now: combinedNow, accountingConversationID: ACCOUNTABILITY_ID })
+    })
+    const settings = await central.transaction(tx => readSettingsAccountabilitySource(guard(tx, reject), {
+      now: combinedNow, conversationID: ACCOUNTABILITY_ID,
+    }))
+    const envelope = await verifyCombined(conversation, settings)
+    expect(isDeepStrictEqual(await snapshot(), before)).toBe(true)
+    return { before, envelope }
+  } finally {
+    await owner.close()
+    expect(attempts).toEqual([])
+  }
+}
+
+test("SQLite preserves combined Conversation and Settings evidence across ledger reopen", async () => {
+  const original = await combinedSQLite(true)
+  expect(isDeepStrictEqual(await combinedSQLite(false), original)).toBe(true)
+})
 
 test("SQLite exports the default retained decisions across reopen and the 30-day cutoff", async () => {
   const rows = await withStore(store => writeRetentionReceipts(receiptStorage(store)))
