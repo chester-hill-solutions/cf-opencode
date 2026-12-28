@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { strict as assert } from "node:assert"
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statfsSync, statSync, writeFileSync,
@@ -9,6 +10,7 @@ import { openStandaloneConversationStorage } from "../standalone-conversation-st
 import { fingerprint } from "../portability/offline"
 import { fixtureConversationKey, fixtureEnvironment, writeFixtureProfile, type FixtureProfile } from "./fixture"
 import { buildGuard, executable, runGuarded } from "./invoke"
+import { heldTurn, verifyHeldTurn } from "./hold-evidence"
 import { verifyBundle } from "./manifest"
 import { health, inspectEvidence, loopbackAddress, loopbackOrigin, portClosed, refusals, retained, stream, submit } from "./probes"
 import { currentIdentity, renderUnit, supervised, unitFindings } from "./service"
@@ -81,7 +83,21 @@ async function terminate(child: Child, expected: number) {
   assert.equal(code, expected)
 }
 
-async function loopback(trial: Trial, profile: FixtureProfile, service: boolean, originalTurnID?: string) {
+// Only the stopped, synthetic DELETE-journal database is eligible. Never copy
+// a live lock, a journal or bearer credentials.
+function coldCopy(state: string, restored: string) {
+  const database = join(state, "workspace-tools.sqlite")
+  for (const suffix of ["-journal", "-wal", "-shm"]) assert.ok(!existsSync(database + suffix))
+  for (const file of ["workspace-tools.sqlite", "data-version"]) {
+    const bytes = readFileSync(join(state, file))
+    writeFileSync(join(restored, file), bytes, { mode: 0o600, flag: "wx" })
+    assert.ok(readFileSync(join(restored, file)).equals(bytes), "Cold fixture copy mismatch")
+  }
+}
+
+async function loopback(trial: Trial, profile: FixtureProfile, service: boolean, original?: Awaited<ReturnType<typeof heldTurn>>) {
+  const originalTurnID = original?.turnID
+  if (original) await verifyHeldTurn(trial.state, original)
   const { root, state, stage, guards } = trial
   const binary = executable(join(root, "current"))
   const database = join(state, "workspace-tools.sqlite")
@@ -104,22 +120,43 @@ async function loopback(trial: Trial, profile: FixtureProfile, service: boolean,
     assert.deepEqual(await health({ origin: loopbackOrigin }), { status: 200, body: "ok" })
     await terminate(first.child, 0)
     await portClosed()
-    const restarted = launch({ binary, cwd: mkdtempSync(join(stage, "local-")), state, guard: guards.loopback })
-    try {
-      const again = await restarted.started()
-      assert.equal(again.recovered, true)
-      assert.equal(again.fixture, true)
-      await retained(path, reader, turnID)
-      assert.ok((await submit(path, developer, turnID)) === turnID, "Restart replay returned a different turn")
-      await retained(path, reader, turnID)
-      await stream(path, reader)
-      assert.equal(lstatSync(database).ino, inode)
-      await terminate(restarted.child, 0)
-      await portClosed()
-    } finally { restarted.child.kill("SIGKILL") }
+    const evidence = original ?? await heldTurn(state, turnID)
+    async function replay(directory: string, credentials: FixtureProfile) {
+      // Verify while stopped. An inconsistent copy must never start a listener.
+      await verifyHeldTurn(directory, evidence)
+      const restarted = launch({ binary, cwd: mkdtempSync(join(stage, "local-")), state: directory, guard: guards.loopback })
+      try {
+        const again = await restarted.started()
+        assert.equal(again.recovered, true)
+        assert.equal(again.fixture, true)
+        const reader = { authorization: "Bearer " + credentials.readerToken }
+        const developer = { authorization: "Bearer " + credentials.developerToken, "content-type": "application/json" }
+        await retained(path, reader, turnID)
+        await submit(path, developer, turnID)
+        await retained(path, reader, turnID)
+        await stream(path, reader)
+        await terminate(restarted.child, 0)
+        await portClosed()
+      } finally {
+        restarted.child.kill("SIGKILL")
+        await restarted.child.exited
+      }
+      await verifyHeldTurn(directory, evidence)
+    }
+    await replay(state, profile)
+    assert.equal(lstatSync(database).ino, inode)
+    if (service) {
+      const restored = mkdtempSync(join(stage, "restored-"))
+      try {
+        coldCopy(state, restored)
+        await replay(restored, writeFixtureProfile(restored))
+      } finally { rmSync(restored, { recursive: true, force: true }) }
+      console.log(JSON.stringify({ coldCopy: "same-host", hold: "unchanged", observation: "same-owner", prompts: 1, usage: 0 }))
+    }
     console.log(JSON.stringify({ listener: { bind: loopbackAddress, refusals: "403/401/404", sse: "connected", retained: "original-turn-preserved", replay: "same-turn", restart: "state-preserved" } }))
-    if (service) await lifecycle(trial, profile, turnID)
-    return turnID
+    if (service) await lifecycle(trial, profile, evidence)
+    await verifyHeldTurn(state, evidence)
+    return evidence
   } finally {
     first.child.kill("SIGKILL")
     await first.child.exited
@@ -163,7 +200,10 @@ function stateSnapshot(directory: string) {
       if (info.isDirectory()) {
         entries.push("d " + full.slice(directory.length) + " " + (info.mode & 0o7777).toString(8))
         walk(full)
-      } else entries.push("f " + full.slice(directory.length) + " " + info.size + " " + info.mtimeMs)
+      } else {
+        const digest = createHash("sha256").update(readFileSync(full)).digest("hex")
+        entries.push(`f ${full.slice(directory.length)} ${info.size} ${info.mtimeMs} ${digest}`)
+      }
     }
   }
   walk(directory)
@@ -213,7 +253,8 @@ async function verifyMaintenance(state: string, startedAt: number, disposition: 
   return cursor
 }
 
-async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) {
+async function lifecycle(trial: Trial, profile: FixtureProfile, evidence: Awaited<ReturnType<typeof heldTurn>>) {
+  const { turnID } = evidence
   const { root, state, stage, guards } = trial
   const identity = currentIdentity()
   const unit = renderUnit({ root, user: identity.user, group: identity.group, statePath: state })
@@ -252,6 +293,7 @@ async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) 
     await terminate(running.child, 0)
     await portClosed()
     const caughtUpCursor = await verifyMaintenance(state, firstStart, startup.maintenance, seeded.cursor)
+    await verifyHeldTurn(state, evidence)
     const secondStart = Date.now()
     const restarted = launch(options)
     let secondMaintenance: unknown
@@ -329,7 +371,7 @@ async function rehearse(first: string, next: string, sockets: boolean) {
       assert.deepEqual(unitFindings(service.unit, {
         executable: executable(join(root, "current")), workingDirectory: state, statePath: state,
       }), [])
-      let originalTurnID: string | undefined
+      let original: Awaited<ReturnType<typeof heldTurn>> | undefined
       async function check(version: string, digest: string, recovered: boolean) {
         const result = invoke(current, digest, "check")
         assert.equal(result.version, version)
@@ -339,9 +381,7 @@ async function rehearse(first: string, next: string, sockets: boolean) {
         assert.equal(result.database, "private")
         assert.equal(lstatSync(database).ino, inode)
         if (sockets && profile) {
-          const observedTurnID = await loopback({ root, state, stage, guards }, profile, !recovered, originalTurnID)
-          if (originalTurnID === undefined) originalTurnID = observedTurnID
-          else assert.ok(observedTurnID === originalTurnID, "Release rehearsal changed the original turn")
+          original = await loopback({ root, state, stage, guards }, profile, !recovered, original)
         }
         console.log(JSON.stringify({ trial, version, digest, recovered, sockets, maintenance: result.maintenance }))
       }
