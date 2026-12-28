@@ -6,14 +6,16 @@ priv const SI_OK: str = r#"{"action":"respond","status":200,"body":"ok"}"#
 priv const SI_MISSING: str = r#"{"action":"respond","status":404,"body":"not found"}"#
 priv const SI_RETRY: str = r#"{"action":"respond","status":503,"body":"Slack intake is unavailable"}"#
 
+priv const SI_CANARY_PATH: str = "/slack/canary-route"
+priv const SI_EVENTS_PATH: str = "/slack/events"
+priv const SI_INTERACTIVITY_PATH: str = "/slack/interactivity"
+
 priv fn si_route(doc: std.json.Value) -> str {
     let path = ca_field_string(doc, "path") ?? ""
-    if path == "/slack/canary-route" { return r#"{"action":"claim"}"# }
-    let kind = match path {
-        "/slack/events" => "events",
-        "/slack/interactivity" => "interactivity",
-        _ => { return SI_MISSING }
-    }
+    if path == SI_CANARY_PATH { return r#"{"action":"claim"}"# }
+    let kind = if path == SI_EVENTS_PATH { "events" }
+        else if path == SI_INTERACTIVITY_PATH { "interactivity" }
+        else { return SI_MISSING }
     let lookup = if ca_truthy_field(doc, "canary") { r#"{"newThreads":"false"}"# } else { "null" }
     "{\"action\":\"${kind}\",\"lookup\":${lookup}}"
 }

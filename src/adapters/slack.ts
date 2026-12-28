@@ -48,6 +48,12 @@ export interface SlackInteractionPayload {
   actions?: Array<{ action_id?: string; value?: string; text?: { text?: string } }>
 }
 
+/** Reject malformed or expired headers before reading a delivery. Recheck at verification. */
+export function slackSignatureHeadersValid(timestamp: string | null, signature: string | null, now = Date.now()) {
+  return !!timestamp && !!signature && /^v0=[0-9a-f]{64}$/.test(signature)
+    && /^\d+$/.test(timestamp) && Math.abs(now / 1000 - Number(timestamp)) <= 300
+}
+
 /** Verify Slack's `X-Slack-Signature` over the raw request body. */
 export async function verifySlackSignature(options: {
   signingSecret: string
@@ -57,11 +63,7 @@ export async function verifySlackSignature(options: {
   now?: number
 }): Promise<boolean> {
   const { signingSecret, timestamp, signature, body } = options
-  if (!signingSecret || !timestamp || !signature) return false
-  const seconds = Number(timestamp)
-  if (!Number.isFinite(seconds)) return false
-  const now = options.now ?? Date.now()
-  if (Math.abs(now / 1000 - seconds) > 300) return false
+  if (!signingSecret || !signature || !slackSignatureHeadersValid(timestamp, signature, options.now)) return false
 
   const encoder = new TextEncoder()
   const key = await crypto.subtle.importKey(

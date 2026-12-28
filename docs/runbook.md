@@ -466,9 +466,17 @@ cf containers build . -t "$REGISTRY/cf-opencode-conversation-evented:$TAG" -p   
 Existing Durable Objects keep the image they started with, so recycle conversations after an image
 rollout (above).
 
-Message creation is limited to 60 requests/minute per client by the `API_RATE_LIMIT` binding. A
+Slack accepts signed POST deliveries at `/slack/events`, `/slack/interactivity` and
+`/slack/canary-route`. The Worker rejects missing, malformed or stale signature
+headers before reading. The body limit is 1 MiB (413) with a two-second read
+deadline (408). Signature verification precedes parsing and dispatch.
+
+Message creation is limited to 60 requests/minute per caller by the `API_RATE_LIMIT` binding. A
 blocked request returns the CHS `RATE_LIMITED` body with `RateLimit-*` and `Retry-After` headers.
 The binding is approximate per Cloudflare location; treat it as burst protection, not billing.
+Limited routes return 503 if their binding is missing (`AUTH_RATE_LIMIT` for email
+authentication, `API_RATE_LIMIT` for the API). Restore the binding before resuming
+traffic. Tests without platform bindings must explicitly supply a limiter.
 
 Secrets:
 

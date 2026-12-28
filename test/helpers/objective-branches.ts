@@ -23,6 +23,7 @@ function localWorker(grants: Grant[]) {
     WORKSPACE_PINNED_STARTS: "true",
     BRANCH_MCP_GRANTS: JSON.stringify(grants.map(item => item.scope)),
     CONVERSATION: env.CONVERSATION, SETTINGS: env.SETTINGS, TENANCY: env.TENANCY,
+    API_RATE_LIMIT: env.API_RATE_LIMIT,
   } as Env
   return (url: string, init: RequestInit) => worker.fetch(new Request(url, init), runtime, ctx)
 }

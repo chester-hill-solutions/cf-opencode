@@ -6,7 +6,7 @@ type Bounded = "provider" | "agent" | "automation" | "api" | "branches" | "mcp"
 type Interaction = { effect: "recordForward"; url: string }
 
 type Destination = "health" | "collector" | "feedback" | "tickets" | "github" | "callback" |
-  "provider" | "automation" | "api" | "branches" | "mcp" | "connect" | "slack"
+  "provider" | "automation" | "api" | "branches" | "mcp" | "connect" | "slack" | "missing"
 type Probe = Exclude<Bounded, "api"> | "config" | "auth" | "transfer" | "tenancy"
 type Authority = "api" | "mcp" | "session"
 type Access = {

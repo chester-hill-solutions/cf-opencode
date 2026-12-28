@@ -59,18 +59,18 @@ export function rateLimitExceeded(): Response {
   )
 }
 
-/**
- * Check the binding when one is configured. Returns a 429 response to send, or
- * undefined to continue. A missing binding (local tests, older deployments)
- * fails open: the endpoints are already token-gated.
- */
+/** Only a positive binding decision admits a request. Tests can inject a local binding. */
 export async function enforceRateLimit(
   binding: RateLimitBinding | undefined,
   request: Request,
   ...[scope, actor]: [scope: `auth:${string}` | "provider" | "signup"] |
     [scope: "messages" | "branch-mcp" | "harness-feedback", actor: Caller]
 ): Promise<Response | undefined> {
-  if (!binding) return undefined
+  if (!binding) {
+    return Response.json({ error: { code: "RATE_LIMIT_UNAVAILABLE", message: "Rate limiting unavailable." } }, {
+      status: 503, headers: { "cache-control": "no-store" },
+    })
+  }
   const callerKey = actor ? "actor:v1:" + await sha256Hex(JSON.stringify(identity(actor))) : clientKey(request)
   const { success } = await binding.limit({ key: `${scope}:${callerKey}` })
   return success ? undefined : rateLimitExceeded()
