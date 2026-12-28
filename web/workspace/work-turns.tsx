@@ -141,6 +141,11 @@ function deadlineDuration(ms: number) {
   return minutes ? minutes + "m " + (seconds % 60) + "s" : seconds + "s"
 }
 
+function deadlineClock(kind: "active" | "wall", elapsedMs: number, remainingMs: number) {
+  const limit = remainingMs > 0 ? "effective limit " + deadlineDuration(elapsedMs + remainingMs) : "limit reached"
+  return `${kind} ${deadlineDuration(remainingMs)} remaining, ${deadlineDuration(elapsedMs)} elapsed, ${limit}`
+}
+
 /** Read-only preview shared with Slack; it never steers, stops or settles a turn. */
 function DeadlinePreview({ preview }: { preview: NonNullable<TurnControlContext["work"]["deadline"]> }) {
   const paused = preview.remainingMs > 0 ? Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs) : 0
@@ -151,8 +156,9 @@ function DeadlinePreview({ preview }: { preview: NonNullable<TurnControlContext[
     : preview.due === "warn" ? "warning threshold due" : "within configured deadlines"
   return (
     <p className="connection-note" role="status">
-      Deadline preview (read-only; execution is not automatically stopped): {status}; active {deadlineDuration(preview.remainingActiveMs)} remaining,
-      wall {deadlineDuration(preview.remainingWallMs)} remaining{paused > 0 ? ", " + deadlineDuration(paused) + " paused" : ""}.
+      Current turn · Deadline preview (read-only; execution is not automatically stopped): {status}{paused > 0 ? ", " + deadlineDuration(paused) + " paused" : ""}.
+      <br />{deadlineClock("active", preview.activeElapsedMs, preview.remainingActiveMs)}
+      <br />{deadlineClock("wall", preview.wallElapsedMs, preview.remainingWallMs)}
     </p>
   )
 }
