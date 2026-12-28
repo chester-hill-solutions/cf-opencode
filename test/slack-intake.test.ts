@@ -95,7 +95,7 @@ function targetAdapter(instance: Conversation): IntakeTarget {
   return Reflect.get(instance, "slackAdapter")
 }
 
-async function readyBusyConversation(key: string, rejectFirst: number, acceptBeforeRefusal = false) {
+async function readyBusyConversation(key: string, rejectFirst: number, acceptBeforeRefusal = false, onDispatch?: () => void) {
   return runInDurableObject(bindings.CONVERSATION.getByName(key), async (instance, runtime) => {
     const store = new ConversationStore(runtime.storage)
     await store.patch({ phase: "running", sessionID: "ses_existing", runStartedAt: Date.now() })
@@ -103,6 +103,7 @@ async function readyBusyConversation(key: string, rejectFirst: number, acceptBef
     const original = adapter.onEvent.bind(adapter)
     let first = true
     adapter.onEvent = async (dispatch) => {
+      onDispatch?.()
       if (!first) return original(dispatch)
       first = false
       if (acceptBeforeRefusal) await original(dispatch)
@@ -302,20 +303,45 @@ describe("signed Slack intake", () => {
     const event = { ...mention, ts: "1710000000.000002" }
     const key = conversationKey(INTAKE_AGENT, CHANNEL + ":" + event.ts)
     const eventID = "Ev-terminal"
-    await readyBusyConversation(key, 422)
+    const dispatched = vi.fn()
+    await readyBusyConversation(key, 422, false, dispatched)
     expect(await sendToWorker(event, eventID)).toBe(200)
-    // Acceptance arms the mailbox alarm, and the first dispatch is the rejected one.
-    await vi.waitFor(async () => {
-      expect(await status(key)).toMatchObject([{ eventID, state: "failed", attempts: 1, reason: "dispatch-http-422" }])
+    const terminal = { eventID, state: "failed", attempts: 1, reason: "dispatch-http-422" }
+    const received = () => runInDurableObject(mailbox(key), async (_, { storage }) => {
+      const row = await storage.get("slack-intake:receipt:" + eventID)
+      if (row === undefined) return false
+      expect(row).toMatchObject({ key, ...terminal })
+      expect(JSON.stringify(row)).not.toContain("synthetic private diagnostic")
+      expect(await storage.get("slack-intake:pending:" + eventID)).toBeUndefined()
+      return true
     })
+    // Only a missing receipt may retry. The first authenticated read must agree within the same deadline.
+    async function visible() {
+      if (!await received()) return false
+      const first = await status(key)
+      expect(first).toMatchObject([terminal])
+      expect(JSON.stringify(first)).not.toContain("synthetic private diagnostic")
+      return true
+    }
+    let observing: Promise<boolean> | undefined
+    try {
+      await vi.waitUntil(() => (observing = visible()))
+    } catch (error) {
+      // A timeout can leave a storage or HTTP read in flight. Drain it without accepting a late result.
+      await Promise.allSettled([observing])
+      throw error
+    }
+    expect(dispatched).toHaveBeenCalledTimes(1)
     const failed = await status(key)
-    expect(failed).toMatchObject([{ eventID, state: "failed", attempts: 1, reason: "dispatch-http-422" }])
+    expect(failed).toMatchObject([terminal])
     expect(JSON.stringify(failed)).not.toContain("synthetic private diagnostic")
 
     await evictDurableObject(mailbox(key))
     expect(await sendToWorker(event, eventID, true)).toBe(200)
     await runMailboxAlarm(key, eventID)
     expect(await status(key)).toEqual(failed)
+    expect(await received()).toBe(true)
+    expect(dispatched).toHaveBeenCalledTimes(1)
     await settleConversation(key)
   })
 
