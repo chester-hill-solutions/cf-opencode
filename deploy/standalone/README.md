@@ -14,7 +14,16 @@ copy of the stopped SQLite database with fresh fixture credentials. The harness
 refuses to launch a replay on inconsistent evidence. Only the synthetic binding
 records mock deliveries; no prompt text is stored in that counter.
 
-This is a same-host, clean-stop test. It does not qualify machine loss,
+Two further copies exercise startup with due work. One counts a context read,
+checks the renewed observation and rejects duplicate and stale tokens without
+another read. The admission fallback is separate. The other drops the
+acknowledgement after Settings commits a synthetic report, then restarts and
+replays the identical report. The source and aggregate may refresh timestamps;
+the amounts, original day and owner must match, with one retirement and no
+prompt resend. The harness advances deadlines only on stopped copies.
+
+This minimal fixture excludes Stow and the [planned standard browser
+component](../../docs/roadmap.md#agent-browser). This is a same-host, clean-stop test. It does not qualify machine loss,
 independent custody, production accounting recovery or CH-24.
 
 Use the [offline rehearsal](../../docs/runbook.md#private-offline-installation-rehearsal-475)

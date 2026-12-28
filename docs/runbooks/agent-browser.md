@@ -10,6 +10,12 @@ conversation. There is no Settings switch or automatic provisioning. A
 successful image build can omit the private bridge. Hosted end-to-end
 qualification is still open.
 
+**Standalone release target.** The [R2-11 plan](../roadmap.md#agent-browser)
+requires the standard distribution to include the pinned browser and compatible
+bridge for offline installation and on-demand startup. The manual steps below
+describe current tooling. The minimal rehearsal remains browser-free. Withhold
+access wherever the browser host cannot enforce the conversation’s egress policy.
+
 ## Try it in Work
 
 Try this request in the conversation with the attached browser.

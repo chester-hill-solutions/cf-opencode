@@ -11,17 +11,17 @@ import { standaloneSessionJobs, type StandaloneSessionWake } from "../standalone
 import { scanStandaloneWakeIndex } from "../standalone-session-wake-index"
 import { fixtureAgent, fixtureConversationKey } from "./fixture"
 
-function activeTurn(state: ConversationState, turnID: string) {
+function activeTurn(state: ConversationState, turnID: string, phase: "running" | "settling") {
   const hold = state.budgetReservation
   const sessionID = state.sessionID
   assert.ok(hold?.dispatched && hold.date && hold.reservationID && sessionID, "Missing dispatched reservation")
-  assert.ok(state.phase === "running" && !state.admissionID && !state.queue?.length && state.turnID === turnID,
+  assert.ok(state.phase === phase && !state.admissionID && !state.queue?.length && state.turnID === turnID,
     "Ambiguous fixture state")
   const owner = { conversationID: fixtureConversationKey(), reservationID: hold.reservationID, date: hold.date }
   return { turnID, sessionID, owner, hold }
 }
 
-type Evidence = ReturnType<typeof activeTurn>
+export type Evidence = ReturnType<typeof activeTurn>
 
 function checkOwner(state: ConversationState, evidence: Evidence) {
   const turn = state.turns?.[0]
@@ -45,7 +45,7 @@ function checkWakes(pending: StandaloneSessionWake[], { sessionID, owner }: Evid
 
 // Rehearsal assertions only. Read between processes, before allowing the next
 // launch. A poll may renew its token and deadline, never its logical owner.
-export async function heldTurn(directory: string, turnID: string) {
+export async function heldTurn(directory: string, turnID: string, phase: "held" | "reported" = "held") {
   const conversationID = fixtureConversationKey()
   const host = await openStandaloneHostStorage(directory)
   try {
@@ -56,11 +56,11 @@ export async function heldTurn(directory: string, turnID: string) {
       pending: await standaloneSessionJobs(tx).pending(),
     }))
     assert.ok(isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, marker), "Missing embedded session owner")
-    const evidence = activeTurn(state, turnID)
+    const evidence = activeTurn(state, turnID, phase === "reported" ? "settling" : "running")
     checkOwner(state, evidence)
     const { owner, sessionID } = evidence
     const rows = await host.conversation(agentSettingsName(fixtureAgent)).transaction(tx => tx.list({ limit: 1000 }))
-    qualificationLedger(rows, owner, "held")
+    qualificationLedger(rows, owner, phase, sessionID)
     const prompt = await conversation.storage.get("fixture:prompt")
     assert.ok(isDeepStrictEqual(prompt, { count: 1, sessionID, id: `msg_${owner.reservationID}` }),
       "Missing or repeated synthetic prompt")
@@ -73,6 +73,6 @@ export async function heldTurn(directory: string, turnID: string) {
   } finally { await host.close() }
 }
 
-export async function verifyHeldTurn(directory: string, expected: Evidence) {
-  assert.ok(isDeepStrictEqual(await heldTurn(directory, expected.turnID), expected), "Changed unresolved turn")
+export async function verifyHeldTurn(directory: string, expected: Evidence, phase: "held" | "reported" = "held") {
+  assert.ok(isDeepStrictEqual(await heldTurn(directory, expected.turnID, phase), expected), "Changed unresolved turn")
 }

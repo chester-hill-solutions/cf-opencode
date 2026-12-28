@@ -12,6 +12,9 @@ Last reconciled 2026-12-18. Previous planning authorities folded in here include
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
 
+For the end-to-end implementation sequence, start with the
+[portable work delivery plan](#portable-work-delivery).
+
 Start with [accountable delegation](#accountable-delegation).
 Prioritize [one durable Objective](#product-work-order) for [one agent](#single-agent-acceptance).
 Prove that another client can [resume and verify it](#objective-continuity). The
@@ -30,10 +33,10 @@ tracks hosted reply-stream qualification and in-progress change evidence.
 GitHub handoff and the follow-on caller and automation work. The
 [Slack workspace access](#slack-workspace-access) is the primary pre-alpha
 Slack workflow.
-The [agent browser](#agent-browser) records the optional headless and headed browser
-attachment for tasks that need one. The
-[browser handover](#browser-handover) records the demand-gated human takeover
-path over RFB; it is planning only.
+The [agent browser](#agent-browser) records the separately pinned standalone
+component and conversation opt-in policy: headless by default, headed by opt-in.
+The [browser handover](#browser-handover) remains a separate, planning-only
+R2-12 item and is not changed by the R2-11 portable work plan.
 The [December 10 assessment](evidence/code-assessment-2026-12-10.md) records cold
 Review behavior, submit retry after key eviction and intermittent Slack
 credential continuation. The [December 3 assessment](evidence/code-assessment-2026-12-03.md)
@@ -645,7 +648,7 @@ approved scope.
 | **W5** | **R2-9.7** | Owner-configured agent automations | M slices | Hosted Actionable Status for daily runs. Scoped event source and exact-head verification for GitHub. W5 release gates apply | Daily schedules first, then conditional PR review requests. Add cron and other webhook sources through the same rule and admission path. See §5.7.1 |
 | **W5** | **R2-9.8** | Actions and results in Slack, GitHub and connected clients | M slices | E14 publication and R1-4 caller contracts. R1-5/6 and G1 govern multi-user authority. W5 release gates apply | Complete publish and recovery in the originating Slack thread, attach exact-revision evidence in GitHub, and reuse status and permission records across callers. See §5.7.5 |
 | **W5** | **R2-10** | ChatGPT extension panel and workspace list (optional UI) | M | R1-4g; G1 before multi-user rollout; R2-9 review output for full diff/PR | An authorized user can open an Aboiteau run beside their conversation or from a sidebar, see active/blocked/review states, answer a pending question and open the scoped artifact; no new backend lifecycle or mandatory UI for MCP-only clients. See §5.9 |
-| **W5** | **R2-11** | Agent browser — headless by default, headed on Xvfb (CrabScape) | M | Upstream integration contract (`480efa31`); `crab-mcp` `0.1.0` source build; same-uid shared directory or authenticated TCP tunnel; R1-7a only for proxied or credentialed egress; W5 release gates. Internal qualification may start earlier. | A conversation attaches one browser, completes a verified web task in both modes with the artifact scope its transport supports, and detaches cleanly; a missing browser leaves the ordinary toolset untouched. Chromium stays out of the harness image. See [§5.7.6](#agent-browser) |
+| **W5** | **R2-11** | Agent browser — separately pinned CrabScape component, headless by default, headed on Xvfb by opt-in | M slices | Portable standalone bundle includes the CrabScape browser image and compatible bridge outside the harness image; distribution rights, artifact availability, digests and bridge compatibility are verified; no mandatory registry login or Cloudflare dependency. R1-7a governs proxied/credentialed egress; W5 release gates apply. | Standard standalone installs make the pinned component available on demand without manual provisioning. Each conversation opts in to its own disposable browser; unavailable is distinct from policy-blocked. No personal profiles or human takeover. See [§5.7.6](#agent-browser) |
 | **W5** | **R2-12** | Browser handover — human takeover over RFB (CrabScape), demand-gated | M slices | R2-11 standalone host attachment; upstream `--vnc` in `crab-browser`; headed/Xvfb budget; G1 interactive-input review; demand evidence. Planning only | An operator takes control for one blocked step and releases; the agent resumes with a recorded handover and no change to approval state; view-only inspection shares the same feed; no VNC port is reachable outside the authenticated, single-use relay. See [§5.7.7](#browser-handover) |
 | **W5** | **R2-6/7/8** | Operating measurements, security review, install/upgrade guide | M | R1-8, R1-7 | Cost/intervention baseline; no critical security findings; versioned install/upgrade/rollback/export/restore runbook with pilot attempts |
 | **W5** | **R2-1/R2-5** | Optional Slack OAuth install; tenant export/removal | M | R1-5, R1-6; demand-sequenced | Per-workspace install/uninstall if demanded; invite/remove/export/delete tenant with checkpoints; not a core onboarding prerequisite |
@@ -1949,14 +1952,14 @@ recovery and qualification commitments continue.
   local, native and hosted slices keep their recorded status; only the
   remaining scenarios are work. Owned traces and memory retain §5.6/§5.8
   scope and do not replace task-outcome measurement.
-- **Agent browser — R2-11.** Keep the existing `crab-browser` attachment
-  contract. Qualify headless first on a same-uid shared directory, then headed
-  on Xvfb; use the authenticated TCP tunnel where no shared filesystem exists.
-  TCP carries MCP, not downloads or uploads. It is not on the current critical
-  path, does not widen the harness image and does not change a gate. The
-  human-handover path (R2-12) is planning only and demand-gated: it adds
-  headed/RFB on the standalone host and does not enter this track yet.
-  [Agent browser](#agent-browser) · [Browser handover](#browser-handover).
+- **Agent browser — R2-11.** The standard standalone distribution includes a
+  separately pinned CrabScape component outside the harness image. It is
+  available on demand without operator-by-operator provisioning, while each
+  conversation must explicitly opt in and receives an isolated disposable
+  browser. Headless is the default; headed/Xvfb is opt-in. Never attach a
+  personal profile or offer human takeover. Enforce host egress policy
+  fail-closed; distinguish unavailable from policy-blocked and preserve
+  ordinary work when unused. See [R2-11](#agent-browser). R2-12 is unchanged.
 
 **December 10 recovery delivery.** Engineering owns E25–E27 on the current
 main baseline. Review uses an explicit restore action for a bound cold
@@ -3390,11 +3393,290 @@ PORT-G does not close G0/G1/G1-C/C0. A controlled cutover needs current-scope
 release checks; dependable-task/pilot claims retain their product gates. The
 existing 150-attempt comparative matrix and its unapproved spend are unchanged.
 
-**First actionable slice:** PORT-0, then a PORT-1/2 tracer: persist one synthetic
-accepted request and wake intent, kill/restart the controller, observe it without
-duplicate dispatch, and retain an unresolved reservation. In parallel after the
-contract freeze, run model-free native-vs-light compatibility/startup probes.
-Do not start with a broad file move or a Cloudflare-shaped API emulation.
+<a id="portable-work-delivery"></a>
+#### Portable work delivery plan · 28 December 2026
+
+**Outcome.** A small team can give one agent a bounded coding task, lose the
+client, executor or host, and still determine what changed, who authorized
+it, what it cost and whether to accept it. The team can take the work and
+its evidence elsewhere without retaining access to a hosted vendor.
+
+**Where to start.** Run three checks against the same pinned input.
+Workspace and Assurance recover the exact patch. Accounting and Runtime
+preserve its unresolved reservation. Security checks every grant at the
+point of use. The first integrated review asks: **can
+another authorized person accept or refuse the recovered result without
+trusting the original agent, spending again or disturbing later work?**
+Until that passes, prioritize the missing evidence over another adapter.
+
+**First integrated demonstration.** Extend the [joined fixture](../bench/hybrid/standalone/joined-p0-proof.mjs)
+that lets an agent edit `contract.json` while `consumer.json` remains
+read-only. Require the existing contract checks and a reviewable patch.
+Forbid external publication. Kill the executor after Stow commits the
+edit but before the controller receives its reply. Advance the workspace head with a different authorized edit. From a
+fresh client, find the original turn, reconstruct its **exact** change, and
+run a separately controlled check against that revision. Show the reviewer
+the diff, evidence, remaining budget and any unresolved cost. The original
+prompt must never be sent again. Run a refusal case with a substituted
+revision, even when it contains identical bytes.
+
+Use local Git, deterministic fixtures and synthetic credentials. A passing exercise proves one workflow. It
+cannot establish that an AI completed a real task or that another machine
+can safely assume control.
+
+**Scope and baseline.** This section connects the [P0 delivery order](#objective-priority)
+to the [standalone gates](#standalone-host-and-cutover-retained-port-scope).
+It preserves [I1–I14](#3-standing-invariants), the [gate ledger](#current-gate-ledger)
+and the [ordered exit dependencies](sovereignty-exit-map.md#ordered-exit-sequence).
+The [register](../TODO.md) owns assignments and status.
+
+| Evidence at `4c3095d1` | What remains to demonstrate |
+| --- | --- |
+| [Blood observation policy and host checks](https://github.com/chester-hill-solutions/cf-opencode/pull/1164) passed 1,792 native tests and 30,724 comparisons. The Wasm module has zero imports. | Apply the same portable decisions in every supported host. Measure policy coverage by behavior and failure case; export count cannot measure migration progress. |
+| [#1167](https://github.com/chester-hill-solutions/cf-opencode/pull/1167) retained one unresolved Settings hold, one mock prompt and the observation owner through packaged Linux restart, clean same-host copy, upgrade and rollback. | Check due delivery, stale tokens and a separate terminal receipt replay before moving to independent recovery. The current [clean-host CH-24 checklist](clean-host-acceptance.md) requires a hold-bearing release and backup/restore evidence. Process restart alone cannot pass it. |
+| [Image qualification](https://github.com/chester-hill-solutions/cf-opencode/pull/1165#issuecomment-8167327151) covered cold restore, interrupted work and image changes. Production uses Cloudflare. | Demonstrate independent installation, key custody, storage-loss recovery and replacement of hosted dependencies. Keep the existing production writer until cutover is separately approved. |
+| [Joined recovery](../tests/joined-p0-recovery.test.ts) already checks one synthetic turn, lost acknowledgement and a fixture verdict with no authority. | Bind an independent verdict, recovered effect and accounting record to one approved Objective in the same run. |
+
+##### 1. What survives replacement
+
+Use the **Objective and its reviewed revision** as the unit of work.
+The turn records execution. An attempt identifies who acted. An operation
+identifies one effect. A receipt records what was observed. Reconstruct this
+view from existing owners; do not introduce another task schema, queue,
+database or interpreter.
+
+| Durable question | Source of truth | Required behavior on reopen |
+| --- | --- | --- |
+| What did the user authorize? | Objective revision, owner, criteria, permissions, limits and target | Resolve the same tenant, agent and workspace. Recheck current access. A saved approval cannot authorize a changed target. |
+| Was anything sent or changed? | Turn, dispatch intent, operation ID, job handle, receipt and cancellation state | Query by original identity. Show uncertainty if a receipt is missing. Only observe or reconcile an ambiguous effect. |
+| Which bytes count? | Stow workspace identity, parent and selected revision, Git base, tree, patch digest and checkpoint references | Read the named result after head movement. Keep subsequent work intact. Refuse a mismatched parent, mode or identity. |
+| What is still owed? | Settings reservation ID, original UTC day, scope, terminal usage and deduplicated usage sources | Distinguish reserved, measured and unknown amounts. Unknown stays `null`; a day change, stop or restore cannot release the hold. |
+| What may happen next? | Durable FIFO, owner generation, wake token, deadline, approval and policy revision | Only the current owner may act. Preserve queue order and retry deadlines; stale or duplicate delivery has no second effect. |
+| Why trust the result? | Criterion, checker inputs, exact result, reviewer identity, verdict and supersession record | A new client can verify the evidence without the original model. Retain prior verdicts as history when inputs change. |
+
+Memory can supply relevant context under [§5.8](#58-memory--soul-team-user-and-a-decision-filter).
+It cannot issue grants or establish that an effect occurred. Rebuild a small
+handoff from the records above, including missing facts and unresolved
+decisions. Preserve private OpenCode state for supported same-harness
+restores. Cross-client verification must work with an empty context window.
+A portable handoff promises no continuation of process memory or hidden
+model state.
+
+##### 2. Who makes each decision
+
+| Responsibility | Implementation direction | Test that keeps it portable |
+| --- | --- | --- |
+| Admission, capability checks, placement, retries, ownership, reconciliation, settlement and acceptance | Blood owns deterministic policy. Pass the minimum validated facts; return a decision, reason and allowed next action. | Run the same success, refusal and ambiguous cases natively and through the zero-import Wasm ABI. Compare outcomes with the existing path before deleting it. |
+| Durable commit and lifecycle | A thin host reads clocks, rechecks identity and generation inside transactions, owns locks, process supervision, streams and OS enforcement. Start with the checked SQLite journal and explicit directory sync. | Reopen from a fresh process. Interrupt each commit boundary. Verify that stale writers fail and that jobs and state cannot diverge. |
+| Files and checkpoints | Stow owns workspace revisions. A separate operator-controlled encrypted archive holds verified workspace and session data. | Replace the executor, move the head, restore on clean storage and verify binary bytes, permissions, `.git`, `.stow`, identity and session references. |
+| Reasoning and tools | Retain the OpenCode loop. Use bounded tools for light work and a fenced native job only when required. Brokers mediate provider, Git and connector access. | State reads start no model. Light work starts zero task VMs. Native work returns a verified revision under the same owner. Denied operations cause no external effect. |
+| Public access and evidence | Work, CLI, HTTP/SSE, Slack and MCP use the same control decisions. Keep hosted services optional. | Reconnect through a different authorized client; compare status, missing evidence, decisions and costs. Local Git plus patch download must work with publication disabled. |
+
+**Blood migration rule.** For each changed decision, record its current
+owner, inputs, effects, callers, failure tests and remaining host exception
+in the existing work item. Start with the decisions the next recovery test
+needs. Reuse [session policy](../blood/backend/session_host.blood) and
+[Stow writer checks](../blood/backend/stow_native_writer.blood). Move pure
+validation and transitions together; retain platform parsing, key custody,
+I/O and transaction fencing where they can be enforced. Prefer native Blood
+where the host can run it. Keep the Wasm binding for constrained hosts.
+Do not maintain divergent policies or silently fall back on refusal.
+Require reproducible builds, ABI checks, no new quality debt and a reason
+for every remaining host-owned rule. Keep the dependency-free dispatcher
+contract until its offline callers have an equivalent tested path.
+
+**Stow release decision.** Keep **0.4.4** pinned. Its published workspace
+contract is the baseline for all current work. A stable Blood Stow release
+triggers a separate compatibility review. A release candidate cannot
+trigger adoption. Verify supported artifacts and migration scope; test the
+new release on disposable copies with concurrent writes, lost acknowledgements,
+revocation, restart, byte and metadata comparison, and rollback to an
+untouched backup with the matching old binary. Require both workspace and
+archive evidence. A local object-store converter alone cannot establish
+session compatibility. Never convert the live store in place. Keep this
+upgrade separate from host cutover so failures can be attributed and reversed.
+
+##### 3. Delivery order and ownership
+
+The Engineering Manager assigns an implementation owner and independent
+reviewer before each change. The rows below describe acceptance in dependency
+order. Start the first three in parallel on trusted fixtures, prioritizing the
+credential boundary before executing any repository code. Early prototypes
+can expose blockers; production authority moves only in the order specified
+by the exit map. No calendar commitment depends on a vendor release.
+
+| Step and accountable role | Deliverable and prerequisites | Exit evidence |
+| --- | --- | --- |
+| 1. Recover one result · WP-01, WP-08, Workspace | Freeze the example, criteria, identities and fault points. Join the existing Stow/Git recovery and exact-revision checker to the Objective. | Authorized fresh read, one accepted result and one independent refusal; altered evidence, self-approval and revoked access fail. Original effect count stays one. |
+| 2. Preserve the hold · Accounting and Runtime, PORT-1/2/3 | Exercise real Settings and the checked ledger in the opt-in packaged Linux fixture. Persist a dispatched turn, unresolved hold, receipt references, queued successor and due wake. Kill and reopen with sockets denied. | Same IDs, date, exposure, queue and deadline after restart. No new prompt, grant or release. A separate known-usage case settles once after acknowledgement. Then test consistent backup/restore against CH-24. |
+| 3. Constrain execution · Security and independent QA, WP-04, G1 | Map every capability to subject, operation, destination, budget, expiry, revocation and enforcement point. Keep authority, credentials, backups and management endpoints outside the executor. | Denied or revoked operations have zero effects. Resolver failure starts no work. Verify containment and observed stop on the actual target before widening trust. Keep trusted repositories only meanwhile. |
+| 4. Prove durable authority · Storage and Runtime, #456 → #452/#458/#459 → #481 | After step 2, qualify the journal under storage loss. Couple state and wake persistence; reconcile Settings across transaction boundaries. Exercise old generations after restart and delayed acknowledgements. Inventory every job kind. | Independent loss and recovery evidence; one valid writer, one logical wake, no second charge. Unsupported jobs refuse explicitly before admission. Do not promote a clean reopen to durability evidence. |
+| 5. Secure the backup · Storage and operator, PORT-4/4a, #455 | Once the authoritative state and supported jobs qualify, freeze writers and reconcile in-flight work. Bind ledger, Settings, conversation, wake, protected session and Stow checkpoint to one consistent recovery point. | Verify both encrypted parts before publishing the manifest. Independently held keys and a trusted freshness record reject older valid backups, missing pieces and wrong namespaces. Use the [custody procedure](custody-acceptance.md). |
+| 6. Operate without a vendor · Platform and client owners, #475, PORT-5–9 | Qualify the installed service, caller surfaces, identity, lifecycle, traces and outbound controls. Prepare artifacts independently; run the supported profile without Cloudflare SDKs, registries, credentials or endpoints. | Pass clean-host, API, hybrid execution and failure cases with original services disabled. Record dependencies from acquisition through recovery. Repeat with each hosted integration removed or replaced. A deterministic provider qualifies mechanics only. |
+| 7. Move hosts · Runtime, Storage and operator, PORT-10 | After PORT-9, transfer a versioned export to an independent Linux host. Keep dispatch disabled during import. Recreate local identity and grants, compare record counts, provenance, ledger balances and workspace hashes. | Pass the two-host drill below, including backout. Independently verify the redacted result without keys or original service access. Retain the protected recovery bundle separately. |
+| 8. Qualify release · Product, QA and operator, PORT-G/11/12 | Review the full evidence and unresolved limitations against the named profile. Require separate approval for any cutover. Plan retention, rollback ownership and retirement of each resource. | No competing writer. The selected host can operate and recover independently. Retire only after the retention window and recovery acceptance. Preserve the optional Cloudflare adapter. |
+
+**First reviewable changes.** Keep the existing CH-24 packaging change
+bounded to an opt-in synthetic fixture. Follow it with the negative restore
+cases and the known-usage control. Join its receipt to the recovered coding
+result in step 1. The reviewer must be able to trace one Objective → attempt
+→ operation → Stow revision → check → decision and the matching reservation
+→ usage or unresolved marker. A missing join is a failed case. Do not infer
+a pass by combining unrelated green test runs.
+
+**Planning checkpoints.** Use evidence rather than dates to move between
+steps. At the first review, bring the frozen case IDs, actor and permission
+matrix, baseline receipts and the first failing boundary. At the next
+review, replay the joined exercise from an empty client twice, first with
+a verified result and then with a revoked grant. Schedule the storage-loss
+drill only after recording the hardware, failure model, isolation, backup
+owner and independent verifier. Decide on each new host or executor only
+after measuring what the previous step could not provide.
+
+**Implementation handoff.** Use the existing fixtures as regression entry
+points. Where they pass today, add the missing failure before changing the
+production path.
+
+| Review | Extend | Evidence required by the reviewer |
+| --- | --- | --- |
+| Recovered result | [Repository continuity](../scripts/repository-runtime/continuity.ts), [reader](../bench/hybrid/authority/reader.ts), [coding decision](../bench/hybrid/authority/coding-decision.ts) | Kill a real process in addition to simulating a lost reply. Verify the captured parent, tree and patch against independent inputs. Persist the authorized verdict without granting publication. |
+| Hold and wake | [Settings authority](../scripts/standalone-settings-authority.ts), [session recovery](../scripts/standalone-session-recovery.ts), [joined accounting tests](../tests/standalone-joined-accounting.test.ts), [installer rehearsal](../scripts/standalone-install/rehearse.ts) | Stop at each persistence boundary. Reopen with no traffic. Compare owner, pending jobs, balance and source IDs before and after duplicate delivery. Prove the ordinary service cannot select the synthetic profile accidentally. |
+| Durable storage | [Ledger](../scripts/standalone-workspace-ledger.ts), [barrier tests](../tests/standalone-workspace-ledger-barrier.test.ts), [checkpoint path](../scripts/standalone-checkpoint.ts) | Record failures at write, sync, rename and restore. Show which recovery point was durable. Require independent evidence before granting authority to a restored copy. |
+| Client and execution parity | [Conformance runner](../bench/hybrid/conformance/run.ts), [tests](../tests/portable-conformance.test.ts), [credential boundary](#credential-boundary) | Compare effect counts, grants, errors, event gaps and final state on identical inputs. A paired run is distinct from an actual host transfer. |
+
+##### 4. How the product becomes independent
+
+**Public contract.** This plan changes no API or stored schema. Before
+implementation, publish a coverage table for each named host and client:
+supported, refused with reason, or unverified. Test denials as carefully as
+success. The installed default profile starts with no conversation bindings.
+A fixture credential cannot become a real identity. Provision one private
+team through an explicit operator action before claiming ordinary use.
+
+| Surface in the current tree | Next implementation and review |
+| --- | --- |
+| [Objective route](../src/objective-route.ts) and [record](../src/objective-record.ts) | Separate the Worker session and Settings binding from the decision. Preserve owner checks on `GET/PUT /api/objectives/:id` and its actions. Wire a read-only projection first. Review an authorized coding verdict separately from the existing text review. |
+| [Conversation routes](../src/fetch-router.ts) and [standalone Fetch](../scripts/standalone-fetch.ts) | Match message/replay, turn lookup, reply and event recovery. Portable queue cancellation and one-time permission do not cover active stop, questions or steering. Add one tested operation at a time. Never reinterpret unsupported input as plain queued work. |
+| [Control](../src/conversation/delivery-controls.ts) and [event replay](../src/conversation/event-replay.ts) | Reconnect with a retained cursor, then an expired cursor. On a gap, reload durable status. Distinguish requests to stop, observed termination of all descendants and final settlement. Never use an event alone as an audit record. |
+| [Memory](../src/conversation/memory-port.ts), [accountability export](../src/accountability/export.ts) and [verification](../src/accountability/verify.ts) | Recheck the audience on each read. Exercise context omission, revocation and deletion. Wire export to authorized sources, exclude secrets and reusable grants, and verify offline. Record what is missing. Keep recovery data separately protected. |
+
+For an incompatible change, require a versioned contract, retained-data
+migration, explicit refusal by older consumers and a tested backout. Run the
+same request through both supported hosts and the reference client. Compare
+durable outcomes and errors. Keep third-party SDKs, account IDs and hosted
+identity assumptions out of the core. Protect the portable builder, CLI,
+scheduler and supervisor with [import checks](../scripts/portability/boundaries.ts).
+Also test artifact acquisition, DNS and runtime behavior with hosted endpoints
+unavailable; an import scan alone misses network dependencies.
+
+**Replacement tests.** Vary one dimension per trial. Keep the Objective,
+criteria and workload fixed. Follow the [successor decision](#objective-priority)
+and [portability cases](#objective-portability).
+
+1. **Client:** close the submitting client at a pending decision. Reauthorize
+   another client, recover the same request and resolve it once. A revoked
+   user receives no private data. No extra agent, grant or charge.
+2. **Executor process:** recreate the same OpenCode profile with the original
+   workspace and session. Read by ID, reconnect to known jobs and reconcile
+   receipts. Replacing a process proves nothing about changing harnesses.
+3. **Provider/model:** keep the harness fixed. Compare capabilities, policy,
+   price and evidence before explicit consent. First use deterministic
+   substitutes. Qualify one offline local inference path separately before
+   claiming useful AI work with hosted providers disabled. Disable automatic
+   fallback. An approved provider and price limit cannot transfer implicitly.
+4. **Harness:** only after caller conformance, license review and the
+   provider test, hold the model fixed and try a genuinely independent
+   executor at a recorded decision boundary. Require the same evidence and
+   revocation behavior. Defer the adapter if the public contract cannot
+   describe the handoff.
+5. **Infrastructure:** prove install, normal work, evidence export, backup
+   and recovery without a Cloudflare account or registry. Repeat without
+   GitHub or Slack using a local repository, neutral client and downloadable
+   patch. Restore on the second host before retiring anything.
+
+The current one-claim rule remains binding across Objective revisions.
+Recovery may inspect an existing effect; it cannot authorize another.
+Before any successor effect, require an approved versioned design, a new
+attempt linked to its predecessor, explicit consent, unchanged or freshly
+reviewed scope, and a distinct funded reservation. Keep unknown prior
+liability visible. Unsupported swaps must leave work paused. Inter-agent
+handoffs, shared writes and broader memory remain demand-gated.
+
+##### 5. Recovery drill and failure rules
+
+**Host A → host B.** Rehearse only with synthetic data until the prerequisites
+above and operator approvals are recorded. Use [the existing custody
+checks](../bench/hybrid/storage/custody-floor.mjs) and [workspace recovery](../bench/hybrid/storage/owner-recovery.mjs).
+A second process or a second directory on A cannot stand in for B.
+
+1. On A, create one owned turn with an unresolved cost, a due wake and
+   a queued successor. Save an independently observed inventory of identities,
+   amounts, timestamps, workspace revisions, record counts and receipt hashes.
+2. Freeze ingress and dispatch. Drain or isolate execution, prove quiescence,
+   revoke A's write authority and verify a late write is refused. If an old writer
+   could return, quarantine both sides. Never infer death from a timeout.
+3. Back up a consistent ledger and verified checkpoint pair. Keep keys and
+   the latest accepted backup generation under separate control. Restore B
+   with dispatch disabled and A's services unreachable. Verify identity,
+   schema, freshness, manifests and all references before selecting the copy.
+4. Restart both sides. A must remain unable to write or dispatch. On B,
+   reauthorize the operator and acquire a new exclusive generation. Observe
+   the original wake twice. Require one logical observation, no prompt
+   resend and unchanged unresolved exposure. In a separate resolved case,
+   replay the terminal receipt and verify one accounting effect.
+5. Rehearse backout. Before B dispatches, fence B and prove A's state is
+   still current before reactivation. After any new effect, fence B and
+   transfer the latest records back under the same checks. If state or
+   liability cannot be reconciled, remain paused for privileged review.
+
+Freeze these fault cases before execution, mapping them to existing fixtures.
+Retain every attempted case, including failures, refusals and skips.
+
+| Injected fault | Required observation | Release stop |
+| --- | --- | --- |
+| Death before intent, after send, or after effect before acknowledgement | The record distinguishes unsent, committed and uncertain work. Query by original identity before retry. | A second prompt or effect, or an uncertain send treated as absent. |
+| Duplicate submit, wake or usage receipt; expiry of dedupe history | One logical effect within the retained window; outside it, unresolved evidence requires reconciliation. | A second charge, unsupported exactly-once claim or reordered FIFO. |
+| Owner loss, stale generation, concurrent edit or delayed acknowledgement | Old holder denied at the write boundary. Later head intact. Stale proof remains historical. | Any unauthorized write, selection of the wrong revision or released hold. |
+| Retry pending, cancellation in flight, child still alive or day rollover | Original deadline, owner and accounting day survive. No early retry or inferred zero spend. | Termination asserted without evidence, duplicate dispatch or automatic settlement. |
+| Corrupt, incomplete, obsolete or wrong-tenant backup; key missing; restore interrupted | Reject before activation. Prior verified copy remains usable and target stays read-only. | Partial restoration becomes authoritative or a credential appears in evidence. |
+| Revocation, unavailable identity resolver, denied destination, unavailable native job | Explicit refusal with bounded diagnostics, no broader grant or silent fallback. | Unauthorized access, unexpected provider call or unbounded work. |
+| Changed criterion, untrusted reviewer, missing check, replay gap or trace loss | Distinguish failed, unknown and stale evidence. Rebuild from the ledger and reject unsupported acceptance. | A model accepts its own result, or incomplete proof authorizes publication. |
+
+##### 6. How to decide whether to ship
+
+**Evidence per change.** Use the existing [qualification baselines](#qualification-baselines).
+Pin revision, binary and image digests, host and tool versions, fixtures,
+allowed destinations, effective limits and fault points. Record the actor,
+operation, owner generation, selected revision, verifier and actual effect
+counts. Attach redacted commands and receipts, cleanup, interventions,
+coverage gaps and next owner. A trusted independent reader must reproduce
+the verdict without the agent's transcript. Correlate ingress, grants, job, publication, usage and review using the
+original identifiers. Rebuild the trace index after restart and test
+redaction and retention across exports. Keep external collectors optional;
+when a collector fails, preserve core receipts and show any gap.
+
+| Decision | Measurement and rule |
+| --- | --- |
+| Is it safe to proceed? | Zero unauthorized effects, duplicate charges, lost acknowledged records, premature releases or accepted stale proofs in the declared matrix. Pause on any violation; fix and rerun the failed case plus its adjacent boundaries. |
+| Can a team recover? | Measure time from interruption to verified status, then separately to safe resumption. Report acknowledged data lost, manual steps, unresolved holds, stalled queues and refusal reasons. Freeze recovery targets before qualification. Report no successful recovery time for a paused case. |
+| Does the system deliver useful work? | For G0, freeze at least ten representative tasks across two repositories, independent checks, resource limits and comparison conditions. Report accepted/attempted, retries, time to first useful result, time to accepted result, interventions and all failures. |
+| Is the hybrid path better? | Apply the [existing matched protocol](#hybrid-qualification-review) and [frozen thresholds](../bench/hybrid/acceptance.json). For the separate 36 ordinary and 24 fault attempts, require ≥90% acceptance and at most five percentage points below all-native. Require ≥20% lower cost or fewer interventions per accepted Objective, with ≤10% regression in the other metric and median time to first useful output. Include failed attempts. Keep unknown costs visible; zero acceptances or missing costs prevent a savings claim. |
+| Can someone else operate it? | After the existing safety and investment decisions, G2 requires five independent teams, unaided installation, useful repeat work, upgrade and restore. Count assistance. Keep provider, harness and host results separate. No recruitment or external experiment is authorized here. |
+
+**Review cadence.** At each milestone the EM brings the exact build, pass
+and failure counts, unresolved risks, operating cost and recommended next
+decision to Product and the independent reviewer. Decide **advance**,
+**repair**, or **hold**. Record implementation status in the register;
+change a gate only here with direct evidence. If the first private task
+cannot be verified reliably, concentrate on that failure before adding
+more providers, agent coordination, hosting options or language rewrites.
+
+**Standing limits.** Trusted operators and repositories only. No paid
+inference, live credentials, production data movement, publication,
+provisioning or cutover follows from this plan. Any paid trial requires
+fresh authorization, a named provider and model, a hard pre-call budget
+and a tested stop. No new VM, agent loop, distributed scheduler, general
+plugin framework or storage engine is required for this work.
 
 **Design evidence, not a second schedule:**
 [existing owned primitives](evidence/cloudflare-replacement-primitives-2026-11-15.md),
@@ -4520,12 +4802,14 @@ under [R2-9.7](#agent-automations).
 <a id="agent-browser"></a>
 #### 5.7.6 Agent browser — headless and headed (R2-11)
 
-**User outcome.** When a task needs a real browser — reading a rendered page the
-agent's HTTP tools cannot see, exercising a UI, capturing a screenshot, checking
-a download where the browser shares storage, or working in a site whose session
-the person already holds — the conversation can attach one CrabScape browser and
-drive it through the existing agent surface. The browser is optional: a
-conversation without one behaves exactly as today.
+**User outcome.** When an explicitly opted-in task needs a real browser —
+reading a rendered page, exercising a UI or capturing a screenshot — its
+conversation can use one isolated, disposable CrabScape browser through the
+existing agent surface. The standard standalone distribution must include the
+separately pinned browser component outside the harness image and make it
+available on demand; no manual per-conversation provisioning is required. A
+conversation that does not opt in behaves exactly as today. This is an agent
+browser, never a person's profile or session.
 
 **Two modes, one contract.**
 
@@ -4541,7 +4825,8 @@ conversation without one behaves exactly as today.
   desktop, and it exposes no VNC.
 
 **Attachment.** Reuse the existing contract rather than adding a second browser
-path. The operator provisions one instance per conversation and exports
+path. The standalone supervisor provisions one instance per opted-in conversation
+and exports
 `CRAB_BROWSER_MCP`, exactly one of `CRAB_BROWSER_SUPPORT_DIR` or
 `CRAB_BROWSER_TCP`, and `CRAB_BROWSER_TOKEN_FILE` for TCP. The `crab-browser`
 plugin turns that into the `crab-browser` MCP server and `crab-mcp` proxies to
@@ -4551,38 +4836,48 @@ OpenCode environment. Chromium is not added to the harness image.
 [plugin](../runtime/opencode/crab-browser/server.ts) ·
 [environment contract](../src/browser-mcp.ts).
 
-**Status (2026-12-02).** The attachment contract and plugin exist with focused
-tests for support-directory attachment, token-protected TCP attachment, mode
+**Status and pin reconciliation.** The attachment contract and plugin exist with
+focused tests for support-directory attachment, token-protected TCP attachment, mode
 validation, unload removal and the environment allowlist. CrabScape's upstream
-integration contract now answers the harness questions; it was written against
-`61826cd0` and landed at `480efa31`.
-[Upstream contract](https://github.com/chester-hill-solutions/crab-browser/blob/480efa31/rust/crab-headless/INTEGRATION.md).
-A local slice now validates the endpoint in the control server, waits for
-discovery, reports it in `/status`, provisions a standalone host container, and
-builds `crab-mcp` from the pinned commit. It is disabled by default and is not
-yet wired into the standalone installer, the Cloudflare tunnel/sidecar, or an
-end-to-end qualification. A native macOS headless receipt matched discovery,
-tool count, screenshot and download; its teardown left one Chrome helper, so the
-supported host path uses container removal as the cleanup boundary.
-[Local receipt](evidence/crab-headless-local-2026-12-02.md).
+integration contract was written against `61826cd0` and landed at `480efa31`;
+the current repository bridge source pin is `ec3c33f4d6274acb014079536fa81226a8314ae7`
+in `.github/workflows/image.yml` and `scripts/build-crab-mcp.sh`. The
+`crab-headless` image digest and bridge are separate artifacts. The 2026-12-02
+evidence records the historical v0.1.0 `crab-mcp` release asset
+(`sha256:40574452aa966607f560c9e8f14b0eb1d0dda674ede2c9a10773e115c6cecc70`)
+and a then-current image digest; it is not proof that either is the current
+standalone distribution pin. Before release, select and record supported
+image and bridge digests, distribution rights/availability, and compatibility;
+the source pin must not silently substitute for that release decision. The
+current local host CLI provisions a container, but the standard standalone
+installer/bundle and end-to-end lifecycle are not yet qualified.
+[Historical pin and runtime evidence](evidence/crab-browser-pin-2026-12-02.md).
 
 **Local implementation (2026-12-02).** `src/browser-attachment.ts` owns the
 shared validation and discovery wait; the plugin and control server use it.
 `/start` refuses a stale or half-configured endpoint only when
-`CRAB_BROWSER_REQUIRED=1`; otherwise the browser is a degraded capability and
-`/status` reports the reason. `src/browser-host.ts` and
-`scripts/browser-host.ts` build the standalone `crab-headless` container spec
-and `up|down|status` CLI. `scripts/build-crab-mcp.sh` builds the pinned bridge;
-`Dockerfile` installs it when present, and the image workflow checks out the
-pinned crab-browser source and builds it before the image. Default off:
-`CRAB_BROWSER_ENABLED=1`.
+`CRAB_BROWSER_REQUIRED=1`; otherwise it reports the browser as degraded.
+`src/browser-host.ts` and `scripts/browser-host.ts` build the standalone
+`crab-headless` container spec and `up|down|status` CLI. `scripts/build-crab-mcp.sh`
+builds the pinned bridge; `Dockerfile` installs it when present, and the image
+workflow checks out the pinned source. These are implementation pieces, not the
+portable release bundle: normal standalone install must carry the compatible,
+independently pinned artifacts so first use needs neither manual provisioning,
+Cloudflare nor an online registry login. Conversation attachment remains
+explicit opt-in; omission or failure is visible and never silently downgrades
+the install. Headless is default and `--headed` is opt-in.
 
 **Recorded upstream contract.**
 
-- **Artifacts and pin.** The `crab-headless` image is private and must be pinned
-  by digest. `crab-mcp` has no release asset; build `0.1.0` from the same commit
-  as the image. The discovery record is `protocol_version: 1`; `crab-mcp` relays
-  it without enforcing it.
+- **Artifacts and pin.** The browser image and bridge are separate, independently
+  pinned artifacts outside the harness image. Historical evidence records a
+  `crab-mcp` v0.1.0 release asset and SHA-256; current repository source is
+  pinned separately at `ec3c33f4…`. Choose release artifacts and verify digests,
+  distribution rights, private-artifact availability and bridge/image
+  compatibility before claiming a portable bundle. The prepared bundle must install
+  offline and must not require registry login or Cloudflare at install/use time.
+  The discovery record is `protocol_version: 1`; `crab-mcp` relays it without
+  enforcing it, so compatibility needs an explicit gate.
 - **Modes.** Headless is the default. `--headed` (or
   `CRAB_HEADLESS_HEADED=1`) runs Chromium on the image's Xvfb display with the
   same 1280×800 layout and screenshots and a non-headless user agent. Budget
@@ -4614,13 +4909,14 @@ pinned crab-browser source and builds it before the image. Default off:
   close/restart tool; process lifecycle is the contract. The supported host
   path also removes the browser container, which kills any surviving Chromium
   or Xvfb child; a direct binary teardown on macOS is not the supported path.
-- **Sensitive origins.** `--allow-sensitive` is an operator launch list of exact
-  origins. A URL outside it returns `confirmation_required`; there is no
-  per-action approval in headless mode.
+- **Sensitive origins and egress.** The standalone host must enforce the
+  conversation's network policy at the host boundary and fail closed. The
+  image's `--allow-sensitive` list is not a general egress firewall and cannot
+  replace policy enforcement. A refused destination is policy-blocked, distinct
+  from an unavailable browser; neither may trigger a bypass or silent fallback.
 - **Agent boundary.** The support directory and token file are readable by the
-  agent uid by design; they keep other users out, not the agent. Use a
-  disposable agent profile and a bridge-scoped token, never a personal profile
-  or personal credential.
+  agent uid by design; they keep other users out, not the agent. Use only a
+  dedicated disposable browser profile, never a personal profile or credential.
 
 **Storage boundary.** Stow is the durable workspace authority, not the browser's
 filesystem. Here Stow is `stow-s3 workspace serve` over the local `/workspace`:
@@ -4637,54 +4933,67 @@ is no file channel, so only inline screenshots are available. A future
 file-artifact tool or a browser-side staging uploader is a new decision, not
 part of R2-11.
 
-**Remaining Aboiteau work.**
+**Portable standalone work plan.** Keep this work within R2-11; do not add
+personal-profile access, human takeover or change R2-12.
 
-1. Obtain a `contents:read` token for the private `crab-browser` source and set
-   `CRAB_BROWSER_TOKEN`; the existing `CRAB_HEADLESS_PULL_TOKEN` is
-   `read:packages` only and pulls the browser image. Then verify the image
-   workflow's checkout and record the built `crab-mcp` version and 28-tool list
-   in the image receipt.
-2. Wire `scripts/browser-host.ts` into the standalone installer, including the
-   shared support-directory mount into the harness container and host restart
-   on exit `70`. The container-removal cleanup boundary is recorded in the
-   [standalone browser runbook](runbooks/agent-browser.md).
-3. Add the Cloudflare transport: an outbound tunnel with an Access service token
-   or a same-namespace sidecar. TCP remains screenshots-only.
-4. Return screenshots inline; read downloads and stage uploads only when the
-   shared directory is present.
-5. Qualify both modes end to end and record the mode, user agent, viewport,
-   startup and cleanup receipts.
+**Next scoped implementation after recovery:** package and wire the separately
+pinned browser artifacts into the standard standalone install, with explicit
+per-conversation opt-in and no online registry prerequisite. First close the
+rights/digest/compatibility decision; then implement the install/lifecycle slice.
+Do not begin headed mode, Cloudflare transport or R2-12 work as part of it.
+
+1. **Distribution and artifact decision.** Confirm rights to redistribute the
+   separately pinned CrabScape image and bridge, including private artifact
+   access and offline prepared-bundle availability. Record immutable digests,
+   source/release provenance and bridge/image compatibility. No mandatory
+   registry login or Cloudflare dependency is permitted; fail release readiness
+   if rights or bytes cannot be secured. Never omit the component silently.
+2. **Install and opt-in lifecycle.** Include the browser artifacts in the
+   standard standalone distribution outside the harness image. Make them
+   available on demand without manual provisioning. Keep browser use off unless
+   the individual conversation opts in; allocate one disposable profile,
+   support directory, bridge and container per conversation. Headless is the
+   default; headed/Xvfb requires explicit opt-in. Report `unavailable`
+   separately from `blocked` by policy, with no fallback that weakens policy.
+3. **Policy and teardown.** Enforce host egress restrictions fail-closed for
+   browser traffic, with no secret injection into browser-visible state. Bound
+   startup/restart attempts and teardown; cancellation and close must stop all
+   browser descendants. Do not replay an action when its outcome is ambiguous;
+   surface the unknown result for explicit resolution.
+4. **Verification.** On a clean Linux host with no network/registry credential
+   dependency, verify the prepared bundle and ordinary standalone work. Exercise
+   two isolated conversations and an approved local fixture: navigate, read,
+   interact and capture a screenshot. Prove cross-conversation isolation,
+   denied egress, cancellation/close without orphan processes, and that ordinary
+   work is unchanged when the browser is unused or unavailable. Record exact
+   artifact digests, observed mode, policy decisions, lifecycle outcomes and
+   compatibility evidence. Do not infer external-site or hosted qualification
+   from a local fixture.
 
 **Acceptance.**
 
-1. A conversation can attach and detach one browser at start and end without
-   affecting a conversation that has none.
-2. One end-to-end task passes in headless mode: navigate, read, act, and return
-   the inline screenshot. Downloads and uploads are required only on the
-   shared-directory transport; over TCP, inline screenshots are the expected
-   artifact.
-3. The same task passes with `--headed`, and the run records the observed mode,
-   user agent and viewport so any difference is attributable.
-4. Two concurrent conversations get separate support directories, profiles and
-   sockets; neither can read the other's browser state, audit log, cookies or
-   files. Within a conversation the browser and client share one numeric uid;
-   across a uid or host boundary the authenticated TCP bridge is used.
-5. The token is never present in the agent environment or process arguments,
-   and the bridge refuses a non-loopback bind without the explicit remote flag
-   and token.
-6. An absent, crashed or refused browser degrades to the ordinary toolset with a
-   visible reason; exit `70` triggers a bounded restart, and none of these
-   failures block admission, settlement or the turn.
-7. Conversation end, cancellation or eviction stops the instance cleanly with
-   exit `0` and no orphan Chromium or Xvfb. `SIGKILL` may leave a stale socket,
-   which the next start replaces only when the socket refuses. The profile
-   survives only when the workspace is retained.
-8. Sensitive origins are approved by the operator at launch. There is no
-   per-action approval prompt inside the browser, so the launch allowlist is the
-   recorded authority.
-9. The capability gate checks the 28 executable tool names, not the 70
-   descriptors in `tools/list`, and a missing required verb disables the browser
-   for that conversation without failing the turn.
+1. Standard standalone install contains the independently pinned, compatible
+   browser component outside the harness and can provision it on demand without
+   manual setup, mandatory registry login or Cloudflare. Rights, availability
+   and digests are recorded; missing artifacts fail explicitly, never silently.
+2. Browser use is conversation opt-in. A conversation that does not opt in, or
+   whose browser is unavailable, retains ordinary work. Policy-blocked requests
+   are reported distinctly and never bypassed. No personal profiles or human
+   takeover are present.
+3. A clean Linux smoke runs in two isolated conversations against an approved
+   local fixture: navigate, read, interact and capture a screenshot. It verifies
+   headless default and separately exercises headed/Xvfb only by explicit opt-in.
+4. Each conversation has separate support directory, disposable profile,
+   endpoint and browser instance. Cross-conversation state, cookies, files and
+   logs are inaccessible.
+5. Host egress enforcement fails closed; denied navigation is proven. No
+   secrets enter browser-visible state or agent arguments/environment.
+6. Cancellation and close stop the instance and descendants without orphans;
+   restart is bounded. Ambiguous browser actions are not replayed automatically.
+7. Ordinary work is unaffected when the component is unused or unavailable;
+   browser failure does not silently weaken policy or block unrelated turns.
+8. The capability gate checks required executable tool names, not descriptor
+   counts, and records exact image/bridge digests and compatibility evidence.
 
 **Deliberately out of scope.** Bundling Chromium in the harness image; a
 person-facing remote desktop, VNC or shared browser; arbitrary network exposure
@@ -5511,13 +5820,12 @@ Review with source maintainers before adopting dependencies.
   public contract and reference client demonstrate the need.
 - Billing, marketplace, managed hosting, previews or a Git review UI before their
   demand gates.
-- A bundled Chromium, or a person-facing remote desktop outside the demand-gated
-  R2-12 handover path. The browser stays outside the harness image and attaches
-  per conversation (R2-11); headed mode alone remains a virtual display, not a
-  shared screen. R2-12 adds human takeover over RFB on the standalone host only,
-  behind loopback, an authenticated single-use ticket and an explicit lease
-  (§5.7.7). The TCP bridge is not a file transfer: downloads and uploads require
-  shared storage.
+- Chromium inside the harness image, personal browser profiles, or human takeover
+  as part of R2-11. The standard standalone distribution includes the pinned
+  CrabScape component separately; each conversation opts in to an isolated
+  browser. Headed mode is opt-in and remains a virtual display. R2-12 is not
+  changed by this plan. The TCP bridge is not a file transfer: downloads and
+  uploads require shared storage.
 - A multi-tenant or credential-isolation claim before R1-5/6/7/9 pass.
 
 ## 10. Decisions locked by this revision
@@ -5584,6 +5892,10 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-28 (portable work)** — [joined delivery and recovery](#portable-work-delivery)
+  connects P0 to the existing PORT sequence. Retain Stow 0.4.4 until a stable
+  Blood release passes compatibility checks. No gate or cutover change.
 
 - **2026-12-16 (G1/G1-C deployed extended qualification)** — collected serialized disposable staging receipts into [deployed evidence summary](evidence/g1-deployed-2026-12-16.md) and receipts under `docs/evidence/g1-deployed-2026-12-16/`: R1-9 extended 7/7 (run `g1q-1216r19x`), R1-8 extended 10/10 (`g1q-1216r18xd`), R1-3 lifecycle mutations 8/8 (`g1q-1216r13w`), G1-C synthetic-provider parity 5/5 (`g1q-1216g1c4`), and R1-7 production-image egress 7/8 (`g1q-1216r17r`, self-approval residual intentionally non-passing). All five receipts validated (`validateReceipt` clean), redaction-scanned clean, cleanup confirmed, and staging Worker/container/D1/R2 independently verified absent. **G1 stays OPEN** for the real self-approval residual, explicit fault-injection/resolver-outage residuals, trusted-placement residual and broader/e2e qualifications; **G1-C stays OPEN** for Work/browser E20/E26 and Slack E27 manual phases, reset/unreadable residuals and public-API e2e. #643 browser check request and #645 agent GitHub code/publish credential are merged with their documented browser/GitHub external residuals. No gate closed.
 

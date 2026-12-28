@@ -10,6 +10,8 @@ import { openStandaloneConversationStorage } from "../standalone-conversation-st
 import { fingerprint } from "../portability/offline"
 import { fixtureConversationKey, fixtureEnvironment, writeFixtureProfile, type FixtureProfile } from "./fixture"
 import { buildGuard, executable, runGuarded } from "./invoke"
+import { observationEnvironment, type ObservationMode } from "./observation-fixture"
+import { pendingTrial, terminalTrial } from "./recovery-trial"
 import { heldTurn, verifyHeldTurn } from "./hold-evidence"
 import { verifyBundle } from "./manifest"
 import { health, inspectEvidence, loopbackAddress, loopbackOrigin, portClosed, refusals, retained, stream, submit } from "./probes"
@@ -18,10 +20,11 @@ import { currentIdentity, renderUnit, supervised, unitFindings } from "./service
 interface Guards { offline: string; loopback: string }
 interface Trial { root: string; state: string; stage: string; guards: Guards }
 
-interface LaunchOptions { binary: string; cwd: string; state: string; guard: string; home?: string; umask?: number }
+interface LaunchOptions { observationMode?: ObservationMode; binary: string; cwd: string; state: string; guard: string; home?: string; umask?: number }
 
-function spawnService({ binary, cwd, home = cwd, state, guard, umask }: LaunchOptions) {
-  const env = { HOME: home, TMPDIR: home, STATE_DIRECTORY: state, [fixtureEnvironment]: "1" }
+function spawnService({ observationMode, binary, cwd, home = cwd, state, guard, umask }: LaunchOptions) {
+  const env: Record<string, string> = { HOME: home, TMPDIR: home, STATE_DIRECTORY: state, [fixtureEnvironment]: "1" }
+  if (observationMode) env[observationEnvironment] = observationMode
   const previous = umask === undefined ? undefined : process.umask(umask)
   try {
     return Bun.spawn([guard, binary], { cwd, env, stdout: "pipe", stderr: "pipe" })
@@ -95,6 +98,32 @@ function coldCopy(state: string, restored: string) {
   }
 }
 
+async function probeRecovery(trial: Trial, evidence: Awaited<ReturnType<typeof heldTurn>>) {
+  const { root, stage, state, guards } = trial
+  for (const exercise of [pendingTrial, terminalTrial]) {
+    const directory = mkdtempSync(join(stage, "observation-"))
+    try {
+      coldCopy(state, directory)
+      writeFixtureProfile(directory)
+      await exercise(directory, evidence, async observationMode => {
+        const process = launch({ binary: executable(join(root, "current")), observationMode,
+          cwd: mkdtempSync(join(stage, "local-")), state: directory, guard: guards.loopback })
+        try {
+          const startup = await process.started()
+          assert.ok(startup.fixture && startup.recovered, "Expected a reopened fixture")
+          await terminate(process.child, 0)
+          await portClosed()
+        } finally {
+          process.child.kill("SIGKILL")
+          await process.child.exited
+        }
+      })
+    } finally { rmSync(directory, { recursive: true, force: true }) }
+  }
+  console.log(JSON.stringify({ dueObservations: 1, stale: "refused", renewed: true,
+    terminalReports: 2, usageSources: 1, retirements: 1, resends: 0 }))
+}
+
 async function loopback(trial: Trial, profile: FixtureProfile, service: boolean, original?: Awaited<ReturnType<typeof heldTurn>>) {
   const originalTurnID = original?.turnID
   if (original) await verifyHeldTurn(trial.state, original)
@@ -151,6 +180,7 @@ async function loopback(trial: Trial, profile: FixtureProfile, service: boolean,
         coldCopy(state, restored)
         await replay(restored, writeFixtureProfile(restored))
       } finally { rmSync(restored, { recursive: true, force: true }) }
+      await probeRecovery(trial, evidence)
       console.log(JSON.stringify({ coldCopy: "same-host", hold: "unchanged", observation: "same-owner", prompts: 1, usage: 0 }))
     }
     console.log(JSON.stringify({ listener: { bind: loopbackAddress, refusals: "403/401/404", sse: "connected", retained: "original-turn-preserved", replay: "same-turn", restart: "state-preserved" } }))
