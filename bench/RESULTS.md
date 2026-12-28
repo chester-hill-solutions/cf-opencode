@@ -331,3 +331,76 @@ native allocation, Wasm size and scratch growth tests; the elapsed check
 runs separately on a quiet host. Follow-up evidence needs deployed timings,
 including admission to dispatch, isolated provider latency, approval holds,
 sustained multi-worker contention, cancellations and cost per active hour.
+
+### Admission contention and storage calls
+
+Offline comparison with `a0d363d5`, 2026-12-27. The 11,095 denials above
+came from trying **every** pending lane in each rotating wave, even after
+both slots filled. With the initial expired grant, that is 12,696 lease
+attempts for 1,600 completions (7.935 per completion). It measures the
+offered load in `blood-saturation.ts`. There is no production retry-rate
+estimate here.
+
+In the Worker, `ConversationMessagePipeline` checks prior keyed queue receipts before
+starting new work. Immediate admission can return 429 before creating a
+hold. For queued work, `retryWork.admissionRetry` checks job currency,
+upgrade, head identity, deadline and busy state before `drainQueue`.
+An early wake retains the deadline. A due head is claimed under the
+admission lock and checked again after quota preflight. A refusal persists
+the retry at the quota retry time (minimum one second, 30 seconds without
+a valid time); authority failure uses 30 seconds. A busy wake can defer
+two seconds. These paths don't rotate across tenants.
+
+`bun test tests/quota-resources.test.ts` uses the same SQLite adapter and
+migrations as the saturation fixture. Counts are **submitted statements /
+D1 binding requests**. A two-statement batch costs one request; two parallel
+reads cost two requests but can overlap. No transport latency, trigger
+instructions, rows scanned, retries inside D1 or billed units are inferred.
+
+| Operation, one call | Base | Candidate |
+| --- | ---: | ---: |
+| Allowed preflight, container caps only | 4/4 | 3/3 |
+| Allowed preflight with USD cap, known usage | 6/6 | 5/5 |
+| Full preflight | 2/2 | 1/1 |
+| Grant, same-owner refresh, renewal or post-expiry grant, each | 4/4 | 3/3 |
+| Lost race at conditional acquire, container cap | 6/6 | 4/4 |
+| Expiry sweep or release, each | 2/1 | 2/1 |
+| Uncapped USD check (no hold row) | 4/4 | 4/4 |
+| New USD hold / replay / release (individual calls) | 2/2, 1/1, 1/1 | unchanged |
+
+Policy and scope counts now share a snapshot. Successful mutations read
+back the owner-scoped lease and counts together. Failure diagnosis reads
+minute history only if it can decide the outcome. Conditional writes,
+metering and lease expiry rules are unchanged. Settings sweeps before
+acquire; a warm conversation can reuse a lease. For one allowed USD-capped
+preflight, one hold, sweep, acquire, renewal, release and hold release, the sum is
+21/19 → 18/16 per completion. A crash after grant followed by expiry sweep
+and reacquisition adds 6/5 → 5/4. A replayed queue receipt adds no quota
+calls. These are component sums; lease renewal frequency, minute/USD limits,
+Settings ledger work and usage sync vary separately.
+
+`bun run test:workers test/admission-attempt-reconciliation.test.ts` counts
+**Conversation DO gets / puts / transactions** at the admission and budget
+ports, including calls inside transactions. Deletes were zero. The fixture
+uses Worker storage and Settings budget responses, stubs quota decisions,
+jobs, session and prompt, and explicitly settles the turn record. It excludes
+fixture clock changes, verification reads, Settings storage, lifecycle job
+persistence, quota-port status writes, counters and provider execution.
+
+| Segment | Base | Candidate | Preflights / prompts |
+| --- | ---: | ---: | ---: |
+| Keyed enqueue | 5/2/1 | 5/2/1 | 0/0 |
+| Duplicate at the enqueue transaction | 1/0/1 | 1/0/1 | 0/0 |
+| Due drain refused by quota | 7/5/3 | 4/2/1 | 1/0 |
+| Early wake | 1/0/0 | 1/0/0 | 0/0 |
+| Successful drain through record settlement | 13/5/3 | 13/5/3 | 1/1 |
+| Recover a lost Settings grant and retire the automation hold | 13/5/1 | 13/5/1 | 0/0 |
+| Reconcile already dispatched hold | 1/0/0 | 1/0/0 | 0/0 |
+
+A clean enqueue and completion costs 18/7/4 with one attempt. Adding a
+duplicate, one refusal and an early wake costs 27/12/8 → 24/9/6 with
+two attempts and one prompt. A refusal alone completes nothing. The
+retry now writes the matching head, allowed phase transition, turn and
+conversation blocker together in the wake transaction. A replaced head
+cannot publish a stale blocker through this update. The real quota adapter
+also records the refusal separately before returning to the drain.

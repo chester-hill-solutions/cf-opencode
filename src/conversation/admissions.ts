@@ -346,9 +346,8 @@ export class ConversationAdmissions {
   ): Promise<void> {
     await mutateConversation(this.options, async ({ store, jobs }) => {
       const plan = conversationAdmissionsBackend.admissionScheduleRetryPlan<Partial<QueuedMessage>>({ queued, retryAt, updates, reason })
-      const updated = await store.updateQueueHead(queued.id, plan.updates)
+      const updated = await store.updateQueueHead(queued.id, plan.updates, plan.advance)
       if (!updated) return
-      await store.advance(plan.advance)
       await jobs.schedule(plan.job.kind, plan.job.at, plan.job.payload)
     })
   }

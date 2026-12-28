@@ -2,6 +2,7 @@
  * Two queued turns per conversation, replenished after completion. Each tenant
  * offers factor × default slots. Rotation is synthetic, not a scheduler guarantee.
  */
+import { authority } from "../tests/fixtures/quota-authority"
 import { graph } from "../tests/workspace-check-snapshot-fixture"
 import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream } from "../src/workspace-check-stream"
@@ -9,7 +10,7 @@ import { EventReplay } from "../src/conversation/event-replay"
 import { SLOW_SUBSCRIBER_BYTES } from "../src/events"
 import { stats } from "./measure"
 import assert from "node:assert/strict"
-import { Database, type SQLQueryBindings } from "bun:sqlite"
+import { Database } from "bun:sqlite"
 import { conversationAdmissionsBackend } from "../src/blood/api-conversation-admissions"
 import { wasm } from "../src/blood/runtime"
 import { CAPACITY_RETRY_MS, DEFAULT_QUEUE_CAPACITY } from "../src/queue"
@@ -18,44 +19,12 @@ import { defaultSettings } from "../src/settings"
 import { ConversationStore, type KeyValueStorage, type QueuedMessage } from "../src/state"
 import {
   acquireQuotaLease, releaseQuotaLease, renewQuotaLease, setAccountQuotaPolicy,
-  setTenantQuotaPolicy, sweepExpiredQuotaLeases, type QuotaDatabase,
+  setTenantQuotaPolicy, sweepExpiredQuotaLeases,
 } from "../src/tenancy-quota"
 
 const cap = defaultSettings({}).maxContainers
 const sustained = Number(Bun.argv[2] ?? 32)
 assert(Number.isSafeInteger(sustained) && sustained > 2, "expected an integer > 2")
-const schema = await Promise.all(["0001_tenancy", "0005_tenancy_quota"].map(name =>
-  Bun.file(new URL(`../migrations/${name}.sql`, import.meta.url)).text()))
-
-// D1 transport only. Run the original conditional mutations, trigger and sweep.
-function authority(sql: Database): QuotaDatabase {
-  for (const migration of schema) sql.exec(migration)
-  return {
-    prepare(query) {
-      const stmt = sql.query(query)
-      return { bind(...values) {
-        const args = values as SQLQueryBindings[]
-        return {
-          async first<T>() { return stmt.get(...args) as T | null },
-          async all<T>() { return { results: stmt.all(...args) as T[] } },
-          async run() { return { meta: { changes: stmt.run(...args).changes } } },
-        }
-      } }
-    },
-    async batch(statements) {
-      sql.exec("BEGIN")
-      try {
-        const results = []
-        for (const statement of statements) results.push(await statement.run())
-        sql.exec("COMMIT")
-        return results
-      } catch (error) {
-        sql.exec("ROLLBACK")
-        throw error
-      }
-    },
-  }
-}
 
 function conversation(tenantID: string, index: number) {
   const data = new Map<string, unknown>()

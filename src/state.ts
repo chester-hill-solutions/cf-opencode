@@ -72,6 +72,11 @@ function blocksEvent(ts: unknown, now: number, strict: boolean) {
   return eventPolicy.blocked(now, ts)
 }
 
+function phaseAction(state: ConversationState, to: ConversationPhase) {
+  const from = state.phase ?? "idle"
+  return eventPolicy.advance(from === to, () => canTransition(from, to))
+}
+
 export class ConversationStore {
   /**
    * Serializes every read-modify-write cycle within this Durable Object. A
@@ -212,8 +217,7 @@ export class ConversationStore {
   /** Move the lifecycle forward; an invalid transition is ignored, not thrown. */
   async advance(to: ConversationPhase): Promise<boolean> {
     return this.transact((state) => {
-      const from = state.phase ?? "idle"
-      const action = eventPolicy.advance(from === to, () => canTransition(from, to))
+      const action = phaseAction(state, to)
       if (action !== 2) return { result: action === 1 }
       return { next: { ...state, phase: to }, result: true }
     })
@@ -485,12 +489,19 @@ export class ConversationStore {
       return { next: moved?.next, result: undefined }
     })
   }
-  async updateQueueHead(id: string, updates: Partial<QueuedMessage>): Promise<boolean> {
+  async updateQueueHead(id: string, updates: Partial<QueuedMessage>, retryPhase?: "queued"): Promise<boolean> {
     return this.transact((state) => {
       const currentQueue = state.queue ?? []
       if (!ownsHead(currentQueue, id)) return { result: false }
       const queue = [{ ...currentQueue[0], ...updates, id }, ...currentQueue.slice(1)]
-      return { next: { ...state, queue }, result: true }
+      const next = { ...state, queue }
+      if (retryPhase && phaseAction(state, retryPhase) === 2) next.phase = retryPhase
+      // Only the head that still owns this retry may publish the quota block.
+      if (!retryPhase || !updates.blocked) return { next, result: true }
+      const turnID = currentQueue[0]?.turnID
+      next.blocked = updates.blocked
+      const moved = turnID && transitionedTurn(next, turnID, { blocked: updates.blocked })
+      return { next: moved ? moved.next : next, result: true }
     })
   }
 

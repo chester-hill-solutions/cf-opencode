@@ -42,6 +42,19 @@ test("head updates are lazy and preserve tail identity after a rejected transact
   expect(queue?.[1]).toBe(tail)
 })
 
+test("quota retry commits the matching head, phase and blocker together", async () => {
+  const { store, calls } = fixture({ phase: "admitting", queue: [head, tail], turns: [turn] })
+  const blocked = { code: "quota_exceeded", limit: "containers", scope: "account", used: 1, max: 1 } as const
+  const updates = { blocked, nextAttemptAt: 5000 }
+  expect(await store.updateQueueHead(tail.id, updates, "queued")).toBe(false)
+  expect(calls).toEqual(["read"])
+  expect(await store.updateQueueHead(head.id, updates, "queued")).toBe(true)
+  expect(calls).toEqual(["read", "read", "write"])
+  expect(await store.get()).toMatchObject({
+    phase: "queued", blocked, queue: [{ ...head, ...updates }, tail], turns: [{ ...turn, blocked }],
+  })
+})
+
 test("serialized stop observation needs fresh evidence and overrides failure", async () => {
   const { store, calls } = fixture({ turnID: "t", sessionID: "s",
     turns: [{ ...turn, state: "running", sessionID: "s", executionBaseline: 1 }],

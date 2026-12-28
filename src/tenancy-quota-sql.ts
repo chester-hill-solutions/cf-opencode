@@ -117,6 +117,14 @@ SELECT
   (SELECT COUNT(*) FROM quota_leases WHERE expires_at > ?3) AS account_used,
   (SELECT MIN(expires_at) FROM quota_leases WHERE expires_at > ?3) AS account_retry`
 
+// Both projections bind tenant, agent and the same expiry boundary.
+export const POLICY_COUNTS_SQL = `
+SELECT * FROM (${POLICY_CONTEXT_SQL}) CROSS JOIN (${SCOPE_COUNTS_SQL})`
+
+export const LEASE_COUNTS_SQL = `
+SELECT l.*, counts.* FROM quota_leases l CROSS JOIN (${SCOPE_COUNTS_SQL}) counts
+ WHERE l.tenant_id = ?1 AND l.agent_id = ?2 AND l.lease_id = ?4`
+
 export const MINUTE_USAGE_SQL = `
 SELECT COALESCE(SUM(MIN(ended_at, ?3) - MAX(started_at, ?2)), 0) AS used_ms
   FROM container_minute_intervals

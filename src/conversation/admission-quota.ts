@@ -1,6 +1,5 @@
 import { quotaBlockFromRefusal, type QuotaRefusal } from "../tenancy-quota-contract"
 import type { QueuedMessage } from "../state"
-import { mutateConversation } from "./mutation"
 import type { ConversationAdmissionsOptions } from "./admissions"
 
 export interface QueuedQuotaHost {
@@ -20,12 +19,6 @@ export async function blockQueuedQuota(
   const retryAt = Math.max(Date.now() + 1000, Number.isFinite(parsed) ? parsed : Date.now() + 30_000)
   const notice = `quota exceeded: ${refusal.quota.limit}`
   await host.reschedule(queued, retryAt, { lastError: notice, blocked }, "queue-quota-retry")
-  const turnID = queued.turnID
-  if (turnID) {
-    await mutateConversation(options, scope =>
-      scope.store.transitionTurn(turnID, { blocked }).then(() => undefined)).catch(() => undefined)
-  }
-  await mutateConversation(options, scope => scope.store.patch({ blocked })).catch(() => undefined)
   void options.delivery.count("quota.blocked")
   void options.delivery.count(`quota.blocked.${refusal.quota.limit}`)
   if (queued.slack && queued.lastError !== notice) {
