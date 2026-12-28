@@ -1,3 +1,4 @@
+import { activeAssistantMessage } from "../src/blood/api-session-host"
 import { approveOnce, recoverPermissionIntent } from "./standalone-session-permission"
 import { lstat } from "node:fs/promises"
 import { isAbsolute, resolve } from "node:path"
@@ -230,17 +231,6 @@ function unsupportedMessageCapability(input: Record<string, unknown>): string | 
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function activeAssistantMessage(messages: unknown[], baselineID: string | undefined, userMessageID: string, assistantID: string): boolean {
-  let baselineIndex = -1
-  if (baselineID) baselineIndex = messages.findIndex(message => record(message) && message.id === baselineID && message.type === "assistant")
-  if (baselineID && baselineIndex < 0) return false
-  const userIndex = messages.findIndex((message, index) => index > baselineIndex && record(message) && message.id === userMessageID && message.type === "user")
-  if (userIndex < 0) return false
-  const nextUserIndex = messages.findIndex((message, index) => index > userIndex && record(message) && message.type === "user")
-  const end = nextUserIndex < 0 ? messages.length : nextUserIndex
-  return messages.slice(userIndex + 1, end).some(message => record(message) && message.type === "assistant" && message.id === assistantID)
 }
 
 function nativeResultRequest(value: unknown) {

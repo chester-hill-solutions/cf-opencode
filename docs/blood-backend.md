@@ -13,6 +13,13 @@ wake token before moving a poll forward. The existing Blood job decisions
 and observation pump still govern coalescing and settlement. If no event
 arrives, the durable wake remains scheduled. See the [offline comparison](../bench/RESULTS.md#standalone-observation).
 
+Standalone recovery and tool ownership use the [session history decision](../blood/backend/session_host.blood).
+After the saved assistant baseline, recovery requires exactly one user message
+with the dispatched prompt ID. Tool ownership looks for the expected assistant
+reply between that prompt and the next user message. The [adapter](../src/blood/api-session-host.ts)
+passes only role and ID comparison flags. The host still validates the session
+and rechecks the stored owner after reading the context.
+
 ## Integration with main `4749fd61` — 2026-12-26
 
 The [integration record](evidence/blood/integration.md) covers the merge into
@@ -150,10 +157,15 @@ after an intentional source change, use `bun run build:blood`, then rerun
 Blood 0.0.26 requires the temporary database outside the checkout. Use
 an external system temporary directory for the build. The retry status
 now owns its reason string under the compiler's stricter borrow checks.
-With the three explicit Slack routes, the artifact is 13,878,671 bytes
+At `8e33f498`, the artifact was 13,878,671 bytes
 (4,098,386 with macOS `gzip -nc`), down from 18,800,888 bytes on
 `ebc36b85`. SHA-256:
 `756ff76e49c0f0e559c495a4c04522899d74c439f5e1e517203a4576690f30a2`.
+
+Adding `session_host_history` brings the module to 13,879,038 bytes, with
+2,582 exports and zero imports. The pinned build reproduced SHA-256
+`8d7f2526325815b66f5e5ebd3b7ed36fb41a11359c2b198bb32a7406213af665`.
+All 1,789 native tests passed with zero Blood lint findings.
 
 ## Structural verification against main b7039e5e
 
