@@ -1,5 +1,8 @@
+import type { ConversationState } from "../conversation-state.js"
 import { HistoryRole, HistoryStep } from "./wasm-session-host.js"
-import { callJson, wasm } from "./runtime.js"
+import { bool, callJson, wasm, writeText } from "./runtime.js"
+
+export { ObservationPlan } from "./wasm-session-host.js"
 
 export type SessionHostPrepareEffect = "check_internet" | "prepare_workspace_repository_if_present" | "verify_accounting_policy"
 export type SessionHostSubmitEffect = "native_use" | "prompt" | "check_internet" | "harness_submit" | "verify_receipt"
@@ -89,4 +92,21 @@ export function activeAssistantMessage(messages: unknown[], baseline: string | u
     if (state === HistoryStep.ToolFound) return true
   }
   return false
+}
+
+// Pass presence bits only. The host compares exact IDs inside the transaction.
+export function observationPlan(state: ConversationState) {
+  const hold = state.budgetReservation
+  const phase = state.phase === "running" ? 1 : state.phase === "settling" ? 2 : 0
+  const owner = Number(!!hold?.dispatched) | Number(!!state.sessionID) << 1 |
+    Number(!!hold?.reservationID) << 2 | Number(!!hold?.date) << 3
+  const turn = Number(!!state.closedTurn) | Number(!!state.settlementError) << 1 |
+    Number(!!state.turnID) << 2 | Number(!!state.turnRetry) << 3
+  return wasm.session_host_observation(phase, owner, turn)
+}
+
+export function observationPollReason(reason?: string) {
+  if (typeof reason !== "string" || reason.length > 64) return false
+  const { pointer, length } = writeText(reason)
+  return bool(wasm.session_host_poll_reason(pointer, length))
 }

@@ -72,6 +72,45 @@ test("guest and Worker reject controller storage, only the trusted host may open
   expect(scan(root, "portable", ["main.ts"]).errors).toEqual([])
 })
 
+test("Worker modules stay in the Worker adapter, including type and dynamic imports", () => {
+  const blocked = [
+    "workerd", "workerd:runtime", "workerd/lib/main.js", "cloudflare", "cloudflare:workers",
+    "cloudflare/resources", "miniflare", "wrangler", "@opencode/sdk/workerd", "@opencode/sdk/workerd/effect",
+    "@opencode/ai/providers/cloudflare-ai-gateway", "@opencode/ai/providers/cloudflare-workers-ai/images",
+  ]
+  const root = fixture({
+    "main.ts": "export * from './bridge'",
+    "bridge.ts": blocked.map(name => `import '${name}'`).join("\n") +
+      "\nexport type Host = import('workerd:rpc').Host\nimport('@cloudflare/containers')",
+    "allowed.ts": [
+      "import 'workerdish'", "import 'cloudflareish'", "import 'miniflare-like'",
+      "import 'wrangler-tools'", "import '@opencode/sdk/client'", "import '@opencode/ai/providers/openai-compatible'",
+      "import './workerd/local'",
+    ].join("\n"),
+    "workerd/local.ts": "export const value = true",
+  })
+  for (const profile of ["portable", "guest", "admission"] as const) {
+    const { errors } = scan(root, profile, ["main.ts"])
+    const names = [...blocked, "workerd:rpc", "@cloudflare/containers"]
+    expect(errors).toHaveLength(names.length)
+    for (const name of names) expect(errors.some(error => error.includes(` -> ${name} —`))).toBe(true)
+    expect(scan(root, profile, ["allowed.ts"])).toEqual({ count: 2, errors: [] })
+  }
+  expect(scan(root, "worker", ["main.ts"])).toEqual({ count: 2, errors: [] })
+})
+
+test("portable scans include separately launched install and service graphs", () => {
+  const entries = [
+    "scripts/standalone-install/build.ts", "scripts/standalone-install/cli.ts",
+    "scripts/standalone-idle-service.ts", "scripts/standalone-disposable-supervisor.ts",
+  ]
+  const root = fixture(Object.fromEntries(entries.map(path => [path, "import 'workerd:runtime'"])))
+  const { errors } = scan(root, "portable")
+  for (const path of entries) {
+    expect(errors.some(error => error.startsWith(`portable ${path}:1 -> workerd:runtime `))).toBe(true)
+  }
+})
+
 test("guest code cannot reach a trusted credential module via a re-export", () => {
   const root = fixture({
     "app/main.ts": "export * from '../src/vault'",

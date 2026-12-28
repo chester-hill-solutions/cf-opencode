@@ -8,10 +8,14 @@ For example, when forgetting a memory, the host must compare the previewed ID
 at the requested index again inside the storage transaction.
 
 Standalone observation uses the SDK's execution terminal notifications as
-wake hints. The host checks the persisted turn, reservation, deadline and
-wake token before moving a poll forward. The existing Blood job decisions
-and observation pump still govern coalescing and settlement. If no event
-arrives, the durable wake remains scheduled. See the [offline comparison](../bench/RESULTS.md#standalone-observation).
+wake hints. [Blood](../blood/backend/session_host.blood) decides whether a
+lease renewal may restore a missing observation and whether an existing
+poll may run early. Settling turns, missing turn IDs and pending retries
+allow repair only. A terminal event can advance only a recognized poll on
+a running turn. The [host](../scripts/standalone-session-recovery.ts)
+checks the actual owner, cancellation, event time and current token inside
+the transaction. If no event arrives, the durable wake remains scheduled.
+See the [offline comparison](../bench/RESULTS.md#standalone-observation).
 
 Standalone recovery and tool ownership use the [session history decision](../blood/backend/session_host.blood).
 After the saved assistant baseline, recovery requires exactly one user message
@@ -162,10 +166,15 @@ At `8e33f498`, the artifact was 13,878,671 bytes
 `ebc36b85`. SHA-256:
 `756ff76e49c0f0e559c495a4c04522899d74c439f5e1e517203a4576690f30a2`.
 
-Adding `session_host_history` brings the module to 13,879,038 bytes, with
-2,582 exports and zero imports. The pinned build reproduced SHA-256
+At `1649eb4a`, `session_host_history` brought the module to 13,879,038
+bytes with 2,582 exports and zero imports. SHA-256:
 `8d7f2526325815b66f5e5ebd3b7ed36fb41a11359c2b198bb32a7406213af665`.
-All 1,789 native tests passed with zero Blood lint findings.
+
+`session_host_observation` and `session_host_poll_reason` add 940 bytes
+and two exports. The pinned build reproduced 13,879,978 bytes, 2,584
+exports, zero imports and SHA-256:
+`a449e546f5aaf5a09c633f47c3fba1ee2b27b6c0f9b0657f705dd73dfbbd397d`.
+All 1,792 native tests passed with zero Blood lint findings.
 
 ## Structural verification against main b7039e5e
 

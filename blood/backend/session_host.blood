@@ -210,3 +210,25 @@ pub fn session_host_history(state: i32, role: i32, matched: bool) -> i32 {
     if state == SH_TOOL_REPLY && role != SH_USER { return if assistant { SH_TOOL_FOUND } else { state } }
     SH_REJECT
 }
+
+// A renewed lease can replace a missing poll. A terminal notification may
+// additionally advance an existing poll, but must never bypass a domain retry.
+// The host still checks the current token, owner, cancellation and clock.
+@export("session_host_observation")
+pub fn session_host_observation(phase: i32, owner: i32, turn: i32) -> i32 {
+    // Phase: 1 running, 2 settling. Owner: dispatched, session, reservation, date.
+    if (phase != 1 && phase != 2) || owner != 15 { return 0 }
+    // Turn bits: 1 closed, 2 settlement error, 4 turn ID, 8 retry.
+    if turn < 0 || turn > 15 || (turn & 3) != 0 { return 0 }
+    if phase == 1 && turn == 4 { 2 } else { 1 }
+}
+
+@export("session_host_poll_reason")
+pub fn session_host_poll_reason(input: [u8]) -> bool {
+    let .Some(reason) = read_text(input) else { return false }
+    match reason {
+        "turn-started" | "accepted-turn-bookkeeping-recovery" |
+        "queued-prompt-dispatched" | "dispatch-reconciled" => true,
+        _ => false,
+    }
+}

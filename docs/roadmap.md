@@ -216,8 +216,8 @@ credential storage. The reference host uses private SQLite, an HTTP controller,
 Caddy and systemd. Qualify light execution early for startup speed, with native
 Linux available for compatibility. Rivet/agentOS can inform or implement a runtime
 adapter, but never own our supervisory core. §5.6 owns sequencing and cutover.
-Cloudflare remains the supported host until those checks pass; there is no
-dual-writer production migration or general multi-cloud framework. This new
+Cloudflare remains the production host until those checks pass and a supported
+option afterward. No dual-writer migration or general multi-cloud framework. This
 user-directed track supersedes the blanket C0 prerequisite only for PORT work.
 The Computer/WASM experiments and broad platform expansion retain their gates.
 
@@ -1940,8 +1940,8 @@ recovery and qualification commitments continue.
 - **Owned Linux host — PORT.** Continue §5.6 in dependency order, preserving
   Aboiteau supervision and the OpenCode/Stow/Vault contracts. PORT is the
   user-directed exception to C0, not a reason to duplicate controllers or
-  writers. Cloudflare stays supported until PORT-G and the retained-data
-  cutover qualify. The hybrid proof and Stow extraction now precede a
+  writers. Keep Cloudflare in production until PORT-G and the retained-data
+  cutover qualify, then retain its adapter. Hybrid proof and Stow extraction precede a
   full-machine-first delivery; they need not wait for controller-host migration.
   Host changes reuse the same product and security tests.
 - **Foundation/recovery — §5.1.** Keep storage/account-seed cutover, replay
@@ -2951,6 +2951,23 @@ execution infrastructure, model providers, and external integrations. Qualify
 fast lightweight startup and answer state-only commands without warming an
 execution.
 
+**Vendor-neutral, Blood-first core (required).** No hosted vendor may be a
+prerequisite for the product. Keep Cloudflare supported as an optional host.
+Place GitHub and other forge APIs, AI provider protocols, storage bindings
+and host lifecycle APIs behind replaceable adapters. Core contracts use
+Aboiteau identities, data formats and decisions. A provider-specific feature
+may require its selected service; disabling it must leave ordinary operation
+and the complete data exit path available.
+
+Implement portable policy, validation, state transitions and recovery decisions
+in Blood. Prefer native Blood where practical and portable Wasm where needed.
+Keep host exceptions limited to work such as I/O, runtime bindings or secrets
+that must stay inside a trust boundary. Document the reason and scope of each
+exception alongside its adapter. Reuse the same decisions across hosts and
+test equivalent outcomes. These requirements preserve strict tenancy, trust
+boundaries, safety gates, billing limits and accounting. They grant no
+migration, spend or cutover authority.
+
 **Harness-first execution split (2026-12-01; supersedes the November 16 target).**
 The durable controller owns state, queue, holds, grants, accounting and commands.
 The hybrid OpenCode harness owns the model/tool loop outside the task VM; Stow
@@ -2970,8 +2987,8 @@ purchase is authorized by this plan.
 qualify one team on one Linux host, one owning controller, private persistent
 SQLite, native Stow, Vault, authenticated HTTP/SSE, Caddy and systemd. This has a
 single-host failure domain; independent backup/restore is required and is not
-high availability. Keep the existing Cloudflare installation supported until
-cutover; do not operate two writers. Multi-host control-plane failover and shared
+high availability. Keep the Cloudflare adapter supported across cutover;
+do not operate two writers. Multi-host control-plane failover and shared
 multi-tenant hosting require later evidence and explicit ownership design.
 
 **Target relationships.**
@@ -3099,7 +3116,7 @@ ownership roles; assignment happens when a slice starts.
 | **PORT-9 / M** | PORT-1…PORT-8; light profile only after 5b passes | Run shared correctness, API/security and fixed fault matrix on standalone host; qualify startup/idle/memory/operator costs. Exercise real Linux processes, native Stow, archive service and restart boundaries with deterministic provider first. Any live provider test needs a separate recorded budget. Failures remain in denominators. | verification |
 | **PORT-10 / M** | PORT-0 inventory; tooling after PORT-3/4; rehearsal after PORT-9 | Build privileged versioned export/import for conversation state, queue/approvals, ledger sources/holds/unknowns/receipts, settings, identity, checkpoints and key references. Map CF DO names/IDs and R2 keys without breaking reservation ownership or encryption scope. Rehearse on copies, compare counts/digests and prove unsupported/ambiguous records fail visibly. | core + storage + operator |
 | **PORT-11 / S** | PORT-G below, PORT-10 rehearsal, current-scope security/release checks | Cut over once: freeze ingress/admission, stop or explicitly retain unresolved execution, prove no old writer, consistent DB/export + checkpoint backup, import/verify, then route callers. Retain unresolved work/holds without resending prompts. Record backout before and after first standalone dispatch; no stale-snapshot rollback. | operator |
-| **PORT-12 / S** | PORT-11 + backout/restore drill + recorded retention window | Remove retired CF workers/DO/container apps/buckets/registry/cron/rate-limit resources only after retained-data inventory and recovery acceptance. Remove CF imports/build/config dependencies from supported release and CI. Verify supported startup/operation/restore with CF credentials and domains absent; retain historical receipts. | ops |
+| **PORT-12 / S** | PORT-11 + backout/restore drill + recorded retention window | Remove retired CF workers/DO/container apps/buckets/registry/cron/rate-limit resources only after retained-data inventory and recovery acceptance. Keep CF imports, builds and configuration confined to the optional Cloudflare adapter and its checks. Verify standalone release, CI, operation and restore with CF credentials and domains absent; retain historical receipts. | ops |
 
 PORT-4 and PORT-5 qualification may proceed alongside core extraction where
 their stated prerequisites permit. PORT-5b's model-free compatibility discovery
@@ -3325,9 +3342,15 @@ its own, but is not completion of the user-directed hybrid target.
 **PORT-G — standalone qualification and cutover gate (OPEN, not started).**
 Require all of the following, with the supported execution profile named:
 
-1. Fresh-host install and operation without Cloudflare or Rivet Cloud accounts,
-   runtime credentials, endpoints or a hosted supervisory core; expected model,
-   GitHub and explicitly configured connector traffic remains separate.
+1. Demonstrate fresh install, ordinary use, data export and transfer to a
+   second host, backup, restore, upgrade and rollback with no Cloudflare
+   account, SDK, registry or service. Exercise the full path with Cloudflare
+   access disabled, including artifact acquisition and recovery. Require no
+   Rivet Cloud account, hosted supervisory core or vendor credentials for
+   core operation. Record which adapters were used. Replace or remove each
+   hosted dependency and verify that state, ownership, policy and accounting
+   survive the change. Keep optional integration traffic separate from
+   evidence for the core.
 2. State + wake atomicity, controller kill/reboot, stale job/generation,
    lost dispatch/create acknowledgement, controller death with live descendants,
    failed whole-execution stop, failed checkpoint/restore,
