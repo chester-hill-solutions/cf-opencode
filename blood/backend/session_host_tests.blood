@@ -119,3 +119,35 @@ test "session host: receipt acknowledgement matches session and operation strict
     let input = std.bytes.of_str(r#"{"receipt":{"session":"s","operationId":"o"},"expectedSession":"s","expectedOperationId":"o"}"#)
     assert session_host_receipt_abi(input, mut small) == -1
 }
+
+test "receipt requires exactly one matching user after the baseline" {
+    assert session_host_history(1, 1, true) == 1
+    assert session_host_history(1, 2, true) == 2
+    assert session_host_history(2, 0, false) == 2
+    assert session_host_history(2, 1, false) == 0
+    assert session_host_history(2, 1, true) == 3
+    assert session_host_history(3, 2, true) == 3
+    assert session_host_history(3, 1, true) == 0
+    assert session_host_history(3, 1, false) == 0
+}
+
+test "tool search skips earlier prompts but stops at the next user" {
+    assert session_host_history(4, 1, true) == 4
+    assert session_host_history(4, 2, true) == 5
+    assert session_host_history(5, 1, false) == 5
+    assert session_host_history(5, 2, true) == 5
+    assert session_host_history(5, 1, true) == 6
+    assert session_host_history(6, 2, false) == 6
+    assert session_host_history(6, 1, true) == 0
+    assert session_host_history(6, 1, false) == 0
+    assert session_host_history(6, 2, true) == 7
+}
+
+test "session history refuses unknown states and contradictory markers" {
+    assert session_host_history(-1, 0, false) == 0
+    assert session_host_history(0, 1, true) == 0
+    assert session_host_history(8, 1, true) == 0
+    assert session_host_history(2, 0, true) == 0
+    assert session_host_history(4, -1, false) == 0
+    assert session_host_history(6, 3, true) == 0
+}

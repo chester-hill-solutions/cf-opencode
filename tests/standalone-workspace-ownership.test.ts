@@ -418,7 +418,8 @@ test("standalone admission lazily records generation-bound turn ownership and di
   const settingsDirectory = await mkdtemp(join(tmpdir(), "admission-ownership-settings-"))
   const conversationID = "standalone-ownership-fixture"
   const sessionID = "ses_ownership_fixture"
-  const messages: unknown[] = []
+  const baseline = { id: "prior-reply", type: "assistant" }
+  const messages: unknown[] = [baseline]
   const promptIDs: string[] = []
   let duringContext: (() => Promise<void>) | undefined
   let settingsLedger: Opened | undefined
@@ -494,7 +495,16 @@ test("standalone admission lazily records generation-bound turn ownership and di
     expect(owner).toEqual({ generation: fence.generation, ownerNonce: fence.ownerNonce, state: "active" })
     expect(await inspector.transaction(tx => tx.get(WORKSPACE_OWNERSHIP_BINDING_KEY))).toBeUndefined()
     await checkCancellation(host, inspector)
+    const later = { id: "another-prompt", type: "user" }
+    messages.shift()
+    expect(await host.activeToolOwner({ sessionID, messageID: "assistant-ownership", callID: "no-baseline" })).toBeUndefined()
+    messages.unshift(baseline)
+    messages.splice(2, 0, later)
+    expect(await host.activeToolOwner({ sessionID, messageID: "assistant-ownership", callID: "after-boundary" })).toBeUndefined()
+    messages.splice(2, 1)
+    messages.push(later)
     const toolOwner = await host.activeToolOwner({ sessionID, messageID: "assistant-ownership", callID: "call-1" })
+    messages.pop()
     expect(toolOwner).toEqual({ operationID: reservationID, reservationID, sessionID, turnID: body.turn.id })
     const binding = await inspector.transaction(tx => tx.get<Record<string, unknown>>(WORKSPACE_OWNERSHIP_BINDING_KEY))
     expect(binding).toMatchObject({

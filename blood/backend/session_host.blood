@@ -177,3 +177,36 @@ pub fn wasm_session_host_native_submit(input: [u8], mut out: [u8]) -> i32 {
 pub fn wasm_session_host_receipt(input: [u8], mut out: [u8]) -> i32 {
     session_host_receipt_abi(input, mut out)
 }
+
+// Standalone history scan. Only equality markers cross the ABI. A receipt
+// must stay unique through EOF; a tool reply closes its search immediately.
+priv const SH_REJECT: i32 = 0
+priv const SH_RECEIPT_BASELINE: i32 = 1
+priv const SH_RECEIPT_PROMPT: i32 = 2
+priv const SH_RECEIPT_FOUND: i32 = 3
+priv const SH_TOOL_BASELINE: i32 = 4
+priv const SH_TOOL_PROMPT: i32 = 5
+priv const SH_TOOL_REPLY: i32 = 6
+priv const SH_TOOL_FOUND: i32 = 7
+
+priv const SH_OTHER: i32 = 0
+priv const SH_USER: i32 = 1
+priv const SH_ASSISTANT: i32 = 2
+
+// Compare user IDs to the dispatched prompt, assistant IDs to the requested
+// reply in SH_TOOL_REPLY and to the saved baseline everywhere else.
+@export("session_host_history")
+pub fn session_host_history(state: i32, role: i32, matched: bool) -> i32 {
+    if role < SH_OTHER || role > SH_ASSISTANT || (role == SH_OTHER && matched) { return SH_REJECT }
+    let assistant = role == SH_ASSISTANT && matched
+    let prompt = role == SH_USER && matched
+    if state == SH_RECEIPT_BASELINE { return if assistant { SH_RECEIPT_PROMPT } else { state } }
+    if state == SH_TOOL_BASELINE { return if assistant { SH_TOOL_PROMPT } else { state } }
+    if state == SH_RECEIPT_PROMPT && prompt { return SH_RECEIPT_FOUND }
+    if state == SH_RECEIPT_PROMPT || state == SH_RECEIPT_FOUND {
+        return if role == SH_USER { SH_REJECT } else { state }
+    }
+    if state == SH_TOOL_PROMPT { return if prompt { SH_TOOL_REPLY } else { state } }
+    if state == SH_TOOL_REPLY && role != SH_USER { return if assistant { SH_TOOL_FOUND } else { state } }
+    SH_REJECT
+}

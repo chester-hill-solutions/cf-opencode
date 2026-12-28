@@ -1,3 +1,4 @@
+import { acceptedPrompt } from "../src/blood/api-session-host"
 import { parseConversationKey } from "../src/tenancy"
 import type { ScopedProviderCall } from "../src/provider-channel/scoped-provider-call"
 import type { ConversationUsage, UsageCutoverLedger } from "../src/conversation/usage"
@@ -380,29 +381,6 @@ async function inspect(tx: KeyValueStorage, due: StandaloneSessionWake) {
   return "stale"
 }
 
-function message(value: unknown): value is { type: string; id: string; sessionID?: string } {
-  return typeof value === "object" && value !== null && "type" in value && "id" in value &&
-    typeof value.type === "string" && typeof value.id === "string"
-}
-
-// A session-scoped context is evidence only for the exact user message after
-// the saved baseline. Never attribute another prompt's assistant reply to it.
-function accepted(messages: unknown[], sessionID: string, operationID: string, baseline?: string) {
-  let pastBaseline = !baseline
-  let found = false
-  for (const item of messages) {
-    if (!message(item)) return false
-    if (item.sessionID !== undefined && item.sessionID !== sessionID) return false
-    if (!pastBaseline) {
-      pastBaseline = item.type === "assistant" && item.id === baseline
-    } else if (item.type === "user") {
-      if (found || item.id !== `msg_${operationID}`) return false
-      found = true
-    }
-  }
-  return found
-}
-
 type ReadContext = (sessionID: string, signal: AbortSignal) => Promise<unknown[]>
 
 async function lookup(read: ReadContext, sessionID: string, signal: AbortSignal) {
@@ -437,7 +415,7 @@ export async function prepareObservation(
   const claim = await storage.transaction(tx => inspect(tx, due))
   if (typeof claim === "string") return claim
   const messages = await lookup(read, claim.sessionID, signal)
-  const confirmed = Array.isArray(messages) && accepted(messages, claim.sessionID, claim.operationID, claim.baseline)
+  const confirmed = Array.isArray(messages) && acceptedPrompt(messages, claim.sessionID, claim.operationID, claim.baseline)
   if (signal.aborted) return "stale"
   return storage.transaction(async tx => {
     const state = await currentObservation(tx, due)
