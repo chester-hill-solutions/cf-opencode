@@ -6,6 +6,7 @@ import { ConversationStore } from "../src/state"
 import type { makeClient } from "../src/opencode"
 import { defaultSettings } from "../src/settings"
 import { Settings } from "../src/settings-do"
+import { canonicalJson } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import {
   readConversationAccountabilitySource, readSettingsAccountabilitySource,
@@ -24,6 +25,7 @@ import { assertNoAccountingWrite, qualificationLedger, scopedAccountingRows } fr
 import { ACCOUNTABILITY_EXPORT_ID } from "../tests/accountability-fixture"
 import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "../tests/accountability-receipt-recovery"
 import { verifyReceiptRetention, writeRetentionReceipts } from "../tests/accountability-receipt-retention"
+import { expectInventoryRefusal, readInventory } from "../tests/accountability-settings-parity"
 import {
   ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS,
 } from "../src/repository-inspection"
@@ -40,13 +42,25 @@ function readOnly<T extends AccountabilityReadStorage>(storage: T, reject: () =>
   })
 }
 
-async function verifiedMetadata(input: AccountabilityExportInput, stage: "active" | "paused" | "settled") {
-  const envelope = await exportAccountabilityBundle(input)
+// Caller-supplied labels for independent reads. The permission clock stays fixed.
+function sampleLabels(start: number) {
+  const iso = (offset: number) => new Date(start + offset).toISOString()
+  return { conversation: iso(1), settings: iso(2), generatedAt: iso(3) }
+}
+
+async function verifiedMetadata(
+  input: AccountabilityExportInput, stage: "active" | "paused" | "settled", labels: ReturnType<typeof sampleLabels>,
+) {
+  const envelope = await exportAccountabilityBundle({ ...input, generatedAt: labels.generatedAt })
   const verified = await verifyAccountabilityBundle(envelope, {
     expected: input.scope, canaries: ["CANARY_", "Lost permission acknowledgement", "terminal current-turn assistant usage"],
   })
   expect(verified.ok).toBe(true)
   expect(envelope.bundle.complete).toBe(true)
+  expect(envelope.bundle.generatedAt).toBe(labels.generatedAt)
+  expect(envelope.bundle.sources.map(row => [row.source, row.readAt])).toEqual([
+    ["conversation", labels.conversation], ["settings", labels.settings],
+  ])
   // Without a usage row there is no nullable cost to count. The paused hold is unreconciled.
   expect(envelope.bundle.unknowns).toEqual({
     unknownCostCount: 0, unresolvedHoldCount: stage === "settled" ? 0 : 1, unreconciledFlag: stage === "paused",
@@ -502,19 +516,22 @@ describe("permission decision receipts", () => {
 
       // Restart the active Conversation without waiting for the turn to settle.
       await restart()
+      const active = sampleLabels(now)
       const conversation = await runInDurableObject(stub, async (instance, { storage }) => {
         instance.transport = unexpectedRuntime
         const state = await new ConversationStore(storage).get()
         expect(state.budgetReservation).toEqual(reservation)
         expect(state.pending).toEqual({})
-        return readConversationAccountabilitySource(storage, state, { accountingConversationID: conversationID, now })
+        return readConversationAccountabilitySource(storage, state, {
+          accountingConversationID: conversationID, now, readAt: active.conversation,
+        })
       })
       expect(conversation.decisionReceipts).toEqual([receipt])
       const central = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
-        readSettingsAccountabilitySource(tx, { conversationID, now })))
+        readSettingsAccountabilitySource(tx, { conversationID, now, readAt: active.settings })))
       const envelope = await verifiedMetadata({
         scope, conversation, settings: central, now, exportID: ACCOUNTABILITY_EXPORT_ID,
-      }, "active")
+      }, "active", active)
       const records = (kind: string) => envelope.records.filter(record => record.kind === kind)
       expect(records("decision.permission")).toMatchObject([{
         actor, occurredAt: timestamp, recordedAt: timestamp, payload: { ...decision, receiptID: receipt.receiptID, action: null },
@@ -535,8 +552,59 @@ describe("permission decision receipts", () => {
       assertNoReplay()
       if (reply !== "reject") return
 
-      // A missing price in the terminal context pauses settlement before durable usage replay.
       const prior = structuredClone(envelope)
+      const original = canonicalJson(envelope)
+      const rejectWrite = vi.fn((): never => { throw new Error("Unexpected write or prompt during export") })
+      const blockSettings = () => vi.spyOn(Settings.prototype, "fetch").mockImplementation(rejectWrite)
+      const project = vi.fn(verifiedMetadata)
+      async function attempt(expected: typeof conversation.state, labels: typeof active, fail?: "reservation-retired:") {
+        const fresh = await runInDurableObject(stub, async (instance, { storage }) => {
+          instance.transport = unexpectedRuntime
+          const host = Reflect.get(instance, "host") as { submit(): Promise<void> }
+          const submit = vi.spyOn(host, "submit").mockImplementation(rejectWrite)
+          try {
+            const reader = readOnly(storage, rejectWrite)
+            const state = await new ConversationStore(reader).get()
+            expect(isDeepStrictEqual(state, expected)).toBe(true)
+            return await readConversationAccountabilitySource(reader, state, {
+              accountingConversationID: conversationID, now, readAt: labels.conversation,
+            })
+          } finally {
+            submit.mockRestore()
+          }
+        })
+        expect(fresh.readAt).toBe(labels.conversation)
+        expect(fresh.decisionReceipts).toEqual([receipt])
+        const reread = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
+          readInventory(readOnly(tx, rejectWrite), fail, { conversationID, now, readAt: labels.settings })))
+        return project({
+          scope, conversation: fresh, settings: reread, now, exportID: "11111111-2222-4333-8444-555555555555",
+        }, unpriced ? "paused" : "settled", labels)
+      }
+
+      async function assertPassive(expected: typeof conversation.state, balances: typeof before) {
+        expect(isDeepStrictEqual(envelope, prior)).toBe(true)
+        expect(canonicalJson(envelope) === original).toBe(true)
+        assertNoAccountingWrite(balances, await ledger())
+        await runInDurableObject(stub, async (_, runtime) => {
+          expect(await storedReceipts(runtime)).toEqual([receipt])
+          expect(isDeepStrictEqual(await new ConversationStore(runtime.storage).get(), expected)).toBe(true)
+        })
+        assertNoReplay()
+        expect(rejectWrite).not.toHaveBeenCalled()
+      }
+
+      // Refuse at the Settings reader boundary after sampling the still-held turn.
+      const blocked = blockSettings()
+      try {
+        await expectInventoryRefusal(attempt(conversation.state, sampleLabels(now + 10), "reservation-retired:"))
+        expect(project).toHaveBeenCalledTimes(0)
+        await assertPassive(conversation.state, before)
+      } finally {
+        blocked.mockRestore()
+      }
+
+      // A missing price in the terminal context pauses settlement before durable usage replay.
       terminal = true
       const observed = await runInDurableObject(stub, async (instance, runtime) => {
         instance.transport = sdk.transport
@@ -575,28 +643,10 @@ describe("permission decision receipts", () => {
       }
 
       await restart()
-      const rejectWrite = vi.fn((): never => { throw new Error("Unexpected write or prompt during export") })
-      const block = vi.spyOn(Settings.prototype, "fetch").mockImplementation(rejectWrite)
+      const block = blockSettings()
       try {
-        const fresh = await runInDurableObject(stub, async (instance, { storage }) => {
-          instance.transport = unexpectedRuntime
-          const host = Reflect.get(instance, "host") as { submit(): Promise<void> }
-          const submit = vi.spyOn(host, "submit").mockImplementation(rejectWrite)
-          try {
-            const reader = readOnly(storage, rejectWrite)
-            const state = await new ConversationStore(reader).get()
-            expect(isDeepStrictEqual(state, observed)).toBe(true)
-            return await readConversationAccountabilitySource(reader, state, { accountingConversationID: conversationID, now })
-          } finally {
-            submit.mockRestore()
-          }
-        })
-        expect(fresh.decisionReceipts).toEqual([receipt])
-        const reread = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
-          readSettingsAccountabilitySource(readOnly(tx, rejectWrite), { conversationID, now })))
-        const after = await verifiedMetadata({
-          scope, conversation: fresh, settings: reread, now, exportID: "11111111-2222-4333-8444-555555555555",
-        }, unpriced ? "paused" : "settled")
+        const after = await attempt(observed, sampleLabels(now + 20))
+        expect(project).toHaveBeenCalledTimes(1)
         const rows = (kind: string) => after.records.filter(record => record.kind === kind)
         expect(rows("decision.permission")).toEqual(records("decision.permission"))
         expect(rows("policy.snapshot")).toEqual(records("policy.snapshot"))
@@ -633,14 +683,7 @@ describe("permission decision receipts", () => {
           expect(rows("usage.hold")).toEqual([])
           expect(rows("usage.settlement")).toEqual([])
         }
-        expect(isDeepStrictEqual(envelope, prior)).toBe(true)
-        assertNoAccountingWrite(afterObservation, await ledger())
-        await runInDurableObject(stub, async (_, runtime) => {
-          expect(await storedReceipts(runtime)).toEqual([receipt])
-          expect(isDeepStrictEqual(await new ConversationStore(runtime.storage).get(), observed)).toBe(true)
-        })
-        assertNoReplay()
-        expect(rejectWrite).not.toHaveBeenCalled()
+        await assertPassive(observed, afterObservation)
       } finally {
         block.mockRestore()
       }
