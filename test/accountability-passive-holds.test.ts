@@ -3,14 +3,18 @@ import { expect, it, onTestFinished, vi } from "vitest"
 import { canonicalJson } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import { PERMISSION_DECISION_RECEIPT_RETENTION_MS, recordPermissionDecision } from "../src/accountability/permission-receipts"
-import { readConversationAccountabilitySource, readSettingsAccountabilitySource, type AccountabilityReadStorage } from "../src/accountability/sources"
+import { readConversationAccountabilitySource, readSettingsAccountabilitySource } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import type { ConversationScheduler } from "../src/conversation/scheduler"
 import { defaultSettings } from "../src/settings"
 import { Settings } from "../src/settings-do"
 import { ConversationStore, type ConversationState } from "../src/state"
 import { newTurn } from "../src/turns"
-import { ACCOUNTABILITY_EXPORT_ID } from "../tests/accountability-fixture"
+import {
+  combinedNow, combinedSettingsRows, guard, seedCombinedConversation, verifyCombined,
+} from "../tests/accountability-combined-parity"
+import { ACCOUNTABILITY_CONVERSATION_KEY, ACCOUNTABILITY_EXPORT_ID, ACCOUNTABILITY_ID } from "../tests/accountability-fixture"
+import { settingsParityScope } from "../tests/accountability-settings-parity"
 import { assertNoAccountingWrite, qualificationLedger } from "./helpers/qualification-ledger"
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
@@ -79,31 +83,26 @@ async function seedHold(key: string, scenario: Scenario) {
   return { hold, state, now, progress, nextRetryAt }
 }
 
-async function snapshot(key: string) {
+async function snapshot(key: string, settingsStore = settings) {
   const local = await runInDurableObject(conversation(key), async (_, { storage }) => {
     const table = storage.sql.exec("SELECT name FROM sqlite_master WHERE name = 'cf_agents_jobs'").toArray()
     const jobs = table.length ? storage.sql.exec("SELECT * FROM cf_agents_jobs ORDER BY id").toArray() : []
     return { rows: await storage.list(), alarm: await storage.getAlarm(), jobs }
   })
-  const central = await runInDurableObject(settings(), async (_, { storage }) => ({
+  const central = await runInDurableObject(settingsStore(), async (_, { storage }) => ({
     rows: await storage.list(), alarm: await storage.getAlarm(),
   }))
   return { local, central }
 }
 
-// Record attempts even when a reader catches the error or a transaction would roll back.
-function guard<T extends AccountabilityReadStorage>(storage: T, reject: (effect: string) => never) {
-  return new Proxy(storage, {
-    get(target, key) {
-      if (key === "get") return target.get.bind(target)
-      if (key === "list") return target.list.bind(target)
-      return reject(String(key))
-    },
-  })
+interface ParityReader {
+  settings: typeof settings
+  accountingConversationID: string
+  verify: typeof verifyCombined
 }
 
-async function readBundle(key: string, now: number) {
-  const accountingConversationID = env.CONVERSATION.idFromName(key).toString()
+async function readBundle(key: string, now: number, parity?: ParityReader) {
+  const accountingConversationID = parity?.accountingConversationID ?? env.CONVERSATION.idFromName(key).toString()
   const scope = { tenantID: "default", agentID: "default", conversationKey: key, accountingConversationID, contentMode: "metadata" as const }
   const attempts: string[] = []
   function reject(effect: string): never {
@@ -127,8 +126,9 @@ async function readBundle(key: string, now: number) {
         prompt.mockRestore()
       }
     })
-    const central = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
+    const central = await runInDurableObject((parity?.settings ?? settings)(), (_, { storage }) => storage.transaction(tx =>
       readSettingsAccountabilitySource(guard(tx, reject), { conversationID: accountingConversationID, now })))
+    if (parity) return await parity.verify(local, central)
     const envelope = await exportAccountabilityBundle({
       scope, conversation: local, settings: central, now, exportID: ACCOUNTABILITY_EXPORT_ID,
     })
@@ -142,17 +142,41 @@ async function readBundle(key: string, now: number) {
   }
 }
 
-async function checkPassiveExport(key: string, now: number) {
-  const before = await snapshot(key)
-  const envelope = await readBundle(key, now)
-  expect(await snapshot(key)).toStrictEqual(before)
+async function checkPassiveExport(key: string, now: number, parity?: ParityReader) {
+  const settingsStore = parity?.settings ?? settings
+  const before = await snapshot(key, settingsStore)
+  const envelope = await readBundle(key, now, parity)
+  expect(await snapshot(key, settingsStore)).toStrictEqual(before)
   await evictDurableObject(conversation(key))
-  await evictDurableObject(settings())
-  expect(await snapshot(key)).toStrictEqual(before)
-  expect(await readBundle(key, now)).toStrictEqual(envelope)
-  expect(await snapshot(key)).toStrictEqual(before)
+  await evictDurableObject(settingsStore())
+  expect(await snapshot(key, settingsStore)).toStrictEqual(before)
+  expect(await readBundle(key, now, parity)).toStrictEqual(envelope)
+  expect(await snapshot(key, settingsStore)).toStrictEqual(before)
   return { before, ...envelope }
 }
+
+it("preserves combined Conversation and Settings evidence across both Worker evictions", async () => {
+  // Isolate physical stores while using the same logical accounting identity as SQLite.
+  const key = ACCOUNTABILITY_CONVERSATION_KEY + "-combined"
+  const central = () => env.SETTINGS.getByName(settingsParityScope + "-combined")
+  const rows = combinedSettingsRows()
+  const alarm = Date.now() + 3_600_000
+  await runInDurableObject(conversation(key), async (_, { storage }) => {
+    expect((await storage.list()).size).toBe(0)
+    await seedCombinedConversation(storage)
+    await storage.setAlarm(alarm)
+  })
+  await runInDurableObject(central(), async (_, { storage }) => {
+    expect((await storage.list()).size).toBe(0)
+    for (const [name, value] of rows) await storage.put(name, value)
+    await storage.setAlarm(alarm)
+  })
+  const { before } = await checkPassiveExport(key, combinedNow, {
+    settings: central, accountingConversationID: ACCOUNTABILITY_ID, verify: verifyCombined,
+  })
+  expect(before.local.alarm).toBe(alarm)
+  expect(before.central).toStrictEqual({ rows, alarm })
+})
 
 function checkObservation(local: Awaited<ReturnType<typeof snapshot>>["local"], scenario: Scenario,
   hold: Awaited<ReturnType<typeof seedHold>>["hold"], dueAt: number) {
