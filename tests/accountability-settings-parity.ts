@@ -141,7 +141,10 @@ export function inventorySeed(prefix: InventoryPrefix) {
 }
 
 // Only the selected list failure is injected. All other calls use the host transaction.
-export async function readInventory(tx: SettingsReadStorage, fail?: InventoryPrefix) {
+export async function readInventory(
+  tx: SettingsReadStorage, fail?: InventoryPrefix,
+  input: Parameters<typeof readSettingsAccountabilitySource>[1] = { conversationID, now },
+) {
   const attempts: string[] = []
   const scans: Array<{ prefix?: string; limit?: number }> = []
   let failures = 0
@@ -163,7 +166,7 @@ export async function readInventory(tx: SettingsReadStorage, fail?: InventoryPre
     },
   })
   try {
-    return await readSettingsAccountabilitySource(reader, { conversationID, now })
+    return await readSettingsAccountabilitySource(reader, input)
   } finally {
     assert.deepEqual(attempts, [])
     assert.equal(failures, fail ? 1 : 0)
