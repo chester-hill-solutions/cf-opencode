@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { isDeepStrictEqual } from "node:util"
 import { canonicalJson, canonicalRecordsText } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import {
@@ -15,7 +16,7 @@ import {
   accountabilityFixture, ACCOUNTABILITY_EXPORT_ID, ACCOUNTABILITY_GENERATED_AT,
   ACCOUNTABILITY_ID as conversationID, ACCOUNTABILITY_T0,
 } from "./accountability-fixture"
-import { settingsParityRows } from "./accountability-settings-parity"
+import { expectInventoryRefusal, readInventory, settingsParityRows } from "./accountability-settings-parity"
 
 export const combinedNow = Date.parse(ACCOUNTABILITY_GENERATED_AT)
 const turnID = "turn_successor"
@@ -139,7 +140,7 @@ function checkPublication(records: AccountabilityRecord[]) {
 }
 
 // The two readers sample quiescent synthetic stores independently.
-export async function verifyCombined(conversation: AccountabilityConversationSnapshot, settings: AccountabilitySettingsSnapshot) {
+async function verifyCombined(conversation: AccountabilityConversationSnapshot, settings: AccountabilitySettingsSnapshot) {
   const scope = { ...accountabilityFixture().scope, contentMode: "metadata" as const }
   const input = { scope, now: combinedNow, exportID: ACCOUNTABILITY_EXPORT_ID, generatedAt: ACCOUNTABILITY_GENERATED_AT }
   const actual = await exportAccountabilityBundle({ ...input, conversation, settings })
@@ -165,4 +166,36 @@ export async function verifyCombined(conversation: AccountabilityConversationSna
   checkAccounting(actual.records)
   checkPublication(actual.records)
   return actual
+}
+
+export async function readCombined(
+  readConversation: () => Promise<AccountabilityConversationSnapshot>,
+  withSettings: <T>(read: (tx: AccountabilityReadStorage) => Promise<T>) => Promise<T>,
+  checkAfterRefusal?: () => Promise<void>,
+) {
+  const exported: AccountabilityConversationSnapshot[] = []
+  async function assemble(local: AccountabilityConversationSnapshot, fail?: "reservation-retired:") {
+    const settings = await withSettings(tx => readInventory(tx, fail))
+    exported.push(local)
+    return verifyCombined(local, settings)
+  }
+
+  // On the first cold attempt only, fail one Settings list after a successful Conversation read.
+  const first = await readConversation()
+  if (!checkAfterRefusal) return assemble(first)
+  assert(isDeepStrictEqual(first.decisionReceipts, [decision()]))
+  const saved = structuredClone(first)
+  await expectInventoryRefusal(assemble(first, "reservation-retired:"))
+  assert.equal(exported.length, 0)
+  assert(isDeepStrictEqual(first, saved))
+  await checkAfterRefusal()
+
+  const fresh = await readConversation()
+  assert(fresh !== first)
+  assert(isDeepStrictEqual(fresh, saved))
+  const recovered = await assemble(fresh)
+  assert.equal(exported.length, 1)
+  assert(exported[0] === fresh)
+  assert(isDeepStrictEqual(first, saved))
+  return recovered
 }

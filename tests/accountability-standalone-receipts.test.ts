@@ -7,22 +7,20 @@ import {
   openStandaloneConversationStorage, openStandaloneConversationStorageOwner,
   provisionStandaloneConversationStorage, type StandaloneConversationStorage,
 } from "../scripts/standalone-conversation-storage"
-import { compareCodeUnits } from "../src/accountability/canonical"
+import { canonicalJson, compareCodeUnits } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import {
   PERMISSION_DECISION_PREFIX, PERMISSION_DECISION_RECEIPT_RETENTION_MS, recordPermissionDecision,
   type PermissionDecisionStorage,
 } from "../src/accountability/permission-receipts"
 import type { AccountabilityGap } from "../src/accountability/schema"
-import {
-  readConversationAccountabilitySource, readSettingsAccountabilitySource, type AccountabilityConversationSnapshot,
-} from "../src/accountability/sources"
+import { readConversationAccountabilitySource, type AccountabilityConversationSnapshot } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import { ConversationStore } from "../src/state"
 import {
   checkParityRows, executionGap, publicationGap, verifyCheckParity, verifyCheckRecovery, type CheckGap,
 } from "./accountability-check-parity"
-import { combinedNow, combinedSettingsRows, guard, seedCombinedConversation, verifyCombined } from "./accountability-combined-parity"
+import { combinedNow, combinedSettingsRows, guard, readCombined, seedCombinedConversation } from "./accountability-combined-parity"
 import { accountabilityFixture, ACCOUNTABILITY_ID, ACCOUNTABILITY_T0 } from "./accountability-fixture"
 import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "./accountability-receipt-recovery"
 import { verifyReceiptRetention, writeRetentionReceipts } from "./accountability-receipt-retention"
@@ -114,7 +112,7 @@ function receiptStorage(store: StandaloneConversationStorage): PermissionDecisio
   }
 }
 
-async function combinedSQLite(seed: boolean) {
+async function combinedSQLite(checkOriginal?: () => void) {
   const owner = await openStandaloneConversationStorageOwner(directory)
   const attempts: string[] = []
   function reject(effect: string): never {
@@ -125,7 +123,7 @@ async function combinedSQLite(seed: boolean) {
     const local = owner.scope(ACCOUNTABILITY_ID)
     const central = owner.scope(settingsParityScope)
     const rows = combinedSettingsRows()
-    if (seed) {
+    if (!checkOriginal) {
       await seedCombinedConversation(receiptStorage(local))
       await central.transaction(async tx => {
         for (const [key, value] of rows) await tx.put(key, value)
@@ -137,15 +135,18 @@ async function combinedSQLite(seed: boolean) {
     })
     const before = await snapshot()
     expect(isDeepStrictEqual(before.central, rows)).toBe(true)
-    const conversation = await local.transaction(async tx => {
+    const readLocal = () => local.transaction(async tx => {
       const reader = guard(tx, reject)
       const state = await new ConversationStore(reader).get()
       return readConversationAccountabilitySource(reader, state, { now: combinedNow, accountingConversationID: ACCOUNTABILITY_ID })
     })
-    const settings = await central.transaction(tx => readSettingsAccountabilitySource(guard(tx, reject), {
-      now: combinedNow, conversationID: ACCOUNTABILITY_ID,
-    }))
-    const envelope = await verifyCombined(conversation, settings)
+    const envelope = await readCombined(
+      readLocal, read => central.transaction(tx => read(guard(tx, reject))),
+      checkOriginal && (async () => {
+        expect(isDeepStrictEqual(await snapshot(), before)).toBe(true)
+        checkOriginal()
+      }),
+    )
     expect(isDeepStrictEqual(await snapshot(), before)).toBe(true)
     return { before, envelope }
   } finally {
@@ -154,9 +155,12 @@ async function combinedSQLite(seed: boolean) {
   }
 }
 
-test("SQLite preserves combined Conversation and Settings evidence across ledger reopen", async () => {
-  const original = await combinedSQLite(true)
-  expect(isDeepStrictEqual(await combinedSQLite(false), original)).toBe(true)
+test("SQLite retries combined evidence after ledger reopen and a Settings inventory refusal", async () => {
+  const original = await combinedSQLite()
+  const bytes = canonicalJson(original.envelope)
+  const recovered = await combinedSQLite(() => expect(canonicalJson(original.envelope)).toBe(bytes))
+  expect(isDeepStrictEqual(recovered, original)).toBe(true)
+  expect(canonicalJson(original.envelope)).toBe(bytes)
 })
 
 test("SQLite exports the default retained decisions across reopen and the 30-day cutoff", async () => {
