@@ -111,11 +111,18 @@ function adminSettings(admin: unknown) {
   return { fields, maxActiveMs: cap("maxActiveMs"), maxWallMs: cap("maxWallMs") }
 }
 
+function agentDurations(agent: unknown, admin: ReturnType<typeof adminSettings>) {
+  const fields = readFields(agent, durationFields)
+  // Settings retains agent defaults while disabled and rechecks them against caps on enable.
+  return admin.fields.enabled ? durations(fields, admin.maxActiveMs, admin.maxWallMs) : durations(fields)
+}
+
 /** Only the administrator can opt in and supply caps. No default or override is clipped. */
 export function resolveTurnDeadline(admin: unknown, agent?: unknown, workOrder?: unknown): TurnDeadlinePolicy | null {
-  const { fields, maxActiveMs, maxWallMs } = adminSettings(admin)
+  const settings = adminSettings(admin)
+  const { fields, maxActiveMs, maxWallMs } = settings
   const defaults = durations(fields, maxActiveMs, maxWallMs)
-  const agentDefaults = durations(readFields(agent, durationFields), maxActiveMs, maxWallMs)
+  const agentDefaults = agentDurations(agent, settings)
   const overrides = durations(readFields(workOrder, durationFields), maxActiveMs, maxWallMs)
   if (!fields.enabled || !maxActiveMs || !maxWallMs) return null
 

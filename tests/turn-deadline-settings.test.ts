@@ -131,6 +131,31 @@ describe("turn deadline settings", () => {
       .toContain("stopAfterMs")
   })
 
+  test("keeps a retained agent deadline dormant across a cap reduction and revalidates it on enable", () => {
+    const wide = { enabled: true, maxActiveMs: 90 * minute, maxWallMs: 120 * minute }
+    const disabled = { ...wide, enabled: false, maxActiveMs: 45 * minute }
+    const override = { stopAfterMs: 60 * minute }
+    const configured = accepted({ turnDeadline: wide, turnDeadlineAgent: override })
+    const saved = accepted({ turnDeadline: disabled }, configured)
+    const loaded = normalizeSettings(saved, base)
+    expect(loaded).toMatchObject({ turnDeadline: disabled, turnDeadlineAgent: override })
+    expect(resolveTurnDeadline(loaded.turnDeadline, loaded.turnDeadlineAgent)).toBeNull()
+
+    const narrow = { ...disabled, enabled: true }
+    expect(rejected({ turnDeadline: narrow }, loaded)).toContain("turnDeadlineAgent: stopAfterMs")
+    expect(() => resolveTurnDeadline(narrow, override)).toThrow("stopAfterMs exceeds the admin limit")
+    const restored = accepted({ turnDeadline: wide }, loaded)
+    expect(resolveTurnDeadline(restored.turnDeadline, restored.turnDeadlineAgent)?.stopAfterMs).toBe(60 * minute)
+  })
+
+  test("still validates malformed fields while a retained agent deadline is dormant", () => {
+    const disabled = { ...admin, enabled: false }
+    expect(() => resolveTurnDeadline({ ...disabled, maxActiveMs: 0 })).toThrow("maxActiveMs")
+    expect(() => resolveTurnDeadline(disabled, { stopAfterMs: 0 })).toThrow("stopAfterMs")
+    expect(() => resolveTurnDeadline(disabled, { enabled: true })).toThrow("unknown field")
+    expect(() => resolveTurnDeadline(disabled, undefined, { wallAfterMs: "later" })).toThrow("wallAfterMs")
+  })
+
   test("normalizes persisted policy records and rejects raw invalid override shapes", () => {
     const stored = { ...base, turnDeadline: admin, turnDeadlineAgent: { steerAfterMs: null } }
     expect(normalizeSettings(stored, base)).toMatchObject({

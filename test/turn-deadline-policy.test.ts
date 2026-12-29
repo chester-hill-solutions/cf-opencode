@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationAdmissions, ConversationAdmissionsOptions } from "../src/conversation/admissions"
 import type { ConversationMessagePipeline, ConversationMessagePipelineOptions } from "../src/conversation/message-pipeline"
@@ -118,6 +118,52 @@ function wallLimit({ deadline }: { deadline?: TurnDeadlinePreview }) {
   expect(deadline.enforced).toBe(false)
   return deadline.wallElapsedMs + deadline.remainingWallMs
 }
+
+it("dispatches direct and queued turns without clocks after a cold reload of lowered disabled caps", async () => {
+  const wide = { enabled: true, maxActiveMs: 90 * minute, maxWallMs: 120 * minute }
+  const disabled = { ...wide, enabled: false, maxActiveMs: 45 * minute }
+  const override = { stopAfterMs: 60 * minute }
+  const initial = await configure({ streaming: false, turnDeadline: wide, turnDeadlineAgent: override })
+  expect(initial.status).toBe(200)
+  expect(await initial.json()).toMatchObject({ turnDeadline: wide, turnDeadlineAgent: override })
+  const saved = await configure({ turnDeadline: disabled })
+  expect(saved.status).toBe(200)
+  const retained = { turnDeadline: disabled, turnDeadlineAgent: override }
+  expect(await saved.json()).toMatchObject(retained)
+  const rejected = await configure({ turnDeadline: { ...disabled, enabled: true } })
+  expect(rejected.status).toBe(400)
+  expect(await rejected.json()).toMatchObject({ error: "turnDeadlineAgent: stopAfterMs exceeds the admin limit in ms" })
+
+  await evictDurableObject(settings())
+  const loaded = await settings().fetch("https://settings/get")
+  expect(loaded.status).toBe(200)
+  expect(await loaded.json()).toMatchObject(retained)
+
+  const direct = await runInDurableObject(conversation("cold-direct-" + crypto.randomUUID()), async (instance, { storage }) => {
+    const hold = await instance.acquireBudgetReservation()
+    if (hold.kind !== "granted") throw new Error("expected direct reservation")
+    const turn = newTurn({ delivery: "queue", state: "accepted", digest: "cold-direct" })
+    const marked = await instance.markBudgetReservationDispatched(hold.reservation, "baseline", { turn })
+    const state = await new ConversationStore(storage).get()
+    return { marked, dispatched: state.budgetReservation?.dispatched, clock: await storage.get(TURN_DEADLINE_CLOCK_KEY) }
+  })
+  const queued = await runInDurableObject(conversation("cold-queued-" + crypto.randomUUID()), async (instance, { storage }) => {
+    const store = new ConversationStore(storage)
+    const prompts = { count: 0 }
+    patchQueuedAdmissions(instance, store, prompts)
+    const turn = await queueHead(store)
+    const drained = await conversationAdmissions(instance).drainQueue()
+    const state = await store.get()
+    return {
+      drained, prompts: prompts.count, phase: state.phase, ownsTurn: state.turnID === turn.id,
+      dispatched: state.budgetReservation?.dispatched, clock: await storage.get(TURN_DEADLINE_CLOCK_KEY),
+    }
+  })
+  expect({ direct, queued }).toStrictEqual({
+    direct: { marked: true, dispatched: true, clock: undefined },
+    queued: { drained: true, prompts: 1, phase: "running", ownsTurn: true, dispatched: true, clock: undefined },
+  })
+})
 
 describe("Worker turn deadline receipts", () => {
   it.each([true, false])("keeps the list preview off unrelated turn details (tracked=%s)", async tracked => {
