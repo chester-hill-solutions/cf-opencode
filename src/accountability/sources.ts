@@ -331,7 +331,7 @@ export async function readConversationAccountabilitySource(
   ])
   return {
     state, ...decisions, checks, publications, reviewEvidence,
-    ...(options.readAt ? { readAt: options.readAt } : {}),
+    ...(options.readAt !== undefined ? { readAt: options.readAt } : {}),
     ...(unavailable.length ? { unavailable } : {}),
     ...(invalid.count ? { invalidRecords: invalid.count } : {}),
     ...(truncated.length ? { truncated } : {}),
@@ -642,7 +642,7 @@ export async function readSettingsAccountabilitySource(
     retirements: readRetirements(retirements, conversationID, invalid),
     cutover: cutoverFrom(cutoverRaw, conversationID, invalid),
     reconciliations: readReconciliations(reconciliations, conversationID, invalid),
-    ...(input.readAt ? { readAt: input.readAt } : {}),
+    ...(input.readAt !== undefined ? { readAt: input.readAt } : {}),
     ...(invalid.count ? { invalidRecords: invalid.count } : {}),
   }
 }

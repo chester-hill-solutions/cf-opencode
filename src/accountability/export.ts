@@ -11,7 +11,7 @@ import { projectSettlement } from "./project-settlement"
 import { projectPolicy } from "./project-policy"
 import { projectSettings } from "./project-settings"
 import {
-  accountabilityEnvelopeSchema, accountabilityFiltersSchema, accountabilityRecordSchema,
+  accountabilityEnvelopeSchema, accountabilityFiltersSchema, accountabilityRecordSchema, accountabilitySourceSchema,
   ACCOUNTABILITY_GENERATOR, ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES,
   ACCOUNTABILITY_MAX_RECORDS, ACCOUNTABILITY_MAX_RANGE_MS, ACCOUNTABILITY_REDACTION_RULES, validIsoTimestamp,
   type AccountabilityContentMode, type AccountabilityEnvelope, type AccountabilityGap,
@@ -372,7 +372,10 @@ async function collectRecords(input: AccountabilityExportInput, ctx: ProjectionC
 }
 
 function readAtFor(value: string | undefined, fallback: string): string {
-  return value && validIsoTimestamp(value) ? value : fallback
+  if (value === undefined) return fallback
+  const parsed = accountabilitySourceSchema.shape.readAt.safeParse(value)
+  if (!parsed.success) throw new AccountabilityExportError("invalid_time_range")
+  return parsed.data
 }
 
 function listLength(values: readonly unknown[] | undefined): number {
