@@ -11,7 +11,7 @@ import { Settings } from "../src/settings-do"
 import { ConversationStore, type ConversationState } from "../src/state"
 import { newTurn } from "../src/turns"
 import {
-  combinedNow, combinedSettingsRows, guard, seedCombinedConversation, verifyCombined,
+  combinedNow, combinedSettingsRows, guard, readCombined, seedCombinedConversation,
 } from "../tests/accountability-combined-parity"
 import { ACCOUNTABILITY_CONVERSATION_KEY, ACCOUNTABILITY_EXPORT_ID, ACCOUNTABILITY_ID } from "../tests/accountability-fixture"
 import { settingsParityScope } from "../tests/accountability-settings-parity"
@@ -98,7 +98,7 @@ async function snapshot(key: string, settingsStore = settings) {
 interface ParityReader {
   settings: typeof settings
   accountingConversationID: string
-  verify: typeof verifyCombined
+  checkAfterRefusal?: () => Promise<void>
 }
 
 async function readBundle(key: string, now: number, parity?: ParityReader) {
@@ -112,7 +112,7 @@ async function readBundle(key: string, now: number, parity?: ParityReader) {
   const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(() => reject("outbound"))
   const accounting = vi.spyOn(Settings.prototype, "fetch").mockImplementation(() => reject("Settings request"))
   try {
-    const local = await runInDurableObject(conversation(key), async (instance, { storage }) => {
+    const readLocal = () => runInDurableObject(conversation(key), async (instance, { storage }) => {
       const host = Reflect.get(instance, "host") as { submit(): Promise<void> }
       const prompt = vi.spyOn(host, "submit").mockImplementation(() => reject("prompt"))
       const prior = instance.transport
@@ -126,9 +126,14 @@ async function readBundle(key: string, now: number, parity?: ParityReader) {
         prompt.mockRestore()
       }
     })
-    const central = await runInDurableObject((parity?.settings ?? settings)(), (_, { storage }) => storage.transaction(tx =>
+    if (parity) return await readCombined(
+      readLocal,
+      read => runInDurableObject(parity.settings(), (_, { storage }) => storage.transaction(tx => read(guard(tx, reject)))),
+      parity.checkAfterRefusal,
+    )
+    const local = await readLocal()
+    const central = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
       readSettingsAccountabilitySource(guard(tx, reject), { conversationID: accountingConversationID, now })))
-    if (parity) return await parity.verify(local, central)
     const envelope = await exportAccountabilityBundle({
       scope, conversation: local, settings: central, now, exportID: ACCOUNTABILITY_EXPORT_ID,
     })
@@ -146,16 +151,23 @@ async function checkPassiveExport(key: string, now: number, parity?: ParityReade
   const settingsStore = parity?.settings ?? settings
   const before = await snapshot(key, settingsStore)
   const envelope = await readBundle(key, now, parity)
+  const original = canonicalJson(envelope)
   expect(await snapshot(key, settingsStore)).toStrictEqual(before)
   await evictDurableObject(conversation(key))
   await evictDurableObject(settingsStore())
   expect(await snapshot(key, settingsStore)).toStrictEqual(before)
-  expect(await readBundle(key, now, parity)).toStrictEqual(envelope)
+  const checkAfterRefusal = async () => {
+    expect(await snapshot(key, settingsStore)).toStrictEqual(before)
+    expect(canonicalJson(envelope)).toBe(original)
+  }
+  const recovered = await readBundle(key, now, parity && { ...parity, checkAfterRefusal })
+  expect(recovered).toStrictEqual(envelope)
+  expect(canonicalJson(envelope)).toBe(original)
   expect(await snapshot(key, settingsStore)).toStrictEqual(before)
   return { before, ...envelope }
 }
 
-it("preserves combined Conversation and Settings evidence across both Worker evictions", async () => {
+it("retries combined evidence after both Worker evictions and a Settings inventory refusal", async () => {
   // Isolate physical stores while using the same logical accounting identity as SQLite.
   const key = ACCOUNTABILITY_CONVERSATION_KEY + "-combined"
   const central = () => env.SETTINGS.getByName(settingsParityScope + "-combined")
@@ -172,7 +184,7 @@ it("preserves combined Conversation and Settings evidence across both Worker evi
     await storage.setAlarm(alarm)
   })
   const { before } = await checkPassiveExport(key, combinedNow, {
-    settings: central, accountingConversationID: ACCOUNTABILITY_ID, verify: verifyCombined,
+    settings: central, accountingConversationID: ACCOUNTABILITY_ID,
   })
   expect(before.local.alarm).toBe(alarm)
   expect(before.central).toStrictEqual({ rows, alarm })
