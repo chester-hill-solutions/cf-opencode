@@ -36,9 +36,23 @@ function spawnService({ observationMode, binary, cwd, home = cwd, state, guard, 
 type Child = ReturnType<typeof spawnService>
 
 async function started(child: Child) {
-  const chunk = await child.stdout.getReader().read()
-  if (chunk.done) throw new Error("Service exited before listening: " + await failure(child))
-  return JSON.parse(new TextDecoder().decode(chunk.value).split("\n")[0] ?? "") as Record<string, unknown>
+  // Recovery can emit settlement events before the listening receipt.
+  const reader = child.stdout.getReader()
+  const decoder = new TextDecoder()
+  let pending = ""
+  try {
+    for (;;) {
+      const chunk = await reader.read()
+      if (chunk.done) throw new Error("Service exited before listening: " + await failure(child))
+      pending += decoder.decode(chunk.value, { stream: true })
+      const lines = pending.split("\n")
+      pending = lines.pop() ?? ""
+      const receipt = lines.map(line => JSON.parse(line) as Record<string, unknown>)
+        .find(entry => entry.listening === loopbackAddress)
+      if (receipt) return receipt
+      if (pending.length > 65536) throw new Error("Oversized fixture startup record")
+    }
+  } finally { reader.releaseLock() }
 }
 
 async function failure(child: Child) {
