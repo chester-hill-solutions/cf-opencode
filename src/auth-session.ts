@@ -142,7 +142,10 @@ export async function readAuthBinding(
   const response = await env.SETTINGS.getByName(agentSettingsName(agent)).fetch(
     `https://settings${AUTH_BINDING_PATH}${encodeURIComponent(sessionID)}`,
   )
-  if (!response.ok) return null
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {})
+    return null
+  }
   const body = (await response.json()) as { binding?: unknown }
   return parseAuthBinding(body.binding)
 }
