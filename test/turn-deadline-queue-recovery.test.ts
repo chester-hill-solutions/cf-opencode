@@ -3,23 +3,27 @@ import { expect, it, onTestFinished, vi } from "vitest"
 import type { Conversation } from "../src/conversation"
 import type { ConversationAdmissions, ConversationAdmissionsOptions } from "../src/conversation/admissions"
 import type { ConversationScheduler, ConversationSchedulerOptions } from "../src/conversation/scheduler"
-import { TURN_DEADLINE_CLOCK_KEY } from "../src/conversation/turn-deadline-clock"
-import { conversationKey } from "../src/tenancy"
+import { stateBinding, TURN_DEADLINE_CLOCK_KEY, type TurnDeadlineClock } from "../src/conversation/turn-deadline-clock"
+import { conversationKey, type AgentRef } from "../src/tenancy"
 import { newTurn, turnDigest } from "../src/turns"
 import { agentSettingsName, DEFAULT_AGENT, type SettingsHandle } from "../src/vault"
 import { accountingRuntime } from "./helpers/accounting-policy"
+import { clearAlarm } from "./helpers/alarms"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { A1, browserLogin, prepareIsolationMatrix, type BrowserLogin } from "./helpers/isolation-matrix"
 import { assertNoAccountingWrite, qualificationLedger, scopedAccountingRows } from "./helpers/qualification-ledger"
+import { applyQuotaMigrations, seedTestTenantQuota } from "./helpers/quota-schema"
 import { usageLogResponse } from "./helpers/usage-log"
+import { prepareWorkProposal, stubWorkQuestions } from "./helpers/work-extension"
 
 const minute = 60_000
-const settings = () => env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT))
+const settings = (agent: AgentRef) => env.SETTINGS.getByName(agentSettingsName(agent))
 const restored = { enabled: true, maxActiveMs: 75 * minute, maxWallMs: 120 * minute, stopAfterMs: 50 * minute }
 type Prompt = ConversationAdmissionsOptions["prompt"]
 type Transport = { sessionID: string; prompt: Prompt }
 
-async function configure(turnDeadline: typeof restored) {
-  const response = await settings().fetch("https://settings/put", {
+async function configure(turnDeadline: typeof restored, agent: AgentRef) {
+  const response = await settings(agent).fetch("https://settings/put", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ streaming: false, turnDeadline }),
   })
@@ -103,16 +107,16 @@ async function refuseHead(instance: Conversation, storage: DurableObjectStorage,
   return { a: a.entry, b: b.entry, queue, turnKeys, hold, wake, date: hold.date }
 }
 
-async function recoverQueue(acknowledgement: "received" | "lost", runtime?: Conversation["transport"]) {
+async function recoverQueue(acknowledgement: "received" | "lost", runtime?: Conversation["transport"], agent = DEFAULT_AGENT) {
   onTestFinished(() => { vi.useRealTimers() })
   // Keep all samples in one UTC second and the successor's native alarms ahead of the host clock.
   const enqueuedAt = Math.ceil(vi.getRealSystemTime() / 1000) * 1000 + (runtime ? 5_000 : 0)
   const dispatchedAt = enqueuedAt + 500
   vi.setSystemTime(enqueuedAt)
-  const name = conversationKey(DEFAULT_AGENT, "C1:deadline-retry-" + crypto.randomUUID())
+  const name = conversationKey(agent, "C1:deadline-retry-" + crypto.randomUUID())
   const fresh = () => env.CONVERSATION.getByName(name)
   const conversationID = fresh().id.toString()
-  const ledger = () => runInDurableObject(settings(), async (_, { storage }) =>
+  const ledger = () => runInDurableObject(settings(agent), async (_, { storage }) =>
     scopedAccountingRows(await storage.list({ limit: 1000 }), conversationID))
   const prompts: Parameters<Prompt>[] = []
   const prompt: Prompt = async (...args) => {
@@ -121,7 +125,7 @@ async function recoverQueue(acknowledgement: "received" | "lost", runtime?: Conv
   }
   const sessionID = runtime ? "ses_1" : acknowledgement === "received" ? "ses_retry" : "ses_retry_lost"
   const transport = { sessionID, prompt }
-  await configure({ enabled: true, maxActiveMs: 60 * minute, maxWallMs: 90 * minute, stopAfterMs: 40 * minute })
+  await configure({ enabled: true, maxActiveMs: 60 * minute, maxWallMs: 90 * minute, stopAfterMs: 40 * minute }, agent)
   const saved = await runInDurableObject(fresh(), (instance, { storage }) => refuseHead(instance, storage, transport))
   const { a, b, queue, turnKeys, hold, date, wake } = saved
   const [savedA, savedB, savedC] = queue ?? []
@@ -132,7 +136,7 @@ async function recoverQueue(acknowledgement: "received" | "lost", runtime?: Conv
   qualificationLedger(before, { conversationID, reservationID, date }, "held")
   expect(prompts).toEqual([])
   await expect(runInDurableObject(fresh(), (_, state) => state.abort())).rejects.toThrow(/called abort/i)
-  await configure(restored)
+  await configure(restored, agent)
   assertNoAccountingWrite(before, await ledger())
 
   const verifyDispatch = async (opened: Awaited<ReturnType<typeof open>>, storage: DurableObjectStorage) => {
@@ -201,7 +205,7 @@ async function recoverQueue(acknowledgement: "received" | "lost", runtime?: Conv
     verifyDispatch(await open(instance, transport, runtime), storage))
   expect(reopened).toEqual(dispatched)
   assertNoAccountingWrite(before, await ledger())
-  return { fresh, ledger, before, a, b, savedB, savedC, turnKeys, prompts, sessionID, dispatchedAt, dispatched,
+  return { name, fresh, ledger, before, a, b, savedB, savedC, turnKeys, prompts, sessionID, dispatchedAt, dispatched,
     owner: { conversationID, reservationID, date } }
 }
 
@@ -359,4 +363,106 @@ it("fences a late observation after unpriced A settles and B dispatches on the s
     expect(await snapshot()).toEqual(before)
   })
   assertNoAccountingWrite(active, await run.ledger())
+})
+
+async function proposeFor(run: Recovery, owner: BrowserLogin, turnID: string) {
+  const dispatch = await runInDurableObject(run.fresh(), async instance => {
+    const { store } = controls(instance)
+    const binding = stateBinding(await store.get())
+    const turn = await store.getTurn(turnID)
+    if (binding?.turnID !== turnID || !turn?.runtimeGeneration || turn.sessionID !== run.sessionID) {
+      throw new Error("Missing current extension dispatch")
+    }
+    const proposal = {
+      requestID: crypto.randomUUID(), sessionID: run.sessionID, runtimeGeneration: turn.runtimeGeneration, minutes: 15,
+    }
+    return { binding, proposal }
+  })
+  return prepareWorkProposal(run.name, { ...dispatch, owner }, false, {
+    activeLimitMs: restored.stopAfterMs, wallLimitMs: restored.maxWallMs,
+  })
+}
+
+async function successorSnapshot(run: Recovery) {
+  return runInDurableObject(run.fresh(), async (instance, { storage }) => {
+    const { store, scheduler, retry } = controls(instance)
+    const clock = await storage.get<TurnDeadlineClock>(TURN_DEADLINE_CLOCK_KEY)
+    if (!clock?.extension) throw new Error("Missing successor extension")
+    const observer = scheduler.capability.getPayload("turn:observe")
+    if (!observer) throw new Error("Missing successor observation")
+    expect(observer.dueAt).toBeGreaterThan(Date.now())
+    expect(storage.sql.exec(
+      "SELECT time, running FROM cf_agents_jobs WHERE capability = ? AND id = ?", "conversation-jobs", "turn:observe",
+    ).toArray()).toEqual([{ time: observer.dueAt, running: 0 }])
+    return { state: await store.get(), clock, observer, retry: retry() }
+  })
+}
+
+it("refuses both stale Work extension decisions before and after restarting a same-session successor", async () => {
+  await prepareIsolationMatrix()
+  await applyQuotaMigrations(env.TENANCY)
+  await seedTestTenantQuota(env.TENANCY, A1.tenantID)
+  const owner = await browserLogin(A1.tenantID, A1.agentID)
+  const runtime = successorRuntime()
+  const run = await recoverQueue("lost", runtime.transport, A1)
+  if (!run) throw new Error("Missing original dispatch")
+  onTestFinished(() => clearAlarm(run.fresh(), { beforeClear: instance => controls(instance).scheduler.reset() }))
+  const a = await proposeFor(run, owner, run.a.turnID)
+  assertNoAccountingWrite(run.before, await run.ledger())
+
+  // Force just A's observation and B's admission retry through the real handlers.
+  runtime.restorePrice()
+  const settled = await settleHead(run)
+  const { active, reservationID } = await dispatchSuccessor(run, settled)
+  const b = await proposeFor(run, owner, run.b.turnID)
+  expect(b.pending.id).not.toBe(a.pending.id)
+  const saved = await successorSnapshot(run)
+  expect(saved.clock).toMatchObject({ turnID: run.b.turnID, reservationID })
+  expect(saved.observer).toMatchObject({ sessionID: run.sessionID, reservationID })
+  expect(saved.retry?.queueID).toBe(run.savedC.id)
+
+  const checkPending = async () => {
+    expect(await b.read()).toEqual(b.pending)
+    expect(await successorSnapshot(run)).toEqual(saved)
+    assertNoAccountingWrite(active, await run.ledger())
+  }
+  const refuseStale = async () => {
+    for (const action of ["grant", "decline"]) {
+      const response = await a.post(action)
+      expect(response.status).toBe(409)
+      expect(await response.text()).toBe("")
+      await checkPending()
+    }
+  }
+  await refuseStale()
+  await expect(runInDurableObject(run.fresh(), (_, state) => state.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(run.fresh(), instance => {
+    instance.transport = runtime.transport
+    stubWorkQuestions(instance)
+  })
+  await checkPending()
+  await refuseStale()
+
+  const grant = await b.post("grant")
+  expect(grant.status).toBe(200)
+  expect(await grant.json()).toEqual({ status: "granted" })
+  const activeLimitMs = restored.stopAfterMs + 15 * minute
+  expect(await b.read()).toEqual({ ...b.pending, status: "granted", activeLimitMs })
+  const granted = await successorSnapshot(run)
+  expect(granted).toEqual({
+    ...saved,
+    clock: {
+      ...saved.clock,
+      policy: { ...saved.clock.policy, stopAfterMs: activeLimitMs },
+      extension: { ...saved.clock.extension, grant: {
+        owner: expect.stringMatching(/^[0-9a-f]{64}$/), at: expect.any(Number), originalStopMs: restored.stopAfterMs,
+      } },
+    },
+  })
+  const replay = await b.post("grant")
+  expect(replay.status).toBe(200)
+  expect(await replay.json()).toEqual({ status: "replayed" })
+  expect(await successorSnapshot(run)).toEqual(granted)
+  assertNoAccountingWrite(active, await run.ledger())
+  expect(runtime.prompts).toEqual(["msg_" + run.owner.reservationID, "msg_" + reservationID])
 })
