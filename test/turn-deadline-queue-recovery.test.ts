@@ -7,8 +7,10 @@ import { TURN_DEADLINE_CLOCK_KEY } from "../src/conversation/turn-deadline-clock
 import { conversationKey } from "../src/tenancy"
 import { newTurn, turnDigest } from "../src/turns"
 import { agentSettingsName, DEFAULT_AGENT, type SettingsHandle } from "../src/vault"
+import { accountingRuntime } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { assertNoAccountingWrite, qualificationLedger, scopedAccountingRows } from "./helpers/qualification-ledger"
+import { usageLogResponse } from "./helpers/usage-log"
 
 const minute = 60_000
 const settings = () => env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT))
@@ -38,19 +40,34 @@ function refusePolicyRead(instance: Conversation) {
   return refusal
 }
 
-async function open(instance: Conversation, { sessionID, prompt }: Transport) {
+function controls(instance: Conversation) {
   const admissions = Reflect.get(instance, "admissions") as ConversationAdmissions
   const options = Reflect.get(admissions, "options") as ConversationAdmissionsOptions
   const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
   const { work } = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
-  options.session.ensure = async () => {
-    await options.store.patch({ sessionID })
-    return sessionID
+  return { admissions, options, store: options.store, scheduler, work, retry: () => scheduler.capability.getPayload("admission:retry") }
+}
+
+async function open(instance: Conversation, { sessionID, prompt }: Transport, runtime?: Conversation["transport"]) {
+  const opened = controls(instance)
+  const { options } = opened
+  if (runtime) {
+    instance.transport = runtime
+    const submit = options.prompt
+    options.prompt = async (...args) => {
+      await submit(...args)
+      await prompt(...args)
+    }
+  } else {
+    options.session.ensure = async () => {
+      await options.store.patch({ sessionID })
+      return sessionID
+    }
+    options.session.baseline = async () => undefined
+    options.prompt = prompt
   }
-  options.session.baseline = async () => undefined
-  options.prompt = prompt
   await (await instance.fetch(new Request("https://conversation/health"))).arrayBuffer()
-  return { admissions, store: options.store, scheduler, work, retry: () => scheduler.capability.getPayload("admission:retry") }
+  return opened
 }
 
 async function enqueue(admissions: ConversationAdmissions, text: string) {
@@ -86,10 +103,10 @@ async function refuseHead(instance: Conversation, storage: DurableObjectStorage,
   return { a: a.entry, b: b.entry, queue, turnKeys, hold, wake, date: hold.date }
 }
 
-async function recoverQueue(acknowledgement: "received" | "lost") {
+async function recoverQueue(acknowledgement: "received" | "lost", runtime?: Conversation["transport"]) {
   onTestFinished(() => { vi.useRealTimers() })
-  // Round forward so all samples share a UTC day without backdating native alarms.
-  const enqueuedAt = Math.ceil(vi.getRealSystemTime() / 1000) * 1000
+  // Keep all samples in one UTC second and the successor's native alarms ahead of the host clock.
+  const enqueuedAt = Math.ceil(vi.getRealSystemTime() / 1000) * 1000 + (runtime ? 5_000 : 0)
   const dispatchedAt = enqueuedAt + 500
   vi.setSystemTime(enqueuedAt)
   const name = conversationKey(DEFAULT_AGENT, "C1:deadline-retry-" + crypto.randomUUID())
@@ -100,15 +117,15 @@ async function recoverQueue(acknowledgement: "received" | "lost") {
   const prompts: Parameters<Prompt>[] = []
   const prompt: Prompt = async (...args) => {
     prompts.push(args)
-    if (acknowledgement === "lost") throw new Error("connection reset after dispatch")
+    if (acknowledgement === "lost" && args[1] === "A") throw new Error("connection reset after dispatch")
   }
-  const sessionID = acknowledgement === "received" ? "ses_retry" : "ses_retry_lost"
+  const sessionID = runtime ? "ses_1" : acknowledgement === "received" ? "ses_retry" : "ses_retry_lost"
   const transport = { sessionID, prompt }
   await configure({ enabled: true, maxActiveMs: 60 * minute, maxWallMs: 90 * minute, stopAfterMs: 40 * minute })
   const saved = await runInDurableObject(fresh(), (instance, { storage }) => refuseHead(instance, storage, transport))
   const { a, b, queue, turnKeys, hold, date, wake } = saved
-  const [savedA, savedB] = queue ?? []
-  if (!savedA || !savedB) throw new Error("Missing saved queue head or successor")
+  const [savedA, savedB, savedC] = queue ?? []
+  if (!savedA || !savedB || !savedC) throw new Error("Missing saved queue head or successor")
   expect(savedA.enqueuedAt).toBe(enqueuedAt)
   const { reservationID } = hold
   const before = await ledger()
@@ -166,7 +183,7 @@ async function recoverQueue(acknowledgement: "received" | "lost") {
   }
 
   const dispatched = await runInDurableObject(fresh(), async (instance, { storage }) => {
-    const opened = await open(instance, transport)
+    const opened = await open(instance, transport, runtime)
     expect(await opened.store.get()).toMatchObject({ phase: "queued", queue, turnKeys, budgetReservation: hold })
     expect(opened.retry()).toEqual(wake)
     expect(await storage.get(TURN_DEADLINE_CLOCK_KEY)).toBeUndefined()
@@ -181,9 +198,11 @@ async function recoverQueue(acknowledgement: "received" | "lost") {
   await expect(runInDurableObject(fresh(), (_, state) => state.abort())).rejects.toThrow(/called abort/i)
   vi.setSystemTime(dispatchedAt + 250)
   const reopened = await runInDurableObject(fresh(), async (instance, { storage }) =>
-    verifyDispatch(await open(instance, transport), storage))
+    verifyDispatch(await open(instance, transport, runtime), storage))
   expect(reopened).toEqual(dispatched)
   assertNoAccountingWrite(before, await ledger())
+  return { fresh, ledger, before, a, b, savedB, savedC, turnKeys, prompts, sessionID, dispatchedAt, dispatched,
+    owner: { conversationID, reservationID, date } }
 }
 
 it("recovers a queued deadline read failure after restart on the original hold and ignores the old head's retry", async () => {
@@ -192,4 +211,152 @@ it("recovers a queued deadline read failure after restart on the original hold a
 
 it("preserves the unresolved queued dispatch across a second restart after a lost prompt acknowledgement", async () => {
   await recoverQueue("lost")
+})
+
+type Recovery = NonNullable<Awaited<ReturnType<typeof recoverQueue>>>
+
+function successorRuntime() {
+  let priced = false
+  let completed: number | undefined
+  const requests: string[] = []
+  const sdk = accountingRuntime(id => {
+    completed ??= Date.now()
+    return [
+      { id, type: "user", content: [{ type: "text", text: "A" }] },
+      { id: "answer", type: "assistant", finish: "stop", content: [{ type: "text", text: "A finished" }],
+        time: { completed }, tokens: { input: 2, output: 1 }, ...(priced ? { cost: 0.01 } : {}) },
+    ]
+  })
+  const transport: NonNullable<Conversation["transport"]> = port => ({
+    async fetch(input, init) {
+      const path = new URL(input instanceof Request ? input.url : input.toString()).pathname
+      requests.push(path)
+      // The terminal context arrives first. Append the priced step and terminal together later.
+      if (!priced && path === "/api/experimental/session/ses_1/log") return usageLogResponse(input, "ses_1", [])
+      return sdk.transport(port).fetch(input, init)
+    },
+  })
+  return { transport, requests, prompts: sdk.prompts, restorePrice: () => { priced = true } }
+}
+
+async function blockedSuccessor(run: Recovery) {
+  const { fresh, owner, a, b, savedB, savedC, turnKeys, dispatched } = run
+  await runInDurableObject(fresh(), async (instance, { storage }) => {
+    const { store, retry } = controls(instance)
+    await driveConversationJobs(instance, storage, ["turn:observe"])
+    const paused = await store.get()
+    expect(paused).toMatchObject({
+      phase: "settling", turnID: a.turnID, budgetReservation: dispatched.state.budgetReservation,
+      turnCompletion: { turnID: a.turnID, outcome: "completed", assistantMessageID: "answer" },
+      queue: [savedB, savedC], turnKeys,
+    })
+    expect(paused.settlementError).toContain("current-turn assistant usage is unavailable")
+    expect(retry()?.queueID).toBe(b.id)
+    await driveConversationJobs(instance, storage, ["admission:retry"], { queued: true })
+    const blocked = await store.get()
+    expect(blocked).toMatchObject({
+      phase: "settling", turnID: a.turnID, turnKeys, turnCompletion: paused.turnCompletion,
+      budgetReservation: { reservationID: owner.reservationID, date: owner.date, dispatched: true },
+    })
+    expect(blocked.queue).toEqual([{ ...savedB, nextAttemptAt: Date.now() }, savedC])
+    expect(blocked.usageTerminal).toBeUndefined()
+    const rearmed = retry()
+    expect(rearmed?.queueID).toBe(b.id)
+    expect(rearmed?.dueAt).toBeGreaterThan(Date.now())
+    expect(storage.sql.exec(
+      "SELECT time, running FROM cf_agents_jobs WHERE capability = ? AND id = ?", "conversation-jobs", "admission:retry",
+    ).toArray()).toEqual([{ time: rearmed?.dueAt, running: 0 }])
+    expect(await storage.get(TURN_DEADLINE_CLOCK_KEY)).toEqual(dispatched.clock)
+  })
+  assertNoAccountingWrite(run.before, await run.ledger())
+}
+
+async function settleHead(run: Recovery) {
+  await runInDurableObject(run.fresh(), async (instance, { storage }) => {
+    const { store, retry } = controls(instance)
+    await driveConversationJobs(instance, storage, ["turn:observe"])
+    const state = await store.get()
+    expect(state.phase).toBe("idle")
+    expect(state.budgetReservation).toBeUndefined()
+    expect(state.settlementError).toBeUndefined()
+    expect(state.usageTerminal).toMatchObject({ sessionID: run.sessionID, assistantMessageID: "answer", seq: 2 })
+    expect(state.usageExecution).toMatchObject({ terminalSeq: 3, terminalOutcome: "succeeded" })
+    expect(await store.getTurn(run.a.turnID)).toMatchObject({ state: "completed", reservationID: run.owner.reservationID })
+    expect(retry()?.queueID).toBe(run.b.id)
+  })
+  const settled = await run.ledger()
+  qualificationLedger(settled, run.owner, "settled", run.sessionID)
+  return settled
+}
+
+async function dispatchSuccessor(run: Recovery, settled: Map<string, unknown>) {
+  const { a, b, sessionID, owner, turnKeys, savedC } = run
+  vi.setSystemTime(run.dispatchedAt + 400)
+  const reservationID = await runInDurableObject(run.fresh(), async (instance, { storage }) => {
+    const { store, scheduler, retry } = controls(instance)
+    await driveConversationJobs(instance, storage, ["admission:retry"], { queued: true })
+    const state = await store.get()
+    const hold = state.budgetReservation
+    if (!hold?.dispatched) throw new Error("Missing dispatched successor hold")
+    expect(hold.reservationID).not.toBe(owner.reservationID)
+    expect(hold.date).toBe(owner.date)
+    expect(state).toMatchObject({
+      phase: "running", turnID: b.turnID, turnBaseline: "answer", sessionID,
+      runStartedAt: Date.now(), turnKeys, queue: [savedC],
+    })
+    expect(await store.getTurn(a.turnID)).toMatchObject({ state: "completed", reservationID: owner.reservationID })
+    expect(await store.getTurn(b.turnID)).toMatchObject({ state: "running", reservationID: hold.reservationID })
+    expect(retry()?.queueID).toBe(savedC.id)
+    const binding = { reservationID: hold.reservationID, reservationDate: owner.date }
+    expect(await storage.get(TURN_DEADLINE_CLOCK_KEY)).toMatchObject({
+      ...binding, turnID: b.turnID, runStartedAt: state.runStartedAt, version: 0,
+      policy: { stopAfterMs: restored.stopAfterMs, wallAfterMs: restored.maxWallMs },
+    })
+    expect(scheduler.capability.getPayload("turn:observe")).toMatchObject({
+      ...binding, epoch: run.dispatched.observer?.epoch, sessionID,
+    })
+    return hold.reservationID
+  })
+  const active = await run.ledger()
+  const prior = new Map(active)
+  const key = "reservation:" + owner.conversationID
+  prior.delete(key)
+  assertNoAccountingWrite(settled, prior)
+  qualificationLedger(new Map([[key, active.get(key)]]), { ...owner, reservationID }, "held")
+  return { active, reservationID }
+}
+
+it("fences a late observation after unpriced A settles and B dispatches on the same session", async () => {
+  const runtime = successorRuntime()
+  const run = await recoverQueue("lost", runtime.transport)
+  const stale = run?.dispatched.observer
+  if (!run || !stale) throw new Error("Missing original dispatch observation")
+  await blockedSuccessor(run)
+  expect(run.prompts).toHaveLength(1)
+  expect(runtime.prompts).toEqual(["msg_" + run.owner.reservationID])
+  runtime.restorePrice()
+  const settled = await settleHead(run)
+  expect(runtime.prompts).toHaveLength(1)
+  const { active, reservationID } = await dispatchSuccessor(run, settled)
+  expect(runtime.prompts).toEqual(["msg_" + run.owner.reservationID, "msg_" + reservationID])
+  expect(run.prompts).toEqual([
+    [run.sessionID, run.a.text, run.owner.reservationID, "http", run.owner.date],
+    [run.sessionID, run.b.text, reservationID, "http", run.owner.date],
+  ])
+  await runInDurableObject(run.fresh(), async (instance, { storage }) => {
+    const { store, scheduler, retry, work } = controls(instance)
+    const snapshot = async () => ({
+      state: await store.get(), clock: await storage.get(TURN_DEADLINE_CLOCK_KEY), events: await store.eventsAfter(0),
+      observer: scheduler.capability.getPayload("turn:observe"), retry: retry(),
+      requests: runtime.requests.length, prompts: runtime.prompts.length, attempts: run.prompts.length,
+    })
+    const before = await snapshot()
+    expect(runtime.requests).toContain("/api/session/ses_1/context")
+    expect(stale.dueAt).toBeGreaterThan(Date.now())
+    expect(before.observer?.dueAt).toBeGreaterThan(Date.now())
+    expect(await scheduler.isCurrent(stale)).toBe(true)
+    expect(await work.turnObserve(stale)).toBeUndefined()
+    expect(await snapshot()).toEqual(before)
+  })
+  assertNoAccountingWrite(active, await run.ledger())
 })
