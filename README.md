@@ -215,6 +215,9 @@ can still exceed it.
 to a trusted conversation. The agent can inspect a rendered page, interact
 with its controls and capture a screenshot. Crab is off by default and uses
 its own Chromium profile. Opening Work does not share your tabs or logins.
+The [standard standalone release plan](docs/roadmap.md#agent-browser) calls for
+a separately packaged browser that starts on demand. The current rehearsal
+installer does not include it.
 
 ## Connect a branch client
 

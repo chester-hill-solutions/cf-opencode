@@ -1,3 +1,4 @@
+import { captureUsage, observationEnvironment, observationFixture, type ObservationMode } from "./observation-fixture"
 import { importLegacySettingsMemory, standaloneMemory } from "../standalone-memory"
 import { acquireStateLock, lockHolderAlive } from "../standalone-state-lock"
 import { resolve } from "node:path"
@@ -132,12 +133,12 @@ function fixtureObservationClient() {
   return client as unknown as ReturnType<typeof makeClient>
 }
 
-function fixtureSession(directory: string, ledger: Awaited<ReturnType<typeof openStandaloneHostStorage>>) {
+async function fixtureSession(directory: string, ledger: Awaited<ReturnType<typeof openStandaloneHostStorage>>, mode?: ObservationMode) {
   return {
     stateDirectory: directory,
     workspaceDirectory: directory,
     observation: {
-      client: fixtureObservationClient,
+      client: mode ? await observationFixture(ledger.conversation(fixtureConversationKey()), mode) : fixtureObservationClient,
       verifyWorkspace: async () => true,
     },
     openCode: {
@@ -163,6 +164,7 @@ function fixtureSession(directory: string, ledger: Awaited<ReturnType<typeof ope
 }
 
 export interface FixtureHostOptions {
+  observationMode?: ObservationMode | undefined
   trace?(entry: RequestTrace): void
   address?: string
   /** Serialized legacy Settings key; accepted only by the trusted disposable fixture host. */
@@ -179,7 +181,9 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
     try { await importLegacySettingsMemory(ledger, fixtureAgent, options.legacyMemory) }
     catch (error) { await ledger.close(); throw error }
   }
-  const settings = new Map<string, SettingsHandle>([[name, ledger.settings(name)]])
+  const mode = options.observationMode
+  const handle = ledger.settings(name)
+  const settings = new Map<string, SettingsHandle>([[name, mode ? captureUsage(handle, ledger.conversation(fixtureConversationKey()), mode) : handle]])
   let host: Awaited<ReturnType<typeof openStandaloneFetch>>
   try {
     host = await openStandaloneFetch({
@@ -187,7 +191,7 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
       bindings: [{
         agent: fixtureAgent, localName: fixtureLocalName,
         developerToken: profile.developerToken, readerToken: profile.readerToken,
-        session: { ...fixtureSession(directory, ledger), hostStorage: ledger },
+        session: { ...await fixtureSession(directory, ledger, mode), hostStorage: ledger },
       }],
     })
   } catch (error) {
@@ -210,6 +214,12 @@ export function acquireInstanceLock(state: string) {
   return acquireStateLock(state, "serve.lock")
 }
 
+function observationMode(): ObservationMode | undefined {
+  const mode = process.env[observationEnvironment]
+  if (mode === undefined || mode === "pending" || mode === "lose-ack" || mode === "terminal") return mode
+  throw new Error("Unknown synthetic observation")
+}
+
 export async function serve(state: string) {
   const trace = ({ requestID, status }: RequestTrace) => console.log(JSON.stringify({ requestID, status }))
   const fixture = process.env[fixtureEnvironment] === "1"
@@ -227,7 +237,7 @@ export async function serve(state: string) {
   let startup: Awaited<ReturnType<typeof maintain>>
   try {
     host = fixture
-      ? await openFixtureHost(state, await readFixtureProfile(state), { trace })
+      ? await openFixtureHost(state, await readFixtureProfile(state), { trace, observationMode: observationMode() })
       : await openStandaloneFetch({ origin, bindings: [], settings: new Map(), trace })
     startup = await maintain(state)
   } catch (error) {
