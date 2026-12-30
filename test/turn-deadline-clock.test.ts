@@ -11,7 +11,7 @@ import { A1, B1, AUTH_ORIGIN, browserEnv, browserLogin, conversation, matrixDb, 
 import { env, runInDurableObject } from "cloudflare:test"
 import { afterEach, expect, it } from "vitest"
 import type { Conversation } from "../src/conversation"
-import { interrupted, reservations } from "./helpers/deadline-interruption"
+import { deferredReservations, interrupted, reservations } from "./helpers/deadline-interruption"
 import type { ConversationScheduler } from "../src/conversation/scheduler"
 import {
   advanceTurnDeadlineClock as advance, bindTurnDeadlineClock as bind, loadTurnDeadlineClock as load,
@@ -506,7 +506,7 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
 
 const minute = 60_000
 
-async function extensionFixture(maxMinutes: number, suffix = "deadline-" + crypto.randomUUID()) {
+async function extensionFixture(maxMinutes: number, suffix = "deadline-" + crypto.randomUUID(), deferObservation = false) {
   await prepareIsolationMatrix()
   const owner = await browserLogin(A1.tenantID, A1.agentID)
   const headers = await owner.headers()
@@ -520,7 +520,8 @@ async function extensionFixture(maxMinutes: number, suffix = "deadline-" + crypt
     await store.patch({ sessionID: proposal.sessionID })
     const turn = newTurn({ state: "accepted", delivery: "queue", digest: await turnDigest({ text: "extension", delivery: "queue" }) })
     const admin = { enabled: true, maxActiveMs: maxMinutes * minute, maxWallMs: 90 * minute }
-    expect(await reservations(instance).markDispatched(reservation, "initial", { turn }, { admin })).toBe(true)
+    const budget = deferObservation ? deferredReservations(instance) : reservations(instance)
+    expect(await budget.markDispatched(reservation, "initial", { turn }, { admin })).toBe(true)
     const state = await store.get()
     await store.patch(acceptedPatch(state, "initial", false, proposal.runtimeGeneration))
     if (!state.runStartedAt) throw new Error("Missing dispatch")
@@ -663,8 +664,8 @@ it("scoped tool proposes only for the original active call; retries cannot move 
   })
 })
 
-async function workProposal() {
-  const { owner, proposal, binding } = await extensionFixture(70)
+async function workProposal(deferObservation = false) {
+  const { owner, proposal, binding } = await extensionFixture(70, undefined, deferObservation)
   const host = browserEnv()
   const path = AUTH_ORIGIN + "/api/conversations/" + encodeURIComponent(name) + "/questions"
   const read = async () => {
@@ -687,13 +688,33 @@ async function workProposal() {
       method: "POST", headers: await login.headers({ "content-type": "application/json", ...headers }),
       body: JSON.stringify({ turnID: pending.turnID, minutes: pending.minutes, decision, ...extra }),
     }))
-  const snapshot = () => runInDurableObject(fresh(), async (_, { storage }) =>
-    ({ clock: await load(storage, binding), state: await storage.get("state") }))
+  const snapshot = () => runInDurableObject(fresh(), async (instance, { storage }) => {
+    const job = deferObservation ? scheduler(instance).capability.getPayload("turn:observe") : undefined
+    if (deferObservation) {
+      if (!job) throw new Error("Missing initial turn observation")
+      const rows = storage.sql.exec<{ id: string; running: number; time: number; payload: string }>(
+        "SELECT id, running, time, payload FROM cf_agents_jobs WHERE capability = ? AND id = ?",
+        "conversation-jobs", "turn:observe",
+      ).toArray()
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ id: "turn:observe", running: 0, time: job.dueAt })
+      expect(JSON.parse(rows[0]?.payload ?? "{}")).toEqual(job)
+      expect(await storage.get("conversationJobClaims") ?? {}).not.toHaveProperty("turn:observe")
+      const epoch = await storage.get<number>("conversationJobEpoch")
+      expect(epoch).toBeGreaterThan(0)
+      expect(job).toEqual({
+        epoch, dueAt: job.dueAt, reason: "prompt-dispatched", sessionID: proposal.sessionID,
+        reservationID: binding.reservationID, reservationDate: binding.reservationDate,
+      })
+      expect(job.dueAt).toBeGreaterThan(Math.max(Date.now(), binding.runStartedAt + minute))
+    }
+    return { clock: await load(storage, binding), state: await storage.get("state"), job }
+  })
   return { owner, read, post, snapshot, path, host }
 }
 
 it.each(["grant", "decline"])("Work owners can %s only the reviewed time request and replay across eviction", async decision => {
-  const { owner, read, post, snapshot } = await workProposal()
+  const { owner, read, post, snapshot } = await workProposal(true)
   const before = await snapshot()
   expect((await post(decision, { minutes: 30 })).status).toBe(409)
   expect((await post(decision, { turnID: "foreign" })).status).toBe(409)
@@ -706,6 +727,7 @@ it.each(["grant", "decline"])("Work owners can %s only the reviewed time request
     wallLimitMs: 90 * minute })
   const saved = await snapshot()
   expect(saved.state).toEqual(before.state)
+  expect(saved.job).toEqual(before.job)
   expect((await post(decision === "grant" ? "decline" : "grant")).status).toBe(409)
   await expect(runInDurableObject(fresh(), (_, ctx) => ctx.abort())).rejects.toThrow(/called abort/i)
   expect(await (await post(decision)).json()).toEqual({ status: "replayed" })
