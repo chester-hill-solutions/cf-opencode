@@ -14,6 +14,7 @@ const minute = 60_000
 const settings = () => env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT))
 const restored = { enabled: true, maxActiveMs: 75 * minute, maxWallMs: 120 * minute, stopAfterMs: 50 * minute }
 type Prompt = ConversationAdmissionsOptions["prompt"]
+type Transport = { sessionID: string; prompt: Prompt }
 
 async function configure(turnDeadline: typeof restored) {
   const response = await settings().fetch("https://settings/put", {
@@ -37,14 +38,14 @@ function refusePolicyRead(instance: Conversation) {
   return refusal
 }
 
-async function open(instance: Conversation, prompt: Prompt) {
+async function open(instance: Conversation, { sessionID, prompt }: Transport) {
   const admissions = Reflect.get(instance, "admissions") as ConversationAdmissions
   const options = Reflect.get(admissions, "options") as ConversationAdmissionsOptions
   const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
   const { work } = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
   options.session.ensure = async () => {
-    await options.store.patch({ sessionID: "ses_retry" })
-    return "ses_retry"
+    await options.store.patch({ sessionID })
+    return sessionID
   }
   options.session.baseline = async () => undefined
   options.prompt = prompt
@@ -61,8 +62,8 @@ async function enqueue(admissions: ConversationAdmissions, text: string) {
   return { entry: { id: receipt.id, text, idempotencyKey, turnID: turn.id }, key: { turnID: turn.id, digest } }
 }
 
-async function refuseHead(instance: Conversation, storage: DurableObjectStorage, prompt: Prompt) {
-  const { admissions, store, retry } = await open(instance, prompt)
+async function refuseHead(instance: Conversation, storage: DurableObjectStorage, transport: Transport) {
+  const { admissions, store, retry } = await open(instance, transport)
   const refused = refusePolicyRead(instance)
   const a = await enqueue(admissions, "A")
   await driveConversationJobs(instance, storage, ["admission:retry"], { queued: true })
@@ -85,9 +86,9 @@ async function refuseHead(instance: Conversation, storage: DurableObjectStorage,
   return { a: a.entry, b: b.entry, queue, turnKeys, hold, wake, date: hold.date }
 }
 
-it("recovers a queued deadline read failure after restart on the original hold and ignores the old head's retry", async () => {
+async function recoverQueue(acknowledgement: "received" | "lost") {
   onTestFinished(() => { vi.useRealTimers() })
-  // Round forward so both samples share a UTC day without backdating native alarms.
+  // Round forward so all samples share a UTC day without backdating native alarms.
   const enqueuedAt = Math.ceil(vi.getRealSystemTime() / 1000) * 1000
   const dispatchedAt = enqueuedAt + 500
   vi.setSystemTime(enqueuedAt)
@@ -97,9 +98,14 @@ it("recovers a queued deadline read failure after restart on the original hold a
   const ledger = () => runInDurableObject(settings(), async (_, { storage }) =>
     scopedAccountingRows(await storage.list({ limit: 1000 }), conversationID))
   const prompts: Parameters<Prompt>[] = []
-  const prompt: Prompt = async (...args) => { prompts.push(args) }
+  const prompt: Prompt = async (...args) => {
+    prompts.push(args)
+    if (acknowledgement === "lost") throw new Error("connection reset after dispatch")
+  }
+  const sessionID = acknowledgement === "received" ? "ses_retry" : "ses_retry_lost"
+  const transport = { sessionID, prompt }
   await configure({ enabled: true, maxActiveMs: 60 * minute, maxWallMs: 90 * minute, stopAfterMs: 40 * minute })
-  const saved = await runInDurableObject(fresh(), (instance, { storage }) => refuseHead(instance, storage, prompt))
+  const saved = await runInDurableObject(fresh(), (instance, { storage }) => refuseHead(instance, storage, transport))
   const { a, b, queue, turnKeys, hold, date, wake } = saved
   const [savedA, savedB] = queue ?? []
   if (!savedA || !savedB) throw new Error("Missing saved queue head or successor")
@@ -111,20 +117,19 @@ it("recovers a queued deadline read failure after restart on the original hold a
   await expect(runInDurableObject(fresh(), (_, state) => state.abort())).rejects.toThrow(/called abort/i)
   await configure(restored)
   assertNoAccountingWrite(before, await ledger())
-  await runInDurableObject(fresh(), async (instance, { storage }) => {
-    const { store, scheduler, work, retry } = await open(instance, prompt)
-    expect(await store.get()).toMatchObject({ phase: "queued", queue, turnKeys, budgetReservation: hold })
-    expect(retry()).toEqual(wake)
-    expect(await storage.get(TURN_DEADLINE_CLOCK_KEY)).toBeUndefined()
-    expect(prompts).toEqual([])
-    vi.setSystemTime(dispatchedAt)
-    await driveConversationJobs(instance, storage, ["admission:retry"], { queued: true })
+
+  const verifyDispatch = async (opened: Awaited<ReturnType<typeof open>>, storage: DurableObjectStorage) => {
+    const { store, scheduler, work, retry } = opened
     const state = await store.get()
     expect(state).toMatchObject({
       phase: "running", turnID: a.turnID, runStartedAt: dispatchedAt, turnKeys, queue: queue?.slice(1),
       budgetReservation: { reservationID, date, dispatched: true },
     })
-    expect(await store.getTurn(a.turnID)).toMatchObject({ state: "running", reservationID, id: a.turnID })
+    const turn = await store.getTurn(a.turnID)
+    expect(turn).toMatchObject({ state: "running", reservationID, sessionID, id: a.turnID })
+    expect(turn?.finishedAt).toBeUndefined()
+    expect(state.turnCompletion).toBeUndefined()
+    expect(state.closedTurn).toBeUndefined()
     const clock = await storage.get(TURN_DEADLINE_CLOCK_KEY)
     expect(clock).toMatchObject({
       turnID: a.turnID, reservationID, reservationDate: date, runStartedAt: state.runStartedAt,
@@ -134,7 +139,17 @@ it("recovers a queued deadline read failure after restart on the original hold a
     const next = retry()
     if (!next) throw new Error("Missing next admission wake")
     expect(next.queueID).toBe(b.id)
-    expect(prompts).toEqual([["ses_retry", a.text, reservationID, "http", date]])
+    const observer = scheduler.capability.getPayload("turn:observe")
+    expect(observer).toMatchObject({
+      epoch: wake.epoch, sessionID, reservationID, reservationDate: date, dueAt: expect.any(Number),
+    })
+    const events = await store.eventsAfter(0)
+    const errors = events.filter(({ event }) => event.type === "error")
+    expect(errors).toMatchObject(acknowledgement === "lost" ? [{ event: {
+      type: "error", turnID: a.turnID,
+      message: "queued prompt dispatch outcome is unknown; reservation retained: connection reset after dispatch",
+    } }] : [])
+    expect(prompts).toEqual([[sessionID, a.text, reservationID, "http", date]])
     // Replay at the domain handler without replacing B's durable job. Only B is eligible for rescheduling.
     expect(await scheduler.isCurrent(wake)).toBe(true)
     const later = { rescheduleAt: savedB.nextAttemptAt }
@@ -142,9 +157,39 @@ it("recovers a queued deadline read failure after restart on the original hold a
     expect(await work.admissionRetry({ ...wake, queueID: b.id })).toEqual(later)
     expect(await work.admissionRetry(wake)).toBeUndefined()
     expect(retry()).toEqual(next)
+    expect(scheduler.capability.getPayload("turn:observe")).toEqual(observer)
+    expect(await store.eventsAfter(0)).toEqual(events)
     expect(await store.get()).toEqual(state)
     expect(await storage.get(TURN_DEADLINE_CLOCK_KEY)).toEqual(clock)
-    expect(prompts).toEqual([["ses_retry", a.text, reservationID, "http", date]])
+    expect(prompts).toEqual([[sessionID, a.text, reservationID, "http", date]])
+    return { state, clock, observer, next, events }
+  }
+
+  const dispatched = await runInDurableObject(fresh(), async (instance, { storage }) => {
+    const opened = await open(instance, transport)
+    expect(await opened.store.get()).toMatchObject({ phase: "queued", queue, turnKeys, budgetReservation: hold })
+    expect(opened.retry()).toEqual(wake)
+    expect(await storage.get(TURN_DEADLINE_CLOCK_KEY)).toBeUndefined()
+    expect(prompts).toEqual([])
+    vi.setSystemTime(dispatchedAt)
+    await driveConversationJobs(instance, storage, ["admission:retry"], { queued: true })
+    return verifyDispatch(opened, storage)
   })
   assertNoAccountingWrite(before, await ledger())
+  if (acknowledgement === "received") return
+
+  await expect(runInDurableObject(fresh(), (_, state) => state.abort())).rejects.toThrow(/called abort/i)
+  vi.setSystemTime(dispatchedAt + 250)
+  const reopened = await runInDurableObject(fresh(), async (instance, { storage }) =>
+    verifyDispatch(await open(instance, transport), storage))
+  expect(reopened).toEqual(dispatched)
+  assertNoAccountingWrite(before, await ledger())
+}
+
+it("recovers a queued deadline read failure after restart on the original hold and ignores the old head's retry", async () => {
+  await recoverQueue("received")
+})
+
+it("preserves the unresolved queued dispatch across a second restart after a lost prompt acknowledgement", async () => {
+  await recoverQueue("lost")
 })
