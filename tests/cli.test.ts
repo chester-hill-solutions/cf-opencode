@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { join } from "node:path"
 import { client, CliError } from "../tools/cli/client"
 import { run } from "../tools/cli/main"
 import { workspacePatchHeader } from "../src/workspace-patch"
@@ -63,6 +63,68 @@ beforeAll(() => {
 afterAll(() => server.stop(true))
 
 const api = () => client({ baseUrl, token: "test-token" })
+
+async function issueCli() {
+  const directory = await mkdtemp(join(tmpdir(), "aboiteau-cli-gh-"))
+  const gh = join(directory, "gh")
+  const ghLog = join(directory, "gh.log")
+  const tokenState = join(directory, "gh-token-state")
+  const promptState = join(directory, "gh-prompt-state")
+  const requests: Seen[] = []
+  try {
+    await writeFile(gh, [
+      "#!/bin/sh",
+      'printf "%s\\n" "$@" >> "$GH_LOG"',
+      'printf "%s" "${ABOITEAU_API_KEY+present}" > "$GH_TOKEN_STATE"',
+      'printf "%s" "$GH_PROMPT_DISABLED" > "$GH_PROMPT_STATE"',
+      'if [ "$GH_EXIT" = "1" ]; then exit 7; fi',
+      'printf "%s" "$GH_JSON"',
+    ].join("\n"))
+    await chmod(gh, 0o755)
+    const loopback = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname
+        const body = await request.json().catch(() => undefined)
+        requests.push({ method: request.method, path, authorization: request.headers.get("authorization"), body })
+        return Response.json({ ok: true, path })
+      },
+    })
+    const submit = async (args: string[], extraEnv: Record<string, string> = {}) => {
+      const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", ...args], {
+        cwd: process.cwd(),
+        env: {
+          CF_OPENCODE_URL: loopback.url.origin, ABOITEAU_API_KEY: "private-api-token",
+          PATH: directory, GH_LOG: ghLog, GH_TOKEN_STATE: tokenState, GH_PROMPT_STATE: promptState, ...extraEnv,
+        },
+        stdout: "pipe", stderr: "pipe",
+      })
+      const [exitCode, stdout, stderr] = await Promise.all([
+        proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+      ])
+      expect(proc.signalCode).toBeFalsy()
+      return { exitCode, stdout, stderr }
+    }
+    const invoke = async (url: string, env: Record<string, string>) => {
+      const result = await submit(["--issue", url, "--key", "issue-key", "--model", "provider/model", "--delivery", "steer"], env)
+      const args = await readFile(ghLog, "utf8")
+      await rm(ghLog)
+      expect(await readFile(tokenState, "utf8")).toBe("")
+      expect(await readFile(promptState, "utf8")).toBe("1")
+      return { ...result, args }
+    }
+    return {
+      requests, submit, invoke, ghLog,
+      async [Symbol.asyncDispose]() {
+        await loopback.stop(true)
+        await rm(directory, { recursive: true, force: true })
+      },
+    }
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true })
+    throw error
+  }
+}
 
 describe("reference client", () => {
   test("submits to the messages route with the bearer token", async () => {
@@ -197,87 +259,64 @@ describe("reference client", () => {
   })
 
   test("issue submissions resolve through gh and preserve the CLI request contract", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "aboiteau-cli-gh-"))
-    const bin = join(directory, "bin")
-    await mkdir(bin)
-    const ghLog = join(directory, "gh.log")
-    const gh = join(bin, "gh")
-    await writeFile(gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GH_LOG\"\nprintf '%s' \"${ABOITEAU_API_KEY+present}\" > \"$GH_TOKEN_STATE\"\nprintf '%s' \"$GH_PROMPT_DISABLED\" > \"$GH_PROMPT_STATE\"\nif [ \"$GH_EXIT\" = \"1\" ]; then exit 7; fi\nprintf '%s' \"$GH_JSON\"\n")
-    await chmod(gh, 0o755)
-    const invoke = async (url: string, extraEnv: Record<string, string> = {}) => {
-      const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", "--issue", url, "--key", "issue-key", "--model", "provider/model", "--delivery", "steer"], {
-        cwd: process.cwd(),
-        env: {
-          ...process.env, CF_OPENCODE_URL: baseUrl, ABOITEAU_API_KEY: "private-api-token",
-          PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog,
-          GH_TOKEN_STATE: join(directory, "gh-token-state"), GH_PROMPT_STATE: join(directory, "gh-prompt-state"),
-          GH_JSON: JSON.stringify({ title: "Resolved title", body: "Resolved body", url: "https://github.com/Canonical/Repo/issues/42" }),
-          ...extraEnv,
-        }, stdout: "pipe", stderr: "pipe",
-      })
-      const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
-      return { exitCode, stdout, stderr }
-    }
-    try {
-      const before = seen.length
-      const result = await invoke("https://github.com/Owner/Repo/issues/42/?tab=comments#issuecomment-8")
+    await using cli = await issueCli()
+    const submit = async (url: string, requested: string, issue: { title: string; body: string | null; url: string }, text: string) => {
+      const before = cli.requests.length
+      const result = await cli.invoke(url, { GH_JSON: JSON.stringify(issue) })
       expect(result.exitCode).toBe(0)
-      expect(await readFile(ghLog, "utf8")).toBe("issue\nview\nhttps://github.com/Owner/Repo/issues/42\n--json\ntitle,body,url\n")
-      expect(await readFile(join(directory, "gh-token-state"), "utf8")).toBe("")
-      expect(await readFile(join(directory, "gh-prompt-state"), "utf8")).toBe("1")
+      expect(result.args).toBe(`issue\nview\n${requested}\n--json\ntitle,body,url\n`)
       expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, path: "/api/conversations/issue-conv/messages" })
-      expect(seen.slice(before)).toEqual([{
+      expect(cli.requests.slice(before)).toEqual([{
         method: "POST", path: "/api/conversations/issue-conv/messages", authorization: "Bearer private-api-token",
-        body: {
-          text: "# Resolved title\n\nSource: https://github.com/Canonical/Repo/issues/42\n\nResolved body",
-          idempotencyKey: "issue-key", model: "provider/model", delivery: "steer",
-        },
+        body: { text, idempotencyKey: "issue-key", model: "provider/model", delivery: "steer" },
       }])
+    }
+    await submit(
+      "https://github.com/Owner/Repo/issues/42/?tab=comments#issuecomment-8",
+      "https://github.com/Owner/Repo/issues/42",
+      { title: "Resolved title", body: "Resolved body", url: "https://github.com/Canonical/Repo/issues/42" },
+      "# Resolved title\n\nSource: https://github.com/Canonical/Repo/issues/42\n\nResolved body",
+    )
+    const url = "https://github.com/acme/repo/issues/1"
+    for (const body of ["", null]) {
+      await submit(url, url, { title: "No description", body, url }, "# No description\n\nSource: https://github.com/acme/repo/issues/1")
+    }
+  })
 
-      for (const body of ["", null]) {
-        const emptyBody = await invoke("https://github.com/acme/repo/issues/1", {
-          GH_JSON: JSON.stringify({ title: "No description", body, url: "https://github.com/acme/repo/issues/1" }),
-        })
-        expect(emptyBody.exitCode).toBe(0)
-        expect(seen.at(-1)?.body).toMatchObject({ text: "# No description\n\nSource: https://github.com/acme/repo/issues/1" })
-      }
+  test("issue submissions reject invalid arguments before invoking gh or sending work", async () => {
+    await using cli = await issueCli()
+    for (const args of [
+      ["--issue"],
+      ["--issue", "https://github.com/acme/repo/issues/1", "--text", "mixed"],
+      ["--issue", "https://github.com/acme/repo/issues/1", "--file", "some.md"],
+      ["--issue", "https://github.com/acme/repo/issues/1", "--text", "mixed", "--file", "some.md"],
+      ["--issue", "https://example.com/acme/repo/issues/1"],
+      ["--issue", "http://github.com/acme/repo/issues/1"],
+      ["--issue", "https://github.com/acme/repo%2Fmore/issues/1"],
+      ["--issue", "https://github.com/acme/repo/pull/1"],
+    ]) {
+      const result = await cli.submit(args)
+      expect(result.exitCode).toBe(1)
+      expect(result.stderr).toContain("--issue")
+      expect(cli.requests).toHaveLength(0)
+    }
+    expect(await Bun.file(cli.ghLog).exists()).toBe(false)
+  })
 
-      await rm(ghLog)
-      for (const args of [
-        ["--issue"],
-        ["--issue", "https://github.com/acme/repo/issues/1", "--text", "mixed"],
-        ["--issue", "https://github.com/acme/repo/issues/1", "--file", "some.md"],
-        ["--issue", "https://github.com/acme/repo/issues/1", "--text", "mixed", "--file", "some.md"],
-        ["--issue", "https://example.com/acme/repo/issues/1"],
-        ["--issue", "http://github.com/acme/repo/issues/1"],
-        ["--issue", "https://github.com/acme/repo%2Fmore/issues/1"],
-        ["--issue", "https://github.com/acme/repo/pull/1"],
-      ]) {
-        const oldCount = seen.length
-        const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", ...args], {
-          cwd: process.cwd(), env: { ...process.env, CF_OPENCODE_URL: baseUrl, ABOITEAU_API_KEY: "private-api-token", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog }, stdout: "pipe", stderr: "pipe",
-        })
-        expect(await proc.exited).not.toBe(0)
-        expect(await new Response(proc.stderr).text()).toContain("--issue")
-        expect(seen).toHaveLength(oldCount)
-      }
-      expect(await Bun.file(ghLog).exists()).toBe(false)
-
-      const failingGhFixtures: Record<string, string>[] = [
-        { GH_EXIT: "1" },
-        { GH_JSON: "not-json" },
-        { GH_JSON: "null" },
-        { GH_JSON: JSON.stringify({ title: "", body: "x", url: "https://github.com/a/b/issues/1" }) },
-        { GH_JSON: JSON.stringify({ title: "title", body: "x", url: "https://github.com/a/b/issues/2" }) },
-      ]
-      for (const env of failingGhFixtures) {
-        const oldCount = seen.length
-        const failure = await invoke("https://github.com/acme/repo/issues/1", env)
-        expect(failure.exitCode).not.toBe(0)
-        expect(seen).toHaveLength(oldCount)
-      }
-    } finally {
-      await rm(directory, { recursive: true, force: true })
+  test("issue submissions send no work when gh fails or returns invalid data", async () => {
+    await using cli = await issueCli()
+    const failingGhFixtures: Record<string, string>[] = [
+      { GH_EXIT: "1" },
+      { GH_JSON: "not-json" },
+      { GH_JSON: "null" },
+      { GH_JSON: JSON.stringify({ title: "", body: "x", url: "https://github.com/a/b/issues/1" }) },
+      { GH_JSON: JSON.stringify({ title: "title", body: "x", url: "https://github.com/a/b/issues/2" }) },
+    ]
+    for (const env of failingGhFixtures) {
+      const failure = await cli.invoke("https://github.com/acme/repo/issues/1", env)
+      expect(failure.args).toBe("issue\nview\nhttps://github.com/acme/repo/issues/1\n--json\ntitle,body,url\n")
+      expect(failure.exitCode).toBe(1)
+      expect(cli.requests).toHaveLength(0)
     }
   })
 
