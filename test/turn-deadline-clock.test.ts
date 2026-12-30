@@ -1,7 +1,7 @@
 import { slackDeadline } from "./helpers/slack-deadline"
 import { expectReceiptPreview } from "./helpers/deadline-receipt"
 import { browserRequest } from "./helpers/agent-switch"
-import type { WorkExtension } from "../src/questions"
+import { prepareWorkProposal } from "./helpers/work-extension"
 import { agentToolRoute, isAgentToolRoute } from "../src/agent-tool-route"
 import { agentToolToken } from "../src/agent-tool-token"
 import { grantTurnExtension, requestTurnExtension } from "../src/conversation/turn-deadline-extension"
@@ -665,53 +665,52 @@ it("scoped tool proposes only for the original active call; retries cannot move 
 })
 
 async function workProposal(deferObservation = false) {
-  const { owner, proposal, binding } = await extensionFixture(70, undefined, deferObservation)
-  const host = browserEnv()
-  const path = AUTH_ORIGIN + "/api/conversations/" + encodeURIComponent(name) + "/questions"
-  const read = async () => {
-    const response = await browserRequest(host, new Request(path, { headers: await owner.headers() }))
-    expect(response.status).toBe(200)
-    return (await response.json<{ extension: WorkExtension }>()).extension
-  }
-  await runInDurableObject(fresh(), async (instance, { storage }) => {
-    const options = Reflect.get(Reflect.get(instance, "controlPlane"), "options")
-    options.withWarmClient = (use: (client: unknown) => unknown) => use({
-      permission: { list: () => [] }, session: { form: { list: () => [] } },
-    })
-    expect(await requestTurnExtension(storage, { binding, input: proposal })).toBe("pending")
-  })
-  const pending = await read()
-  expect(pending).toEqual({ id: expect.stringMatching(/^turn-time-[0-9a-f]{64}$/), turnID: binding.turnID,
-    minutes: 15, status: "pending", activeLimitMs: 40 * minute, wallLimitMs: 90 * minute })
-  const post = async (decision: string, extra = {}, { login = owner, headers = {}, id = pending.id } = {}) =>
-    browserRequest(host, new Request(path + "/" + id, {
-      method: "POST", headers: await login.headers({ "content-type": "application/json", ...headers }),
-      body: JSON.stringify({ turnID: pending.turnID, minutes: pending.minutes, decision, ...extra }),
-    }))
-  const snapshot = () => runInDurableObject(fresh(), async (instance, { storage }) => {
-    const job = deferObservation ? scheduler(instance).capability.getPayload("turn:observe") : undefined
-    if (deferObservation) {
-      if (!job) throw new Error("Missing initial turn observation")
-      const rows = storage.sql.exec<{ id: string; running: number; time: number; payload: string }>(
-        "SELECT id, running, time, payload FROM cf_agents_jobs WHERE capability = ? AND id = ?",
-        "conversation-jobs", "turn:observe",
-      ).toArray()
-      expect(rows).toHaveLength(1)
-      expect(rows[0]).toMatchObject({ id: "turn:observe", running: 0, time: job.dueAt })
-      expect(JSON.parse(rows[0]?.payload ?? "{}")).toEqual(job)
-      expect(await storage.get("conversationJobClaims") ?? {}).not.toHaveProperty("turn:observe")
-      const epoch = await storage.get<number>("conversationJobEpoch")
-      expect(epoch).toBeGreaterThan(0)
-      expect(job).toEqual({
-        epoch, dueAt: job.dueAt, reason: "prompt-dispatched", sessionID: proposal.sessionID,
-        reservationID: binding.reservationID, reservationDate: binding.reservationDate,
-      })
-      expect(job.dueAt).toBeGreaterThan(Math.max(Date.now(), binding.runStartedAt + minute))
-    }
-    return { clock: await load(storage, binding), state: await storage.get("state"), job }
-  })
-  return { owner, read, post, snapshot, path, host }
+  const dispatch = await extensionFixture(70, undefined, deferObservation)
+  return prepareWorkProposal(name, dispatch, deferObservation)
 }
+
+it("Work commits just one of a concurrent grant and decline for the same extension", async () => {
+  const { pending, read, post, snapshot } = await workProposal(true)
+  const before = await snapshot()
+  const { clock } = before
+  if (!clock?.extension) throw new Error("Missing pending extension")
+
+  const [grant, decline] = await Promise.all([post("grant"), post("decline")])
+  const granted = grant.status === 200
+  const winner = granted ? "grant" : "decline"
+  const loser = granted ? "decline" : "grant"
+  const status = granted ? "granted" : "declined"
+  expect([grant.status, decline.status].sort()).toEqual([200, 409])
+  expect(await (granted ? grant : decline).json()).toEqual({ status })
+  expect(await (granted ? decline : grant).text()).toBe("")
+
+  const activeLimitMs = (granted ? 55 : 40) * minute
+  expect(await read()).toEqual({ ...pending, status, activeLimitMs })
+  const saved = await snapshot()
+  const decision = { owner: expect.stringMatching(/^[0-9a-f]{64}$/), at: expect.any(Number) }
+  expect(saved).toEqual({
+    ...before,
+    clock: {
+      ...clock,
+      policy: { ...clock.policy, stopAfterMs: activeLimitMs },
+      extension: { ...clock.extension, [winner]: granted ? { ...decision, originalStopMs: 40 * minute } : decision },
+    },
+  })
+
+  await expect(runInDurableObject(fresh(), (_, ctx) => ctx.abort())).rejects.toThrow(/called abort/i)
+  expect(await snapshot()).toEqual(saved)
+  const replay = await post(winner)
+  expect(replay.status).toBe(200)
+  expect(await replay.json()).toEqual({ status: "replayed" })
+  expect(await snapshot()).toEqual(saved)
+  const conflict = await post(loser)
+  expect(conflict.status).toBe(409)
+  expect(await conflict.text()).toBe("")
+  const foreign = await post(winner, { turnID: "foreign" })
+  expect(foreign.status).toBe(409)
+  expect(await foreign.text()).toBe("")
+  expect(await snapshot()).toEqual(saved)
+})
 
 it.each(["grant", "decline"])("Work owners can %s only the reviewed time request and replay across eviction", async decision => {
   const { owner, read, post, snapshot } = await workProposal(true)
