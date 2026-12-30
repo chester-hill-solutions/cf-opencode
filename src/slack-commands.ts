@@ -207,7 +207,10 @@ function deadlineDuration(ms: number): string {
   const totalSeconds = Math.max(0, Math.round(ms / 1_000))
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
-  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+  if (minutes >= 60) {
+    const duration = `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+    return seconds ? `${duration} ${seconds}s` : duration
+  }
   if (minutes > 0) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`
   return `${seconds}s`
 }

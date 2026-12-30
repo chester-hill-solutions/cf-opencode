@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { handleSlackCommand, type SlackCommandServices } from "../src/slack-commands"
+import { handleSlackCommand, type SlackCommandServices, type SlackTurnObservation } from "../src/slack-commands"
 import type { Form } from "../src/slack-forms"
 import type { MemoryEntry, MemoryScope, MemorySelection } from "../src/memory"
 import type { ModelSummary, SessionSummary } from "../src/slack-command-format"
@@ -380,6 +380,66 @@ describe("handleSlackCommand", () => {
     expect(wall.replies[0]).toContain("effective active 40m")
     expect(wall.replies[0]).toContain("wall deadline reached (1h 30m elapsed, 0s remaining)")
     expect(wall.replies[0]).not.toContain("paused")
+  })
+
+  async function deadlineStatus(preview: NonNullable<SlackTurnObservation["deadlinePreview"]>, stopVerified?: boolean) {
+    const { service, replies, calls } = fake({ getState: async () => ({
+      sessionID: "ses_current", phase: "running",
+      turnObservation: {
+        policy: "observe_and_alert", thresholdMs: 30 * 60_000, executionDeadlineEnforced: false,
+        runStartedAt: 100, elapsedMs: preview.wallElapsedMs, overdue: preview.wallElapsedMs >= 30 * 60_000,
+        timeoutObserved: false, timeoutObservedAt: null, settlement: "active",
+        deadlinePreview: preview, stopVerified,
+      },
+    }) })
+    expect(await handleSlackCommand("!status", service)).toBe(true)
+    expect(calls).toEqual([])
+    expect(replies).toHaveLength(1)
+    return replies[0] ?? ""
+  }
+
+  test("!status shows 1h 0m 59s remaining on a 90-minute wall clock", async () => {
+    const reply = await deadlineStatus({
+      enforced: false, asOfMs: 1_741_100, activeElapsedMs: 1_741_000, wallElapsedMs: 1_741_000,
+      remainingActiveMs: 659_000, remainingWallMs: 3_659_000, remainingMs: 659_000,
+      due: "warn", stopReason: null,
+    })
+    expect(reply).toContain("Deadline preview (read-only; execution is not automatically stopped)")
+    expect(reply).toContain("effective active 40m (29m 1s elapsed, 10m 59s remaining)")
+    expect(reply).toContain("effective wall 1h 30m (29m 1s elapsed, 1h 0m 59s remaining)")
+    expect(reply).not.toMatch(/paused|30-minute observation threshold/)
+  })
+
+  test("!status retains seconds after an hour and rounds each raw deadline sum", async () => {
+    const reply = await deadlineStatus({
+      enforced: false, asOfMs: 7_260_500, activeElapsedMs: 3_601_000, wallElapsedMs: 7_260_400,
+      remainingActiveMs: 3_659_000, remainingWallMs: 3_600_400, remainingMs: 3_600_400,
+      due: null, stopReason: null,
+    })
+    expect(reply).toContain("effective active 2h 1m (1h 0m 1s elapsed, 1h 0m 59s remaining)")
+    // Each wall component rounds down by 400 ms, but the effective limit rounds up.
+    expect(reply).toContain("effective wall 3h 1m 1s (2h 1m elapsed, 1h 0m remaining)")
+    expect(reply).toContain("1h 0m 59s paused")
+  })
+
+  test("!status preserves overrun seconds, hour rollover and stop precedence", async () => {
+    const late = {
+      enforced: false, asOfMs: 7_199_700, activeElapsedMs: 3_659_000, wallElapsedMs: 7_199_600,
+      remainingActiveMs: 0, remainingWallMs: 400, remainingMs: 0, due: "stop", stopReason: "active",
+    } as const
+    const reply = await deadlineStatus(late)
+    expect(reply).toContain("stop deadline due (active time limit)")
+    expect(reply).toContain("active deadline reached (1h 0m 59s elapsed, 0s remaining)")
+    expect(reply).toContain("effective wall 2h 0m (2h 0m elapsed, under 1s remaining)")
+    expect(reply).not.toMatch(/effective active|paused/)
+    for (const [verified, notice] of [
+      [false, "Stop requested; termination has not been verified."],
+      [true, "Turn stop verified."],
+    ] as const) {
+      const stopped = await deadlineStatus(late, verified)
+      expect(stopped).toContain(notice)
+      expect(stopped).not.toContain("Deadline preview")
+    }
   })
 
   test("new, stop, leave, usage, and callback errors are consumed", async () => {
