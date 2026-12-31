@@ -61,7 +61,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
           question.turnID === turnID && !removed.current.has(question.id),
         )
         const extension = ownerRequest(data.extension, turnID, browserWork)
-        if (extension) setExtensionNotice(current => current?.id === extension.id ? current : undefined)
+        setExtensionNotice(current => !extension || current?.id === extension.id ? current : undefined)
         setList({ items, extension, error: "", checking: false })
         onWaiting?.(items.length > 0)
       } catch (cause) {
@@ -163,6 +163,11 @@ function QuestionStatus({ count, checking, error, retry }: {
   return <p className="connection-note">{checking ? "Checking for questions…" : "No requests are available to answer here."}</p>
 }
 
+function ExtensionStatus({ notice }: { notice: { message: string } | undefined }) {
+  if (!notice) return null
+  return <p className="connection-note work-answer-notice" role="status">{notice.message}</p>
+}
+
 export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh, inline, stale }: WorkQuestionsProps) {
   const { items, extension, extensionNotice, setExtensionNotice, error, checking, begin, reconcile } =
     useQuestions(token, conversation, turnID, inline?.onWaiting)
@@ -199,7 +204,7 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
   if (!extension && quiet(inline, items, error)) return null
   const disabled = stale || checking || Boolean(error)
   return <>
-    {extensionNotice && <p className="connection-note work-answer-notice" role="status">{extensionNotice.message}</p>}
+    <ExtensionStatus notice={extensionNotice} />
     <section className="work-questions" aria-labelledby="questions-heading" onChangeCapture={clearNotice}>
       <h3 id="questions-heading" ref={heading} tabIndex={-1}>Questions and approvals</h3>
       {extension && <WorkExtensionCard key={extension.id} request={extension} conversation={conversation}
