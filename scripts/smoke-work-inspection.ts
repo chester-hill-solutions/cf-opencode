@@ -30,10 +30,10 @@ const overview = { date: "2026-12-07", costUSD: 0, reservedUSD: 0, admittedUSD: 
 
 interface AnswerCall { questionID: string; body: Record<string, unknown> }
 
-function runningWork(pendingApprovals: number) {
+function runningWork(pendingApprovals: number, activeTurnID = turnID) {
   return {
     phase: "running",
-    activeTurnID: turnID,
+    activeTurnID,
     queueDepth: 0,
     settlementBlocked: false,
     checkpointAt: null,
@@ -44,7 +44,7 @@ function runningWork(pendingApprovals: number) {
     attention: pendingApprovals > 0 ? "approval" : null,
     pendingApprovals,
     turns: [{
-      id: turnID, sessionID: "ses_inspection_fixture", state: "running", acceptedAt: "2026-12-07",
+      id: activeTurnID, sessionID: "ses_inspection_fixture", state: "running", acceptedAt: "2026-12-07",
       accounting: { state: "held" },
       cancellation: { requested: false, observedStop: false, settled: false },
       queuePosition: null,
@@ -53,8 +53,44 @@ function runningWork(pendingApprovals: number) {
 }
 
 const timeID = "turn-time-" + "a".repeat(64)
+const successorID = "turn_inspection_successor"
+const successorTimeID = "turn-time-" + "b".repeat(64)
 
-function fixture(answerStatus: number, answerJson: object | undefined, repeat = false, time = false) {
+function extensionFlow(late = false) {
+  let stage: "first" | "next" | "idle" = "first"
+  const answered = new Set<string>()
+  const received = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const id = () => stage === "first" ? timeID : successorTimeID
+  const completed = (turn: string) => ({
+    ...runningWork(0, turn).turns[0], state: "completed", accounting: { state: "settled" },
+  })
+  function work() {
+    if (stage === "first") return runningWork(0)
+    const next = runningWork(0, successorID)
+    return stage === "next" ? { ...next, turns: [...next.turns, completed(turnID)] }
+      : { ...next, phase: "idle", activeTurnID: null, turns: [completed(successorID), completed(turnID)] }
+  }
+  function extension() {
+    if (stage === "idle") return
+    const status = !answered.has(id()) ? "pending" : stage === "first" ? "granted" : "declined"
+    return {
+      id: id(), turnID: stage === "first" ? turnID : successorID, minutes: 15, status,
+      activeLimitMs: (status === "granted" ? 55 : 40) * 60_000, wallLimitMs: 90 * 60_000,
+    }
+  }
+  async function answer(route: Route, requestID: string) {
+    answered.add(requestID)
+    received.resolve()
+    if (late && requestID === timeID) await release.promise
+    await route.fulfill({ json: { status: requestID === timeID ? "granted" : "declined" } })
+  }
+  return { late, received: received.promise, release, id, work, extension, answer, advance(to: "next" | "idle") { stage = to } }
+}
+
+type ExtensionFlow = ReturnType<typeof extensionFlow>
+
+function fixture(answerStatus: number, answerJson: object | undefined, repeat = false, time?: ExtensionFlow) {
   const answers: AnswerCall[] = []
   const posts: string[] = []
   let answered = false
@@ -63,21 +99,19 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
     if (!answered) return inspection
     if (repeat) return { ...inspection, id: nextID }
   }
-  function interaction(route: Route, path: string): boolean {
+  function interaction(route: Route, path: string) {
     const answer = /\/questions\/([^/]+)$/.exec(path)?.[1]
     if (answer && route.request().method() === "POST") {
       answers.push({ questionID: decodeURIComponent(answer), body: route.request().postDataJSON() as Record<string, unknown> })
+      if (time) return time.answer(route, answer)
       answered = true
-      route.fulfill(answerStatus === 204 ? { status: 204 } : { status: answerStatus, json: answerJson })
-      return true
+      return route.fulfill(answerStatus === 204 ? { status: 204 } : { status: answerStatus, json: answerJson })
     }
-    if (path !== base + "/questions") return false
+    if (path !== base + "/questions") return route.fulfill({ status: 404, json: { error: "fixture endpoint unavailable" } })
     assert.equal(route.request().method(), "GET")
     const question = pending()
-    const extension = time ? { id: timeID, turnID, minutes: 15, status: answered ? "granted" : "pending",
-      activeLimitMs: (answered ? 55 : 40) * 60_000, wallLimitMs: 90 * 60_000 } : undefined
-    route.fulfill({ json: { questions: question ? [question] : [], extension } })
-    return true
+    const extension = time?.extension()
+    return route.fulfill({ json: { questions: question ? [question] : [], extension } })
   }
 
   function authenticate(route: Route, path: string) {
@@ -91,7 +125,7 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
     assert.equal(headers["x-aboiteau-agent-scope"], "agent-scope")
     if (route.request().method() !== "GET") {
       assert.equal(headers["x-csrf-token"], "csrf")
-      assert.equal(path, base + "/questions/" + (time ? timeID : questionID))
+      assert.equal(path, base + "/questions/" + (time?.id() ?? questionID))
     }
     if (path === "/api/usage") return route.fulfill({ json: overview })
     if (path === "/api/work-run-transfers/results") return route.fulfill({ json: { results: [] } })
@@ -103,10 +137,9 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
     assert(path.startsWith(base + "/"))
     if (path.endsWith("/events")) return route.fulfill({ status: 204 })
     if (path.endsWith("/reply")) return route.fulfill({ json: { available: false, replay: "none", reply: "" } })
-    if (path.endsWith("/turns/" + turnID)) return route.fulfill({ json: { turn: runningWork(1).turns[0] } })
-    if (path.endsWith("/turns")) return route.fulfill({ json: runningWork(pending() ? 1 : 0) })
-    if (interaction(route, path)) return
-    return route.fulfill({ status: 404, json: { error: "fixture endpoint unavailable" } })
+    if (path.endsWith("/turns/" + turnID)) return route.fulfill({ json: { turn: (time?.work() ?? runningWork(1)).turns.at(-1) } })
+    if (path.endsWith("/turns")) return route.fulfill({ json: time?.work() ?? runningWork(pending() ? 1 : 0) })
+    return interaction(route, path)
   }
   function intercept(route: Route) {
     const url = new URL(route.request().url())
@@ -122,20 +155,22 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
 interface Scenario {
   name: string
   width?: number
-  time?: boolean
+  height?: number
+  time?: ExtensionFlow
   repeat?: boolean
-  answerStatus: number
-  answerJson: object | undefined
+  answerStatus?: number
+  answerJson?: object
   check: (page: Page, f: ReturnType<typeof fixture>) => Promise<void>
 }
 
-async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { name, width, repeat, time, answerStatus, answerJson, check }: Scenario) {
-  const context = await browser.newContext({ serviceWorkers: "block", viewport: width ? { width, height: 800 } : undefined })
+async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { name, width, height, repeat, time, answerStatus = 200, answerJson, check }: Scenario) {
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: width ? { width, height: height ?? 800 } : undefined })
   try {
     const page = await context.newPage()
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
     page.setDefaultTimeout(5000)
+    if (height !== undefined && time) await page.clock.install()
     const f = fixture(answerStatus, answerJson, repeat, time)
     await page.route("**/*", f.intercept)
     const open = () => page.goto(origin + "/workspace/?" + new URLSearchParams({ conversation: key, turn: turnID }))
@@ -145,6 +180,7 @@ async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { 
     assert.deepEqual(errors, [], "Unexpected exceptions in the Work page.")
     console.log(`PASS ${name}`)
   } finally {
+    time?.release.resolve()
     await context.close()
   }
 }
@@ -253,6 +289,97 @@ async function allowOnce(page: Page, f: ReturnType<typeof fixture>) {
   assert.equal(f.posts.length, 1)
 }
 
+const questionsHeading = (page: Page) => page.getByRole("heading", { name: "Questions and approvals", exact: true })
+const grant = (page: Page) => card(page).getByRole("button", { name: "Grant 15 minutes", exact: true })
+const decline = (page: Page) => card(page).getByRole("button", { name: "Decline extension", exact: true })
+
+async function pollWork(page: Page, time: ExtensionFlow) {
+  const [request] = await Promise.all([
+    page.waitForRequest(origin + base + "/turns"),
+    page.clock.fastForward(5_001),
+  ])
+  assert.equal(request.method(), "GET")
+  const response = await request.response()
+  assert(response && response.ok())
+  assert.deepEqual(await response.json(), time.work())
+}
+
+async function extensionNotice(page: Page, stage: string, message?: string) {
+  const notice = page.locator(".work-answer-notice")
+  assert.deepEqual(await notice.allTextContents(), message ? [message] : [])
+  if (message) {
+    assert(await notice.isVisible())
+    assert.equal(await notice.getAttribute("role"), "status")
+    assert(await questionsHeading(page).evaluate(node => node === document.activeElement))
+  }
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await capture(page, stage)
+}
+
+async function pendingExtension(page: Page) {
+  await card(page).getByText("The agent requested 15 more minutes. The limit has not changed.", { exact: true }).waitFor()
+  await card(page).getByText(/40 min active time, 90 min total elapsed time/).waitFor()
+  assert(await grant(page).isEnabled())
+  assert(await decline(page).isEnabled())
+}
+
+async function focusGrant(page: Page) {
+  await pendingExtension(page)
+  await questionsHeading(page).focus()
+  await page.keyboard.press("Tab")
+  assert(await grant(page).evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+}
+
+async function extensionSuccessor(page: Page, f: ReturnType<typeof fixture>, time: ExtensionFlow) {
+  const stage = time.late ? "late" : "next"
+  await focusGrant(page)
+  const first = await questionsHeading(page).elementHandle()
+  const [answer] = await Promise.all([
+    page.waitForRequest(request => request.method() === "POST" && request.url() === origin + base + "/questions/" + timeID),
+    page.keyboard.press("Enter"),
+    time.received,
+  ])
+  if (!time.late) {
+    await card(page).getByText(/55 min active time/).waitFor()
+    await extensionNotice(page, "granted", "Granted 15 more minutes in the preview.")
+  }
+
+  // Same session and duration. Wait for the actual poll and replacement of the first turn's controls.
+  time.advance("next")
+  await pollWork(page, time)
+  await page.waitForFunction(node => !node.isConnected, first)
+  await focusGrant(page)
+  await page.keyboard.press("Tab")
+  const focused = () => decline(page).evaluate(node => node === document.activeElement && node.matches(":focus-visible"))
+  assert(await focused())
+  await extensionNotice(page, stage + "-pending")
+  if (time.late) {
+    time.release.resolve()
+    const response = await answer.response()
+    assert(response && response.ok())
+    assert.deepEqual(await response.json(), { status: "granted" })
+    await pollWork(page, time)
+    await pendingExtension(page)
+    assert(await focused())
+    await extensionNotice(page, stage + "-released")
+  }
+
+  assert.deepEqual(f.posts, [origin + base + "/questions/" + timeID])
+  await page.keyboard.press("Enter")
+  await card(page).getByText(/Declined the 15-minute extension/).waitFor()
+  await extensionNotice(page, stage + "-declined", "Time extension declined.")
+  time.advance("idle")
+  await pollWork(page, time)
+  await page.locator(".work-summary-status").getByText("Ready for a request", { exact: true }).waitFor()
+  assert.equal(await card(page).count(), 0)
+  await extensionNotice(page, stage + "-idle")
+  assert.deepEqual(f.posts, [timeID, successorTimeID].map(id => origin + base + "/questions/" + id))
+  assert.deepEqual(f.answers, [
+    { questionID: timeID, body: { turnID, minutes: 15, decision: "grant" } },
+    { questionID: successorTimeID, body: { turnID: successorID, minutes: 15, decision: "decline" } },
+  ])
+}
+
 if (screenshots) await mkdir(screenshots, { recursive: true })
 const browser = await chromium.launch(
   process.env.SMOKE_CHROMIUM_PATH ? { executablePath: process.env.SMOKE_CHROMIUM_PATH } : undefined,
@@ -260,7 +387,7 @@ const browser = await chromium.launch(
 try {
   await scenario(browser, {
     name: "Work shows a pending preview and reads the granted limit after reload",
-    time: true, width: 320, answerStatus: 200, answerJson: { status: "granted" },
+    time: extensionFlow(), width: 320,
     async check(page, f) {
       await page.getByText(/40 min active time, 90 min total elapsed time/).waitFor()
       await page.getByText(/won’t stop automatically/).waitFor()
@@ -287,6 +414,14 @@ try {
       name: `Allow once leaves the next identical inspection pending across reload at ${width}px`,
       width, repeat: true, answerStatus: 204, answerJson: undefined, check: allowOnce,
     })
+    for (const late of [false, true]) {
+      const time = extensionFlow(late)
+      await scenario(browser, {
+        name: `Work scopes ${late ? "late" : "confirmed"} extension feedback to its turn at ${width}px`,
+        width, height: width === 320 ? 568 : 800, time,
+        check: (page, f) => extensionSuccessor(page, f, time),
+      })
+    }
   }
 } finally {
   await browser.close()
