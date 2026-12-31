@@ -330,6 +330,68 @@ async function focusGrant(page: Page) {
   assert(await grant(page).evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
 }
 
+type Recovery = "lost-grant" | "lost-decline" | "conflict"
+
+function recoveryFlow(kind: Recovery) {
+  const time = extensionFlow()
+  const pending = time.extension()
+  assert(pending)
+  let current = pending
+  function record() {
+    const granted = kind === "lost-decline"
+    current = { ...current, status: granted ? "granted" : "declined", activeLimitMs: (granted ? 55 : 40) * 60_000 }
+  }
+  return {
+    ...time, record, extension: () => current,
+    answer(route: Route) {
+      // A competing decision can be the opposite of the one the browser submitted.
+      if (kind !== "lost-grant") record()
+      if (kind === "conflict") return route.fulfill({ status: 409, json: { error: "not_pending" } })
+      return route.abort("failed")
+    },
+  }
+}
+
+async function recoveryRead(page: Page, f: ReturnType<typeof fixture>, status: string, trigger: () => Promise<void>) {
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === origin + base + "/questions" && f.posts.length > 0),
+    trigger(),
+  ])
+  assert.equal(response.request().method(), "GET")
+  assert(response.ok())
+  assert.deepEqual(await response.json(), { questions: [], extension: {
+    id: timeID, turnID, minutes: 15, status,
+    activeLimitMs: (status === "granted" ? 55 : 40) * 60_000, wallLimitMs: 90 * 60_000,
+  } })
+}
+
+async function extensionRecovery(page: Page, f: ReturnType<typeof fixture>, kind: Recovery, time: ReturnType<typeof recoveryFlow>) {
+  const decision = kind === "lost-decline" ? "decline" : "grant"
+  const recorded = decision === "decline" ? "granted" : "declined"
+  await focusGrant(page)
+  if (decision === "decline") {
+    await page.keyboard.press("Tab")
+    assert(await decline(page).evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+  }
+  await recoveryRead(page, f, kind === "lost-grant" ? "pending" : recorded, () => page.keyboard.press("Enter"))
+  if (kind === "lost-grant") {
+    const unconfirmed = "Decision unconfirmed. Check the refreshed time request before trying again."
+    await page.getByText(unconfirmed, { exact: true }).waitFor()
+    await pendingExtension(page)
+    await extensionNotice(page, "lost-pending", unconfirmed)
+    time.record()
+    await recoveryRead(page, f, recorded, () => page.clock.fastForward(5_001))
+  }
+  await card(page).getByText(recorded === "granted" ? /Granted 15 more minutes of active time/ : /Declined the 15-minute extension/).waitFor()
+  await card(page).getByText(recorded === "granted" ? /55 min active time/ : /40 min active time/).waitFor()
+  assert.equal(await card(page).getByRole("button").count(), 0)
+  await extensionNotice(page, kind, kind === "conflict"
+    ? "This time request or your access changed. Check the current request."
+    : `The 15-minute extension was ${recorded}.`)
+  assert.deepEqual(f.posts, [origin + base + "/questions/" + timeID])
+  assert.deepEqual(f.answers, [{ questionID: timeID, body: { turnID, minutes: 15, decision } }])
+}
+
 async function extensionSuccessor(page: Page, f: ReturnType<typeof fixture>, time: ExtensionFlow) {
   const stage = time.late ? "late" : "next"
   await focusGrant(page)
@@ -420,6 +482,14 @@ try {
         name: `Work scopes ${late ? "late" : "confirmed"} extension feedback to its turn at ${width}px`,
         width, height: width === 320 ? 568 : 800, time,
         check: (page, f) => extensionSuccessor(page, f, time),
+      })
+    }
+    for (const kind of ["conflict", "lost-grant", "lost-decline"] as const) {
+      const time = recoveryFlow(kind)
+      await scenario(browser, {
+        name: `Work checks the recorded extension after ${kind} at ${width}px`,
+        width, height: width === 320 ? 568 : 800, time,
+        check: (page, f) => extensionRecovery(page, f, kind, time),
       })
     }
   }

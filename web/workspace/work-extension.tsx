@@ -4,12 +4,18 @@ import type { WorkExtension } from "../../src/questions"
 import { api, ApiError } from "../shared/api"
 import { conversationPath } from "./work-data"
 
+export interface ExtensionNotice {
+  id: string
+  message: string
+  unconfirmed?: true
+}
+
 interface Props {
   request: WorkExtension
   conversation: string
   disabled: boolean
   begin(): boolean
-  finish(message: string): void
+  finish(notice: ExtensionNotice): void
 }
 
 function duration(ms: number) {
@@ -32,11 +38,11 @@ export function WorkExtensionCard({ request, conversation, disabled, begin, fini
     try {
       const path = `${conversationPath(conversation)}/questions/${encodeURIComponent(id)}`
       await api("", path, { body: { turnID, minutes, decision } })
-      finish(decision === "grant" ? `Granted ${minutes} more minutes in the preview.` : "Time extension declined.")
+      finish({ id, message: decision === "grant" ? `Granted ${minutes} more minutes in the preview.` : "Time extension declined." })
     } catch (error) {
       finish(error instanceof ApiError && [401, 403, 409].includes(error.status)
-        ? "This time request or your access changed. Check the current request."
-        : "Decision unconfirmed. Check the refreshed time request before trying again.")
+        ? { id, message: "This time request or your access changed. Check the current request." }
+        : { id, unconfirmed: true, message: "Decision unconfirmed. Check the refreshed time request before trying again." })
     } finally { setSaving(false) }
   }
 
