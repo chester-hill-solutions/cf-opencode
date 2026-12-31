@@ -1,4 +1,4 @@
-import { WorkExtensionCard } from "./work-extension"
+import { WorkExtensionCard, type ExtensionNotice } from "./work-extension"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@aboiteau/ui"
 import type { PendingQuestion, WorkExtension } from "../../src/questions"
@@ -25,6 +25,14 @@ function ownerRequest(request: WorkExtension | undefined, turnID: string, browse
   return browserWork && request?.turnID === turnID ? request : undefined
 }
 
+function reconcileExtensionNotice(notice: ExtensionNotice | undefined, request: WorkExtension | undefined): ExtensionNotice | undefined {
+  if (!notice || !request) return notice
+  if (notice.id !== request.id) return undefined
+  const { id, minutes, status } = request
+  if (!notice.unconfirmed || (status !== "granted" && status !== "declined")) return notice
+  return { id, message: `The ${minutes}-minute extension was ${status}.` }
+}
+
 function useQuestions(token: string, conversation: string, turnID: string, onWaiting?: (value: boolean) => void) {
   const [{ items, error, checking, extension }, setList] = useState({
     items: [] as PendingQuestion[],
@@ -33,7 +41,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     checking: true,
   })
   // The session/turn key owns this feedback even while reconciliation hides the card.
-  const [extensionNotice, setExtensionNotice] = useState<{ id: string; message: string }>()
+  const [extensionNotice, setExtensionNotice] = useState<ExtensionNotice>()
   const [revision, setRevision] = useState(0)
   const removed = useRef(new Set<string>())
   const answering = useRef(false)
@@ -61,7 +69,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
           question.turnID === turnID && !removed.current.has(question.id),
         )
         const extension = ownerRequest(data.extension, turnID, browserWork)
-        setExtensionNotice(current => !extension || current?.id === extension.id ? current : undefined)
+        setExtensionNotice(current => reconcileExtensionNotice(current, extension))
         setList({ items, extension, error: "", checking: false })
         onWaiting?.(items.length > 0)
       } catch (cause) {
@@ -191,12 +199,12 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
     heading.current.focus()
   }
 
-  function finishExtension(message: string) {
-    if (!heading.current || !extension) return
+  function finishExtension(notice: ExtensionNotice) {
+    if (!heading.current || extension?.id !== notice.id) return
     notified.current = true
     reconcile()
     onNotice("")
-    setExtensionNotice({ id: extension.id, message })
+    setExtensionNotice(notice)
     onRefresh()
     heading.current?.focus()
   }
