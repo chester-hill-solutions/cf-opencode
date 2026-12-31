@@ -32,6 +32,8 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     error: "",
     checking: true,
   })
+  // The session/turn key owns this feedback even while reconciliation hides the card.
+  const [extensionNotice, setExtensionNotice] = useState<{ id: string; message: string }>()
   const [revision, setRevision] = useState(0)
   const removed = useRef(new Set<string>())
   const answering = useRef(false)
@@ -59,6 +61,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
           question.turnID === turnID && !removed.current.has(question.id),
         )
         const extension = ownerRequest(data.extension, turnID, browserWork)
+        if (extension) setExtensionNotice(current => current?.id === extension.id ? current : undefined)
         setList({ items, extension, error: "", checking: false })
         onWaiting?.(items.length > 0)
       } catch (cause) {
@@ -105,7 +108,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     setRevision((current) => current + 1)
   }
 
-  return { items, extension, error, checking, begin, reconcile }
+  return { items, extension, extensionNotice, setExtensionNotice, error, checking, begin, reconcile }
 }
 
 const resultNotice: Record<AnswerOutcome, string> = {
@@ -161,12 +164,14 @@ function QuestionStatus({ count, checking, error, retry }: {
 }
 
 export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh, inline, stale }: WorkQuestionsProps) {
-  const { items, extension, error, checking, begin, reconcile } = useQuestions(token, conversation, turnID, inline?.onWaiting)
+  const { items, extension, extensionNotice, setExtensionNotice, error, checking, begin, reconcile } =
+    useQuestions(token, conversation, turnID, inline?.onWaiting)
   const heading = useRef<HTMLHeadingElement>(null)
 
   const notified = useRef(false)
   function clearNotice() {
     if (!notified.current) return
+    setExtensionNotice(undefined)
     onNotice("")
     notified.current = false
   }
@@ -175,23 +180,26 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
     if (!heading.current) return
     reconcile(outcome === "unconfirmed" || outcome === "edit" ? undefined : id, outcome)
     notified.current = true
+    setExtensionNotice(undefined)
     onNotice(decision ? decisionNotice[decision] : resultNotice[outcome])
     onRefresh()
     heading.current.focus()
   }
 
   function finishExtension(message: string) {
-    if (!heading.current) return
+    if (!heading.current || !extension) return
     notified.current = true
     reconcile()
-    onNotice(message)
+    onNotice("")
+    setExtensionNotice({ id: extension.id, message })
     onRefresh()
     heading.current?.focus()
   }
 
   if (!extension && quiet(inline, items, error)) return null
   const disabled = stale || checking || Boolean(error)
-  return (
+  return <>
+    {extensionNotice && <p className="connection-note work-answer-notice" role="status">{extensionNotice.message}</p>}
     <section className="work-questions" aria-labelledby="questions-heading" onChangeCapture={clearNotice}>
       <h3 id="questions-heading" ref={heading} tabIndex={-1}>Questions and approvals</h3>
       {extension && <WorkExtensionCard key={extension.id} request={extension} conversation={conversation}
@@ -204,5 +212,5 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
           disabled={disabled} begin={begin} onOutcome={applyOutcome} />
       ))}
     </section>
-  )
+  </>
 }
