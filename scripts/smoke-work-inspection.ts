@@ -96,6 +96,7 @@ interface Scenario {
   name: string
   width?: number
   height?: number
+  nativeClock?: boolean
   time?: ExtensionFlow
   scope?: InspectionFlow
   repeat?: boolean
@@ -112,7 +113,7 @@ async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, op
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
     page.setDefaultTimeout(5000)
-    if (height !== undefined && (time || options.scope)) await page.clock.install()
+    if (!options.nativeClock && height !== undefined && (time || options.scope)) await page.clock.install()
     const f = fixture(options)
     await page.route("**/*", f.intercept)
     const open = () => page.goto(origin + "/workspace/?" + new URLSearchParams({ conversation: key, turn: turnID }))
@@ -451,6 +452,28 @@ async function scopedInspection(page: Page, f: ReturnType<typeof fixture>, scope
   if (change !== "idle") await freshInspection(page, f, scope, change)
 }
 
+async function rapidInspection(page: Page, f: ReturnType<typeof fixture>) {
+  await unselectedInspection(page)
+  const once = await card(page).getByRole("radio", { name: "Allow once", exact: true }).elementHandle()
+  const label = choice(page, "Allow repository inspection")
+  const radio = label.locator("input")
+  const original = await radio.elementHandle()
+  // Follow the native tab order without moving focus or waiting for each scroll.
+  let reached = false
+  for (let step = 0; !reached && step < 60; step++) {
+    await page.keyboard.press("Tab")
+    reached = await once.evaluate(node => node === document.activeElement && node.matches(":focus-visible"))
+  }
+  assert(reached, "Tab did not reach Allow once.")
+  await page.keyboard.press("ArrowDown")
+  assert(await original.evaluate(node => node === document.activeElement && node.matches(":checked:focus-visible")))
+  await settledFocus(page, radio, label)
+  assert(await original.evaluate(node => node === document.activeElement && node.matches(":checked:focus-visible")))
+  assert(await sendDecision(page).isEnabled())
+  assert.deepEqual(f.posts, [])
+  assert.deepEqual(f.answers, [])
+}
+
 async function unsentInspection(page: Page, scope: InspectionFlow) {
   await focusInspection(page)
   await page.keyboard.press("ArrowDown")
@@ -563,12 +586,21 @@ async function settledFocus(page: Page, target: Locator, notice?: Locator) {
       if (!focused.isConnected || focused !== document.activeElement || !focused.matches(":focus-visible")) {
         throw new Error("Work lost keyboard focus while scrolling.")
       }
-      if (outcome && !outcome.isConnected) throw new Error("The extension outcome disappeared while scrolling.")
+      if (outcome && !outcome.isConnected) throw new Error("The companion element disappeared while scrolling.")
       const nodes = outcome ? [focused, outcome] : [focused]
       const boxes = nodes.map(node => ({ node, rect: node.getBoundingClientRect() }))
       const visible = boxes.every(({ node, rect }) => {
         const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
-        return rect.top >= 0 && rect.bottom <= innerHeight && node.contains(center)
+        if (!node.contains(center)) return false
+        if (!node.matches("input, label")) return rect.top >= 0 && rect.bottom <= innerHeight
+        const style = getComputedStyle(node)
+        const width = parseFloat(style.outlineWidth)
+        if (node.matches("input") && (!node.matches(":checked") || width <= 0)) {
+          throw new Error("The selected radio lost its check or focus outline.")
+        }
+        const edge = Math.max(0, width + parseFloat(style.outlineOffset))
+        return rect.top >= edge && rect.bottom <= innerHeight - edge &&
+          rect.left >= edge && rect.right <= innerWidth - edge
       })
       const position = JSON.stringify([scrollX, scrollY, ...boxes.map(box => box.rect)])
       if (!visible || position !== tracker.position) tracker.frames = 0
@@ -737,6 +769,11 @@ try {
         check: (page, f) => inspectionReplacement(page, f, scope, away),
       })
     }
+    await scenario(browser, {
+      name: `Work keeps the inspection choice visible after rapid keyboard navigation at ${width}px`,
+      width, height: width === 320 ? 568 : 800, scope: inspectionFlow(), nativeClock: true,
+      check: rapidInspection,
+    })
   }
 } finally {
   await browser.close()

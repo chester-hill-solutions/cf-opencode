@@ -1,5 +1,5 @@
 import { WorkExtensionCard, type ExtensionNotice } from "./work-extension"
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type SetStateAction } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type SetStateAction } from "react"
 import { Button } from "@aboiteau/ui"
 import type { PendingQuestion, WorkExtension } from "../../src/questions"
 import { QuestionCard, type AnswerOutcome } from "./question-card"
@@ -30,6 +30,20 @@ type TurnNotice = ExtensionNotice | { inspectionID: string; message: string }
 function isInspectionPermission(item: PendingQuestion) {
   return item.kind === "permission" &&
     (item.action === "repository_inspection" || item.options.includes("allow_repository_inspection"))
+}
+
+function keepInspectionVisible({ target, relatedTarget }: FocusEvent<HTMLDivElement>) {
+  if (!target.matches("input[type=radio]:focus-visible")) return
+  const label = target.closest("label")
+  const group = target.closest("fieldset")
+  if (!label || !group) return
+
+  const bounds = group.getBoundingClientRect()
+  const { top, bottom } = !group.contains(relatedTarget) && bounds.height <= window.innerHeight
+    ? bounds : label.getBoundingClientRect()
+  // Stop any scroll left by the previous Tab, even if the choice is visible right now.
+  const shift = top < 0 ? Math.floor(top) : Math.max(0, Math.ceil(bottom) - window.innerHeight)
+  window.scrollTo({ top: window.scrollY + shift, behavior: "instant" })
 }
 
 function reconcileTurnNotice(notice: TurnNotice | undefined, request: WorkExtension | undefined, items: PendingQuestion[]) {
@@ -275,7 +289,7 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
         const card = <QuestionCard key={key} question={question} token={token} conversation={conversation}
           disabled={disabled} begin={begin} onOutcome={applyOutcome} />
         return !inline && !token && isInspectionPermission(question)
-          ? <div key={key} className="contents" data-inspection-request>{card}</div>
+          ? <div key={key} className="contents" data-inspection-request onFocus={keepInspectionVisible}>{card}</div>
           : card
       })}
     </section>
