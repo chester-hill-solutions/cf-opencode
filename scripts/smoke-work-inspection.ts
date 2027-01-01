@@ -2,6 +2,11 @@ import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Locator, type Page, type Route } from "playwright"
+import {
+  extensionFlow, inspection, inspectionFlow, nextID, overview, questionID, runningWork,
+  successorID, successorTimeID, timeID, turnID,
+  type AnswerCall, type ExtensionFlow, type FreshCard, type InspectionFlow, type ScopeChange,
+} from "./smoke-work-inspection-fixtures"
 
 // Run after `bun run build:ui`. Real Chromium + real built Work bundle;
 // all API traffic is intercepted and answered synthetically in-process.
@@ -16,111 +21,6 @@ const origin = "https://workspace-inspection.invalid"
 const agent = { tenantID: "local", agentID: "default", name: "Cove", personal: true, slack: false }
 const key = "tenant:local:agent:default:work-123e4567-e89b-42d3-a456-426614174000"
 const base = "/api/conversations/" + encodeURIComponent(key)
-const turnID = "turn_inspection_fixture"
-const questionID = "per_inspection_fixture"
-const nextID = "per_inspection_repeat"
-const inspection = {
-  kind: "permission", id: questionID,
-  prompt: "repository_inspection: README.md",
-  options: ["once", "allow_repository_inspection", "reject"],
-  turnID,
-}
-
-const overview = { date: "2026-12-07", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 }
-
-interface AnswerCall { questionID: string; body: Record<string, unknown> }
-
-function runningWork(pendingApprovals: number, activeTurnID = turnID) {
-  return {
-    phase: "running",
-    activeTurnID,
-    queueDepth: 0,
-    settlementBlocked: false,
-    checkpointAt: null,
-    sourceRecovery: null,
-    sessionID: "ses_inspection_fixture",
-    slackConnected: false,
-    progress: [],
-    attention: pendingApprovals > 0 ? "approval" : null,
-    pendingApprovals,
-    turns: [{
-      id: activeTurnID, sessionID: "ses_inspection_fixture", state: "running", acceptedAt: "2026-12-07",
-      accounting: { state: "held" },
-      cancellation: { requested: false, observedStop: false, settled: false },
-      queuePosition: null,
-    }],
-  }
-}
-
-const timeID = "turn-time-" + "a".repeat(64)
-const successorID = "turn_inspection_successor"
-const successorTimeID = "turn-time-" + "b".repeat(64)
-
-function completed(turn: string) {
-  return { ...runningWork(0, turn).turns[0], state: "completed", accounting: { state: "settled" } }
-}
-
-function extensionFlow(late = false) {
-  let stage: "first" | "next" | "idle" = "first"
-  const answered = new Set<string>()
-  const received = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  const id = () => stage === "first" ? timeID : successorTimeID
-  function work() {
-    if (stage === "first") return runningWork(0)
-    const next = runningWork(0, successorID)
-    return stage === "next" ? { ...next, turns: [...next.turns, completed(turnID)] }
-      : { ...next, phase: "idle", activeTurnID: null, turns: [completed(successorID), completed(turnID)] }
-  }
-  function extension() {
-    if (stage === "idle") return
-    const status = !answered.has(id()) ? "pending" : stage === "first" ? "granted" : "declined"
-    return {
-      id: id(), turnID: stage === "first" ? turnID : successorID, minutes: 15, status,
-      activeLimitMs: (status === "granted" ? 55 : 40) * 60_000, wallLimitMs: 90 * 60_000,
-    }
-  }
-  async function answer(route: Route, requestID: string) {
-    answered.add(requestID)
-    received.resolve()
-    if (late && requestID === timeID) await release.promise
-    await route.fulfill({ json: { status: requestID === timeID ? "granted" : "declined" } })
-  }
-  return { late, received: received.promise, release, id, work, extension, answer, advance(to: "next" | "idle") { stage = to } }
-}
-
-type ExtensionFlow = ReturnType<typeof extensionFlow> & { questionsUnavailable?: boolean }
-
-type FreshCard = "successor" | "fresh"
-type ScopeChange = FreshCard | "idle"
-
-// A fresh request is observable. Its cause and the grant lifetime belong to the Worker.
-function inspectionFlow() {
-  const original = { ...inspection, action: "repository_inspection" }
-  let question: typeof original | undefined = original
-  let stage: ScopeChange | undefined
-  function work() {
-    if (stage === "idle") return { ...runningWork(0), phase: "idle", activeTurnID: null, turns: [completed(turnID)] }
-    if (stage !== "successor") return runningWork(question ? 1 : 0)
-    const next = runningWork(1, successorID)
-    return { ...next, turns: [...next.turns, completed(turnID)] }
-  }
-  function advance(change: ScopeChange) {
-    stage = change
-    if (stage === "fresh") question = { ...original, id: nextID }
-    if (stage === "successor") question = { ...original, id: "per_inspection_successor", turnID: successorID }
-  }
-  return {
-    work, advance, pending: () => question,
-    id() {
-      assert(question)
-      return question.id
-    },
-    answered() { question = undefined },
-  }
-}
-
-type InspectionFlow = ReturnType<typeof inspectionFlow>
 
 function fixture({ answerStatus = 200, answerJson, repeat, time, scope }: Scenario) {
   const answers: AnswerCall[] = []
@@ -454,19 +354,22 @@ async function tabTo(page: Page, control: Locator) {
 const scopedMessage = "Repository inspection allowed for this turn."
 const scopedGrant = { questionID, body: { decision: "allow_repository_inspection", turnID } }
 
-async function inspectionQuestions(page: Page, change?: FreshCard) {
+type InspectionRead = FreshCard | "original"
+
+async function inspectionQuestions(page: Page, change?: InspectionRead) {
   const response = await page.waitForResponse(origin + base + "/questions")
   assert.equal(response.request().method(), "GET")
   assert(response.ok())
-  const questions = change ? [{
-    ...inspection, action: "repository_inspection",
-    id: change === "fresh" ? nextID : "per_inspection_successor",
-    turnID: change === "fresh" ? turnID : successorID,
-  }] : []
-  assert.deepEqual(await response.json(), { questions })
+  const original = { ...inspection, action: "repository_inspection" }
+  const expected = {
+    original,
+    fresh: { ...original, id: nextID },
+    successor: { ...original, id: "per_inspection_successor", turnID: successorID },
+  }
+  assert.deepEqual(await response.json(), { questions: change ? [expected[change]] : [] })
 }
 
-async function pollInspection(page: Page, scope: InspectionFlow, change?: FreshCard) {
+async function pollInspection(page: Page, scope: InspectionFlow, change?: InspectionRead) {
   await Promise.all([inspectionQuestions(page, change), pollWork(page, scope)])
   // An unchanged list has no new text to wait for. Check focus across the paint.
   await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
@@ -546,6 +449,62 @@ async function scopedInspection(page: Page, f: ReturnType<typeof fixture>, scope
   await extensionNotice(page, change + "-cleared")
   onlyScopedGrant(f)
   if (change !== "idle") await freshInspection(page, f, scope, change)
+}
+
+async function unsentInspection(page: Page, scope: InspectionFlow) {
+  await focusInspection(page)
+  await page.keyboard.press("ArrowDown")
+  const selected = card(page).getByRole("radio", { name: "Allow repository inspection", exact: true })
+  await keyboardFocus(selected)
+  assert(await selected.isChecked())
+  assert(await sendDecision(page).isEnabled())
+  const original = await selected.elementHandle()
+  await pollInspection(page, scope, "original")
+  assert(await original.evaluate(node => node === document.activeElement && node.matches(":checked:focus-visible")))
+  assert(await sendDecision(page).isEnabled())
+  return original
+}
+
+async function inspectionReplacement(page: Page, f: ReturnType<typeof fixture>, scope: InspectionFlow, away: boolean) {
+  const selected = await unsentInspection(page, scope)
+  const stage = away ? "link" : "radio"
+  const target = away ? page.getByRole("link", { name: "Open in new tab", exact: true }) : questionsHeading(page)
+  if (away) {
+    await tabTo(page, sendDecision(page))
+    await tabTo(page, target)
+  }
+  const survivor = await target.elementHandle()
+  await capture(page, stage + "-unchanged")
+  assert.deepEqual(f.posts, [])
+
+  // Only the request ID changes. No decision was sent for the original card.
+  scope.advance("fresh")
+  await pollInspection(page, scope, "fresh")
+  await page.waitForFunction(node => !node.isConnected, selected)
+  const checkFocus = async () => {
+    await unselectedInspection(page)
+    assert(await survivor.evaluate(node => node.isConnected && node === document.activeElement),
+      away ? "Replacement moved focus off the open link." : "Replacement did not focus the surviving questions heading.")
+    if (away) await keyboardFocus(target)
+    else await settledFocus(page, target)
+    assert.deepEqual(f.posts, [])
+  }
+  await checkFocus()
+  await pollInspection(page, scope, "fresh")
+  await checkFocus()
+  await extensionNotice(page, stage + "-replaced")
+  if (away) return
+
+  const once = card(page).getByRole("radio", { name: "Allow once", exact: true })
+  await tabTo(page, once)
+  await unselectedInspection(page)
+  await page.keyboard.press("Space")
+  assert(await once.isChecked())
+  assert.deepEqual(f.posts, [])
+  await submitInspection(page, scope)
+  await extensionNotice(page, "replacement-once", "Allowed once.")
+  assert.deepEqual(f.posts, [origin + base + "/questions/" + nextID])
+  assert.deepEqual(f.answers, [{ questionID: nextID, body: { decision: "once", turnID } }])
 }
 
 async function pendingFocus(page: Page, f: ReturnType<typeof fixture>, path: FocusPath) {
@@ -768,6 +727,14 @@ try {
         name: `Work clears the scoped inspection confirmation on ${change} at ${width}px`,
         width, height: width === 320 ? 568 : 800, scope, answerStatus: 204,
         check: (page, f) => scopedInspection(page, f, scope, change),
+      })
+    }
+    for (const away of [false, true]) {
+      const scope = inspectionFlow()
+      await scenario(browser, {
+        name: `Work preserves ${away ? "link" : "inspection"} focus across request replacement at ${width}px`,
+        width, height: width === 320 ? 568 : 800, scope, answerStatus: 204,
+        check: (page, f) => inspectionReplacement(page, f, scope, away),
       })
     }
   }
