@@ -1,5 +1,5 @@
 import { WorkExtensionCard, type ExtensionNotice } from "./work-extension"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type SetStateAction } from "react"
 import { Button } from "@aboiteau/ui"
 import type { PendingQuestion, WorkExtension } from "../../src/questions"
 import { QuestionCard, type AnswerOutcome } from "./question-card"
@@ -33,13 +33,42 @@ function reconcileExtensionNotice(notice: ExtensionNotice | undefined, request: 
   return { id, message: `The ${minutes}-minute extension was ${status}.` }
 }
 
-function useQuestions(token: string, conversation: string, turnID: string, onWaiting?: (value: boolean) => void) {
-  const [{ items, error, checking, extension }, setList] = useState({
+function useQuestionList(browserWork: boolean) {
+  const [list, commitList] = useState({
     items: [] as PendingQuestion[],
     extension: undefined as WorkExtension | undefined,
     error: "",
     checking: true,
   })
+  const heading = useRef<HTMLHeadingElement>(null)
+  const focusedAction = useRef<HTMLButtonElement | null>(null)
+  const setList = useCallback((next: SetStateAction<typeof list>) => {
+    // Capture only the retry or time controls in this turn, never a question form.
+    const panel = browserWork ? heading.current?.parentElement : null
+    focusedAction.current = panel?.querySelector<HTMLButtonElement>(
+      ":scope > .work-actions > button:focus, :scope > .question-card > .work-actions > button:focus",
+    ) ?? null
+    commitList(next)
+  }, [browserWork])
+
+  /**
+   * @effect Keep keyboard navigation in this turn when a focused action disappears.
+   * @effect-deps list
+   * @effect-side-effects Restore focus to the questions heading only if focus fell to the page.
+   * @effect-why-not-loader Removal and the resulting focus are observable after the DOM commit.
+   */
+  useLayoutEffect(() => {
+    const action = focusedAction.current
+    focusedAction.current = null
+    if (action && !action.isConnected && document.activeElement === document.body) heading.current?.focus()
+  }, [list])
+
+  return { list, setList, heading }
+}
+
+function useQuestions(token: string, conversation: string, turnID: string, onWaiting?: (value: boolean) => void) {
+  const browserWork = !onWaiting && !token
+  const { list, setList, heading } = useQuestionList(browserWork)
   // The session/turn key owns this feedback even while reconciliation hides the card.
   const [extensionNotice, setExtensionNotice] = useState<ExtensionNotice>()
   const [revision, setRevision] = useState(0)
@@ -49,7 +78,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
 
   /**
    * @effect Read pending interactions for the active turn while its panel is open.
-   * @effect-deps token, conversation, turnID, revision, onWaiting
+   * @effect-deps token, conversation, turnID, revision, onWaiting, browserWork, setList
    * @effect-side-effects Abort the read and clear the next poll on cleanup.
    * @effect-why-not-loader Pending questions change during execution without navigation.
    */
@@ -58,7 +87,6 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     read.current = controller
     let timer: ReturnType<typeof setTimeout> | undefined
     const retries = createQuestionRetrySchedule()
-    const browserWork = !onWaiting && !token
     async function poll() {
       if (controller.signal.aborted) return
       try {
@@ -91,7 +119,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
       controller.abort()
       clearTimeout(timer)
     }
-  }, [token, conversation, turnID, revision, onWaiting])
+  }, [token, conversation, turnID, revision, onWaiting, browserWork, setList])
 
   // One decision can also resolve sibling permissions. Fence the entire list until a new read.
   function begin() {
@@ -116,7 +144,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     setRevision((current) => current + 1)
   }
 
-  return { items, extension, extensionNotice, setExtensionNotice, error, checking, begin, reconcile }
+  return { ...list, heading, extensionNotice, setExtensionNotice, begin, reconcile }
 }
 
 const resultNotice: Record<AnswerOutcome, string> = {
@@ -177,9 +205,8 @@ function ExtensionStatus({ notice }: { notice: { message: string } | undefined }
 }
 
 export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh, inline, stale }: WorkQuestionsProps) {
-  const { items, extension, extensionNotice, setExtensionNotice, error, checking, begin, reconcile } =
+  const { items, extension, extensionNotice, setExtensionNotice, error, checking, begin, reconcile, heading } =
     useQuestions(token, conversation, turnID, inline?.onWaiting)
-  const heading = useRef<HTMLHeadingElement>(null)
 
   const notified = useRef(false)
   function clearNotice() {
