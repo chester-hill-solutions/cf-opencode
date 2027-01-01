@@ -440,13 +440,17 @@ async function refreshFocus(page: Page, f: ReturnType<typeof fixture>, path: Foc
 }
 
 async function visibleQuestionsHeading(page: Page) {
-  const heading = questionsHeading(page)
-  await keyboardFocus(heading)
-  assert(await heading.evaluate(node => {
+  const heading = await questionsHeading(page).elementHandle()
+  assert(await heading.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+  // Native scrolling can continue after focus moves. Only geometry may take another frame.
+  await page.waitForFunction(node => {
+    if (!node.isConnected || node !== document.activeElement || !node.matches(":focus-visible")) {
+      throw new Error("Questions and approvals lost keyboard focus while scrolling.")
+    }
     const rect = node.getBoundingClientRect()
     const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
     return rect.top >= 0 && rect.bottom <= innerHeight && node.contains(center)
-  }))
+  }, heading)
 }
 
 async function focusRecovery(page: Page, f: ReturnType<typeof fixture>, path: FocusPath, time: FocusFlow) {
