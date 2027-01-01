@@ -423,6 +423,7 @@ async function pendingFocus(page: Page, f: ReturnType<typeof fixture>, path: Foc
   assert(await button.evaluate(node => node === document.activeElement))
   await keyboardFocus(decline(page))
   await capture(page, path + "-focused")
+  if (path === "poll" && page.viewportSize()?.width === 320) await reenterDecline(page)
 }
 
 async function refreshFocus(page: Page, f: ReturnType<typeof fixture>, path: FocusPath) {
@@ -439,18 +440,53 @@ async function refreshFocus(page: Page, f: ReturnType<typeof fixture>, path: Foc
   await capture(page, path + "-focused")
 }
 
-async function visibleQuestionsHeading(page: Page) {
-  const heading = await questionsHeading(page).elementHandle()
-  assert(await heading.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
-  // Native scrolling can continue after focus moves. Only geometry may take another frame.
-  await page.waitForFunction(node => {
-    if (!node.isConnected || node !== document.activeElement || !node.matches(":focus-visible")) {
-      throw new Error("Questions and approvals lost keyboard focus while scrolling.")
+async function reenterDecline(page: Page) {
+  const button = await settledFocus(page, decline(page))
+  await page.keyboard.press("Shift+Tab")
+  await keyboardFocus(grant(page))
+  await page.keyboard.press("Shift+Tab")
+  await settledFocus(page, page.getByRole("button", { name: "Close conversation", exact: true }))
+  await page.keyboard.press("Tab")
+  await page.keyboard.press("Tab")
+  assert(await button.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+}
+
+async function settledFocus(page: Page, target: Locator, notice?: Locator) {
+  const focused = await target.elementHandle()
+  assert(await focused.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+  const outcome = await notice?.elementHandle()
+  const tracker = await page.evaluateHandle(() => {
+    const state = { controller: new AbortController(), position: "", frames: 0 }
+    const reset = () => { state.frames = 0 }
+    for (const event of ["scroll", "scrollend"]) {
+      document.addEventListener(event, reset, { capture: true, signal: state.controller.signal })
     }
-    const rect = node.getBoundingClientRect()
-    const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
-    return rect.top >= 0 && rect.bottom <= innerHeight && node.contains(center)
-  }, heading)
+    return state
+  })
+  try {
+    // Playwright polls on native frames even with the app clock paused. Scrolling can
+    // carry a control past the first visible frame. A stationary page emits no scrollend.
+    await page.waitForFunction(({ focused, outcome, tracker }) => {
+      if (!focused.isConnected || focused !== document.activeElement || !focused.matches(":focus-visible")) {
+        throw new Error("Work lost keyboard focus while scrolling.")
+      }
+      if (outcome && !outcome.isConnected) throw new Error("The extension outcome disappeared while scrolling.")
+      const nodes = outcome ? [focused, outcome] : [focused]
+      const boxes = nodes.map(node => ({ node, rect: node.getBoundingClientRect() }))
+      const visible = boxes.every(({ node, rect }) => {
+        const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+        return rect.top >= 0 && rect.bottom <= innerHeight && node.contains(center)
+      })
+      const position = JSON.stringify([scrollX, scrollY, ...boxes.map(box => box.rect)])
+      if (!visible || position !== tracker.position) tracker.frames = 0
+      tracker.position = position
+      return visible && ++tracker.frames >= 5
+    }, { focused, outcome, tracker })
+    return focused
+  } finally {
+    await tracker.evaluate(state => state.controller.abort())
+    await tracker.dispose()
+  }
 }
 
 async function focusRecovery(page: Page, f: ReturnType<typeof fixture>, path: FocusPath, time: FocusFlow) {
@@ -476,12 +512,10 @@ async function focusRecovery(page: Page, f: ReturnType<typeof fixture>, path: Fo
   await card(page).getByText(/Declined the 15-minute extension/).waitFor()
   assert.equal(await page.locator(".work-questions").getByRole("button").count(), 0)
   const target = path === "away" ? open : questionsHeading(page)
+  if (path !== "away") await settledFocus(page, target, page.locator(".work-answer-notice"))
   await extensionNotice(page, path + "-resolved", "The 15-minute extension was declined.", target)
   if (path === "away") await keyboardFocus(open)
-  else {
-    await visibleQuestionsHeading(page)
-    await tabTo(page, open)
-  }
+  else await tabTo(page, open)
   assert.deepEqual(f.posts, [origin + base + "/questions/" + timeID])
   assert.deepEqual(f.answers, [{ questionID: timeID, body: { turnID, minutes: 15, decision: "grant" } }])
 }
