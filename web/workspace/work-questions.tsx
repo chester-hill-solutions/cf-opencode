@@ -25,8 +25,16 @@ function ownerRequest(request: WorkExtension | undefined, turnID: string, browse
   return browserWork && request?.turnID === turnID ? request : undefined
 }
 
-function reconcileExtensionNotice(notice: ExtensionNotice | undefined, request: WorkExtension | undefined): ExtensionNotice | undefined {
-  if (!notice || !request) return notice
+type TurnNotice = ExtensionNotice | { inspectionID: string; message: string }
+
+function reconcileTurnNotice(notice: TurnNotice | undefined, request: WorkExtension | undefined, items: PendingQuestion[]) {
+  if (!notice) return
+  if ("inspectionID" in notice) {
+    const pending = items.some(item => item.kind === "permission" && item.id !== notice.inspectionID &&
+      (item.action === "repository_inspection" || item.options.includes("allow_repository_inspection")))
+    return pending ? undefined : notice
+  }
+  if (!request) return notice
   if (notice.id !== request.id) return undefined
   const { id, minutes, status } = request
   if (!notice.unconfirmed || (status !== "granted" && status !== "declined")) return notice
@@ -75,7 +83,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
   const browserWork = !onWaiting && !token
   const { list, setList, heading } = useQuestionList(browserWork)
   // The session/turn key owns this feedback even while reconciliation hides the card.
-  const [extensionNotice, setExtensionNotice] = useState<ExtensionNotice>()
+  const [turnNotice, setTurnNotice] = useState<TurnNotice>()
   const [revision, setRevision] = useState(0)
   const removed = useRef(new Set<string>())
   const answering = useRef(false)
@@ -102,7 +110,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
           question.turnID === turnID && !removed.current.has(question.id),
         )
         const extension = ownerRequest(data.extension, turnID, browserWork)
-        setExtensionNotice(current => reconcileExtensionNotice(current, extension))
+        setTurnNotice(current => reconcileTurnNotice(current, extension, items))
         setList({ items, extension, error: "", checking: false })
         onWaiting?.(items.length > 0)
       } catch (cause) {
@@ -149,7 +157,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     setRevision((current) => current + 1)
   }
 
-  return { ...list, heading, extensionNotice, setExtensionNotice, begin, reconcile }
+  return { ...list, heading, turnNotice, setTurnNotice, begin, reconcile }
 }
 
 const resultNotice: Record<AnswerOutcome, string> = {
@@ -204,19 +212,19 @@ function QuestionStatus({ count, checking, error, retry }: {
   return <p className="connection-note">{checking ? "Checking for questions…" : "No requests are available to answer here."}</p>
 }
 
-function ExtensionStatus({ notice }: { notice: { message: string } | undefined }) {
+function TurnStatus({ notice }: { notice: TurnNotice | undefined }) {
   if (!notice) return null
   return <p className="connection-note work-answer-notice" role="status">{notice.message}</p>
 }
 
 export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh, inline, stale }: WorkQuestionsProps) {
-  const { items, extension, extensionNotice, setExtensionNotice, error, checking, begin, reconcile, heading } =
+  const { items, extension, turnNotice, setTurnNotice, error, checking, begin, reconcile, heading } =
     useQuestions(token, conversation, turnID, inline?.onWaiting)
 
   const notified = useRef(false)
   function clearNotice() {
     if (!notified.current) return
-    setExtensionNotice(undefined)
+    setTurnNotice(undefined)
     onNotice("")
     notified.current = false
   }
@@ -225,8 +233,13 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
     if (!heading.current) return
     reconcile(outcome === "unconfirmed" || outcome === "edit" ? undefined : id, outcome)
     notified.current = true
-    setExtensionNotice(undefined)
-    onNotice(decision ? decisionNotice[decision] : resultNotice[outcome])
+    if (!inline && outcome === "answered" && decision === "allow_repository_inspection") {
+      setTurnNotice({ inspectionID: id, message: decisionNotice[decision] })
+      onNotice("")
+    } else {
+      setTurnNotice(undefined)
+      onNotice(decision ? decisionNotice[decision] : resultNotice[outcome])
+    }
     onRefresh()
     heading.current.focus()
   }
@@ -236,7 +249,7 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
     notified.current = true
     reconcile()
     onNotice("")
-    setExtensionNotice(notice)
+    setTurnNotice(notice)
     onRefresh()
     heading.current?.focus()
   }
@@ -244,7 +257,7 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
   if (!extension && quiet(inline, items, error)) return null
   const disabled = stale || checking || Boolean(error)
   return <>
-    <ExtensionStatus notice={extensionNotice} />
+    <TurnStatus notice={turnNotice} />
     <section className="work-questions" aria-labelledby="questions-heading" onChangeCapture={clearNotice}>
       <h3 id="questions-heading" ref={heading} tabIndex={-1}>Questions and approvals</h3>
       {extension && <WorkExtensionCard key={extension.id} request={extension} conversation={conversation}
