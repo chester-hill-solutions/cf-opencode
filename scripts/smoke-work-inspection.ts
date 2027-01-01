@@ -56,15 +56,16 @@ const timeID = "turn-time-" + "a".repeat(64)
 const successorID = "turn_inspection_successor"
 const successorTimeID = "turn-time-" + "b".repeat(64)
 
+function completed(turn: string) {
+  return { ...runningWork(0, turn).turns[0], state: "completed", accounting: { state: "settled" } }
+}
+
 function extensionFlow(late = false) {
   let stage: "first" | "next" | "idle" = "first"
   const answered = new Set<string>()
   const received = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const id = () => stage === "first" ? timeID : successorTimeID
-  const completed = (turn: string) => ({
-    ...runningWork(0, turn).turns[0], state: "completed", accounting: { state: "settled" },
-  })
   function work() {
     if (stage === "first") return runningWork(0)
     const next = runningWork(0, successorID)
@@ -90,11 +91,44 @@ function extensionFlow(late = false) {
 
 type ExtensionFlow = ReturnType<typeof extensionFlow> & { questionsUnavailable?: boolean }
 
-function fixture(answerStatus: number, answerJson: object | undefined, repeat = false, time?: ExtensionFlow) {
+type FreshCard = "successor" | "fresh"
+type ScopeChange = FreshCard | "idle"
+
+// A fresh request is observable. Its cause and the grant lifetime belong to the Worker.
+function inspectionFlow() {
+  const original = { ...inspection, action: "repository_inspection" }
+  let question: typeof original | undefined = original
+  let stage: ScopeChange | undefined
+  function work() {
+    if (stage === "idle") return { ...runningWork(0), phase: "idle", activeTurnID: null, turns: [completed(turnID)] }
+    if (stage !== "successor") return runningWork(question ? 1 : 0)
+    const next = runningWork(1, successorID)
+    return { ...next, turns: [...next.turns, completed(turnID)] }
+  }
+  function advance(change: ScopeChange) {
+    stage = change
+    if (stage === "fresh") question = { ...original, id: nextID }
+    if (stage === "successor") question = { ...original, id: "per_inspection_successor", turnID: successorID }
+  }
+  return {
+    work, advance, pending: () => question,
+    id() {
+      assert(question)
+      return question.id
+    },
+    answered() { question = undefined },
+  }
+}
+
+type InspectionFlow = ReturnType<typeof inspectionFlow>
+
+function fixture({ answerStatus = 200, answerJson, repeat, time, scope }: Scenario) {
   const answers: AnswerCall[] = []
   const posts: string[] = []
+  const flow = time ?? scope
   let answered = false
   function pending() {
+    if (scope) return scope.pending()
     if (time) return
     if (!answered) return inspection
     if (repeat) return { ...inspection, id: nextID }
@@ -104,6 +138,7 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
     if (answer && route.request().method() === "POST") {
       answers.push({ questionID: decodeURIComponent(answer), body: route.request().postDataJSON() as Record<string, unknown> })
       if (time) return time.answer(route, answer)
+      scope?.answered()
       answered = true
       return route.fulfill(answerStatus === 204 ? { status: 204 } : { status: answerStatus, json: answerJson })
     }
@@ -130,7 +165,7 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
     assert.equal(headers["x-aboiteau-agent-scope"], "agent-scope")
     if (route.request().method() !== "GET") {
       assert.equal(headers["x-csrf-token"], "csrf")
-      assert.equal(path, base + "/questions/" + (time?.id() ?? questionID))
+      assert.equal(path, base + "/questions/" + (flow?.id() ?? questionID))
     }
     if (path === "/api/usage") return route.fulfill({ json: overview })
     if (path === "/api/work-run-transfers/results") return route.fulfill({ json: { results: [] } })
@@ -142,8 +177,8 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
     assert(path.startsWith(base + "/"))
     if (path.endsWith("/events")) return route.fulfill({ status: 204 })
     if (path.endsWith("/reply")) return route.fulfill({ json: { available: false, replay: "none", reply: "" } })
-    if (path.endsWith("/turns/" + turnID)) return route.fulfill({ json: { turn: (time?.work() ?? runningWork(1)).turns.at(-1) } })
-    if (path.endsWith("/turns")) return route.fulfill({ json: time?.work() ?? runningWork(pending() ? 1 : 0) })
+    if (path.endsWith("/turns/" + turnID)) return route.fulfill({ json: { turn: (flow?.work() ?? runningWork(1)).turns.at(-1) } })
+    if (path.endsWith("/turns")) return route.fulfill({ json: flow?.work() ?? runningWork(pending() ? 1 : 0) })
     return interaction(route, path)
   }
   function intercept(route: Route) {
@@ -162,21 +197,23 @@ interface Scenario {
   width?: number
   height?: number
   time?: ExtensionFlow
+  scope?: InspectionFlow
   repeat?: boolean
   answerStatus?: number
   answerJson?: object
   check: (page: Page, f: ReturnType<typeof fixture>) => Promise<void>
 }
 
-async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { name, width, height, repeat, time, answerStatus = 200, answerJson, check }: Scenario) {
+async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, options: Scenario) {
+  const { name, width, height, repeat, time, check } = options
   const context = await browser.newContext({ serviceWorkers: "block", viewport: width ? { width, height: height ?? 800 } : undefined })
   try {
     const page = await context.newPage()
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
     page.setDefaultTimeout(5000)
-    if (height !== undefined && time) await page.clock.install()
-    const f = fixture(answerStatus, answerJson, repeat, time)
+    if (height !== undefined && (time || options.scope)) await page.clock.install()
+    const f = fixture(options)
     await page.route("**/*", f.intercept)
     const open = () => page.goto(origin + "/workspace/?" + new URLSearchParams({ conversation: key, turn: turnID }))
     if (repeat) await verifyRead(page, f, questionID, open)
@@ -298,7 +335,7 @@ const questionsHeading = (page: Page) => page.getByRole("heading", { name: "Ques
 const grant = (page: Page) => card(page).getByRole("button", { name: "Grant 15 minutes", exact: true })
 const decline = (page: Page) => card(page).getByRole("button", { name: "Decline extension", exact: true })
 
-async function pollWork(page: Page, time: ExtensionFlow) {
+async function pollWork(page: Page, flow: ExtensionFlow | InspectionFlow) {
   const [request] = await Promise.all([
     page.waitForRequest(origin + base + "/turns"),
     page.clock.fastForward(5_001),
@@ -306,7 +343,7 @@ async function pollWork(page: Page, time: ExtensionFlow) {
   assert.equal(request.method(), "GET")
   const response = await request.response()
   assert(response && response.ok())
-  assert.deepEqual(await response.json(), time.work())
+  assert.deepEqual(await response.json(), flow.work())
 }
 
 async function extensionNotice(page: Page, stage: string, message?: string, focus = questionsHeading(page)) {
@@ -412,6 +449,103 @@ async function keyboardFocus(control: Locator) {
 async function tabTo(page: Page, control: Locator) {
   await page.keyboard.press("Tab")
   await keyboardFocus(control)
+}
+
+const scopedMessage = "Repository inspection allowed for this turn."
+const scopedGrant = { questionID, body: { decision: "allow_repository_inspection", turnID } }
+
+async function inspectionQuestions(page: Page, change?: FreshCard) {
+  const response = await page.waitForResponse(origin + base + "/questions")
+  assert.equal(response.request().method(), "GET")
+  assert(response.ok())
+  const questions = change ? [{
+    ...inspection, action: "repository_inspection",
+    id: change === "fresh" ? nextID : "per_inspection_successor",
+    turnID: change === "fresh" ? turnID : successorID,
+  }] : []
+  assert.deepEqual(await response.json(), { questions })
+}
+
+async function pollInspection(page: Page, scope: InspectionFlow, change?: FreshCard) {
+  await Promise.all([inspectionQuestions(page, change), pollWork(page, scope)])
+  // An unchanged list has no new text to wait for. Check focus across the paint.
+  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+}
+
+async function focusInspection(page: Page) {
+  await unselectedInspection(page)
+  const once = card(page).getByRole("radio", { name: "Allow once", exact: true })
+  await questionsHeading(page).focus()
+  await tabTo(page, once)
+  assert(!await once.isChecked())
+  return once.elementHandle()
+}
+
+async function submitInspection(page: Page, scope: InspectionFlow) {
+  await tabTo(page, sendDecision(page))
+  const [answer, turns] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === "POST"),
+    page.waitForResponse(origin + base + "/turns"),
+    inspectionQuestions(page),
+    page.keyboard.press("Enter"),
+  ])
+  assert.equal(answer.status(), 204)
+  assert.deepEqual(await turns.json(), scope.work())
+  await page.getByText("No requests are available to answer here.", { exact: true }).waitFor()
+  assert.equal(await card(page).count(), 0)
+}
+
+function onlyScopedGrant(f: ReturnType<typeof fixture>) {
+  assert.deepEqual(f.posts, [origin + base + "/questions/" + questionID])
+  assert.deepEqual(f.answers, [scopedGrant])
+}
+
+async function freshInspection(page: Page, f: ReturnType<typeof fixture>, scope: InspectionFlow, change: FreshCard) {
+  const once = await focusInspection(page)
+  await pollInspection(page, scope, change)
+  await unselectedInspection(page)
+  assert(await once.evaluate(node => node.isConnected && node === document.activeElement && node.matches(":focus-visible")))
+  await extensionNotice(page, change + "-unselected")
+  onlyScopedGrant(f)
+  if (change !== "fresh") return
+
+  await page.keyboard.press("Space")
+  assert(await once.isChecked())
+  onlyScopedGrant(f)
+  await submitInspection(page, scope)
+  await extensionNotice(page, "fresh-once", "Allowed once.")
+  assert.deepEqual(f.posts, [questionID, nextID].map(id => origin + base + "/questions/" + id))
+  assert.deepEqual(f.answers, [scopedGrant, { questionID: nextID, body: { decision: "once", turnID } }])
+}
+
+async function scopedInspection(page: Page, f: ReturnType<typeof fixture>, scope: InspectionFlow, change: ScopeChange) {
+  await focusInspection(page)
+  const heading = await questionsHeading(page).elementHandle()
+  await page.keyboard.press("ArrowDown")
+  assert(await card(page).getByRole("radio", { name: "Allow repository inspection", exact: true }).isChecked())
+  assert.deepEqual(f.posts, [])
+  await submitInspection(page, scope)
+  await extensionNotice(page, change + "-granted", scopedMessage)
+  await pollInspection(page, scope)
+  assert(await heading.evaluate(node => node.isConnected))
+  await extensionNotice(page, change + "-unchanged", scopedMessage)
+  onlyScopedGrant(f)
+
+  const open = page.getByRole("link", { name: "Open in new tab", exact: true })
+  await tabTo(page, open)
+  const focused = await open.elementHandle()
+  scope.advance(change)
+  await pollWork(page, scope)
+  if (change === "idle") {
+    await page.locator(".work-summary-status").getByText("Ready for a request", { exact: true }).waitFor()
+    assert.equal(await questionsHeading(page).count(), 0)
+    assert.equal(await card(page).count(), 0)
+  } else await unselectedInspection(page)
+  assert.equal(await heading.evaluate(node => node.isConnected), change === "fresh")
+  assert(await focused.evaluate(node => node === document.activeElement))
+  await extensionNotice(page, change + "-cleared")
+  onlyScopedGrant(f)
+  if (change !== "idle") await freshInspection(page, f, scope, change)
 }
 
 async function pendingFocus(page: Page, f: ReturnType<typeof fixture>, path: FocusPath) {
@@ -626,6 +760,14 @@ try {
         name: `Work preserves keyboard focus through extension recovery (${path}) at ${width}px`,
         width, height: width === 320 ? 568 : 800, time,
         check: (page, f) => focusRecovery(page, f, path, time),
+      })
+    }
+    for (const change of ["successor", "idle", "fresh"] as const) {
+      const scope = inspectionFlow()
+      await scenario(browser, {
+        name: `Work clears the scoped inspection confirmation on ${change} at ${width}px`,
+        width, height: width === 320 ? 568 : 800, scope, answerStatus: 204,
+        check: (page, f) => scopedInspection(page, f, scope, change),
       })
     }
   }
