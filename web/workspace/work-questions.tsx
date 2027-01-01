@@ -27,11 +27,15 @@ function ownerRequest(request: WorkExtension | undefined, turnID: string, browse
 
 type TurnNotice = ExtensionNotice | { inspectionID: string; message: string }
 
+function isInspectionPermission(item: PendingQuestion) {
+  return item.kind === "permission" &&
+    (item.action === "repository_inspection" || item.options.includes("allow_repository_inspection"))
+}
+
 function reconcileTurnNotice(notice: TurnNotice | undefined, request: WorkExtension | undefined, items: PendingQuestion[]) {
   if (!notice) return
   if ("inspectionID" in notice) {
-    const pending = items.some(item => item.kind === "permission" && item.id !== notice.inspectionID &&
-      (item.action === "repository_inspection" || item.options.includes("allow_repository_inspection")))
+    const pending = items.some(item => item.id !== notice.inspectionID && isInspectionPermission(item))
     return pending ? undefined : notice
   }
   if (!request) return notice
@@ -49,12 +53,13 @@ function useQuestionList(browserWork: boolean) {
     checking: true,
   })
   const heading = useRef<HTMLHeadingElement>(null)
-  const focusedAction = useRef<HTMLButtonElement | null>(null)
+  const focusedAction = useRef<HTMLButtonElement | HTMLInputElement | null>(null)
   const setList = useCallback((next: SetStateAction<typeof list>) => {
-    // Capture only the retry or time controls in this turn, never a question form.
+    // Only Work retry, time and inspection controls participate in focus recovery.
     const panel = browserWork ? heading.current?.parentElement : null
-    focusedAction.current = panel?.querySelector<HTMLButtonElement>(
-      ":scope > .work-actions > button:focus, :scope > .question-card > .work-actions > button:focus",
+    focusedAction.current = panel?.querySelector<HTMLButtonElement | HTMLInputElement>(
+      ":scope > .work-actions > button:focus, :scope > .question-card > .work-actions > button:focus, " +
+      ":scope > [data-inspection-request] input[type=radio]:focus",
     ) ?? null
     commitList(next)
   }, [browserWork])
@@ -265,10 +270,14 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
       {(!extension || items.length > 0 || error) && (
         <QuestionStatus count={items.length} error={error} checking={checking} retry={() => reconcile()} />
       )}
-      {items.map((question) => (
-        <QuestionCard key={JSON.stringify(question)} question={question} token={token} conversation={conversation}
+      {items.map((question) => {
+        const key = JSON.stringify(question)
+        const card = <QuestionCard key={key} question={question} token={token} conversation={conversation}
           disabled={disabled} begin={begin} onOutcome={applyOutcome} />
-      ))}
+        return !inline && !token && isInspectionPermission(question)
+          ? <div key={key} className="contents" data-inspection-request>{card}</div>
+          : card
+      })}
     </section>
   </>
 }
