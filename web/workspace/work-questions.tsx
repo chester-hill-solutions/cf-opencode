@@ -54,13 +54,18 @@ function useQuestionList(browserWork: boolean) {
   /**
    * @effect Keep keyboard navigation in this turn when a focused action disappears.
    * @effect-deps list
-   * @effect-side-effects Restore focus to the questions heading only if focus fell to the page.
+   * @effect-side-effects Focus and center the questions heading only if focus fell to the page.
    * @effect-why-not-loader Removal and the resulting focus are observable after the DOM commit.
    */
   useLayoutEffect(() => {
     const action = focusedAction.current
     focusedAction.current = null
-    if (action && !action.isConnected && document.activeElement === document.body) heading.current?.focus()
+    const target = heading.current
+    if (!action || action.isConnected || document.activeElement !== document.body || !target) return
+    target.focus({ preventScroll: true })
+    if (document.activeElement === target) {
+      target.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" })
+    }
   }, [list])
 
   return { list, setList, heading }
