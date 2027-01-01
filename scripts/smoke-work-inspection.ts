@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
-import { chromium, type Locator, type Page, type Route } from "playwright"
+import { chromium, type Page, type Route } from "playwright"
+import { freshDecision, keyboardFocus, settledFocus, tabTo, unsentField } from "./smoke-work-inspection-focus"
 import {
   extensionFlow, inspection, inspectionFlow, nextID, overview, questionID, runningWork,
   successorID, successorTimeID, timeID, turnID,
@@ -164,7 +165,8 @@ async function staleAnswerSurfaces(page: Page, f: ReturnType<typeof fixture>) {
 async function capture(page: Page, stage: string) {
   if (!screenshots) return
   const path = resolve(screenshots, `work-inspection-${stage}-${page.viewportSize()?.width}.png`)
-  await page.screenshot({ path, fullPage: true, animations: "disabled" })
+  const mask = stage === "reason-unchanged" ? [card(page).getByRole("textbox")] : []
+  await page.screenshot({ path, fullPage: true, animations: "disabled", mask })
 }
 
 const sendDecision = (page: Page) => card(page).getByRole("button", { name: "Send decision", exact: true })
@@ -343,15 +345,6 @@ async function extensionRecovery(page: Page, f: ReturnType<typeof fixture>, kind
 type FocusPath = "poll" | "refresh" | "retry" | "away"
 type FocusFlow = ReturnType<typeof recoveryFlow> & { questionsUnavailable: boolean }
 
-async function keyboardFocus(control: Locator) {
-  assert(await control.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
-}
-
-async function tabTo(page: Page, control: Locator) {
-  await page.keyboard.press("Tab")
-  await keyboardFocus(control)
-}
-
 const scopedMessage = "Repository inspection allowed for this turn."
 const scopedGrant = { questionID, body: { decision: "allow_repository_inspection", turnID } }
 
@@ -474,8 +467,14 @@ async function rapidInspection(page: Page, f: ReturnType<typeof fixture>) {
   assert.deepEqual(f.answers, [])
 }
 
-async function unsentInspection(page: Page, scope: InspectionFlow) {
+type InspectionFocus = "radio" | "link" | "send" | "reason" | "send-link"
+
+async function unsentInspection(page: Page, scope: InspectionFlow, stage: InspectionFocus) {
   await focusInspection(page)
+  if (stage !== "radio" && stage !== "link") {
+    const field = stage === "reason" ? "reason" : "send"
+    return unsentField(page, card(page), field, () => pollInspection(page, scope, "original"))
+  }
   await page.keyboard.press("ArrowDown")
   const selected = card(page).getByRole("radio", { name: "Allow repository inspection", exact: true })
   await keyboardFocus(selected)
@@ -488,12 +487,12 @@ async function unsentInspection(page: Page, scope: InspectionFlow) {
   return original
 }
 
-async function inspectionReplacement(page: Page, f: ReturnType<typeof fixture>, scope: InspectionFlow, away: boolean) {
-  const selected = await unsentInspection(page, scope)
-  const stage = away ? "link" : "radio"
+async function inspectionReplacement(page: Page, f: ReturnType<typeof fixture>, scope: InspectionFlow, stage: InspectionFocus) {
+  const selected = await unsentInspection(page, scope, stage)
+  const away = stage === "link" || stage === "send-link"
   const target = away ? page.getByRole("link", { name: "Open in new tab", exact: true }) : questionsHeading(page)
   if (away) {
-    await tabTo(page, sendDecision(page))
+    if (stage === "link") await tabTo(page, sendDecision(page))
     await tabTo(page, target)
   }
   const survivor = await target.elementHandle()
@@ -506,8 +505,9 @@ async function inspectionReplacement(page: Page, f: ReturnType<typeof fixture>, 
   await page.waitForFunction(node => !node.isConnected, selected)
   const checkFocus = async () => {
     await unselectedInspection(page)
+    assert.equal(await card(page).locator("textarea").count(), 0)
     assert(await survivor.evaluate(node => node.isConnected && node === document.activeElement),
-      away ? "Replacement moved focus off the open link." : "Replacement did not focus the surviving questions heading.")
+      away ? "Replacement moved focus off the open link." : `Replacement of ${stage} did not focus the surviving questions heading.`)
     if (away) await keyboardFocus(target)
     else await settledFocus(page, target)
     assert.deepEqual(f.posts, [])
@@ -521,13 +521,14 @@ async function inspectionReplacement(page: Page, f: ReturnType<typeof fixture>, 
   const once = card(page).getByRole("radio", { name: "Allow once", exact: true })
   await tabTo(page, once)
   await unselectedInspection(page)
-  await page.keyboard.press("Space")
-  assert(await once.isChecked())
+  const decision = stage === "reason" ? "reject" : "once"
+  await freshDecision(page, card(page), decision)
   assert.deepEqual(f.posts, [])
   await submitInspection(page, scope)
-  await extensionNotice(page, "replacement-once", "Allowed once.")
+  const receipt = stage === "radio" ? "replacement-once" : stage + "-receipt"
+  await extensionNotice(page, receipt, decision === "reject" ? "Request rejected." : "Allowed once.")
   assert.deepEqual(f.posts, [origin + base + "/questions/" + nextID])
-  assert.deepEqual(f.answers, [{ questionID: nextID, body: { decision: "once", turnID } }])
+  assert.deepEqual(f.answers, [{ questionID: nextID, body: { decision, turnID } }])
 }
 
 async function pendingFocus(page: Page, f: ReturnType<typeof fixture>, path: FocusPath) {
@@ -565,53 +566,6 @@ async function reenterDecline(page: Page) {
   await page.keyboard.press("Tab")
   await page.keyboard.press("Tab")
   assert(await button.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
-}
-
-async function settledFocus(page: Page, target: Locator, notice?: Locator) {
-  const focused = await target.elementHandle()
-  assert(await focused.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
-  const outcome = await notice?.elementHandle()
-  const tracker = await page.evaluateHandle(() => {
-    const state = { controller: new AbortController(), position: "", frames: 0 }
-    const reset = () => { state.frames = 0 }
-    for (const event of ["scroll", "scrollend"]) {
-      document.addEventListener(event, reset, { capture: true, signal: state.controller.signal })
-    }
-    return state
-  })
-  try {
-    // Playwright polls on native frames even with the app clock paused. Scrolling can
-    // carry a control past the first visible frame. A stationary page emits no scrollend.
-    await page.waitForFunction(({ focused, outcome, tracker }) => {
-      if (!focused.isConnected || focused !== document.activeElement || !focused.matches(":focus-visible")) {
-        throw new Error("Work lost keyboard focus while scrolling.")
-      }
-      if (outcome && !outcome.isConnected) throw new Error("The companion element disappeared while scrolling.")
-      const nodes = outcome ? [focused, outcome] : [focused]
-      const boxes = nodes.map(node => ({ node, rect: node.getBoundingClientRect() }))
-      const visible = boxes.every(({ node, rect }) => {
-        const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
-        if (!node.contains(center)) return false
-        if (!node.matches("input, label")) return rect.top >= 0 && rect.bottom <= innerHeight
-        const style = getComputedStyle(node)
-        const width = parseFloat(style.outlineWidth)
-        if (node.matches("input") && (!node.matches(":checked") || width <= 0)) {
-          throw new Error("The selected radio lost its check or focus outline.")
-        }
-        const edge = Math.max(0, width + parseFloat(style.outlineOffset))
-        return rect.top >= edge && rect.bottom <= innerHeight - edge &&
-          rect.left >= edge && rect.right <= innerWidth - edge
-      })
-      const position = JSON.stringify([scrollX, scrollY, ...boxes.map(box => box.rect)])
-      if (!visible || position !== tracker.position) tracker.frames = 0
-      tracker.position = position
-      return visible && ++tracker.frames >= 5
-    }, { focused, outcome, tracker })
-    return focused
-  } finally {
-    await tracker.evaluate(state => state.controller.abort())
-    await tracker.dispose()
-  }
 }
 
 async function focusRecovery(page: Page, f: ReturnType<typeof fixture>, path: FocusPath, time: FocusFlow) {
@@ -761,12 +715,12 @@ try {
         check: (page, f) => scopedInspection(page, f, scope, change),
       })
     }
-    for (const away of [false, true]) {
+    for (const stage of ["radio", "link", "send", "reason", "send-link"] as const) {
       const scope = inspectionFlow()
       await scenario(browser, {
-        name: `Work preserves ${away ? "link" : "inspection"} focus across request replacement at ${width}px`,
+        name: `Work preserves ${stage === "radio" ? "inspection" : stage} focus across request replacement at ${width}px`,
         width, height: width === 320 ? 568 : 800, scope, answerStatus: 204,
-        check: (page, f) => inspectionReplacement(page, f, scope, away),
+        check: (page, f) => inspectionReplacement(page, f, scope, stage),
       })
     }
     await scenario(browser, {

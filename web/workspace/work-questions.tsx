@@ -67,13 +67,13 @@ function useQuestionList(browserWork: boolean) {
     checking: true,
   })
   const heading = useRef<HTMLHeadingElement>(null)
-  const focusedAction = useRef<HTMLButtonElement | HTMLInputElement | null>(null)
+  const focusedAction = useRef<Element | null>(null)
   const setList = useCallback((next: SetStateAction<typeof list>) => {
     // Only Work retry, time and inspection controls participate in focus recovery.
     const panel = browserWork ? heading.current?.parentElement : null
-    focusedAction.current = panel?.querySelector<HTMLButtonElement | HTMLInputElement>(
+    focusedAction.current = panel?.querySelector(
       ":scope > .work-actions > button:focus, :scope > .question-card > .work-actions > button:focus, " +
-      ":scope > [data-inspection-request] input[type=radio]:focus",
+      ":scope > [data-inspection-request] :is(input[type=radio], button[type=submit]:enabled, textarea):focus",
     ) ?? null
     commitList(next)
   }, [browserWork])
