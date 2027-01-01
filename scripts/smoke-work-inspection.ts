@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
-import { chromium, type Page, type Route } from "playwright"
+import { chromium, type Locator, type Page, type Route } from "playwright"
 
 // Run after `bun run build:ui`. Real Chromium + real built Work bundle;
 // all API traffic is intercepted and answered synthetically in-process.
@@ -88,7 +88,7 @@ function extensionFlow(late = false) {
   return { late, received: received.promise, release, id, work, extension, answer, advance(to: "next" | "idle") { stage = to } }
 }
 
-type ExtensionFlow = ReturnType<typeof extensionFlow>
+type ExtensionFlow = ReturnType<typeof extensionFlow> & { questionsUnavailable?: boolean }
 
 function fixture(answerStatus: number, answerJson: object | undefined, repeat = false, time?: ExtensionFlow) {
   const answers: AnswerCall[] = []
@@ -108,7 +108,12 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
       return route.fulfill(answerStatus === 204 ? { status: 204 } : { status: answerStatus, json: answerJson })
     }
     if (path !== base + "/questions") return route.fulfill({ status: 404, json: { error: "fixture endpoint unavailable" } })
+    return readQuestions(route)
+  }
+
+  function readQuestions(route: Route) {
     assert.equal(route.request().method(), "GET")
+    if (time?.questionsUnavailable) return route.fulfill({ status: 503, json: { error: "questions_unavailable" } })
     const question = pending()
     const extension = time?.extension()
     return route.fulfill({ json: { questions: question ? [question] : [], extension } })
@@ -304,13 +309,13 @@ async function pollWork(page: Page, time: ExtensionFlow) {
   assert.deepEqual(await response.json(), time.work())
 }
 
-async function extensionNotice(page: Page, stage: string, message?: string) {
+async function extensionNotice(page: Page, stage: string, message?: string, focus = questionsHeading(page)) {
   const notice = page.locator(".work-answer-notice")
   assert.deepEqual(await notice.allTextContents(), message ? [message] : [])
   if (message) {
     assert(await notice.isVisible())
     assert.equal(await notice.getAttribute("role"), "status")
-    assert(await questionsHeading(page).evaluate(node => node === document.activeElement))
+    assert(await focus.evaluate(node => node === document.activeElement))
   }
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   await capture(page, stage)
@@ -358,6 +363,11 @@ async function recoveryRead(page: Page, f: ReturnType<typeof fixture>, status: s
     trigger(),
   ])
   assert.equal(response.request().method(), "GET")
+  if (status === "unavailable") {
+    assert.equal(response.status(), 503)
+    assert.deepEqual(await response.json(), { error: "questions_unavailable" })
+    return
+  }
   assert(response.ok())
   assert.deepEqual(await response.json(), { questions: [], extension: {
     id: timeID, turnID, minutes: 15, status,
@@ -390,6 +400,86 @@ async function extensionRecovery(page: Page, f: ReturnType<typeof fixture>, kind
     : `The 15-minute extension was ${recorded}.`)
   assert.deepEqual(f.posts, [origin + base + "/questions/" + timeID])
   assert.deepEqual(f.answers, [{ questionID: timeID, body: { turnID, minutes: 15, decision } }])
+}
+
+type FocusPath = "poll" | "refresh" | "retry" | "away"
+type FocusFlow = ReturnType<typeof recoveryFlow> & { questionsUnavailable: boolean }
+
+async function keyboardFocus(control: Locator) {
+  assert(await control.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+}
+
+async function tabTo(page: Page, control: Locator) {
+  await page.keyboard.press("Tab")
+  await keyboardFocus(control)
+}
+
+async function pendingFocus(page: Page, f: ReturnType<typeof fixture>, path: FocusPath) {
+  await pendingExtension(page)
+  await tabTo(page, grant(page))
+  await tabTo(page, decline(page))
+  const button = await decline(page).elementHandle()
+  await recoveryRead(page, f, "pending", () => page.clock.fastForward(5_001))
+  assert(await button.evaluate(node => node === document.activeElement))
+  await keyboardFocus(decline(page))
+  await capture(page, path + "-focused")
+}
+
+async function refreshFocus(page: Page, f: ReturnType<typeof fixture>, path: FocusPath) {
+  const refresh = page.getByRole("button", { name: "Refresh questions", exact: true })
+  await refresh.waitFor()
+  await tabTo(page, refresh)
+  if (path === "retry") {
+    const button = await refresh.elementHandle()
+    await recoveryRead(page, f, "unavailable", () => page.clock.fastForward(1_501))
+    assert(await button.evaluate(node => node === document.activeElement))
+    await keyboardFocus(refresh)
+  }
+  assert(await refresh.isEnabled())
+  await capture(page, path + "-focused")
+}
+
+async function visibleQuestionsHeading(page: Page) {
+  const heading = questionsHeading(page)
+  await keyboardFocus(heading)
+  assert(await heading.evaluate(node => {
+    const rect = node.getBoundingClientRect()
+    const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+    return rect.top >= 0 && rect.bottom <= innerHeight && node.contains(center)
+  }))
+}
+
+async function focusRecovery(page: Page, f: ReturnType<typeof fixture>, path: FocusPath, time: FocusFlow) {
+  await focusGrant(page)
+  // Hold the browser clock during keyboard checks, including the short first retry.
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000))
+  time.questionsUnavailable = path === "refresh" || path === "retry"
+  const initial = time.questionsUnavailable ? "unavailable" : "pending"
+  await recoveryRead(page, f, initial, () => page.keyboard.press("Enter"))
+  const unconfirmed = "Decision unconfirmed. Check the refreshed time request before trying again."
+  await page.getByText(unconfirmed, { exact: true }).waitFor()
+  await extensionNotice(page, path + "-unconfirmed", unconfirmed)
+  if (time.questionsUnavailable) await refreshFocus(page, f, path)
+  else await pendingFocus(page, f, path)
+
+  const open = page.getByRole("link", { name: "Open in new tab", exact: true })
+  if (path === "away") await tabTo(page, open)
+  time.questionsUnavailable = false
+  time.record()
+  await recoveryRead(page, f, "declined", () => path === "refresh"
+    ? page.keyboard.press("Enter")
+    : page.clock.fastForward(path === "retry" ? 3_001 : 5_001))
+  await card(page).getByText(/Declined the 15-minute extension/).waitFor()
+  assert.equal(await page.locator(".work-questions").getByRole("button").count(), 0)
+  const target = path === "away" ? open : questionsHeading(page)
+  await extensionNotice(page, path + "-resolved", "The 15-minute extension was declined.", target)
+  if (path === "away") await keyboardFocus(open)
+  else {
+    await visibleQuestionsHeading(page)
+    await tabTo(page, open)
+  }
+  assert.deepEqual(f.posts, [origin + base + "/questions/" + timeID])
+  assert.deepEqual(f.answers, [{ questionID: timeID, body: { turnID, minutes: 15, decision: "grant" } }])
 }
 
 async function extensionSuccessor(page: Page, f: ReturnType<typeof fixture>, time: ExtensionFlow) {
@@ -490,6 +580,14 @@ try {
         name: `Work checks the recorded extension after ${kind} at ${width}px`,
         width, height: width === 320 ? 568 : 800, time,
         check: (page, f) => extensionRecovery(page, f, kind, time),
+      })
+    }
+    for (const path of ["poll", "refresh", "retry", "away"] as const) {
+      const time = { ...recoveryFlow("lost-grant"), questionsUnavailable: false }
+      await scenario(browser, {
+        name: `Work preserves keyboard focus through extension recovery (${path}) at ${width}px`,
+        width, height: width === 320 ? 568 : 800, time,
+        check: (page, f) => focusRecovery(page, f, path, time),
       })
     }
   }
